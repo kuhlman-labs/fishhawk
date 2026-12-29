@@ -148,11 +148,12 @@ export GIT_CONFIG_SYSTEM=/dev/null
 # never the cascade. Disabling ryuk is also what lets the single shared
 # fishhawk-test-postgres container (internal/pgtest, #1174) PERSIST across the
 # per-package test processes that reuse it — it is reaped by the EXIT trap below
-# instead of by ryuk. (The exempt internal/postgres MigrateUp/MigrateDown tests
-# start their OWN random-named throwaway containers and Terminate each via
-# t.Cleanup on BOTH the success and the start-error path — the latter added in
-# #3122, where the missing error-path cleanup leaked a container per start
-# timeout and eventually failed a verify gate category-A.) CI runners and
+# instead of by ryuk (a last-holder single leaves it running). The tests in
+# internal/postgres use private tip clones, including named rewinds. Fixtures
+# needing an empty database or dedicated server start anonymous containers on
+# Docker. Their t.Cleanup calls Terminate on success and on the start-error
+# path (#3122). Missing error cleanup leaked a container per start timeout
+# and eventually failed a verify gate category-A. CI runners and
 # `scripts/dev` are ephemeral / pruned, but a developer daemon is NOT, so orphan
 # reaping IS relied upon here: the generation-keyed sweep in _reap_shared_container
 # (#3122) is the backstop for a container whose test binary was SIGKILLed before
@@ -183,12 +184,11 @@ LEASE_DIR="${FISHHAWK_TEST_LEASE_DIR:-${TMPDIR:-/tmp}/fishhawk-test-postgres.lea
 LEASE_KEEP_CONTAINER=0
 
 # Generation-keyed orphan snapshot + sweep (#3122). backend/internal/postgres/
-# postgres_test.go is the documented pgtest exemption: it needs raw, un-migrated
-# throwaway databases, so it starts its OWN anonymous testcontainers Postgres
-# containers rather than reusing the shared fishhawk-test-postgres. With ryuk
-# disabled above nothing reaps those, and they accumulate across invocations
-# until a loaded daemon fails a verify gate category-A against packages the change
-# never touched (the #3122 signature). The Go-side t.Cleanup fix (postgres_test.go)
+# postgres_test.go uses private pgtest clones for tip and rewind fixtures.
+# Raw fixtures use fresh databases on the provisioned server or anonymous
+# Postgres containers on Docker. With ryuk disabled, leaked containers can
+# accumulate until a loaded daemon fails a verify gate category-A against
+# packages the change never touched (#3122). The Go-side t.Cleanup fix
 # is the root repair; this is defence in depth for a container whose test binary
 # was SIGKILLed before its Cleanup ran, or one created by an overlapping
 # invocation that exited without sweeping.

@@ -204,12 +204,11 @@ func TestReceiptProgressLockTiming(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			timer := pg16StartTiming(t)
 			defer timer.done()
-			dsn := startContainer(t)
 			from, target := uint(136), uint(135)
 			if tc.up {
 				from, target = 135, 136
 			}
-			historicalPrefix(t, dsn, fmt.Sprintf("%04d", from))
+			dsn := progressFixtureURL(t, from)
 			db := historicalOpen(t, timer, dsn, from)
 			checkReceiptVersion(t, dsn, db.reader, from, false)
 			newChildPRFixture(t, db.writer, nil)
@@ -260,8 +259,7 @@ func TestReceiptProgressSettings(t *testing.T) {
 		t.Run(tc.dir, func(t *testing.T) {
 			timer := pg16StartTiming(t)
 			defer timer.done()
-			dsn := startContainer(t)
-			historicalPrefix(t, dsn, fmt.Sprintf("%04d", tc.version))
+			dsn := progressFixtureURL(t, tc.version)
 			db := historicalOpen(t, timer, dsn, tc.version)
 			sql, err := fs.ReadFile(postgres.Migrations(), "0136_receipt_expiry_progress."+tc.dir+".sql")
 			if err != nil {

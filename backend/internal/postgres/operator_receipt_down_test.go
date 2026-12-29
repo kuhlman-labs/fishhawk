@@ -124,6 +124,7 @@ func opDownNonempty(t *testing.T, db historicalDB) string {
 }
 
 func TestOperatorReceiptDownSafety(t *testing.T) {
+	t.Parallel()
 	t.Run("nonempty", func(t *testing.T) {
 		timer := pg16StartTiming(t)
 		defer timer.done()
@@ -222,6 +223,7 @@ const opDownTargetIndex = "public.operator_action_receipts_target_id_idx"
 // the ordinary owned edge loses that sequence too. G29 and G30 attach to a
 // different column and reuse a vacated index name respectively.
 func TestOperatorReceiptDependencies(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, setup, sequence, column, identity, edge string }{
 		{"identity-sequence", opDownAlter + "ALTER COLUMN audit_sequence ADD GENERATED ALWAYS AS IDENTITY",
 			"public.operator_action_receipts_audit_sequence_seq", "audit_sequence", "a", "i"},
@@ -379,6 +381,7 @@ func TestOperatorReceiptDependencies(t *testing.T) {
 // G1–4: relaxing dirty, version, total or matching count admits a direct
 // DROP. G37 leaves the reason intact but loses the recovery detail.
 func TestOperatorReceiptMarker(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, setup, journal string }{
 		{"clean-137", "", "137/false"},
 		{"clean-136", "UPDATE public.schema_migrations SET version=136", "136/false"},

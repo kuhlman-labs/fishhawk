@@ -81,8 +81,8 @@ type connStringFunc func(context.Context) (string, error)
 // Docker isn't reachable so devs without Docker still pass `go test`. Inside
 // the runner's gate container (#2137) there is no daemon, so when the runner
 // provides FISHHAWK_TEST_PG_URL it instead creates a fresh raw database on that
-// server (see rawDBSource). The ~75 existing callers see an unchanged
-// `func startContainer(t *testing.T) string`.
+// server (see rawDBSource). For a clean tip or a named rewind from it,
+// use a private pgtest.NewURL clone instead.
 func startContainer(t *testing.T) string {
 	t.Helper()
 	return rawDBSource(t, t.Cleanup, os.Getenv, func() string {
@@ -101,7 +101,7 @@ const (
 	rawCreateDelay    = 250 * time.Millisecond
 
 	// The drop budget stays at the pre-#5170 30s (smaller than the create path's
-	// 60s connect budget): ~75 startContainer callers each register a drop, so a
+	// 60s connect budget): each raw fixture registers a drop, so a
 	// persistently failing server must not add minutes across the suite. Each
 	// attempt gets its own rawDropAttemptTimeout slice of it, and non-PgError
 	// failures are capped at rawDropMaxConnectFailures (12 x rawCreateDelay = 3s
@@ -291,7 +291,7 @@ func rawDropErr(name string) string {
 // rawDropCleanup returns the cleanup func createExternalRawDB registers: it
 // runs dropRawDB under a fresh budget-long context. On a give-up it logs the
 // error and records it per name; it NEVER calls Fatalf/Errorf — the drop stays
-// best-effort for the ~75 startContainer callers, and the per-exec server is
+// best-effort for raw fixtures, and the per-exec server is
 // discarded anyway.
 //
 // Mutation -> RED test, each run by hand and observed RED (#5170; the controls
@@ -2734,10 +2734,7 @@ func TestMigrateDown_RemovesTables(t *testing.T) {
 // SUCCEEDS, drops both gitlab rows, and keeps the github row.
 func TestMigrateDown_UsersProviderReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -2821,10 +2818,7 @@ func TestMigrateDown_UsersProviderReversal(t *testing.T) {
 // DROP INDEX). Mirrors TestMigrateDown_UsersProviderReversal in shape.
 func TestMigrateDown_MergeVerdictUniqueReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -2882,10 +2876,7 @@ func TestMigrateDown_MergeVerdictUniqueReversal(t *testing.T) {
 // Mirrors TestMigrateDown_MergeVerdictUniqueReversal.
 func TestMigrateDown_ParentAwaitingChildScopeDecisionUniqueReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -2956,10 +2947,7 @@ func TestMigrateDown_ParentAwaitingChildScopeDecisionUniqueReversal(t *testing.T
 // its first Scan.
 func TestMigrateDown_ClarificationAnswersTruncatedOnce(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3025,10 +3013,7 @@ func TestMigrateDown_ClarificationAnswersTruncatedOnce(t *testing.T) {
 // arm would prove nothing.
 func TestMigrateDown_CampaignsAwaitingHumanReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3081,10 +3066,7 @@ func TestMigrateDown_CampaignsAwaitingHumanReversal(t *testing.T) {
 // only its own derived table.
 func TestMigrateDown_DecisionIndexReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3182,10 +3164,7 @@ func TestMigrateDown_DecisionIndexReversal(t *testing.T) {
 // decision_index row (the table 0088 created) survives.
 func TestMigrateDown_CaptainReadWatermarksReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3301,10 +3280,7 @@ func TestMigrateDown_CaptainReadWatermarksReversal(t *testing.T) {
 // migration touches only its own derived table.
 func TestMigrateDown_CrewMessagesReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3428,10 +3404,7 @@ func TestMigrateDown_CrewMessagesReversal(t *testing.T) {
 // (kept distinct per binding condition 2).
 func TestMigrateDown_ApprovalConditionsTruncatedUniqueReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3504,10 +3477,7 @@ func TestMigrateDown_ApprovalConditionsTruncatedUniqueReversal(t *testing.T) {
 // the seed rows is permitted — so the two-phase seeding works against them.
 func TestMigrateUp_ApprovalConditionsTruncatedUnique_ToleratesPreExistingKeylessDuplicates(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Phase 1: roll back through 0068 so the 0068 index is absent while we
 	// seed the pre-fix key-less duplicate rows, landing the schema on 0067.
 	// downThrough names 0068, so migrations added above it need no edit here;
@@ -3615,10 +3585,7 @@ func TestMigrateUp_ApprovalConditionsTruncatedUnique_ToleratesPreExistingKeyless
 //     commented, so a later accidental policy addition is caught here.
 func TestMigrateDown_OAuthASStorageReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3735,10 +3702,7 @@ func TestMigrateDown_OAuthASStorageReversal(t *testing.T) {
 //     into the credential tables fails here.
 func TestMigrateDown_OAuthClientsProviderReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3829,10 +3793,7 @@ func TestMigrateDown_OAuthClientsProviderReversal(t *testing.T) {
 // reversal shape.
 func TestMigrateDown_RunsPredictedRuntimeMinutesReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3876,10 +3837,7 @@ func TestMigrateDown_RunsPredictedRuntimeMinutesReversal(t *testing.T) {
 // one MigrateDown. Mirrors the 0064 reversal shape.
 func TestMigrateDown_RunsWorkingDirReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3940,10 +3898,7 @@ const stagesProgressColumnSQL = `SELECT count(*) FROM information_schema.columns
 // and leave stages.progress in place.
 func TestMigrateDown_StagesProgressReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -3993,10 +3948,7 @@ const runsTriggerSourceCheckDefSQL = `SELECT pg_get_constraintdef(oid) FROM pg_c
 // 0066 column-reversal shape, extended to cover the index.
 func TestMigrateDown_RunsInstallationRefReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -4094,10 +4046,7 @@ func TestMigrateDown_RunsInstallationRefReversal(t *testing.T) {
 // fails HERE rather than surfacing as a served-without-charter prompt.
 func TestMigrateDown_RunsRequiresCharterReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -4183,10 +4132,7 @@ func TestMigrateDown_RunsRequiresCharterReversal(t *testing.T) {
 // from the payload being authorized.
 func TestMigrateDown_InstallationsProjectPathReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -4278,10 +4224,7 @@ const accountsGranularityCheckDefSQL = `SELECT pg_get_constraintdef(oid) FROM pg
 // target for the up migration's re-ADD.
 func TestMigrateDown_AccountsGranularityUserReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -4399,10 +4342,7 @@ func TestMigrateDown_AccountsGranularityUserReversal(t *testing.T) {
 //   - installation_id NULL -> installation_ref STAYS NULL.
 func TestMigration0076_BackfillsInstallationRef(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Roll back through 0076 to land on 0075 — the pre-0076 schema, where runs
 	// exists with installation_id but without installation_ref. downThrough
 	// names 0076 so this stays a one-line target when a migration lands above it.
@@ -4478,10 +4418,7 @@ func TestMigration0076_BackfillsInstallationRef(t *testing.T) {
 // would pass a test that checked nothing else.
 func TestMigration0076_RetryChildOnceIndexDedups(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -4568,10 +4505,7 @@ func TestMigration0076_RetryChildOnceIndexDedups(t *testing.T) {
 // 0075 is the latest migration, so no preparatory step-downs.
 func TestMigrateDown_RunsTriggerSourceOnDemandReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Roll back through 0076 so 0075 becomes the APPLIED tip — the whole
 	// test's premise is that 0075 is applied, and the documented-refusal
 	// probe below calls MigrateDown expecting 0075's OWN down to refuse.
@@ -4777,10 +4711,7 @@ const artifactsKindCheckDefSQL = `SELECT pg_get_constraintdef(oid) FROM pg_const
 // step-downs are taken before the step under test.
 func TestMigrateDown_ArtifactGroomingReportReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -4882,10 +4813,7 @@ func TestMigrateDown_ArtifactGroomingReportReversal(t *testing.T) {
 // here: the assertion is on the INSERT, not on the rendered constraint text.
 func TestMigrateDown_ArtifactAcceptanceTranscriptReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -4953,10 +4881,7 @@ func TestMigrateDown_ArtifactAcceptanceTranscriptReversal(t *testing.T) {
 // on the INSERT, not on the rendered constraint text.
 func TestMigrateDown_ArtifactUpkeepReportReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -5024,10 +4949,7 @@ func TestMigrateDown_ArtifactUpkeepReportReversal(t *testing.T) {
 // INSERT, not on the rendered constraint text.
 func TestMigrateDown_ArtifactCommsReportReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -5094,10 +5016,7 @@ func TestMigrateDown_ArtifactCommsReportReversal(t *testing.T) {
 // insert.
 func TestMigrateDown_ArtifactConflictResolutionDiffReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -5167,10 +5086,7 @@ func TestMigrateDown_ArtifactConflictResolutionDiffReversal(t *testing.T) {
 // NULL or a default would make "NULL = not a GitLab pipeline row" undecidable.
 func TestMigrateDown_StageChecksGitLabPipelineIDReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -5255,10 +5171,7 @@ const stagesDispatchedAtColumnSQL = `SELECT count(*) FROM information_schema.col
 // step-down rolls it back before the step under test.
 func TestMigrateDown_StagesDispatchedAtReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -5318,15 +5231,11 @@ func TestMigrateDown_StagesDispatchedAtReversal(t *testing.T) {
 // at the pre-0072 schema (no dedicated column, no trigger), applies 0072, and
 // asserts (a) the backfill stamped dispatched_at from updated_at, and (b) a
 // subsequent progress heartbeat — the exact write that used to forge the
-// watchdog's clock — does NOT move the backfilled dispatch clock. Uses the
-// postgres_test raw-un-migrated-database exemption; no hand-rolled container.
+// watchdog's clock — does NOT move the backfilled dispatch clock.
 func TestMigrateUp_StagesDispatchedAtBackfill(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Roll back through 0072 to reach the pre-0072 schema: stages exists
 	// WITHOUT dispatched_at and WITHOUT the stamp trigger, so the seeded
 	// dispatched row predates the column. downThrough names 0072 and lands
@@ -5401,14 +5310,11 @@ func TestMigrateUp_StagesDispatchedAtBackfill(t *testing.T) {
 // The dispatched_at == created_at assertion is skew-free: both are the same
 // server-side now() at insert (created_at via its DEFAULT, dispatched_at via the
 // trigger), so a NULL or stale stamp fails without depending on the test host's
-// clock. Uses the postgres_test raw-un-migrated-database exemption.
+// clock.
 func TestStagesDispatchedAt_InsertDirectlyDispatched(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(ctx, url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -5455,10 +5361,7 @@ func TestStagesDispatchedAt_InsertDirectlyDispatched(t *testing.T) {
 func TestMigrate_StagesStateEnteredAt(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	downThrough(t, url, "0140")
 	pool, err := postgres.Connect(ctx, url)
 	if err != nil {
@@ -5544,10 +5447,7 @@ func TestMigrate_StagesStateEnteredAt(t *testing.T) {
 // are taken first.
 func TestMigrateDown_ConcernNewEvidenceReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -5593,10 +5493,7 @@ func TestMigrateDown_ConcernNewEvidenceReversal(t *testing.T) {
 // above it, so one preparatory step-down (roll back 0072) is taken first.
 func TestMigrateDown_CampaignsWorkingDirReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -5649,10 +5546,7 @@ func TestMigrateDown_CampaignsWorkingDirReversal(t *testing.T) {
 // already had rows.
 func TestMigrateUp_ConcernNewEvidenceDefaultsExistingRows(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Phase 1: roll back through 0069 so review_concerns is in its pre-0069
 	// shape (both evidence columns absent), landing the schema on version 68.
 	// downThrough names 0069, so migrations added above it need no edit here.
@@ -5739,11 +5633,7 @@ func TestMigrateUp_ConcernNewEvidenceDefaultsExistingRows(t *testing.T) {
 // (the campaign tables survive all — 0039 is the table create).
 func TestMigrateDown_NormalizesPausedRows(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
@@ -5806,11 +5696,7 @@ func TestMigrateDown_NormalizesPausedRows(t *testing.T) {
 // assertion: a comment-only touch of the migration cannot pass it.
 func TestMigration0053_BackfillsParkedLocalStages(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Roll back through 0053 so we can seed 'dispatched' rows under the
 	// pre-0053 narrow stages_state_check before re-applying the backfill,
 	// landing the schema on version 52. Every migration above 0053 is inert
@@ -5938,11 +5824,7 @@ func TestMigration0053_BackfillsParkedLocalStages(t *testing.T) {
 // the migrated-to-0054 DB (not the sqlc package).
 func TestMigration0055_BackfillsRunsAccountID(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Roll back through 0055 so we can seed a run+installation pair under the
 	// pre-0055 schema (accounts + installations exist at 0052;
 	// runs.installation_id exists at 0005; runs.account_id does NOT yet
@@ -6231,6 +6113,430 @@ func TestDownThrough_ReachesNamedTarget(t *testing.T) {
 	}
 }
 
+// Compare committed results of two independent installation paths. Keep the
+// raw reference alive while advancing it by up migrations only.
+func TestMigrationFixtureParity(t *testing.T) {
+	ref := startContainer(t)
+	tip := highestEmbeddedMigration(t)
+	var live string
+	var comparisons []fixtureComparison
+	for _, version := range []uint{135, 136, tip} {
+		t.Logf("%04d reference installation (up)", version)
+		var clone string
+		direction := "rewind"
+		if version == tip {
+			if err := postgres.MigrateUp(ref); err != nil {
+				t.Fatalf("%04d reference installation failed: %v", version, err)
+			}
+			direction = "tip clone"
+			live = pgtest.NewURL(t)
+			clone = live
+		} else {
+			historicalPrefix(t, ref, fmt.Sprintf("%04d", version))
+			clone = progressFixtureURL(t, version)
+		}
+		up, down := migrationConn(t, ref), migrationConn(t, clone)
+		want := fmt.Sprintf("%d/false", version)
+		reference, actual := receiptJournal(t, up), receiptJournal(t, down)
+		if reference != want {
+			t.Fatalf("%04d reference installation failed: journal %q, want %q", version, reference, want)
+		}
+		if actual != reference {
+			t.Fatalf("%04d %s failed: journal %q, want up reference %q", version, direction, actual, reference)
+		}
+		historicalSchema(t, ref, up, version)
+		historicalSchema(t, clone, down, version)
+		t.Logf("%04d state after successful %s against up reference", version, direction)
+		expected, got := fixtureSnapshot(t, up, version), fixtureSnapshot(t, down, version)
+		comparisons = append(comparisons, fixtureComparison{version, direction, expected, got})
+		for _, db := range []*pgx.Conn{up, down} {
+			if version == 135 {
+				if !repositoryValue[bool](t, db, `SELECT to_regclass('public.receipt_expiry_progress') IS NULL
+					AND to_regclass('public.receipt_expiry_progress_pkey') IS NULL
+					AND to_regtype('public.receipt_expiry_progress') IS NULL
+					AND to_regtype('public._receipt_expiry_progress') IS NULL`) {
+					t.Error("0135 unexpected progress objects")
+				}
+			} else {
+				receiptSeed(t, db)
+				checkProgressPrivate(t, db)
+			}
+			if version == tip && !repositoryValue[bool](t, db, `SELECT
+				to_regclass('public.operator_action_receipts') IS NOT NULL AND
+				to_regclass('public.run_terminal_clocks') IS NOT NULL AND
+				to_regclass('public.receipt_cutover_observation') IS NOT NULL AND
+				to_regprocedure('public.fishhawk_track_run_terminal_clock()') IS NOT NULL AND
+				to_regprocedure('public.fishhawk_reject_cutover_observation_change()') IS NOT NULL AND
+				to_regprocedure('public.fishhawk_stamp_stage_state_entered_at()') IS NOT NULL AND
+				(SELECT count(*)=6 FROM pg_attribute WHERE NOT attisdropped AND (
+					(attrelid='public.stages'::regclass AND attname='state_entered_at') OR
+					(attrelid='public.api_tokens'::regclass AND attname IN ('forge_host','forge_user_id')) OR
+					(attrelid='public.sessions'::regclass AND attname IN ('forge_subject','forge_host','forge_user_id'))))`) {
+				t.Errorf("%04d missing later objects", version)
+			}
+		}
+	}
+	// Only the independently up-built tip can justify extra dropped slots.
+	tipLayout := comparisons[len(comparisons)-1].up
+	for _, comparison := range comparisons {
+		comparison.check(t, tipLayout)
+	}
+
+	sibling := pgtest.NewURL(t)
+	repositoryExec(t, migrationConn(t, live), "CREATE TABLE public.fixture_marker(id int)")
+	for _, tc := range []struct {
+		name, url string
+		present   bool
+	}{
+		{"writer", live, true}, {"existing sibling", sibling, false}, {"new clone", pgtest.NewURL(t), false},
+	} {
+		if got := repositoryValue[bool](t, migrationConn(t, tc.url), "SELECT to_regclass('public.fixture_marker') IS NOT NULL"); got != tc.present {
+			t.Errorf("%s: committed marker present=%t, want %t", tc.name, got, tc.present)
+		}
+	}
+}
+
+// Keep a multiset per logical object. Multiple dependency edges or generated
+// triggers with the same identity must not overwrite one another.
+type fixtureRows struct {
+	values    map[string][]string
+	columns   map[string]fixtureColumn
+	maxAttnum map[string]int
+}
+
+type fixtureColumn struct {
+	relation string
+	number   int
+	dropped  bool
+}
+
+type fixtureComparison struct {
+	version   uint
+	direction string
+	up, clone fixtureRows
+}
+
+func (s fixtureRows) add(t *testing.T, key string, row any) {
+	t.Helper()
+	data, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.values[key] = append(s.values[key], string(data))
+}
+
+func fixtureJSON[T any](t *testing.T, raw string) T {
+	t.Helper()
+	var v T
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// PostgreSQL leaves pg_attribute tombstones on DROP COLUMN. They are inert
+// for the progress tests, which compare the same database before and after
+// 0136. Require a real tip slot beyond the up-built layout for each extra
+// tombstone. All shared slots (including old drops) still compare in full.
+func (f fixtureComparison) check(t *testing.T, tip fixtureRows) {
+	t.Helper()
+	for key, expected := range f.up.values {
+		if actual := f.clone.values[key]; !reflect.DeepEqual(expected, actual) {
+			t.Errorf("%04d state differs after successful %s: %s expected %v, actual %v", f.version, f.direction, key, expected, actual)
+		}
+	}
+	for key, actual := range f.clone.values {
+		if _, ok := f.up.values[key]; ok {
+			continue
+		}
+		col, isColumn := f.clone.columns[key]
+		if isColumn {
+			top, exists := f.up.maxAttnum[col.relation]
+			pos, atTip := tip.columns[fmt.Sprintf("receiptCatalog pg_attribute %s attnum=%d", col.relation, col.number)]
+			if f.direction == "rewind" && col.dropped && len(actual) == 1 && exists && col.number > top && atTip && !pos.dropped {
+				t.Logf("%04d rewind retained dropped tip slot %s", f.version, key)
+				continue
+			}
+		}
+		t.Errorf("%04d state differs after successful %s: %s expected absent, actual %v", f.version, f.direction, key, actual)
+	}
+}
+
+// Resolve catalog addresses in their own database. Include both endpoints
+// of every edge touching the public schema, including automatic/internal
+// dependencies, rewrite rules and the owning table's TOAST heap and indexes.
+const fixtureIdentities = `WITH relations AS (
+	SELECT oid,format('public.%I',relname) AS name FROM pg_class WHERE relnamespace='public'::regnamespace
+), toast AS (
+	SELECT c.reltoastrelid AS oid,'TOAST of '||r.name AS name FROM relations r JOIN pg_class c USING(oid)
+	WHERE c.reltoastrelid<>0
+), objects(class,id,name) AS (
+	SELECT 'pg_class'::regclass,oid,name FROM relations
+	UNION ALL SELECT 'pg_class'::regclass,oid,name FROM toast
+	UNION ALL SELECT 'pg_class'::regclass,indexrelid,'index of '||name FROM toast JOIN pg_index ON indrelid=oid
+	UNION ALL SELECT 'pg_namespace'::regclass,oid,nspname FROM pg_namespace WHERE nspname='public'
+	UNION ALL SELECT 'pg_type'::regclass,oid,format('public.%I',typname) FROM pg_type WHERE typnamespace='public'::regnamespace
+	UNION ALL SELECT 'pg_proc'::regclass,oid,(pg_identify_object('pg_proc'::regclass,oid,0)).identity FROM pg_proc WHERE pronamespace='public'::regnamespace
+	UNION ALL SELECT 'pg_constraint'::regclass,oid,(pg_identify_object('pg_constraint'::regclass,oid,0)).identity FROM pg_constraint WHERE connamespace='public'::regnamespace
+	UNION ALL SELECT 'pg_attrdef'::regclass,a.oid,name||'.'||adnum FROM pg_attrdef a JOIN relations r ON r.oid=adrelid
+	UNION ALL SELECT 'pg_policy'::regclass,p.oid,name||'.'||polname FROM pg_policy p JOIN relations r ON r.oid=polrelid
+	UNION ALL SELECT 'pg_rewrite'::regclass,w.oid,name||'.'||rulename FROM pg_rewrite w JOIN relations r ON r.oid=ev_class
+	UNION ALL SELECT 'pg_trigger'::regclass,t.oid,name||'.'||CASE WHEN tgisinternal THEN
+		regexp_replace(tgname,'_[0-9]+$','')||':'||tgfoid::regprocedure||':'||
+		(pg_identify_object('pg_constraint'::regclass,tgconstraint,0)).identity ELSE tgname END
+	FROM pg_trigger t JOIN relations r ON r.oid=tgrelid
+), edges AS (
+	SELECT d.* FROM pg_depend d WHERE (classid,objid) IN (SELECT class,id FROM objects)
+	OR (refclassid,refobjid) IN (SELECT class,id FROM objects)
+), names AS (
+	SELECT * FROM objects
+	UNION ALL SELECT 'pg_am'::regclass,oid,amname FROM pg_am
+	UNION ALL SELECT 'pg_language'::regclass,oid,lanname FROM pg_language
+	UNION ALL SELECT 'pg_collation'::regclass,oid,(pg_identify_object('pg_collation'::regclass,oid,0)).identity FROM pg_collation
+	WHERE oid IN (SELECT attcollation FROM pg_attribute JOIN relations r ON attrelid=r.oid)
+		OR oid IN (SELECT typcollation FROM pg_type WHERE typnamespace='public'::regnamespace)
+	UNION ALL SELECT 'pg_opclass'::regclass,oid,(pg_identify_object('pg_opclass'::regclass,oid,0)).identity FROM pg_opclass
+	UNION ALL SELECT 'pg_authid'::regclass,oid,rolname FROM pg_roles
+	UNION ALL SELECT 'pg_namespace'::regclass,oid,nspname FROM pg_namespace WHERE nspname<>'public'
+	UNION ALL SELECT 'pg_type'::regclass,oid,'pg_catalog.'||typname FROM pg_type WHERE typnamespace='pg_catalog'::regnamespace
+	UNION ALL SELECT 'pg_proc'::regclass,oid,(pg_identify_object('pg_proc'::regclass,oid,0)).identity FROM pg_proc
+		WHERE pronamespace='pg_catalog'::regnamespace AND oid IN (SELECT tgfoid FROM pg_trigger)
+	UNION ALL SELECT class,id,(pg_identify_object(class,id,0)).identity FROM (
+		SELECT classid AS class,objid AS id FROM edges UNION SELECT refclassid,refobjid FROM edges
+		EXCEPT SELECT class,id FROM objects) external
+), definitions AS (
+	SELECT 'pg_attrdef/'||a.oid AS key, pg_get_expr(adbin,adrelid) AS def FROM pg_attrdef a JOIN relations r ON r.oid=adrelid
+	UNION ALL SELECT 'pg_index/'||indexrelid,pg_get_indexdef(indexrelid) FROM pg_index JOIN relations r ON r.oid=indrelid
+	UNION ALL SELECT 'pg_constraint/'||oid,pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace='public'::regnamespace
+	UNION ALL SELECT 'pg_trigger/'||t.oid,pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN relations r ON r.oid=tgrelid WHERE tgqual IS NOT NULL
+	UNION ALL SELECT 'pg_proc/'||oid,pg_get_functiondef(oid) FROM pg_proc WHERE pronamespace='public'::regnamespace
+	UNION ALL SELECT 'pg_policy/'||p.oid,jsonb_build_array(pg_get_expr(polqual,polrelid),pg_get_expr(polwithcheck,polrelid))::text
+	FROM pg_policy p JOIN relations r ON r.oid=polrelid
+)
+SELECT jsonb_build_object(
+	'names',(SELECT jsonb_object_agg(class::regclass::text||'/'||id,name) FROM names),
+	'definitions',(SELECT jsonb_object_agg(key,def) FROM definitions),
+	'edges',(SELECT jsonb_agg(e) FROM edges e),
+	'classes',(SELECT jsonb_object_agg(oid,relname) FROM pg_class WHERE relnamespace='pg_catalog'::regnamespace))`
+
+type fixtureCatalog struct {
+	Names, Definitions, Classes map[string]string
+	Edges                       []map[string]any
+}
+
+func (c fixtureCatalog) name(t *testing.T, class string, id any) string {
+	t.Helper()
+	key := fmt.Sprint(class, "/", id)
+	if name := c.Names[key]; name != "" {
+		return name
+	}
+	t.Fatalf("unresolved fixture address %s", key)
+	return ""
+}
+
+func (c fixtureCatalog) dependencies(t *testing.T, s fixtureRows, section string, edges []map[string]any) {
+	for _, d := range edges {
+		for _, prefix := range []string{"", "ref"} {
+			class := c.Classes[fmt.Sprint(d[prefix+"classid"])]
+			d[prefix+"classid"] = class
+			d[prefix+"objid"] = c.name(t, class, d[prefix+"objid"])
+		}
+		s.add(t, fmt.Sprintf("%s %s %s -> %s %s", section, d["classid"], d["objid"], d["refclassid"], d["refobjid"]), d)
+	}
+}
+
+// Decode only known catalog fields. In particular never substitute numeric
+// strings in user data or compare storage-specific pg_node_tree strings.
+func (c fixtureCatalog) catalog(t *testing.T, s fixtureRows, section, raw string) {
+	t.Helper()
+	groups := fixtureJSON[[]json.RawMessage](t, raw)
+	for _, row := range fixtureJSON[[][]any](t, string(groups[0])) {
+		row[0] = c.name(t, "pg_class", row[0])
+		row[3] = c.name(t, "pg_authid", row[3])
+		if fmt.Sprint(row[5]) != "0" {
+			row[5] = c.name(t, "pg_am", row[5])
+		}
+		s.add(t, section+" pg_class "+row[0].(string), row)
+	}
+	for i, class := range []string{"pg_type", "pg_attribute", "pg_attrdef", "pg_index", "pg_constraint", "pg_views", "pg_proc", "pg_trigger", "pg_policy"} {
+		for _, r := range fixtureJSON[[]map[string]any](t, string(groups[i+1])) {
+			id := r["oid"]
+			if class == "pg_index" {
+				id = r["indexrelid"]
+			}
+			def := c.Definitions[fmt.Sprint(class, "/", id)]
+			for _, field := range []string{"adbin", "indexprs", "indpred", "conbin", "tgqual", "proargdefaults", "prosqlbody", "polqual", "polwithcheck"} {
+				if r[field] != nil {
+					if def == "" {
+						t.Fatalf("%s %v: missing definition for %s", class, id, field)
+					}
+					r[field] = def
+				}
+			}
+			for target, fields := range map[string][]string{
+				"pg_class":      {"typrelid", "attrelid", "adrelid", "indexrelid", "indrelid", "conrelid", "conindid", "confrelid", "tgrelid", "tgconstrrelid", "tgconstrindid", "polrelid"},
+				"pg_type":       {"typelem", "typarray", "typbasetype", "atttypid", "contypid", "prorettype", "provariadic"},
+				"pg_proc":       {"tgfoid"},
+				"pg_language":   {"prolang"},
+				"pg_collation":  {"attcollation", "typcollation"},
+				"pg_namespace":  {"typnamespace", "connamespace", "pronamespace"},
+				"pg_authid":     {"typowner", "proowner"},
+				"pg_constraint": {"conparentid", "tgconstraint"},
+				"pg_trigger":    {"tgparentid"},
+			} {
+				for _, field := range fields {
+					if value := r[field]; value != nil && fmt.Sprint(value) != "0" {
+						r[field] = c.name(t, target, value)
+					}
+				}
+			}
+			for field, target := range map[string]string{"proargtypes": "pg_type", "indclass": "pg_opclass", "indcollation": "pg_collation"} {
+				if args, ok := r[field].(string); ok {
+					ids := strings.Fields(args)
+					for j, n := range ids {
+						if n != "0" {
+							ids[j] = c.name(t, target, n)
+						}
+					}
+					r[field] = ids
+				}
+			}
+			for field, target := range map[string]string{"polroles": "pg_authid", "proallargtypes": "pg_type"} {
+				if ids, ok := r[field].([]any); ok {
+					for j, n := range ids {
+						if fmt.Sprint(n) != "0" {
+							ids[j] = c.name(t, target, n)
+						}
+					}
+				}
+			}
+			var key string
+			switch class {
+			case "pg_attribute":
+				rel := r["attrelid"].(string)
+				n, err := strconv.Atoi(r["attnum"].(json.Number).String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				key = fmt.Sprintf("%s attnum=%d", rel, n)
+				s.columns[section+" pg_attribute "+key] = fixtureColumn{rel, n, r["attisdropped"].(bool)}
+				s.maxAttnum[rel] = max(s.maxAttnum[rel], n)
+				// PG16.16 stores a local composite attribute version in attoptions.
+				// No composite datum crosses databases. Preserve its presence and all
+				// other options, mapping only the version to its logical column.
+				if opts, ok := r["attoptions"].([]any); ok {
+					for i, opt := range opts {
+						if v, ok := strings.CutPrefix(opt.(string), "pg_attver="); ok {
+							if _, err := strconv.ParseUint(v, 10, 64); err != nil {
+								t.Fatalf("%s: invalid pg_attver: %v", key, err)
+							}
+							opts[i] = "pg_attver=" + key
+						}
+					}
+				}
+			case "pg_index":
+				key = r["indexrelid"].(string)
+			case "pg_views":
+				key = fmt.Sprint(r["schemaname"], ".", r["viewname"])
+			default:
+				key = c.name(t, class, id)
+				r["oid"] = key
+				if r["tgisinternal"] == true {
+					r["tgname"] = key
+				}
+			}
+			s.add(t, section+" "+class+" "+key, r)
+		}
+	}
+}
+
+func fixtureSnapshot(t *testing.T, db *pgx.Conn, version uint) fixtureRows {
+	t.Helper()
+	s := fixtureRows{
+		values:    make(map[string][]string),
+		columns:   make(map[string]fixtureColumn),
+		maxAttnum: make(map[string]int),
+	}
+	c := repositoryValue[fixtureCatalog](t, db, fixtureIdentities)
+	c.dependencies(t, s, "pg_depend", c.Edges)
+	catalog, legacy := receiptCatalog(t, db, false), receiptLegacyRows(t, db)
+	reversal, progress := reversalSnapshot(t, db), readProgressState(t, db)
+	// The embedded snapshots must be byte-identical to the direct reads in
+	// this same database. Normalize their common contents only once.
+	if reversal.catalog != catalog || progress.catalog != catalog || reversal.legacy != legacy || progress.legacy != legacy {
+		t.Errorf("%04d reversalSnapshot/readProgressState embedded catalog or legacy rows differ from direct reads", version)
+	}
+	c.catalog(t, s, "receiptCatalog", catalog)
+	if version == 136 {
+		c.catalog(t, s, "omitProgress", receiptCatalog(t, db, true))
+	}
+	for i, rows := range fixtureJSON[[][][]any](t, legacy) {
+		for _, row := range rows {
+			row[0] = nil // tuple xmin
+		}
+		s.add(t, fmt.Sprintf("receiptLegacyRows[%d]", i), rows)
+	}
+	for i, group := range fixtureJSON[[]any](t, planDefectLegacySnapshot(t, db, false)) {
+		if i == 1 || i == 2 { // trigger and constraint definitions ordered by OID
+			if defs, ok := group.([]any); ok {
+				sort.Slice(defs, func(i, j int) bool { return defs[i].(string) < defs[j].(string) })
+			}
+		}
+		s.add(t, fmt.Sprintf("planDefectLegacySnapshot[%d]", i), group)
+	}
+	if reversal.edges != "" {
+		c.dependencies(t, s, "reversalSnapshot.edges", fixtureJSON[[]map[string]any](t, reversal.edges))
+	}
+	if reversal.rows == "absent" {
+		s.add(t, "reversalSnapshot.rows", "absent")
+	} else {
+		rows := fixtureJSON[[][]any](t, reversal.rows)
+		for _, row := range rows {
+			row[0] = nil // tuple xmin
+		}
+		s.add(t, "reversalSnapshot.rows", rows)
+	}
+	if progress.progress == "absent" {
+		s.add(t, "readProgressState.progress", "absent")
+	} else {
+		state := fixtureJSON[[]any](t, progress.progress)
+		state[0] = c.name(t, "pg_class", state[0])
+		if rows, ok := state[3].([]any); ok {
+			for _, row := range rows {
+				row.([]any)[0] = nil // tuple xmin
+			}
+		}
+		s.add(t, "readProgressState.progress", state)
+	}
+	defaults := fixtureJSON[[]map[string]any](t, progress.defaults)
+	s.add(t, "readProgressState.pg_default_acl count", len(defaults))
+	for _, d := range defaults {
+		delete(d, "oid")
+		d["defaclrole"] = c.name(t, "pg_authid", d["defaclrole"])
+		if fmt.Sprint(d["defaclnamespace"]) == "0" {
+			d["defaclnamespace"] = "global"
+		} else {
+			d["defaclnamespace"] = "schema " + c.name(t, "pg_namespace", d["defaclnamespace"])
+		}
+		s.add(t, fmt.Sprintf("readProgressState.pg_default_acl %s %s %s", d["defaclrole"], d["defaclnamespace"], d["defaclobjtype"]), d)
+	}
+	// Compare seed contents independently of tuple layout or insertion order.
+	for _, table := range repositoryValue[[]string](t, db, `SELECT array_agg(relname ORDER BY relname)
+			FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='r'`) {
+		name := pgx.Identifier{"public", table}.Sanitize()
+		s.add(t, "seed "+name, repositoryValue[string](t, db,
+			"SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY to_jsonb(x))::text,'[]') FROM "+name+" x"))
+	}
+	s.add(t, "sequences", repositoryValue[string](t, db, `SELECT coalesce(jsonb_agg(s ORDER BY sequencename)::text,'[]')
+			FROM pg_sequences s WHERE schemaname='public'`))
+	for _, rows := range s.values {
+		sort.Strings(rows)
+	}
+	return s
+}
+
 // TestMigrateDown_CampaignQueuePositionAndGroomingSourceReversal pins 0074
 // (E54.6 / #2238) in BOTH directions: campaign_items.queue_position and
 // campaigns.grooming_source EXIST after MigrateUp and are GONE after exactly
@@ -6246,10 +6552,7 @@ func TestDownThrough_ReachesNamedTarget(t *testing.T) {
 // campaign not built from a grooming order carries no provenance at all).
 func TestMigrateDown_CampaignQueuePositionAndGroomingSourceReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -6335,10 +6638,7 @@ func TestMigrateDown_CampaignQueuePositionAndGroomingSourceReversal(t *testing.T
 // Modelled on TestMigrateDown_CampaignQueuePositionAndGroomingSourceReversal.
 func TestMigrateDown_CampaignItemsResolvedByReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -6621,10 +6921,7 @@ func TestMigrateUp_DirtyErrorNamesRecovery(t *testing.T) {
 // pre-0079 legal value) rather than being deleted or left behind.
 func TestMigrateDown_StagesSupersededReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -6713,10 +7010,7 @@ func TestMigrateDown_StagesSupersededReversal(t *testing.T) {
 // per DISTINCT discharged outcome as acceptance re-runs supersede each other.
 func TestMigrateDown_AcceptanceArbitrationUniqueReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -6795,10 +7089,7 @@ func TestMigrateDown_AcceptanceArbitrationUniqueReversal(t *testing.T) {
 // DELETE only, so a plain INSERT is permitted), then step UP again.
 func TestMigrateUp_AcceptanceArbitrationUnique_FailsLoudOnPreExistingDuplicates(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	downThrough(t, url, "0080")
 
 	pool, err := postgres.Connect(context.Background(), url)
@@ -6887,10 +7178,7 @@ func TestMigrateUp_AcceptanceArbitrationUnique_FailsLoudOnPreExistingDuplicates(
 // scope-completeness presence gate but fails here.
 func TestMigrations_StageSupersededByMergeUnique(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -6968,10 +7256,7 @@ func TestMigrations_StageSupersededByMergeUnique(t *testing.T) {
 // DELETE only, so a plain INSERT is permitted), then step UP again.
 func TestMigrateUp_StageSupersededByMergeUnique_FailsLoudOnPreExistingDuplicates(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	downThrough(t, url, "0081")
 
 	pool, err := postgres.Connect(context.Background(), url)
@@ -7061,10 +7346,7 @@ func TestMigrateUp_StageSupersededByMergeUnique_FailsLoudOnPreExistingDuplicates
 // is an ALTER, never a DROP TABLE), and a re-apply restores the same shape.
 func TestMigrateDown_RunsDocumentBaseCommitReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -7191,10 +7473,7 @@ func TestMigrateDown_RunsDocumentBaseCommitReversal(t *testing.T) {
 // ALTER, never a DROP TABLE), and a re-apply restores them.
 func TestMigrateDown_ReviewConcernsPersonaAttributionReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -7293,10 +7572,7 @@ func TestMigrateDown_ReviewConcernsPersonaAttributionReversal(t *testing.T) {
 // scheduled-refused assertion goes RED.
 func TestMigrateDown_RunsTriggerSourceScheduledReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Land 0093 as the APPLIED tip: the documented-refusal probe below calls
 	// MigrateDown expecting 0093's OWN down to refuse. Stepping down from
 	// whatever the tip is means migrations added above 0093 need no edit here.
@@ -7417,10 +7693,7 @@ func TestMigrateDown_RunsTriggerSourceScheduledReversal(t *testing.T) {
 // TABLE), and a re-apply restores them.
 func TestMigrateDown_ReviewConcernsProvenanceReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -7505,10 +7778,7 @@ func TestMigrateDown_ReviewConcernsProvenanceReversal(t *testing.T) {
 // survives.
 func TestMigrateDown_UserReportCursorsReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -7595,10 +7865,7 @@ func TestMigrateDown_UserReportCursorsReversal(t *testing.T) {
 // stages row survives.
 func TestMigrateDown_StageConcurrencySlotsReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -7683,10 +7950,7 @@ VALUES ($1, $2, 'local-implement:h1', 1, 'queued')`, stageID, runID); err != nil
 // it) the table is gone, the schema lands on 0098, and a runs row survives.
 func TestMigrateDown_AlertIncidentsReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -7781,10 +8045,7 @@ VALUES ('src', 'o/r', 'filed', gen_random_uuid(), 7, 'https://example.test/7', $
 // succeeds), ahead of the state-4 alert-refused assertion.
 func TestMigrateDown_RunsTriggerSourceAlertReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	// Land 0100 as the APPLIED tip: the documented-refusal probe below calls
 	// MigrateDown expecting 0100's OWN down to refuse. Stepping down from
 	// whatever the tip is means migrations added above 0100 need no edit here.
@@ -7918,10 +8179,7 @@ func TestMigrateDown_RunsTriggerSourceAlertReversal(t *testing.T) {
 // the schema lands on 0100, and a runs row survives.
 func TestMigrateDown_MergeCandidateQueueReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8020,10 +8278,7 @@ VALUES ($1, 'o/r', 'main', 'ejected', 'verify_failed', 'h0', now())`, doomedRun)
 // column.
 func TestMigrateDown_StageConcurrencyOrderKeyReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8095,10 +8350,7 @@ VALUES ($1, $2, 'local-implement:h1', 1, 'queued') RETURNING order_key`, stageID
 // the schema lands on 0102 and a runs row survives.
 func TestMigrateDown_SpecialistJobsReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8177,10 +8429,7 @@ VALUES (gen_random_uuid(), 'o/r', 'w', 'sha', 'cli', 'running') RETURNING id`).S
 // 0103 and the job rows survive.
 func TestMigrateDown_SpecialistJobAttestationReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8258,10 +8507,7 @@ VALUES ('inventory', 'running', 'operator', 'user', 's', '{}', 4, now(), 'n', de
 // admits it again.
 func TestMigrateDown_ScopeAmendmentsLapsedReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8364,10 +8610,7 @@ func TestMigrateDown_ScopeAmendmentsLapsedReversal(t *testing.T) {
 // campaign and item rows survive.
 func TestMigrateDown_CampaignExpediteDispatchHoldReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8491,10 +8734,7 @@ func TestMigrateDown_CampaignExpediteDispatchHoldReversal(t *testing.T) {
 // restores the column.
 func TestMigrateDown_MergeQueueIntentReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8578,10 +8818,7 @@ WHERE table_name IN ('campaign_item_expedites', 'campaign_dispatch_holds')`).Sca
 // rows survive; MigrateUp again restores both.
 func TestMigrateDown_MergeQueueIntentSequenceEpochReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8677,10 +8914,7 @@ WHERE table_name = 'merge_candidate_queue_entries' AND column_name = 'merge_inte
 // again restores the columns and the live-row refusal.
 func TestMigrateDown_MergeQueueYieldReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8790,10 +9024,7 @@ WHERE table_name = 'merge_candidate_queue_entries' AND column_name = 'admission_
 // lands on 0109 (its merge-queue yield columns survive); MigrateUp again restores it.
 func TestMigrateDown_RefinementDraftsRepoReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8871,10 +9102,7 @@ WHERE table_name = 'merge_candidate_queue_entries' AND column_name = 'yield_reas
 // lands on 0110 (refinement_drafts.repo survives); MigrateUp again restores it.
 func TestMigrateDown_MergeQueueOrderKeyReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -8961,10 +9189,7 @@ WHERE table_name = 'refinement_drafts' AND column_name = 'repo'`).Scan(&repoCols
 // them.
 func TestMigrateDown_ReviewConcernsOutcomeRollupReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9080,10 +9305,7 @@ WHERE table_name = 'merge_candidate_queue_entries' AND column_name = 'order_key'
 // pre-existing campaign takes.
 func TestMigrateDown_CampaignsRunnerKindReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9174,10 +9396,7 @@ func TestIsTransientPGRefusal(t *testing.T) {
 // every row.
 func TestMigrateDown_ReviewConcernsJudgementReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9266,10 +9485,7 @@ FROM review_concerns WHERE id = $1`, rowID).Scan(&judgement, &actorKind, &delega
 // survive.
 func TestMigrateDown_MergeQueueGateWaitReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9387,10 +9603,7 @@ VALUES ($1, 'o/r', 'main', 'held', 'h3', 'forge_review_required', now()), ($2, '
 // after rolling back through 0116 while the runs table survives.
 func TestMigrateDown_RunsAutoDispatchReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9445,10 +9658,7 @@ func TestMigrateDown_RunsAutoDispatchReversal(t *testing.T) {
 // (byte-order) row, restores PRIMARY KEY (stage_id) and lands on 0117.
 func TestMigrate_StageConcurrencySlotsMultiGroup(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	downThrough(t, url, "0118")
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
@@ -9617,10 +9827,7 @@ VALUES ($1, $2, 'spec:o/r:a', 1, 'held', now(), now()), ($1, $2, 'spec:o/r:b', 1
 // claim.
 func TestMigrate_0119_CampaignItemStartClaims_Constraints(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9689,10 +9896,7 @@ func TestMigrate_0119_CampaignItemStartClaims_Constraints(t *testing.T) {
 // MigrateUp again restores the table.
 func TestMigrateDown_CampaignItemStartClaimsReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9746,10 +9950,7 @@ func TestMigrateDown_CampaignItemStartClaimsReversal(t *testing.T) {
 // MigrateUp again re-admits the state.
 func TestMigrateDown_CampaignItemsReplanningReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9814,10 +10015,7 @@ func TestMigrateDown_CampaignItemsReplanningReversal(t *testing.T) {
 // rolling 0121 back drops the table and lands on 0120.
 func TestMigrate_0121_HostDispatcherHeartbeats_Constraints(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -9899,10 +10097,7 @@ func TestMigrate_0121_HostDispatcherHeartbeats_Constraints(t *testing.T) {
 // tables and both entry columns while a 0101 entry row survives.
 func TestMigrate_0122_MergeQueueTrain_Constraints(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -10211,10 +10406,7 @@ DO UPDATE SET outcome = EXCLUDED.outcome, recorded_at = clock_timestamp()`); err
 // and rolling 0123 back drops the table and its function and lands on 0122.
 func TestMigrate_0123_WatchSeats_Constraints(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -10460,10 +10652,7 @@ func TestMigrate_0123_WatchSeats_Constraints(t *testing.T) {
 // promises. Rolling 0124 back drops the column and lands on 0123.
 func TestMigrate_0124_CrewMessagesRepositoryAnchor(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 
 	columnState := func(label string) (exists bool, nullable, dataType, def string) {
@@ -10544,10 +10733,7 @@ func TestMigrate_0124_CrewMessagesRepositoryAnchor(t *testing.T) {
 // the index and the column and lands on 0124.
 func TestMigrate_0125_AuditEntriesXactID(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	insert := func(pool interface {
 		Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
@@ -10653,10 +10839,7 @@ func TestMigrate_0125_AuditEntriesXactID(t *testing.T) {
 // 0125.
 func TestMigrate_0126_MergeBaseOwnership(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	tableExists := func(label string) bool {
 		t.Helper()
@@ -10724,10 +10907,7 @@ VALUES ($1, NULL, $2, $3, $4, $5, now())`, runID, repo, base, path, head)
 // both and lands on 0126.
 func TestMigrate_0127_MergeWindows(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	shape := func(label string) (table, column bool) {
 		t.Helper()
@@ -10825,10 +11005,7 @@ WHERE repo = 'o/r' AND base_ref = 'main'`); err != nil {
 // succeeds -> red; policy USING (true) -> the predicate equality is red.
 func TestMigrate_CaptainRequestsTable(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	pool, err := postgres.Connect(ctx, url)
 	if err != nil {
@@ -10902,10 +11079,7 @@ func TestMigrate_CaptainRequestsTable(t *testing.T) {
 // (merge_base_occupancies) created are untouched.
 func TestMigrateDown_CaptainRequestsReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	pool, err := postgres.Connect(ctx, url)
 	if err != nil {
@@ -10971,10 +11145,7 @@ const campaignItemDroppedDependenciesMigration = "0129"
 // cascades its records.
 func TestMigrate_CampaignItemDroppedDependencies_Constraints(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -11046,10 +11217,7 @@ func TestMigrate_CampaignItemDroppedDependencies_Constraints(t *testing.T) {
 // intact; MigrateUp again restores the table.
 func TestMigrateDown_CampaignItemDroppedDependenciesReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	pool, err := postgres.Connect(context.Background(), url)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -11102,10 +11270,7 @@ func TestMigrateDown_CampaignItemDroppedDependenciesReversal(t *testing.T) {
 // backend/internal/concurrency TestSlotRow_LimitSourceCheckRefusesOutOfVocabulary.
 func TestMigrate_0130_StageConcurrencySlotsLimitSource(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	pool, err := postgres.Connect(ctx, url)
 	if err != nil {
@@ -11188,10 +11353,7 @@ SET limit_source = 'fishhawkd_default', ignored_declaration = 'stale', ignored_d
 // survives with its slot_limit and state.
 func TestMigrateDown_StageConcurrencySlotsLimitSourceReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	pool, err := postgres.Connect(ctx, url)
 	if err != nil {
@@ -11245,10 +11407,7 @@ WHERE conrelid = 'stage_concurrency_slots'::regclass AND conname IN (
 
 func TestMigrateDown_OperatorModelUsageReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatal(err)
-	}
+	url := pgtest.NewURL(t)
 	if !tableExists(t, url, "operator_model_usage") {
 		t.Fatal("operator usage table missing")
 	}
@@ -11268,10 +11427,7 @@ func TestMigrateDown_OperatorModelUsageReversal(t *testing.T) {
 // account's row for the same tip is admitted.
 func TestMigrate_0132_MergeQueueExternalAdvances(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	pool, err := postgres.Connect(ctx, url)
 	if err != nil {
@@ -11382,10 +11538,7 @@ VALUES (`+strings.Join(vals, ", ")+`)`, tip)
 // (merge_windows) and 0128 (captain_requests) created untouched.
 func TestMigrateDown_MergeQueueExternalAdvancesReversal(t *testing.T) {
 	t.Parallel()
-	url := startContainer(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
-	}
+	url := pgtest.NewURL(t)
 	ctx := context.Background()
 	pool, err := postgres.Connect(ctx, url)
 	if err != nil {
@@ -12775,6 +12928,17 @@ func TestMigrateDown_ChildPREvidenceReversal(t *testing.T) {
 	}
 }
 
+// A private tip clone avoids installing the prefix per case. Both setup cost
+// and failure modes depend on every down migration above the requested version.
+func progressFixtureURL(t *testing.T, version uint) string {
+	t.Helper()
+	url := pgtest.NewURL(t)
+	step := fmt.Sprintf("%04d", version+1)
+	t.Logf("fixture rewind to %04d through %s", version, step)
+	downThrough(t, url, step)
+	return url
+}
+
 // Keep the journal rows separate. SetVersion truncates the journal, so compare
 // logical relation properties and identities, not storage files or statistics.
 // Only the reversal's 136 side omits the separately checked additions.
@@ -12953,8 +13117,7 @@ func TestReceiptProgressMarker(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			timer := pg16StartTiming(t)
 			defer timer.done()
-			url := startContainer(t)
-			historicalPrefix(t, url, "0136")
+			url := progressFixtureURL(t, 136)
 			db := historicalOpen(t, timer, url, 136)
 			if tc.setup != "" {
 				repositoryExec(t, db.writer, tc.setup)
@@ -12994,8 +13157,7 @@ func TestReceiptProgressMarker(t *testing.T) {
 func TestReceiptProgressDependentView(t *testing.T) {
 	timer := pg16StartTiming(t)
 	defer timer.done()
-	url := startContainer(t)
-	historicalPrefix(t, url, "0136")
+	url := progressFixtureURL(t, 136)
 	db := historicalOpen(t, timer, url, 136)
 	downThrough(t, url, "0137")
 	checkReceiptVersion(t, url, db.reader, 136, false)
@@ -13051,8 +13213,7 @@ func TestReceiptProgressSnapshotExclusions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			timer := pg16StartTiming(t)
 			defer timer.done()
-			url := startContainer(t)
-			historicalPrefix(t, url, "0135")
+			url := progressFixtureURL(t, 135)
 			db := historicalOpen(t, timer, url, 135)
 			repositoryExec(t, db.writer, insertRepositoryRun, uuid.New())
 			before := planDefectLegacySnapshot(t, db.reader, false)

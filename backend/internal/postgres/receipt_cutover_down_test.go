@@ -79,6 +79,14 @@ func TestReceiptCutoverMarker(t *testing.T) {
 type cutoverDefect struct{ name, setup, witness, reason string }
 
 func TestReceiptCutoverDown(t *testing.T) {
+	t.Run("owner", func(t *testing.T) { cutoverWrongOwner(t, true) })
+	t.Run("routine-owner", func(t *testing.T) { cutoverWrongOwner(t, false) })
+	// Finish owner, then routine-owner, including child role cleanup, before
+	// pausing without a parent fixture. On resume run read-uncommitted,
+	// repeatable-read, serializable and nonempty in order. Only then acquire
+	// the shared fixture for tracking, shape, protection and guard, in order.
+	t.Parallel()
+
 	for _, level := range []string{"read uncommitted", "repeatable read", "serializable"} {
 		t.Run("isolation-"+strings.ReplaceAll(level, " ", "-"), func(t *testing.T) {
 			timer := pg16StartTiming(t)
@@ -101,8 +109,6 @@ func TestReceiptCutoverDown(t *testing.T) {
 		cutoverBoundary().refuse(t, db, "", migrationRefusal{code: "P0001", reason: "0139 down: receipt_cutover_observation is not empty"},
 			func(read *pgx.Conn) string { return cutoverCheckRow(t, read, row) })
 	})
-	t.Run("owner", func(t *testing.T) { cutoverWrongOwner(t, true) })
-	t.Run("routine-owner", func(t *testing.T) { cutoverWrongOwner(t, false) })
 
 	// Commit one representative of each diagnostic on its own database.
 	// Related characteristics share only a pristine, rollback-only prefix.
@@ -383,6 +389,7 @@ func cutoverWrongOwner(t *testing.T, table bool) {
 // Resolve each dependent on the observed database. Keep both catalog
 // classes, OIDs, subobjects and the dependency kind across dirty retries.
 func TestReceiptCutoverDependencies(t *testing.T) {
+	t.Parallel()
 	const (
 		edge  = `SELECT to_jsonb(d)::text FROM pg_depend d WHERE objsubid=0 AND `
 		heap  = edge + `refclassid='pg_class'::regclass AND refobjid='public.receipt_cutover_observation'::regclass AND `

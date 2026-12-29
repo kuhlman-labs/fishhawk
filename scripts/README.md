@@ -1955,12 +1955,13 @@ duplicated one.
 `scripts/test` disables the testcontainers ryuk reaper
 (`TESTCONTAINERS_RYUK_DISABLED=true`) so the shared `fishhawk-test-postgres`
 persists across the package processes that reuse it, and reaps it via an EXIT
-trap that is lease-refcounted across concurrent invocations (#1792). But
-`backend/internal/postgres/postgres_test.go` is the documented pgtest exemption —
-it needs raw, un-migrated throwaway databases, so it starts its OWN anonymous
-testcontainers Postgres containers rather than reusing the shared one. Nothing
-reaped those: ryuk is off and the lease trap only knew the named container, so
-they accumulated across invocations until a loaded daemon failed a verify gate
+trap that is lease-refcounted across concurrent invocations (#1792), except
+when the last holder is a `single` (#6597). The migration tests in
+`backend/internal/postgres/postgres_test.go` use private clones for clean tips
+and named rewinds. Fixtures that need an empty database or dedicated server
+still start anonymous Postgres containers on Docker. With ryuk disabled, the
+original lease trap reaped only the named container. Leaked containers
+accumulated across invocations until a loaded daemon failed a verify gate
 category-A against packages the change never touched (the #3122 signature).
 
 The root repair is Go-side (`postgres_test.go`'s `terminateStartFailure` on the
@@ -2142,17 +2143,20 @@ or query text). `shape=acquire-wait` means a NEW connection was not built inside
 carries slot, wait-event and checkpoint counts. The contract is in the
 `pgtest.go` package comment (#5116).
 
-`backend/internal/postgres/postgres_test.go` is the one exemption: it tests
-MigrateUp/MigrateDown and needs raw, un-migrated throwaway databases — so it
-starts its OWN anonymous containers with a `t.Cleanup` that terminates each on
-the start-error path too, since testcontainers-go hands back a non-nil running
-container ALONGSIDE a start error and with ryuk disabled nothing else reaps it
-(#3122).
+In `backend/internal/postgres/postgres_test.go`, each test that needs a clean
+tip can start with a private `pgtest.NewURL(t)` clone. A named `downThrough`
+rewind can also prepare a historical boundary when installation itself is
+not under test. That setup depends on every later down migration.
+Fresh installs, genuine prefix upgrades and dedicated server probes retain
+raw fixtures. On a provisioned server these use fresh databases. On host
+Docker they start anonymous containers. Their `t.Cleanup` terminates each
+container even on the start-error path, since testcontainers-go can return
+a running container alongside a start error and ryuk is disabled (#3122).
 
 Raw migration fixtures bound concurrent Docker startup and mapped-port inspection
 with a package-local admission limit (#5428). The slot is released once the
-fixture URL is resolved, before migration assertions run; every test retains
-its own container and cleanup. Admission and startup have separate bounded
+fixture URL is resolved, before migration assertions run. Each raw Docker
+fixture retains its container and cleanup. Admission and startup have separate
 budgets, so a queued fixture keeps its full startup window. Their base budgets
 and the readiness limit live in `postgres_test.go` and use `timescale.D`.
 Admission cancellation/deadline is reported as `raw postgres startup admission`,
@@ -2163,8 +2167,8 @@ startup pressure; it is not a daemon-wide quota or proof that Docker cannot stal
 `raw_start_test.go` drives the shipped starter with a fake Docker constructor and
 virtual-time synchronization: it bounds starts through port inspection, retains
 distinct fixtures, releases slots before cleanup and on errors/panic/Goexit, and
-checks that queueing cannot consume the startup budget. External-server fixtures
-continue using fresh raw databases without entering the Docker admission path.
+checks that queueing cannot consume the startup budget. On the provisioned
+server, raw fixtures use fresh databases without entering Docker admission.
 
 With the N-container start storm gone, `scripts/test` (default and `coverage`)
 restored `go test -p "${FISHHAWK_TEST_P:-4}"` (the 2→4 bump was gated on a -p 4

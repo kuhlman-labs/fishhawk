@@ -113,6 +113,14 @@ func clockDrift(t *testing.T, setup, witness, reason string) {
 }
 
 func TestRunTerminalClockDown(t *testing.T) {
+	t.Run("owner", clockWrongOwner)
+	t.Run("visibility", clockDownVisibility)
+	// Finish owner/{table,routine}, then visibility/{empty,hidden}, including
+	// child role cleanup, before pausing without any parent fixture. On resume
+	// run every clockDrift case (absent through nonempty) in table order,
+	// then routine (absent through execute) in order.
+	t.Parallel()
+
 	const (
 		drop           = "DROP TABLE " + clockTable
 		timeColumn     = clockAlter + "ALTER COLUMN terminal_since "
@@ -185,8 +193,6 @@ func TestRunTerminalClockDown(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { clockDrift(t, tc.setup, tc.witness, tc.reason) })
 	}
 	t.Run("routine", clockRoutineDrift)
-	t.Run("owner", clockWrongOwner)
-	t.Run("visibility", clockDownVisibility)
 }
 
 func clockRoutineDrift(t *testing.T) {
@@ -342,6 +348,7 @@ func clockDownVisibility(t *testing.T) {
 // The zero subobject of a table is distinct from either checked column.
 // Keep the entire edge, not just its name, for comparison after each retry.
 func TestRunTerminalClockDependencies(t *testing.T) {
+	t.Parallel()
 	const edge = `SELECT to_jsonb(d)::text FROM pg_depend d
 		WHERE d.refclassid='pg_class'::regclass AND d.refobjid='public.run_terminal_clocks'::regclass AND d.objsubid=0 AND `
 	const auto = edge + "d.deptype='a' AND "
