@@ -52,7 +52,8 @@
 #                             $FISHHAWK_TEST_GATE_IMAGE, default
 #                             ghcr.io/kuhlman-labs/fishhawk-gate:main. Long form:
 #                             deploy/gate-image/README.md.
-#   scripts/test single ARGS  pass-through to `go test -race ARGS`
+#   scripts/test single ARGS  pass-through to `go test -race ARGS`, under a
+#                             container lease (#6597)
 #                             example:
 #                             scripts/test single -run TestX ./backend/internal/version/...
 #
@@ -178,6 +179,8 @@ export TESTCONTAINERS_RYUK_DISABLED=true
 # overridable to make the refcount contract hermetically testable
 # (scripts/test-container-lease).
 LEASE_DIR="${FISHHAWK_TEST_LEASE_DIR:-${TMPDIR:-/tmp}/fishhawk-test-postgres.leases}"
+# 1 only in `single`: hold a lease, but never remove a container (#6597).
+LEASE_KEEP_CONTAINER=0
 
 # Generation-keyed orphan snapshot + sweep (#3122). backend/internal/postgres/
 # postgres_test.go is the documented pgtest exemption: it needs raw, un-migrated
@@ -196,7 +199,8 @@ LEASE_DIR="${FISHHAWK_TEST_LEASE_DIR:-${TMPDIR:-/tmp}/fishhawk-test-postgres.lea
 # testcontainers-labelled containers that PREDATE the generation into a SIBLING
 # snapshot file ($LEASE_DIR.snapshot — a sibling, NEVER inside $LEASE_DIR, whose
 # emptiness the last-holder rmdir depends on); later holders reuse it unchanged.
-# The last holder removes every labelled container ABSENT from that snapshot
+# The last holder, unless it is a `single` (#6597), removes every labelled
+# container ABSENT from that snapshot
 # (i.e. created DURING the generation) and deletes the snapshot — all INSIDE the
 # lock, so a concurrent invocation cannot arm between rmdir and the removal and
 # have its fresh snapshot deleted. Pre-generation containers are SPARED by design
@@ -737,10 +741,10 @@ _patchcov_mktemp() {
 
 # _arm_container_lease: register this invocation's lease and arm the reap trap
 # ONLY if the lease was actually recorded. Replaces the bare EXIT trap at the top
-# of cmd_test / cmd_coverage. If registration failed (no Docker, or a live-stuck
-# lock), we hold no lease and deliberately do NOT arm the reap — the container is
-# left for a lease-holding invocation to reap, never removed under an uncertain
-# lease state.
+# of cmd_test / cmd_coverage; cmd_single arms it too (#6597). If registration
+# failed (no Docker, or a live-stuck lock), we hold no lease and deliberately do
+# NOT arm the reap — the container is left for a lease-holding invocation to
+# reap, never removed under an uncertain lease state.
 _arm_container_lease() {
   if _register_lease; then
     LEASE_ARMED=1
@@ -749,7 +753,8 @@ _arm_container_lease() {
 }
 
 # _reap_shared_container: EXIT-trap teardown. Remove ONLY this invocation's lease
-# and docker-rm the shared container only when no leases remain. Fails SAFE on an
+# and docker-rm the shared container only when no leases remain, and never for a
+# `single` (LEASE_KEEP_CONTAINER, #6597). Fails SAFE on an
 # unacquirable lock (a live-but-stuck owner): skip docker rm and leave the
 # container for the next invocation's attach-reuse, never removing it under an
 # uncertain lease state. Guarded to be a no-op when Docker is absent and to never
@@ -761,7 +766,12 @@ _reap_shared_container() {
   fi
   rm -f "$LEASE_DIR/$(_lease_token)" 2>/dev/null || true
   _prune_dead_leases
-  if rmdir "$LEASE_DIR" 2>/dev/null; then
+  if ! rmdir "$LEASE_DIR" 2>/dev/null; then
+    :  # another lease is live, or there was none to release
+  elif [ "$LEASE_KEEP_CONTAINER" = "1" ]; then
+    # A `single` closes the generation but removes no container (#6597).
+    rm -f "$LEASE_DIR.snapshot" "$LEASE_DIR.snapshot.tmp."* 2>/dev/null || true
+  else
     # `-v` removes the anonymous volumes of THIS REMOVED CONTAINER only
     # (postgres:16.16-alpine declares `VOLUME /var/lib/postgresql/data`, so every
     # container we create gets one). Without it each invocation leaked one
@@ -3820,6 +3830,15 @@ usage: scripts/test single <args>
 example: scripts/test single -run TestNotifyPlanReady ./backend/internal/issuecomment/...
 EOF
     exit 1
+  fi
+  # The focused test may use the shared Postgres container: without a lease, any
+  # other invocation that ends would remove it under this one (#6597).
+  # As the last holder it leaves the container: a `single` from an older checkout
+  # takes no lease and could still be using it.
+  LEASE_KEEP_CONTAINER=1
+  _arm_container_lease
+  if command -v docker >/dev/null 2>&1 && [ ! -e "$LEASE_DIR/$(_lease_token)" ]; then
+    echo "scripts/test: WARNING: no container lease recorded in $LEASE_DIR (its lock is held or it is not writable); another scripts/test run that ends may remove the test database under this one" >&2
   fi
   go test -race "$@"
 }

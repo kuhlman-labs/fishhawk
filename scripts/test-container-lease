@@ -1290,6 +1290,194 @@ fi
 chmod 600 "$v2" 2>/dev/null
 CGROUP_MEMORY_PEAK_FILES="$saved_cg"
 
+# (s1)-(s8) #6597: `scripts/test single` holds a lease like every other
+# container-using invocation. The REAL subcommand runs in a child bash with a
+# stub `go` that records its argv, then runs until the case removes $SG_DIR/hold
+# (15 s at most) and exits $SG_RC. Every wait is on an observed file or process.
+sgbin="$tmproot/sgbin"
+mkdir -p "$sgbin"
+cat > "$sgbin/go" <<'EOF'
+#!/usr/bin/env bash
+[ "$#" -eq 0 ] || printf '%s\n' "$@" > "$SG_DIR/argv"
+echo "$$" > "$SG_DIR/started.tmp" && mv "$SG_DIR/started.tmp" "$SG_DIR/started"
+n=0
+while [ -e "$SG_DIR/hold" ] && [ "$n" -lt 150 ]; do sleep 0.1; n=$((n + 1)); done
+exit "${SG_RC:-0}"
+EOF
+chmod +x "$sgbin/go"
+# sg_start <name> <args...>: background one `scripts/test single <args>` on the
+# case's lease dir. Files: $tmproot/sg-<name>/{hold,started,argv,child.pid,out}.
+sg_start() {
+  local d="$tmproot/sg-$1"
+  shift
+  rm -rf "$d"; mkdir -p "$d"; : > "$d/hold"
+  env -u FISHHAWK_TEST_LIB_ONLY -u FISHHAWK_TEST_LEASE_TOKEN \
+      FISHHAWK_TEST_LEASE_LOCK_CAP="${SG_CAP:-50}" SG_DIR="$d" SG_RC="${SG_RC:-0}" FISHHAWK_TEST_LEASE_DIR="$LEASE_DIR" \
+      PATH="${SG_PATH:-$sgbin:$bindir:$PATH}" \
+      bash "$REPO_ROOT/scripts/test" single "$@" >"$d/out" 2>&1 &
+  echo "$!" > "$d/child.pid"
+}
+# sg_running <name>: wait (10 s at most) until its `go` runs.
+sg_running() {
+  local n=0
+  while [ ! -s "$tmproot/sg-$1/started" ]; do
+    [ "$n" -lt 100 ] || return 1
+    sleep 0.1; n=$((n + 1))
+  done
+}
+# sg_end <name>: let its `go` finish and wait for the child; sets $sgrc.
+sg_end() {
+  rm -f "$tmproot/sg-$1/hold"
+  { wait "$(cat "$tmproot/sg-$1/child.pid")"; } 2>/dev/null; sgrc=$?
+}
+# sg_peer: a whole verify, reduced to its register and reap. $$ is a live pid.
+sg_peer() {
+  FISHHAWK_TEST_LEASE_TOKEN=$$ _register_lease
+  FISHHAWK_TEST_LEASE_TOKEN=$$ _reap_shared_container
+}
+# sg_closed: no lease, no snapshot and no lock is left behind.
+sg_closed() { [ ! -d "$LEASE_DIR" ] && [ ! -e "$LEASE_DIR.snapshot" ] && [ ! -L "$LEASE_DIR.lock" ]; }
+sg_diag() { printf 'rc=%s rm=%s leases=[%s] out=[%s]' "${sgrc:-}" "$(rm_count)" "$(ls "$LEASE_DIR" 2>/dev/null | tr '\n' ' ')" "$(cat "$tmproot"/sg-"$1"/out 2>/dev/null | tr '\n' ';')"; }
+
+# (s1) THE #6597 LOSS: another invocation registers and ends while a single runs.
+# Without the single's lease that peer is the last holder and removes the
+# container under the running test. An older checkout's verify registers and
+# reaps the same way, so it respects the lease too.
+reset_case s1; sgrc=
+sg_start s1 -run 'Test A|B' ./x/
+if sg_running s1; then
+  printf 'cS\n' > "$psfile"   # created during the generation, absent from its snapshot
+  sg_peer
+  s1_rm="$(rm_count)"
+  sg_end s1
+  if [ "$s1_rm" -eq 0 ]; then
+    pass "s1 a peer that ends while a single runs does not remove the container"
+  else
+    fail "s1 the peer removed the container under a running single ($(sg_diag s1))"
+  fi
+  if [ "$sgrc" -eq 0 ] && [ "$(rm_count)" -eq 0 ] && sg_closed \
+     && ! grep -q 'no container lease' "$tmproot/sg-s1/out"; then
+    pass "s1 the single, now the last holder, releases its lease and removes no container"
+  else
+    fail "s1 last-holder single ($(sg_diag s1))"
+  fi
+  sg_peer
+  if [ "$(rm_count)" -eq 1 ] && grep -qx 'rm -f -v fishhawk-test-postgres' "$rmlog"; then
+    pass "s1 the next verify, as the last holder, removes the container the single left"
+  else
+    fail "s1 verify after the single ($(sg_diag s1))"
+  fi
+  if [ "$(cat "$tmproot/sg-s1/argv")" = "$(printf '%s\n' test -race -run 'Test A|B' ./x/)" ]; then
+    pass "s1 the arguments reach go test -race unchanged"
+  else
+    fail "s1 argv=[$(tr '\n' ';' < "$tmproot/sg-s1/argv")]"
+  fi
+else
+  fail "s1 go never started ($(sg_diag s1))"
+  sg_end s1
+fi
+
+# (s2) FAILURE: go test's own exit status survives the EXIT trap, lease released.
+reset_case s2; sgrc=
+SG_RC=3 sg_start s2 ./x/
+sg_running s2; s2_run=$?
+s2_leases="$(ls "$LEASE_DIR" 2>/dev/null)"
+sg_end s2
+if [ "$s2_run" -eq 0 ] && [ "$s2_leases" = "$(cat "$tmproot/sg-s2/child.pid")" ] \
+   && [ "$sgrc" -eq 3 ] && [ "$(rm_count)" -eq 0 ] && sg_closed; then
+  pass "s2 a failing single exits with go test's status and releases its lease"
+else
+  fail "s2 failing single (held=[$s2_leases] $(sg_diag s2))"
+fi
+
+# (s3) TERMINATED: SIGTERM to the wrapper. bash may end at once or only after its
+# foreground child, so the stub is let go before the wait.
+reset_case s3; sgrc=
+sg_start s3 ./x/
+sg_running s3; s3_run=$?
+s3_leases="$(ls "$LEASE_DIR" 2>/dev/null)"
+kill -TERM "$(cat "$tmproot/sg-s3/child.pid")"
+sg_end s3
+if [ "$s3_run" -eq 0 ] && [ -n "$s3_leases" ] && [ "$sgrc" -ne 0 ] \
+   && [ "$(rm_count)" -eq 0 ] && sg_closed; then
+  pass "s3 a terminated single releases its lease and exits non-zero"
+else
+  fail "s3 terminated single (held=[$s3_leases] $(sg_diag s3))"
+fi
+
+# (s4) STALE LEASE: SIGKILL runs no trap, so the lease stays. It must not keep
+# the container for good: the next verify prunes it and is the last holder.
+reset_case s4; sgrc=
+sg_start s4 ./x/
+sg_running s4; s4_run=$?
+kill -KILL "$(cat "$tmproot/sg-s4/child.pid")"
+sg_end s4
+s4_left="$(ls "$LEASE_DIR" 2>/dev/null)"
+sg_peer
+if [ "$s4_run" -eq 0 ] && [ "$s4_left" = "$(cat "$tmproot/sg-s4/child.pid")" ] \
+   && [ "$(rm_count)" -eq 1 ] && sg_closed; then
+  pass "s4 a killed single's lease is pruned by the next verify, which removes the container"
+else
+  fail "s4 stale lease (left=[$s4_left] $(sg_diag s4))"
+fi
+
+# (s5) TWO AT ONCE: each holds its own lease; the first to end leaves the other's.
+reset_case s5; sgrc=
+sg_start s5a ./x/
+sg_start s5b ./y/
+sg_running s5a && sg_running s5b; s5_run=$?
+s5_n="$(ls "$LEASE_DIR" 2>/dev/null | grep -c .)"
+sg_end s5a; s5a_rc="$sgrc"; s5_left="$(ls "$LEASE_DIR" 2>/dev/null)"
+sg_end s5b
+if [ "$s5_run" -eq 0 ] && [ "$s5_n" -eq 2 ] && [ "$s5a_rc" -eq 0 ] \
+   && [ "$s5_left" = "$(cat "$tmproot/sg-s5b/child.pid")" ] \
+   && [ "$sgrc" -eq 0 ] && [ "$(rm_count)" -eq 0 ] && sg_closed; then
+  pass "s5 two singles at once: each releases only its own lease"
+else
+  fail "s5 two singles (leases=$s5_n first: rc=$s5a_rc left=[$s5_left]; second: $(sg_diag s5b))"
+fi
+
+# (s6) NO ARGUMENTS: the usage refusal takes no lease and never asks docker.
+reset_case s6; sgrc=
+sg_start s6
+sg_end s6
+if [ "$sgrc" -eq 1 ] && grep -q '^usage: scripts/test single' "$tmproot/sg-s6/out" \
+   && [ ! -s "$argvlog" ] && [ ! -d "$LEASE_DIR" ]; then
+  pass "s6 a single without arguments prints its usage and takes no lease"
+else
+  fail "s6 usage refusal ($(sg_diag s6))"
+fi
+
+# (s7) NO DOCKER: the run and its exit status are unaffected, with no lease.
+if (PATH="$sgbin:/usr/bin:/bin"; hash -r; command -v docker >/dev/null 2>&1); then
+  echo "SKIP: s7 no-docker arm (a docker binary is on /usr/bin:/bin)"
+else
+  reset_case s7; sgrc=
+  SG_RC=3 SG_PATH="$sgbin:/usr/bin:/bin" sg_start s7 ./x/
+  sg_running s7; s7_run=$?
+  sg_end s7
+  if [ "$s7_run" -eq 0 ] && [ "$sgrc" -eq 3 ] && [ ! -d "$LEASE_DIR" ]; then
+    pass "s7 without docker a single still runs and keeps go test's exit status"
+  else
+    fail "s7 no docker ($(sg_diag s7))"
+  fi
+fi
+
+# (s8) STUCK LOCK: a live owner keeps the lease lock past the cap. The single
+# runs without a lease, says so, and must not remove the container.
+reset_case s8; sgrc=
+ln -s "$$" "$LEASE_DIR.lock"
+SG_RC=3 SG_CAP=2 sg_start s8 ./x/
+sg_running s8; s8_run=$?
+sg_end s8
+rm -f "$LEASE_DIR.lock"
+if [ "$s8_run" -eq 0 ] && [ "$sgrc" -eq 3 ] && [ "$(rm_count)" -eq 0 ] \
+   && grep -q "WARNING: no container lease recorded in $LEASE_DIR " "$tmproot/sg-s8/out"; then
+  pass "s8 a single that gets no lease warns, runs and removes nothing"
+else
+  fail "s8 stuck lock ($(sg_diag s8))"
+fi
+
 # (f) parse-clean: scripts/test itself parses with no syntax errors.
 if bash -n "$REPO_ROOT/scripts/test" 2>/dev/null; then
   pass "bash -n scripts/test parses clean"
