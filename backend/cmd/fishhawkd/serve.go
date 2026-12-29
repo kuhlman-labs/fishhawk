@@ -3013,9 +3013,8 @@ func runServe(args []string, logSink io.Writer) int {
 		// The ADR-151 D3 / #5716 repository audit feed behind the watch
 		// events read. Pinned by TestServeGo_WiresWatchEventsAuditFeed.
 		cfg.AuditFeed = audit.NewRepositoryFeedReader(pool)
-		// The #6019 ascending sequence-cursor system read behind the watch
-		// act-notice sweep (audit README "Sequence read"). Pinned by
-		// TestServeGo_StartsWatchActNoticeSweep.
+		// Both watch act notices and all-stop captain pages replay this
+		// ascending system read from zero (audit README "Sequence read").
 		cfg.AuditSequence = audit.NewSequenceReader(pool)
 		// The E75.6 / #3734 digest reads (GET /v0/digest, POST
 		// /v0/digest/mark-read): the watermark + chain store and the same
@@ -3037,9 +3036,7 @@ func runServe(args []string, logSink io.Writer) int {
 		// surface changes.
 		cfg.UserReportCursors = userreport.NewStore(pool)
 		// The E77.3 / #3737 crew-message surface (the five /v0/crew-messages
-		// routes). Dropping this ONE line is the partial rollback ADR-081's
-		// Consequences name: every crew-message endpoint then answers 503
-		// crew_message_unconfigured and no other surface changes.
+		// routes). The notice and captain page sweeps also need this mailbox.
 		cfg.CrewMailbox = crewmessage.NewMailbox(pool, crewmessage.DefaultRoundBound)
 		// The E77.5 / #3739 consult responder registry, carrying the E77.8
 		// (#3742) historian — the FIRST and ONLY registered responder
@@ -4056,6 +4053,7 @@ func runServe(args []string, logSink io.Writer) int {
 	// Pinned by TestServeGo_CampaignDriverWorkflowIDWiring.
 	cfg.CampaignDriverWorkflowID = *campaignDriverWorkflowID
 
+	warnInactiveCharterLeases(logger, cfg.CharterLeases)
 	srv = newServer(cfg)
 
 	// Per-repo work-management conventions loader (E45.16 / #2022): fetch
@@ -4585,13 +4583,14 @@ func runServe(args []string, logSink io.Writer) int {
 	srv.StartWatchHoldSweep(ctx, server.WatchHoldSweepInterval)
 	logger.Info("watch-hold sweep started", slog.Duration("interval", server.WatchHoldSweepInterval))
 	// The #6019 (ADR-151 D2(c)) watch act-notice sweep: delivers every
-	// notice a watch promotion owes that its detached inline delivery did not
+	// notice a watch act owes that its detached inline delivery did not
 	// finish. It pages every watch act from sequence 0 each tick (no window,
 	// no newest-N), registers with the server's drain before its goroutine
 	// starts, and logs a WARN and starts nothing without the sequence reader,
 	// the guarded append or the crew mailbox. Pinned by
 	// TestServeGo_StartsWatchActNoticeSweep.
 	srv.StartWatchActNoticeSweep(ctx, server.WatchActNoticeSweepInterval)
+	srv.StartWatchAllStopPageSweep(ctx, server.WatchAllStopPageSweepInterval)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Start() }()
@@ -4616,6 +4615,12 @@ func runServe(args []string, logSink io.Writer) int {
 	closePushDispatcher(pushDispatcher, pushDrainTimeout, logger)
 	logger.Info("shutdown complete")
 	return exitOK
+}
+
+func warnInactiveCharterLeases(logger *slog.Logger, reader server.CharterLeaseReader) {
+	if reader == nil {
+		logger.Warn("charter-lease check is inactive: watch release proceeds without that check. ADR-101 lease storage requires an authoritative reader on every replica")
+	}
 }
 
 // githubTeamListerAdapter bridges *githubclient.Client (whose

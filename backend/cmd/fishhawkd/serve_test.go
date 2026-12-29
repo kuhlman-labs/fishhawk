@@ -10130,3 +10130,83 @@ func TestServe_AcceptanceSpecProvisionerReposReachConfig(t *testing.T) {
 		}
 	})
 }
+
+// Exercise the actual startup sink and the Config handed to newServer. Stop
+// at the existing post-construction abort flag, before binding a listener.
+func TestServeGo_StartsWatchAllStopPageSweep(t *testing.T) {
+	prev, original := slog.Default(), newServer
+	t.Cleanup(func() { slog.SetDefault(prev); newServer = original })
+	var captured server.Config
+	newServer = func(cfg server.Config) *server.Server {
+		captured = cfg
+		return original(cfg)
+	}
+	code, log := serveWithProfile(t, "-db", pgtest.NewURL(t), bootstrapAbortFlag)
+	if code != exitFailure || captured.Logger == nil {
+		t.Fatalf("did not reach server construction and startup abort: %d, %s", code, log)
+	}
+	if captured.AuditSequence == nil || captured.AllStopStore == nil || captured.CrewMailbox == nil {
+		t.Errorf("page sweep missing dependency: AuditSequence=%T AllStopStore=%T CrewMailbox present=%t",
+			captured.AuditSequence, captured.AllStopStore, captured.CrewMailbox != nil)
+	}
+	if strings.Count(log, "charter-lease check is inactive") != 1 {
+		t.Errorf("want one warning on runServe log sink, got %s", log)
+	}
+
+	// The abort precedes the tickers. Pin both calls as direct statements
+	// in runServe, excluding comments, bare go, closures and deferred calls.
+	src, err := os.ReadFile("serve.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string]int{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "runServe" {
+			continue
+		}
+		for _, stmt := range fn.Body.List {
+			if expr, ok := stmt.(*ast.ExprStmt); ok {
+				calls[string(src[expr.Pos()-1:expr.End()-1])]++
+			}
+		}
+	}
+	for _, call := range []string{
+		"warnInactiveCharterLeases(logger, cfg.CharterLeases)",
+		"srv.StartWatchAllStopPageSweep(ctx, server.WatchAllStopPageSweepInterval)",
+	} {
+		if calls[call] != 1 {
+			t.Errorf("runServe has %d direct calls to %s, want one (see fishhawkd README watch all-stop startup)", calls[call], call)
+		}
+	}
+}
+
+type configuredCharterReader struct{}
+
+func (configuredCharterReader) Active(context.Context, pgx.Tx, *uuid.UUID, string) (bool, error) {
+	panic("startup must not query leases")
+}
+
+func TestServe_CharterLeaseWarning(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	warnInactiveCharterLeases(logger, configuredCharterReader{})
+	if buf.Len() != 0 {
+		t.Errorf("configured lease reader warned: %s", buf.String())
+	}
+	buf.Reset()
+	warnInactiveCharterLeases(logger, nil)
+	if strings.Count(buf.String(), "\n") != 1 {
+		t.Fatalf("want exactly one log line, got %q", buf.String())
+	}
+	for _, want := range []string{"level=WARN", "charter-lease check is inactive",
+		"watch release proceeds without that check", "ADR-101 lease storage requires an authoritative reader"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("missing %q in %s", want, buf.String())
+		}
+	}
+}

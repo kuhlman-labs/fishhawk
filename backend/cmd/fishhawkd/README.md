@@ -1063,10 +1063,36 @@ A page-only ticker. It pages the operator when a failed stage, or a dispatchable
 - **Refused, never clamped (Captain D23 A).** A watch engage with no `expires_at` is `400 watch_all_stop_expiry_required`; one beyond the bound is `400 watch_all_stop_expiry_too_far`. Each message and `details.setting` name both the variable and the flag, and `details` carries `max_expiry` and `latest_expires_at`. Exactly the bound is admitted. A human engage is not bounded by it.
 - **Start-up.** An unparseable or non-positive value **refuses startup** before any database dial (`invalid watch all-stop max expiry`), naming the flag, the variable and the value; there is no fallback to the default. An explicitly empty `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` is treated as unset (the `envOr` convention), so the default applies. The flag beats the variable. Read once at start-up; restart fishhawkd to apply a change.
 - **Seam.** `server.RegisterWatchAllStopMaxExpiry` / `Resolve` / `Apply` (`backend/internal/server/watch_all_stop_bound_flag.go`); `serve.go` calls exactly those three and does no parsing of its own.
-- **Pending.** The watch all-stop routes stay PENDING on the watch allow-list until #6186, so in production no watch token reaches this bound yet.
+- **Rollout (#6186).** Starting the page worker does not enable a pending grant. Upgrade and verify every API replica, including the audit read protections, before attaching a seat with `all_stop`. Inventory existing grants and prevent their use during mixed versions. Enable use only once the three REST entries and `fishhawk_all_stop` are live together.
 - **Revert.** An older fishhawkd refuses the unknown flag at parse; the variable form is ignored. Remove the flag before reverting.
 
 Tests: `TestServe_WatchAllStopMaxExpiryStartup` and the supplementary source pin `TestServeGo_WiresWatchAllStopMaxExpiry` in `serve_test.go`; the flag/env to HTTP answer chain in `TestWatchAllStopBound_FlagOrEnvChangesHTTPAnswer` and `TestWatchAllStopBound_ResolveRefusals` (`backend/internal/server/watch_all_stop_bound_flag_test.go`).
+
+### Watch all-stop startup and waiting (#6186)
+
+At startup `serve` warns once when `Config.CharterLeases` is nil. The charter-lease check is inactive and watch release proceeds without that check. This is temporary while there is no lease storage. Before ADR-101 lease activation or reactivation ships, require an authoritative reader on every replica, retire incompatible replicas and fail closed if the reader is absent. Publication must take `allstop.LockRecord` before writing and hold it through commit. A configured release needs a fresh, complete READ COMMITTED view after acquiring the locks. For the exact repository, an account stop checks that account and the common partition. A stop without an account checks every partition. An active lease refuses watch release with 403 `watch_all_stop_release_charter_lease`. An unverifiable view returns 503 `charter_lease_unverifiable`.
+
+Acquire the captain fence when required, then the watch seat gate and row when needed, then the applicable all-stop record locks and finally the global audit chain partition lock. Hold them through outer commit or rollback. Watch release takes no captain lock.
+
+- For the exact repository, human acts, watch engagement and page writes take only the target partition's exclusive record lock. Different accounts do not wait on one another's record locks for those acts.
+- A watch release for an account takes the common key shared, then its account key exclusively. Releases across accounts can share that first lock. A stop without an account uses the common key exclusively.
+- If an act on a stop without an account is waiting for the common key, a later watch release in another account queues behind it. The waiting watch act holds the seat gate and row, so retirement of that seat can also wait until the outer watch limit, with cleanup bounded separately. Same-partition work can queue beyond one scan.
+
+The new **15 s** acquisition allowance covers all required record keys together for human and watch acts. Pool checkout, prechecks, subsequent work and rollback are outside that allowance. A human lock timeout returns the existing 503 and writes nothing. Repeat that act. Every other 503 leaves the outcome unconfirmed (#6631).
+
+Watch acts have **23 s** from handler entry including prechecks, seat waits and commit. The record wait and **10 s** audience scan each end sooner if less time remains. Earlier caller deadlines apply throughout. With **5 s** for cleanup the budget stays below the tool HTTP client's **30 s** timeout. These limits do not guarantee end-to-end response time. A timeout during commit or a lost connection can hide a committed act. Read all-stop status first, then decide whether to repeat.
+
+### Captain page replay
+
+At boot and every **60 s**, a single worker per replica reads run-less engagements, releases and page history across accounts from sequence zero, in pages of **500** until a short page. It runs independently of the per-run notice sweep. Missing page store, sequence reader or crew mailbox produces a warning and prevents startup of this worker. A read failure (including enforced row-level security, #6191) warns and abandons the whole pass. The next pass starts from zero. Shutdown cancels the sweep and drains it with detached reports and nested captain pages.
+
+Every watch engagement owes a captain report, even with no recipients or after seat retirement. An expired stop still blocks admission. The captain gets a second report if the stop is still engaged at the first expiry claim. Release cancels only an unclaimed expiry. Reports can therefore arrive after release. Check current status before acting. A sent outcome means a durable crew escalation. Push delivery is separate. If a send commits and its outcome is lost, another attempt can repeat the report. Match duplicates by `all-stop:<engage sequence>:<kind>`. Account-bound readers cannot read an untenanted crew message (#6635).
+
+Execution starts after discovery. Each pass reserves 100 attempts for fresh work and 100 for due retries, sharing unused slots. The 200 limit includes lost claims. After **45 s** only the first attempt in either class may still start. Transient failures retry with backoff capped at 30 minutes. Pre-claim failures are parked in memory until due or superseded. Unfinished work remains discoverable on restart.
+
+Each discovery logs elapsed time and rows scanned. The third consecutive discovery taking **at least 15 s** emits one WARN for that streak. A full execution budget leaves 15 s per interval for discovery. Revisit full replay at that threshold, on slipping ticks or if database or memory pressure impairs service. A durable inventory and safe replay point would need to cover open stops, unpaid claims and late commits below a cursor. A high-water sequence alone loses work.
+
+Startup and cost checks live in `TestServeGo_StartsWatchAllStopPageSweep`, `TestServe_CharterLeaseWarning`, `TestWatchPageSweep_StartInterval` and `TestWatchPageSweep_Cost`.
 
 ## Spec-declared acceptance provisioner entitlement: `serve --acceptance-spec-provisioner-repos` (ADR-160 D3 / #5989)
 
