@@ -560,8 +560,8 @@ of `cmd_test_with_patch_coverage`) — Go's own default is a silent 10m
 panic, and the runner package alone sits near that under load (#3475).
 `FISHHAWK_TEST_TIMEOUT` is a DEV-ONLY override: the runner's gate env
 is a default-deny allow-list, so the verify gate always runs with the
-20m default. `scripts/test single` stays a raw passthrough — a caller
-passes its own `-timeout`.
+20m default. `scripts/test single` passes its arguments through unchanged — a
+caller passes its own `-timeout`.
 Restricting `-coverpkg` (rather than accepting Go's default per-package
 attribution) is load-bearing: the module's FULL test set then credits
 the changed packages, so a function exercised only by a SIBLING
@@ -1993,7 +1993,8 @@ LEASE GENERATION:
   `rmdir` succeeding, and `rmdir` requires an EMPTY directory — a file inside
   `$LEASE_DIR` would make it fail and silently disable BOTH the shared-container
   reap and the sweep. It is written atomically (temp sibling then `mv`).
-- **Last holder sweeps, INSIDE the lock.** The last-holder branch removes every
+- **Last holder sweeps, INSIDE the lock.** A `scripts/test single` only deletes
+  the snapshot (#6597, below). Otherwise the last-holder branch removes every
   labelled container ABSENT from the snapshot (created DURING the generation,
   including by an overlapping invocation that exited ref-held) and then deletes
   the snapshot — both held under the lease lock across `rmdir` → sweep → removal,
@@ -2049,7 +2050,8 @@ reaped it — one leaked volume per invocation, which reached ~1,150 volumes
 lease generation is reaped by the last holder — including one created by an
 overlapping invocation that exited ref-held and swept nothing, and one whose test
 binary was SIGKILLed before its `t.Cleanup` ran. It does NOT reap a container that
-predates the generation (spared by design, reported by the preflight instead), one
+predates the generation (spared by design, reported by the preflight instead), any
+container when the last holder is a `scripts/test single` (#6597, below), one
 created after the last holder's comparison, or anything when the sweep degrades.
 
 **Residuals, stated not papered over.** (1) The preflight fires ONLY for the
@@ -2124,8 +2126,8 @@ advisory-locked, tolerating SQLSTATE 42P04). The template is named
 trees carrying different migrations (two worktrees, or main against a feature
 branch) each bootstrap and clone their OWN template on the one container instead
 of the first bootstrapper's set winning (`no migration found for version N` for
-the older tree); distinct templates accumulate only until the lease drains and
-the container is removed. Consumers call `pgtest.NewPool(t)`
+the older tree); distinct templates accumulate only until the container is
+removed. Consumers call `pgtest.NewPool(t)`
 / `pgtest.NewURL(t)` — do NOT hand-roll a per-package `tcpostgres.Run`. The
 Go-side hazards and their classifiers are documented in the `pgtest.go` package
 comment.
@@ -2193,7 +2195,8 @@ The reuse design supports concurrent PROCESSES within one invocation but not
 concurrent INVOCATIONS: a first invocation's trap would `docker rm` the shared
 container out from under a second invocation whose `go test` loop still held
 live connections (the #1587/#1589 spurious verify failure). So each
-container-using invocation (`cmd_test`/`cmd_coverage`, and thus `cmd_verify`)
+container-using invocation (`cmd_test`/`cmd_coverage`, and thus `cmd_verify`,
+and since #6597 `cmd_single`)
 registers a per-invocation lease file (named by its PID) in a shared lease dir
 (`${FISHHAWK_TEST_LEASE_DIR:-${TMPDIR:-/tmp}/fishhawk-test-postgres.leases}`)
 under an atomic symlink lock, and the trap removes only its OWN lease and
@@ -2203,6 +2206,17 @@ an ESRCH-only PID liveness check (`_pid_alive`, #4858; see "Liveness contract:
 ESRCH-only" under `scripts/dev`) so a crashed run never permanently pins the
 container. A lease whose pid reads EPERM is kept and named on stderr. A single-invocation `scripts/test verify` is unaffected — the lease
 logic reduces to prior behavior when only one lease exists.
+
+`scripts/test single` takes its lease before `go test` and releases it in the
+same `EXIT` trap, so it ends with `go test`'s exit status. As the last holder it
+closes the generation but removes NO container and sweeps no orphans
+(`LEASE_KEEP_CONTAINER`): a `single` from a checkout older than #6597, or a
+direct `go test`, takes no lease and could still be using the database. The
+container then stays for the next run, until another subcommand ends as the last
+holder and removes it; orphans of a generation that a `single` closes count as
+pre-existing in the next one. When Docker is present but no lease could be
+recorded, `single` warns on stderr and runs unprotected. A SIGTERM to the wrapper
+alone releases the lease at once, while its `go test` child may still run.
 
 The lock (`_lease_lock`) is an atomically-created SYMLINK whose target IS the
 holder's owner PID (`ln -s "$$"` is one `symlink(2)` syscall that fails `EEXIST`
@@ -2236,7 +2250,9 @@ with a fake `docker` stub and injectable lease tokens to lock the refcount
 contract (ref-held → no rm, last-holder → one rm, stale-lease pruned,
 stale-lock-broken dead-owner, live-delayed-acquire → a live holder's atomic lock
 never broken, live-stuck-lock fail-safe, register-timeout → no lease + reap
-unarmed; plus the #3122 generation-sweep cases above).
+unarmed; plus the #3122 generation-sweep cases above). Cases s1–s8 run the real
+`single` subcommand with a stub `go`: a peer that ends, failure, SIGTERM, a
+killed run's stale lease, two at once, the usage refusal, no docker and a stuck lease lock.
 
 ## `scripts/dev` lifecycle: `up` / `reload` / `post-merge` / `sweep` / `gocache`
 
