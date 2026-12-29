@@ -52,16 +52,16 @@ consumes only the first two):
   `initialize` handshake, the public alias of the package-private
   `onboardingInstructions`.
 
-## Exported surface: why 393 identifiers, not 3
+## Exported surface: why 412 identifiers, not 3
 
-The package presents **393** exported top-level identifiers, but only the three
+The package presents **412** exported top-level identifiers, but only the three
 above are intended entry points, plus the five `host-dispatch` entry points
 (see "Host dispatcher" below), `ValidateHostCapacityEnv`, the fishhawk-mcp
 startup refusal of an invalid `FISHHAWK_HOST_CAPACITY` (#4241),
 `ResolveAcceptanceProvisioner`, the provisioning source/registered accessor the
 fishhawk-mcp-shim cross-boundary test resolves a child's sourced environment
 through (#5885; it carries no command text), and
-`ProcessHostLabel`, which fishhawkd's interim dispatch hold reads (#5619). The other 382 are the tool I/O
+`ProcessHostLabel`, which fishhawkd's interim dispatch hold reads (#5619). The other 401 are the tool I/O
 request/response structs. The MCP SDK's jsonschema reflection requires each
 tool's input/output type — and its exported fields — to build the tool's
 schema. Strictly it is the FIELDS that must be exported, not the type name:
@@ -2890,6 +2890,10 @@ settles (#4610), so a call racing either answers 409 `not_awaiting_children` and
 event-driven `maybeAdvanceDecomposedParent` WARN-swallows a non-conflict `IntegrateSlices` error (leaving a silent
 stuck parent), this endpoint returns it — the 502 `slice_integration_error` above, with the stage left
 `awaiting_children` for retry.
+
+## Operator publication (`fishhawk_publish_pull_request`)
+
+Wraps `POST /v0/runs/{run_id}/publish-pull-request` ([ADR-180](../../../docs/adr/180-operator-publication-as-the-app.md), [#5444](https://github.com/kuhlman-labs/fishhawk/issues/5444)): the app opens a person's own branch as the pull request of a human-led run. Inputs: `run_id`, `branch`, `base_ref`, `head_sha`, `commits` (every full id in base..head), `reason`, `title`, and optionally `body` and `verification_claim`. The tool checks the commit ids and leaves every other judgement to the backend ([contract](../server/docs/endpoints.md#operator-publication)). The caller's own credential decides: an operator-agent, static, run-bound or OAuth-server token is refused, and so is a `fishhawk token login` token that stores no account number. Each successful call returns a constant `next_step`, because publication approves and merges nothing.
 
 ## Run-branch vouch (`fishhawk_vouch_commit`)
 

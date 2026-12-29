@@ -3216,6 +3216,20 @@ func TestGetPullRequest_HappyPath(t *testing.T) {
 	}
 }
 
+func TestGetPullRequest_AutoMergeSet(t *testing.T) {
+	for raw, want := range map[string]bool{"null": false, `{"merge_method":"squash"}`: true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"node_id":"PR_1","state":"open","auto_merge":` + raw + `}`))
+		}))
+		c, _ := newTestClient(t, srv, nil)
+		pr, err := c.GetPullRequest(context.Background(), forge.FromGitHubInstallationID(42), RepoRef{Owner: "x", Name: "y"}, 1)
+		srv.Close()
+		if err != nil || pr.AutoMergeSet != want {
+			t.Fatalf("auto_merge %s: %+v, %v", raw, pr, err)
+		}
+	}
+}
+
 func TestGetPullRequest_NotFound(t *testing.T) {
 	fg, srv := newFakeGitHub(t)
 	fg.getPullRequestStatus = http.StatusNotFound

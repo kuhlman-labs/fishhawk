@@ -363,7 +363,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **213 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **214 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -406,6 +406,7 @@ The v0 REST API exposes **213 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/reset-branch` | Force-reset a run branch off a foreign on-top commit |
 | `POST` | `/v0/runs/{run_id}/rebase-branch` | Advance the run branch onto its base and report fix-ups observed before rebase |
 | `POST` | `/v0/runs/{run_id}/vouch-commit` | Vouch a foreign commit as run-authored lineage |
+| `POST` | `/v0/runs/{run_id}/publish-pull-request` | Publish a person's own branch as the app's pull request |
 | `POST` | `/v0/runs/{run_id}/retrigger-ci` | Re-run a run PR's failed CI at the current head |
 | `POST` | `/v0/runs/{run_id}/merge` | Record a merge verdict and dispatch the forge merge, with fix-up guidance before PR approval |
 | `POST` | `/v0/runs/{run_id}/grooming-dispositions` | Record per-entry grooming dispositions (operator-only) |
