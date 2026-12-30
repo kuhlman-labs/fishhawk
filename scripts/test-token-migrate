@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# Hermetic test for .agents/skills/token-migrate/token-migrate.sh (#6679).
+# Drives the REAL script in a temp git repository with a fake fishhawkd, a fake
+# docker and an invented .env. No database, network or real settings. Run by
+# `scripts/test verify` via _verify_gate_harnesses, and standalone.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+SRC=.agents/skills/token-migrate/token-migrate.sh
+PASS=0
+FAIL=0
+pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
+
+unset DOCKER_HOST DOCKER_CONTEXT FISHHAWK_RUN_AGENT FISHHAWK_RUN_ID FISHHAWKD_DATABASE_URL GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
+made="$(mktemp -d)" && [ -n "$made" ] && [ -d "$made" ] || { echo "test-token-migrate: mktemp failed" >&2; exit 1; }
+trap 'rm -rf "$made"' EXIT
+tmp="$(cd "$made" && pwd -P)" && [ -n "$tmp" ] || exit 1
+export XDG_STATE_HOME="$tmp/state"
+repo="$tmp/repo"
+S="$repo/$SRC"
+# Kept apart from the script's list on purpose: a file dropped there fails r2.
+RULES="backend/cmd/fishhawkd/token.go backend/internal/tokenmigrate/tokenmigrate.go
+backend/internal/hostdispatcher/subject.go backend/internal/watchseat/watchseat.go"
+
+g() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c maintenance.auto=false -c gc.auto=0 "$@"; }
+mkdir -p "$repo/bin" "$repo/scripts" "$(dirname "$S")" "$tmp/path"
+git -C "$repo" init -q
+cp "$ROOT/$SRC" "$S"
+cp "$ROOT/scripts/is-run-agent" "$repo/scripts/"
+for f in $RULES backend/internal/watchseat/store.go backend/internal/watchseat/README.md backend/internal/tokenmigrate/tokenmigrate_test.go; do
+  mkdir -p "$repo/$(dirname "$f")"
+  echo one >"$repo/$f"
+done
+printf 'bin/\n.env\n' >"$repo/.gitignore"
+g add -A && g commit -qm one
+base="$(g rev-parse --short=9 HEAD)"
+
+cat >"$tmp/path/docker" <<FAKE
+#!/bin/sh
+[ "\$1" = context ] || [ "\${DOCKER_HOST:-}\${DOCKER_CONTEXT:-}" = "\$(cat "$tmp/dockerhost")" ] || touch "$tmp/unpinned"
+[ -e "$tmp/nodocker" ] && [ "\$1" != context ] && exit 1
+case "\$*" in
+"port fishhawk-postgres 5432/tcp") cat "$tmp/ports" ;;
+"exec fishhawk-postgres printenv POSTGRES_DB") echo fishhawk ;;
+"exec fishhawk-postgres printenv POSTGRES_USER") echo u ;;
+"context inspect"*) if [ -n "\${DOCKER_CONTEXT:-}" ]; then echo "\$DOCKER_CONTEXT"; else echo "\${DOCKER_HOST:-\$(cat "$tmp/dockerhost")}"; fi ;;
+*) exit 1 ;;
+esac
+FAKE
+printf '#!/bin/sh\ncat "%s/listeners"\n[ ! -e "%s/lsof-fails" ] || exit 2\ngrep -q ^n "%s/listeners"\n' "$tmp" "$tmp" "$tmp" >"$tmp/path/lsof"
+printf '#!/bin/sh\ncat "%s/uname"\n' "$tmp" >"$tmp/path/uname"
+chmod +x "$tmp/path/docker" "$tmp/path/lsof" "$tmp/path/uname"
+export PATH="$tmp/path:$PATH"
+
+ID1=11111111-aaaa-4aaa-8aaa-111111111111
+ID2=22222222-aaaa-4aaa-8aaa-222222222222
+ID3=33333333-aaaa-4aaa-8aaa-333333333333
+ID4=44444444-aaaa-4aaa-8aaa-444444444444
+
+# fake_bin <path> <version text>: a fishhawkd whose tokens live in $tmp/tokens
+# (one "subject id" per line). Every call is logged with its arguments.
+fake_bin() {
+  mkdir -p "$(dirname "$1")"
+  cat >"$1" <<FAKE
+#!/usr/bin/env bash
+[ "\$1" = version ] && { echo "$2"; exit 0; }
+echo "\$*" >>"$tmp/calls"
+[ "\${PGOPTIONS:-}" = "-c row_security=off" ] || { echo "a filtered list"; exit 1; }
+printf '%s' "\${FISHHAWKD_DATABASE_URL:-}" >"$tmp/seen-url"
+[ -n "\${OTHER_SECRET:-}\${PGPORT:-}" ] && touch "$tmp/leaked-env"
+[ -e "$tmp/noise" ] && echo "output with \${FISHHAWKD_DATABASE_URL:-}"
+[ "\${3:-}" = --apply ] || echo "fishhawkd token migrate: dry-run (pass --apply to write)"
+[ "\${3:-}" = --apply ] && mode=apply || mode=dry-run
+[ -e "$tmp/wrong-mode" ] && mode=apply
+echo "mode=\$mode operator-default-scopes=[read:runs write:deploy]"
+[ -e "$tmp/fail-dry" ] && [ "\${3:-}" != --apply ] && exit 1
+n=0
+[ -e "$tmp/raw" ] && { cat "$tmp/raw"; n=1; }
+[ -e "$tmp/extra-done" ] && echo "fishhawkd token migrate: done dry_run=true scanned=9 migrated=0 skipped=9"
+while read -r subject id; do
+  n=\$((n + 1)); echo "migrate subject=\"\$subject\" id=\$id add=[write:deploy]"
+done <"$tmp/tokens"
+echo "skip  subject=\"limited\" id=$ID4 (has non-default scope)"
+dry=true
+if [ "\${3:-}" = --apply ]; then
+  [ -e "$tmp/late-token" ] && { n=\$((n + 1)); echo "migrate subject=\"late\" id=$ID3 add=[write:deploy]"; }
+  dry=false
+  [ -e "$tmp/fail-apply" ] && exit 1
+  [ -e "$tmp/keep-tokens" ] || : >"$tmp/tokens"
+fi
+[ -e "$tmp/no-done" ] && exit 0
+echo "fishhawkd token migrate: done dry_run=\$dry scanned=\$((n + \${extra:-1})) migrated=\$n skipped=1"
+[ ! -e "$tmp/fail-late" ]
+FAKE
+  chmod +x "$1"
+}
+set_env() { printf "OTHER_SECRET=env-secret-value\nFISHHAWKD_DATABASE_URL='%s'\n" "$1" >"$repo/.env"; }
+GOOD='postgres://u:hunter2@localhost:5432/fishhawk?sslmode=disable'
+two_tokens() { printf 'github:1 %s\nbootstrap %s\n' "$ID1" "$ID2" >"$tmp/tokens"; }
+reset() {
+  rm -f "$tmp"/calls "$tmp"/fail-* "$tmp"/no-done "$tmp"/keep-tokens "$tmp"/nodocker "$tmp"/leaked-env "$tmp"/raw "$tmp"/extra-done "$tmp"/late-token "$tmp"/noise "$tmp"/wrong-mode "$tmp"/lsof-fails
+  echo Darwin >"$tmp/uname"
+  printf '0.0.0.0:5432\n[::]:5432\n' >"$tmp/ports"
+  echo unix:///var/run/docker.sock >"$tmp/dockerhost"
+  printf 'p1\nf5\nn*:5432\nf6\nn*:5432\n' >"$tmp/listeners"
+  : >"$tmp/calls"
+  two_tokens
+  set_env "$GOOD"
+  fake_bin "$repo/bin/fishhawkd" "dev ($base)"
+}
+
+all=""
+out=""
+status=0
+t() {
+  out="$(cd "$repo" && "$S" "$@" 2>&1)"
+  status=$?
+  all="$all$out"$'\n'
+}
+applies() { grep -c -- --apply "$tmp/calls"; }
+record() { printf '%s\n' "$out" | sed -n 's/^record:  //p'; }
+# want <name> <status> <text>
+want() {
+  if [ "$status" -eq "$2" ] && [[ "$out" == *"$3"* ]]; then pass "$1"; else fail "$1 (status=$status out=$out)"; fi
+}
+# refused <name> <text>: non-zero, the text, and no --apply reached the binary.
+refused() {
+  want "$1" 1 "$2"
+  [ "$(applies)" -eq 0 ] || fail "$1: --apply reached the binary"
+}
+# A fresh record for the apply cases.
+dry() {
+  reset; t dry-run --for HEAD; dir="$(record)"; : >"$tmp/calls"
+  # The cases change files in the record: never go on without a real one.
+  [ "$status" -eq 0 ] && [ -d "$dir" ] && [[ "$dir" == "$XDG_STATE_HOME"/* ]] ||
+    { echo "test-token-migrate: no record to work with: $out" >&2; exit 1; }
+}
+
+# --- dry run ----------------------------------------------------------------
+reset
+PGPORT=6000 t dry-run --for HEAD
+dir="$(record)"
+want "d1 dry run prints the done line" 0 "done dry_run=true scanned=3 migrated=2 skipped=1"
+want "d2 names the build" 0 "build:   dev ($base) from $repo/bin/fishhawkd"
+want "d3 same rules" 0 "rules:   same"
+want "d4 counts skipped kinds" 0 "skipped: 1 with a non-default scope, 0 host dispatcher, 0 watch seat"
+[ "$(cat "$tmp/calls")" = "token migrate" ] && pass "d5 only a dry run ran, no URL in argv" || fail "d5 calls: $(cat "$tmp/calls")"
+[ "$(cat "$tmp/seen-url")" = "$GOOD" ] && pass "d6 the binary gets the URL by environment" || fail "d6"
+[ ! -e "$tmp/leaked-env" ] && pass "d7 no other .env value and no PG* variable is exported" || fail "d7"
+[ -z "$(find "$XDG_STATE_HOME/fishhawk/token-migrate" -mindepth 1 -perm +077 2>/dev/null || find "$XDG_STATE_HOME/fishhawk/token-migrate" -mindepth 1 -perm /077)" ] &&
+  pass "d8 the record is owner-only" || fail "d8"
+t show "$dir"
+want "d9 show lists subject and scopes" 0 'migrate subject="github:1" add=[write:deploy]'
+
+reset; touch "$tmp/fail-dry"; t dry-run --for HEAD; refused "d10 a failed dry run" "the dry run failed"
+reset; touch "$tmp/fail-late"; t dry-run --for HEAD; refused "d10b a failure after the done line" "the dry run failed"
+reset; touch "$tmp/no-done"; t dry-run --for HEAD; refused "d11 no done line" "the dry run failed"
+
+reset; touch "$tmp/extra-done"; t dry-run --for HEAD; refused "d12 two done lines" "prints another format"
+# raw <line>...: the command prints these lines and counts them as one migration.
+raw() { reset; printf '%s\n' "$@" >"$tmp/raw"; : >"$tmp/tokens"; t dry-run --for HEAD; }
+ADD="id=$ID3 add=[write:deploy]"
+raw 'migrate subject="a id='"$ID4"' add=[x] \"\\ " '"$ADD"
+want "d13 a quoted subject may hold anything" 0 "migrated=1"
+t show "$(record)"; want "d14 show keeps the whole subject" 0 'subject="a id='"$ID4"' add=[x] \"\\ " add=[write:deploy]'
+all="${all//$ID4/}" # part of the subject here, not an id
+raw "migrate subject=old $ADD"; refused "d15 an unquoted subject" "prints another format"
+raw "migrate subject=\"a\" $ADD" "x $ADD"; refused "d16 an unknown line" "prints another format"
+raw 'migrate subject="a"'; refused "d17 half a line" "prints another format"
+raw "migrate subject=\"a\" $ADD" "migrate subject=\"b\" $ADD"; refused "d18 more lines than counted" "prints another format"
+reset; touch "$tmp/noise"; t dry-run --for HEAD; refused "d19 output with other text" "prints another format"
+reset; perl -pi -e 's/^dry=true/dry=false/' "$repo/bin/fishhawkd"; t dry-run --for HEAD; refused "d20 the wrong mode" "prints another format"
+
+reset; touch "$tmp/wrong-mode"; t dry-run --for HEAD; refused "d21 the wrong mode line" "prints another format"
+reset; perl -pi -e 's/^n=0/n=0; extra=8/' "$repo/bin/fishhawkd"; t dry-run --for HEAD; refused "d22 a sum that is wrong" "prints another format"
+raw "migrate subject=\"a\" $ADD" "skip  subject=\"b\" id=$ID4 (watch seat profile)"; refused "d24 more skips than counted" "prints another format"
+dry; echo "migrate subject=old id=$ID1 add=[write:deploy]" >>"$dir/dry-run.log"; t show "$dir"; refused "d23 show refuses a record it cannot read" "not a complete dry-run record"
+
+# --- rules ------------------------------------------------------------------
+for f in backend/internal/watchseat/store.go backend/internal/watchseat/README.md backend/internal/tokenmigrate/tokenmigrate_test.go; do
+  echo two >"$repo/$f"
+done
+g commit -qam unrelated
+reset; t dry-run --for HEAD; want "r1 store, README and tests do not count" 0 "rules:   same"
+for f in $RULES; do
+  echo "$f" >"$repo/$f"; g commit -qam rule
+  reset; t dry-run --for HEAD; want "r2 $f counts" 0 "rules:   different"
+  dir="$(record)"; t apply "$dir"; refused "r3 apply refuses other rules ($f)" "rules are not those of the target"
+  g revert --no-edit HEAD >/dev/null 2>&1
+done
+for v in "dev ($base-dirty)" "dev (unknown)" "dev (0123456789)"; do
+  reset; fake_bin "$repo/bin/fishhawkd" "$v"
+  t dry-run --for HEAD; want "r4 '$v' is unknown" 0 "rules:   unknown"
+  dir="$(record)"; t apply "$dir"; refused "r5 apply refuses '$v'" "rules are not those of the target"
+done
+reset; t dry-run --for no-such-commit; refused "r6 unknown target" "unknown commit"
+
+# --- database and .env --------------------------------------------------------
+for u in 'postgres://u:hunter2@db.example.com:5432/fishhawk' 'postgres://u:hunter2@localhost:5433/fishhawk' \
+  'postgres://u:hunter2@localhost:5432/fishhawk?host=db.example.com' 'postgres://u:hunter2@localhost:5432,db.example.com:5432/fishhawk' \
+  'host=localhost password=hunter2' 'postgres://u:hunter2@localhost:hunter2/fishhawk' \
+  'postgres://u:hunter2@localhost:5432/preview' 'mysql://u:hunter2@localhost:5432/fishhawk' \
+  'postgres://u:hunter2@localhost:5432/fishhawk?service=' 'postgres://u:hunter2@localhost:5432/fishhawk#x' \
+  'postgres://u:hunter2@localhost:5432/fishhawk?sslmode=disable&host=x' 'postgres://u:hunter2@x@localhost:5432/fishhawk'; do
+  dry; set_env "$u"
+  t dry-run --for HEAD; refused "e1 dry run refuses ${u/hunter2/…}" "not the local fishhawk-postgres database"
+  t apply "$dir"; refused "e2 apply refuses ${u/hunter2/…}" "not the local fishhawk-postgres database"
+  [ ! -s "$tmp/calls" ] && pass "e3 the binary never ran" || fail "e3 the binary ran"
+done
+reset; touch "$tmp/nodocker"; t dry-run --for HEAD; refused "e4 no container" "container is not running"
+reset; echo 'OTHER_SECRET=env-secret-value' >"$repo/.env"
+out="$(cd "$repo" && FISHHAWKD_DATABASE_URL="$GOOD" "$S" dry-run --for HEAD 2>&1)"; status=$?; all="$all$out"
+refused "e5 the caller's URL is not used" "does not set FISHHAWKD_DATABASE_URL"
+reset; rm "$repo/.env"; t dry-run --for HEAD; refused "e6 no .env" "no .env in"
+reset; echo 'echo env-secret-value; echo env-secret-value >&2; env-secret-value; true' >>"$repo/.env"
+t dry-run --for HEAD; want "e7 output of .env is dropped" 0 "done dry_run=true"
+reset; printf 'if env-secret-value (\nFISHHAWKD_DATABASE_URL=%s\n' "$GOOD" >"$repo/.env"
+t dry-run --for HEAD; refused "e8 broken .env" "token-migrate: .env"
+reset; printf '\nmain=/x top=/x bin=/x target=x sha=x rules=x mode=x url=x\ndie() { :; }\n' >>"$repo/.env"
+t dry-run --for HEAD; want "e9 .env cannot change the script's variables" 0 "build:   dev ($base) from $repo/bin/fishhawkd"
+
+reset; echo 'if env-secret-value (' >>"$repo/.env"; t dry-run --for HEAD; refused "e10 .env that breaks after the URL" ".env could not be loaded"
+reset
+out="$(cd "$repo" && bash -x "$S" dry-run --for HEAD 2>&1)"; status=$?; all="$all$out"
+want "e11 a trace shows no value" 0 "done dry_run=true"
+for l in '127.0.0.1:5432' '[::1]:5432'; do
+  dry; echo "n$l" >>"$tmp/listeners"
+  t dry-run --for HEAD; refused "e12 dry run refuses a listener on $l" "another process also listens"
+  t apply "$dir"; refused "e13 apply refuses a listener on $l" "another process also listens"
+  [ ! -s "$tmp/calls" ] && pass "e14 the binary never ran" || fail "e14 the binary ran"
+done
+
+reset; : >"$tmp/listeners"; t dry-run --for HEAD; refused "e15 macOS shows no listener" "could not be read"
+reset; : >"$tmp/listeners"; echo Linux >"$tmp/uname"; t dry-run --for HEAD; want "e16 Linux may hide Docker's" 0 "done dry_run=true"
+reset; echo 'lsof: broken' >"$tmp/listeners"; echo Linux >"$tmp/uname"; t dry-run --for HEAD; refused "e17 a failing lsof" "could not be read"
+reset; echo ssh://host >"$tmp/dockerhost"; t dry-run --for HEAD; refused "e18 a remote docker context" "local socket"
+reset; export DOCKER_HOST=tcp://host:2375; t dry-run --for HEAD; unset DOCKER_HOST; refused "e19 a remote DOCKER_HOST" "local socket"
+
+reset; export DOCKER_HOST=unix:///x DOCKER_CONTEXT=tcp://host:2375; t dry-run --for HEAD; unset DOCKER_HOST DOCKER_CONTEXT; refused "e20 docker decides, not DOCKER_HOST alone" "local socket"
+reset; touch "$tmp/lsof-fails"; t dry-run --for HEAD; refused "e21 a partial list" "could not be read"
+reset; touch "$tmp/lsof-fails"; : >"$tmp/listeners"; echo Linux >"$tmp/uname"; t dry-run --for HEAD; refused "e22 a silent failure on Linux" "could not be read"
+
+# <url host> <published address>: another server could own the other one.
+for e in 'localhost 0.0.0.0' 'localhost [::]' '127.0.0.1 [::]' '[::1] 0.0.0.0' '127.0.0.1 127.0.0.2'; do
+  reset; set_env "postgres://u:hunter2@${e% *}:5432/fishhawk"; echo "${e#* }:5432" >"$tmp/ports"
+  t dry-run --for HEAD; refused "e23 $e" "not the local"
+done
+for e in '127.0.0.1 127.0.0.1' '[::1] [::1]'; do
+  reset; set_env "postgres://u:hunter2@${e% *}:5432/fishhawk"; echo "${e#* }:5432" >"$tmp/ports"; printf 'p1\nn%s:5432\n' "${e#* }" >"$tmp/listeners"
+  t dry-run --for HEAD; want "e24 $e" 0 "done dry_run=true"
+done
+reset; set_env 'postgres://limited:hunter2@localhost:5432/fishhawk'; t dry-run --for HEAD; refused "e25 another role" "its user is not"
+reset; export DOCKER_CONTEXT=unix:///var/run/docker.sock DOCKER_HOST=tcp://x:1; t dry-run --for HEAD; unset DOCKER_CONTEXT DOCKER_HOST; want "e27 a local context from the shell" 0 "done dry_run=true"
+reset; echo unix:///other.sock >"$tmp/dockerhost"; t dry-run --for HEAD; want "e26 another local socket" 0 "done dry_run=true"
+
+# --- which binary -------------------------------------------------------------
+g worktree add -q "$tmp/wt" HEAD
+g worktree add -q "$repo/.git/fishhawk-worktrees/run-abc" HEAD
+fake_bin "$tmp/wt/bin/fishhawkd" "dev ($base)"
+g worktree add -q "$repo/.fishhawk/cache/preview-worktree" HEAD
+fake_bin "$repo/.fishhawk/cache/preview-worktree/bin/fishhawkd" "dev ($base)"
+g worktree add -q "$tmp/wt/.fishhawk/cache/preview-worktree" HEAD
+fake_bin "$tmp/wt/.fishhawk/cache/preview-worktree/bin/fishhawkd" "dev ($base)"
+fake_bin "$tmp/wt/other/fishhawkd" "dev ($base)"
+fake_bin "$tmp/else/bin/fishhawkd" "dev ($base)"
+fake_bin "$repo/.git/fishhawk-worktrees/run-abc/bin/fishhawkd" "dev ($base)"
+fake_bin "$tmp/wt/fishhawkd" "dev ($base)"
+cp "$tmp/wt/bin/fishhawkd" "$tmp/wt/bin/other"
+mkdir "$tmp/wt/link"; ln -s "$tmp/else/bin" "$tmp/wt/link/bin"
+reset; t dry-run --for HEAD --bin "$tmp/wt/bin/fishhawkd"; want "b1 a registered worktree" 0 "from $tmp/wt/bin/fishhawkd"
+for b in "$tmp/else/bin/fishhawkd" "$tmp/wt/other/fishhawkd" "$tmp/wt/fishhawkd" "$tmp/wt/bin/other" "$tmp/wt/link/bin/fishhawkd" "$repo/.git/fishhawk-worktrees/run-abc/bin/fishhawkd" "$repo/.fishhawk/cache/preview-worktree/bin/fishhawkd" "$tmp/wt/.fishhawk/cache/preview-worktree/bin/fishhawkd"; do
+  reset; t dry-run --for HEAD --bin "$b"; refused "b2 refuses ${b#"$tmp"}" "refused: --bin must be"
+done
+reset; mv "$repo/bin/fishhawkd" "$tmp/else/real"; ln -s "$tmp/else/real" "$repo/bin/fishhawkd"
+t dry-run --for HEAD; refused "b4 refuses a symlink" "refused: --bin must be"
+rm "$repo/bin/fishhawkd"
+reset; t dry-run --for HEAD --bin "$tmp/none"; refused "b5 a missing binary" "no fishhawkd"
+
+# --- apply --------------------------------------------------------------------
+dry; t apply "$dir"
+want "a1 apply reports the write" 0 "done dry_run=false scanned=3 migrated=2"
+want "a2 and the closing dry run" 0 "done dry_run=true scanned=1 migrated=0"
+[ "$(applies)" -eq 1 ] && pass "a3 one write" || fail "a3 $(applies) writes"
+grep -q "id=$ID1 add=\[write:deploy\]" "$dir/apply.log" && pass "a4 the record can undo it" || fail "a4"
+: >"$tmp/calls"; two_tokens; t apply "$dir"; refused "a5 a used record" "already applied"
+[ ! -e "$dir/fishhawkd" ] && pass "a5b the binary copy is gone" || fail "a5b"
+dry; echo '#' >>"$dir/fishhawkd"; t apply "$dir"; refused "a6 a changed copy" "binary changed"
+dry; fake_bin "$repo/bin/fishhawkd" "other build"; echo 'exit 3' >"$repo/bin/fishhawkd"
+t apply "$dir"; want "a6b a rebuild does not matter" 0 "migrated=0"
+dry; echo "github:3 $ID3" >>"$tmp/tokens"; t apply "$dir"; refused "a7 changed tokens" "tokens changed since"
+dry; touch "$tmp/fail-dry"; t apply "$dir"; refused "a8 a failed second dry run" "second dry run failed"
+reset; : >"$tmp/tokens"; t dry-run --for HEAD; dir="$(record)"; : >"$tmp/calls"; t apply "$dir"; refused "a9 nothing to do" "nothing to apply"
+dry; rm "$dir/rules"; t apply "$dir"; refused "a10 an incomplete record" "not a complete dry-run record"
+dry; touch "$tmp/fail-apply"; t apply "$dir"; want "a11 a failed write" 1 "may have changed some tokens"
+t apply "$dir"; want "a12 no retry with the same record" 1 "already applied"
+dry; touch "$tmp/late-token"; t apply "$dir"; want "a11b a token issued at the last moment is reported" 1 "WARNING: apply changed other tokens"
+dry; mkdir "$dir/applied"; t apply "$dir"; refused "a12b a claimed record" "already applied"
+dry; cp -R "$dir" "$tmp/copy"; ln -s "$dir" "$XDG_STATE_HOME/fishhawk/token-migrate/link"
+for d in "$tmp/copy" "$XDG_STATE_HOME/fishhawk/token-migrate/link" "$tmp"; do
+  t apply "$d"; refused "a12c not a record: ${d##*/}" "not a complete dry-run record"
+done
+dry; mv "$dir/dry-run.log" "$dir/x"; ln -s x "$dir/dry-run.log"; t apply "$dir"; refused "a12d a symlink in the record" "not a complete dry-run record"
+dry; printf 'bootstrap %s\ngithub:1 %s\n' "$ID2" "$ID1" >"$tmp/tokens"; t apply "$dir"; want "a12b the same tokens in another order" 0 "done dry_run=false"
+dry; touch "$tmp/keep-tokens"; t apply "$dir"; want "a13 tokens left afterwards" 1 "is not migrated=0"
+raw "migrate subject=\"a migrated=0 b\" $ADD"; t apply "$(record)"; want "a13b a subject cannot fake it" 1 "is not migrated=0"
+reset; t apply; want "a14 a missing record" 1 "a record directory is needed"
+t --apply; refused "a15 an unknown mode" "usage:"
+t dry-run --apply x; refused "a16 dry-run takes no --apply" "unknown option"
+
+# --- run agent ------------------------------------------------------------------
+for m in dry-run "apply $dir" "show $dir"; do
+  : >"$tmp/calls"
+  # shellcheck disable=SC2086
+  out="$(cd "$repo" && FISHHAWK_RUN_AGENT=1 "$S" $m 2>&1)"; status=$?
+  refused "g1 a run agent is stopped (${m%% *})" "did not print operator"
+done
+
+agent="$repo/.git/fishhawk-worktrees/run-abc"
+reset
+out="$(cd "$agent" && "$S" dry-run --for HEAD 2>&1)"; status=$?; refused "g2 called from a run's tree" "for this directory"
+out="$(cd "$repo" && "$agent/$SRC" dry-run --for HEAD 2>&1)"; status=$?; refused "g3 the script of a run's tree" "for this checkout"
+guard="$repo/scripts/is-run-agent"; mv "$guard" "$tmp/guard"
+t dry-run --for HEAD; refused "g4 no guard" "did not print operator"
+printf '#!/bin/sh\nexit 0\n' >"$guard"; chmod +x "$guard"
+t dry-run --for HEAD; refused "g5 a silent guard" "did not print operator"
+printf '#!/bin/sh\necho operator\nexit 3\n' >"$guard"
+t dry-run --for HEAD; refused "g6 a failing guard" "did not print operator"
+mv "$tmp/guard" "$guard"
+
+# --- what reached the terminal ----------------------------------------------------
+for secret in hunter2 env-secret-value "$ID1" "$ID2" "$ID3" "$ID4"; do
+  [[ "$all" != *"$secret"* ]] && pass "o1 '$secret' was never printed" || fail "o1 '$secret' was printed"
+done
+
+if [ ! -e "$tmp/unpinned" ]; then pass "z1 every docker call stays on the checked socket"; else fail "z1 a docker call left the checked socket"; fi
+echo "test-token-migrate: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
