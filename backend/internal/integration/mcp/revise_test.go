@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -683,31 +684,38 @@ func (r *advanceCountingRunRepo) advances() int {
 	return r.count
 }
 
-// TestE2E_Revise_ConcurrentScopeRetryShips_GrantsExactlyOneRefusal is the #2518
-// cross-layer concurrency proof: it fires TWO genuinely concurrent signed plan
-// ships of the SAME undeclared-narrowing (distinct summaries so distinct
-// content hashes — neither dedups to an early idempotent return, so both reach
-// the count→append budget window) for the SAME stage, released by one barrier,
-// crossing the HTTP handler → the server helper → the atomic audit primitive →
-// Postgres in one exercise. It asserts the deterministic invariants that hold
-// across every interleaving:
+// TestE2E_Revise_ConcurrentScopeRetryShips_GrantsExactlyOneRefusal checks the
+// OUTCOME of two concurrent ships over the real route (#2518): it fires two
+// signed plan ships of the SAME undeclared narrowing (distinct summaries, so
+// distinct content hashes and no idempotent early return) for the SAME stage,
+// released by one barrier, through the HTTP handler → the server helper → the
+// atomic audit primitive → Postgres.
 //
-//   - EXACTLY ONE plan_scope_retry entry — the atomic budget guard admits one
-//     refusal even when both ships race the window.
+// It does NOT prove the race at the budget. The barrier releases the clients,
+// not the handlers, so the two ships need not compete for the budget at all.
+// The atomic check-and-append has its own concurrency test,
+// TestPostgres_AppendChainedUnderBudget_ConcurrentGrantsExactlyOne in
+// backend/internal/audit/budget_test.go.
+//
+// It asserts what holds across every interleaving:
+//
+//   - each ship is stored (201), or refused with 409 stage_terminal because it
+//     arrived while the other ship's refusal had the stage at failed, before
+//     the re-open (#6672). A refused ship stores and audits nothing. At least
+//     one ship is stored.
+//   - EXACTLY ONE plan_scope_retry entry: the budget admits one refusal.
 //   - AT MOST ONE re-dispatch (approval condition 3): one committed budget row
 //     proves the budget was consumed once; the orchestrator Advance count
-//     proves the stage was NOT advanced twice. Under genuine concurrency the
-//     count is 0-OR-1, never 2: the budget entry-winner's re-open
-//     (FailStage→RetryStage→Advance) can lose the stage-CAS race to the
-//     loser's fall-through, in which case the refusal degrades to
-//     park-with-evidence (the documented FailStage fail-open leg — the entry
-//     stays committed, the stage parks at the gate) and no re-dispatch fires.
-//     Asserting EXACTLY one would encode that coin flip; the invariant that
-//     matters — and the one a broken budget guard violates (two entries ⇒ two
-//     re-dispatches) — is <= 1.
+//     proves the stage was NOT advanced twice. It is <= 1 and not == 1,
+//     because the re-open (FailStage→RetryStage→Advance) has documented
+//     fail-open legs in which the entry stays committed and no re-dispatch
+//     fires. After a 409 it is exactly one: the refused ship changed nothing,
+//     so the stage it saw at failed must have been re-opened.
 //   - the run is not terminally failed — a refusal is never a way to lose a
 //     plan.
-//   - the plan_scope_regression evidence is still recorded.
+//   - the plan_scope_regression evidence is still recorded, also when only one
+//     ship was stored: the first stored ship read the base plan before any
+//     narrowed one existed, so it always records the drop.
 //
 // The FINAL stage state is deliberately NOT asserted for the same coin-flip
 // reason: the loser's fall-through and the winner's re-open race on the stage
@@ -777,6 +785,8 @@ func TestE2E_Revise_ConcurrentScopeRetryShips_GrantsExactlyOneRefusal(t *testing
 	// both undeclared narrowings to [kept]. One start barrier releases both.
 	summaries := []string{"concurrent narrowing A", "concurrent narrowing B"}
 	codes := make([]int, len(summaries))
+	bodies := make([][]byte, len(summaries))
+	readErrs := make([]error, len(summaries))
 	var start sync.WaitGroup
 	start.Add(1)
 	var done sync.WaitGroup
@@ -788,16 +798,38 @@ func TestE2E_Revise_ConcurrentScopeRetryShips_GrantsExactlyOneRefusal(t *testing
 			resp := shipPlanSigned(t, ctx, httpSrv.URL, fx.runID, planStage.ID, fx.signingPriv,
 				regressionPlanJSON(summaries[i], []string{kept}))
 			codes[i] = resp.StatusCode
+			bodies[i], readErrs[i] = io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 		}(i)
 	}
 	start.Done()
 	done.Wait()
 
+	stored, refused := 0, 0
 	for i, c := range codes {
-		if c != http.StatusCreated {
-			t.Errorf("ship %d status = %d, want 201", i, c)
+		var refusal struct {
+			Error struct {
+				Code    string `json:"code"`
+				Details struct {
+					State string `json:"state"`
+				} `json:"details"`
+			} `json:"error"`
 		}
+		switch {
+		case readErrs[i] != nil:
+			t.Errorf("ship %d status = %d, read body: %v", i, c, readErrs[i])
+		case c == http.StatusCreated:
+			stored++
+		case c == http.StatusConflict && json.Unmarshal(bodies[i], &refusal) == nil &&
+			refusal.Error.Code == "stage_terminal" && refusal.Error.Details.State == string(runpkg.StageStateFailed):
+			refused++
+			t.Logf("ship %d arrived late: 409 stage_terminal", i)
+		default:
+			t.Errorf("ship %d status = %d, want 201, or 409 stage_terminal at failed: %s", i, c, bodies[i])
+		}
+	}
+	if stored == 0 {
+		t.Error("no ship was stored, want at least one 201")
 	}
 
 	// Invariant 1: exactly ONE plan_scope_retry entry.
@@ -811,12 +843,15 @@ func TestE2E_Revise_ConcurrentScopeRetryShips_GrantsExactlyOneRefusal(t *testing
 
 	// Invariant 2 (approval condition 3): AT MOST one re-dispatch. One row
 	// proves the budget was consumed once; the Advance count proves the stage
-	// was NOT advanced twice. It is 0-or-1 under concurrency (see the doc
-	// comment): a broken budget guard that committed two entries would drive
-	// two re-dispatches, which this refutes; the entry-winner losing the stage
-	// CAS to the loser's fall-through legitimately yields 0.
+	// was NOT advanced twice (see the doc comment for why it may be 0).
 	if got := countingRuns.advances() - baseAdvances; got > 1 {
 		t.Errorf("orchestrator Advance count = %d, want <= 1 (one budget consumption must never drive two re-dispatches)", got)
+	}
+
+	// A refused ship changes nothing, so it cannot disturb the other ship's
+	// re-open: the stage it saw at failed must have been re-dispatched.
+	if got := countingRuns.advances() - baseAdvances; refused > 0 && got != 1 {
+		t.Errorf("orchestrator Advance count = %d after a 409, want exactly 1 (the stage must not stay at failed)", got)
 	}
 
 	// Invariant 3: the run is not terminally failed.

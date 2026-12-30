@@ -2233,6 +2233,13 @@ fishhawk-test-postgres`, guarded to no-op when Docker is absent) after the
 module loop; `pgtest` deliberately does NOT Terminate it. The `-v` and volume
 rules are in "Anonymous volumes" above.
 
+A direct `go test` leaves ryuk on, and ryuk removes the containers of its run
+about 10 seconds after the run ends. `pgtest` then starts a container of its own
+instead of the shared one (#6597). That is one Postgres container per package
+that uses `pgtest`. `-p 1` starts them one after the other, but ryuk may keep
+them all until the whole `go test` has ended. For more than a few packages use
+`scripts/test`.
+
 ### Lease refcount and the atomic lock (#1792)
 
 That EXIT trap is lease-refcounted across CONCURRENT `scripts/test` invocations.
