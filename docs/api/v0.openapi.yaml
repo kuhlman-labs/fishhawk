@@ -23891,6 +23891,15 @@ paths:
         refusal fires BEFORE the state CAS, so the stage keeps its state, and
         the idempotent already-`dispatched` arm is not checked.
 
+        **Plan hold.** A `pending` or `awaiting_host_dispatch` stage
+        sequenced after a `plan` stage that has not `succeeded` returns 409
+        `dispatch_not_admissible` with `details.reason` `plan_not_succeeded`
+        (plus `details.plan_stage_id` and `details.plan_state`), the same hold
+        the orchestrator applies before it advances a stage. A `failed` plan
+        stage answers `earlier_stage_failed` instead. The refusal fires BEFORE
+        the state CAS, so the stage keeps its state, and the idempotent
+        already-`dispatched` arm is not checked.
+
         **Decomposed-parent acceptance (#4080).** An `acceptance` stage of a
         run that has decomposed children is refused 409
         `acceptance_integration_incomplete` — on every state arm, the
@@ -24231,6 +24240,11 @@ paths:
               `earlier_stage_failed`, `details.failed_stage_id`,
               `details.failed_stage_type` and `details.failure_category`,
               BEFORE the state CAS; retry or cancel the failed stage first.
+              Also the plan hold: a `pending` or `awaiting_host_dispatch`
+              stage sequenced after a `plan` stage that has not `succeeded`
+              is refused with `details.reason` `plan_not_succeeded`,
+              `details.plan_stage_id` and `details.plan_state`, BEFORE the
+              state CAS; finish the plan stage and its approval first.
               Also the superseded merge-candidate pass refusal (#4811): an
               `implement` stage in either admissible arm whose live
               verify-only pass was triggered for a head the run has since
@@ -35069,6 +35083,11 @@ paths:
               written; `details` carry `{run_id, stage_id, concern_ids[],
               next_step}`. A `reject` is never held. A concern read error is
               `500 internal_error` (fail-closed).
+            - `plan_not_succeeded` — an `approve` on a deploy stage
+              behind a plan stage that has not succeeded. No approval row
+              is recorded and nothing is deployed; `details` carry
+              `{stage_id, plan_stage_id, plan_state}`. Finish the plan stage
+              and its approval first.
             - `plan_exclusivity_unverifiable` — #5392: the
               decomposition / split_proposal exclusivity check found no
               plan artifact on the plan stage under approval
@@ -35188,6 +35207,10 @@ paths:
           description: |
             Possible error codes:
 
+            - `deploy_preflight_unevaluable` — the pre-flight of a deploy
+              approval cannot be evaluated, for example because the run's
+              stages could not be listed. No approval row is recorded and
+              nothing is deployed.
             - `plan_decomposition_with_split_proposal` — #5392: the plan
               stage's newest `standard_v1` plan artifact carries BOTH a
               non-empty `decomposition` and a non-empty `split_proposal`,
@@ -35766,7 +35789,8 @@ paths:
             Possible error codes:
 
             - `revise_not_applicable` — the target is not a plan stage parked
-              at `awaiting_approval`. `details` carries `stage_type` and
+              at `awaiting_approval`, or it left that gate while the request
+              ran. Nothing is recorded then. `details` carries `stage_type` and
               `stage_state`.
             - `revise_budget_exhausted` — the NORMAL bounded pass count is
               spent; one more pass is available via `force_additional_pass`.
@@ -39698,7 +39722,9 @@ paths:
                       The stage's state after this upload (#5535), re-read from
                       the stage row. An upload whose bundle was refused is
                       always answered `failed`, also when a refused fix-up's
-                      stage is already back at its gate. `running` means the stage is held for the
+                      stage is already back at its gate, or when the stage still
+                      waits behind an unfinished plan stage and does not start
+                      (also for the redacted trace after a raw one that was answered so). `running` means the stage is held for the
                       runner's `/pull-request` report (a push-gated implement
                       stage). `failed` carries `stage_failure_kind` when the
                       failure is classified. Absent when the stage cannot be
@@ -39713,9 +39739,10 @@ paths:
                       time (an unreadable bundle, an empty captured diff, an
                       exit-75-only verify, a committed verify gate whose runner
                       declared it reached no verdict (#5812), or a policy
-                      violation on backend re-evaluation); a current runner
-                      keeps its verify pin and does not push, and the stage's
-                      `failure_reason` ends with
+                      violation on backend re-evaluation), or the stage waits
+                      behind a plan stage that has not succeeded; a current runner
+                      keeps its verify pin and does not push. A waiting stage is
+                      not failed; otherwise the stage's `failure_reason` ends with
                       `; verified head <sha> pinned at
                       refs/fishhawk/checkpoints/<run>/<stage>-verify` when the
                       signed manifest declared `verify_pin_head_sha` and is not

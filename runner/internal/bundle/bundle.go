@@ -381,8 +381,9 @@ type PackInputs struct {
 	// before it will trial a candidate.
 	LogVariant string
 
-	// Now returns the manifest's GeneratedAt timestamp. Default
-	// time.Now; overridable for deterministic tests.
+	// Now returns the manifest's GeneratedAt timestamp. Default time.Now. The
+	// runner fixes it for the raw and the redacted bundle of one pass, which the
+	// backend recognises by their common GeneratedAt.
 	Now func() time.Time
 }
 

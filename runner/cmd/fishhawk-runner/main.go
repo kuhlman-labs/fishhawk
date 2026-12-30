@@ -3714,6 +3714,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// known set packEvents IS res.Events, so the raw bundle stays
 		// byte-identical for every other stage.
 		packEvents, knownEventHits := scrubKnownEvents(res.Events, acceptanceKnown)
+		// One time for both variants, so that both manifests carry the same
+		// generated_at: the backend tells by it which pass an upload belongs to.
+		// manifestRedacted copies it.
+		packedAt := time.Now().UTC()
+		manifestRaw.Now = func() time.Time { return packedAt }
 		bytesData, _, err := bundle.PackBytes(manifestRaw, packEvents)
 		if err != nil {
 			_, _ = fmt.Fprintf(logSink,

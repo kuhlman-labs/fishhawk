@@ -279,6 +279,11 @@ its first execution, leaves the run `running` so the failed stage can be
 retried; retry or cancel the failed stage before dispatching anything after
 it. A failed deploy stage ahead answers `deploy_not_succeeded` instead.
 
+A `plan` stage holds the stages after it as well. While it has not succeeded,
+its approval included, the marker refuses them with 409
+`dispatch_not_admissible`, `details.reason` `plan_not_succeeded` and the plan
+stage's id and state. Finish the plan stage and its approval first.
+
 The same marker can also hold new dispatches while the host is short of
 memory, which the table does not spell out either. The hold is off by
 default and interim (the planned adaptive concurrency controller replaces

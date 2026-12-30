@@ -1,6 +1,6 @@
 # backend/internal/orchestrator
 
-Stage orchestrator: next-stage dispatch after approve. Called from the approval handler on approve; dispatches the next pending stage (or transitions the Run to terminal when all stages are done) — unless that stage sits behind a `deploy` stage that has not succeeded (see "Post-deploy hold"). Agent stages fire `workflow_dispatch`; human stages walk to `awaiting_approval` directly.
+Stage orchestrator: next-stage dispatch after approve. Called from the approval handler on approve; dispatches the next pending stage (or transitions the Run to terminal when all stages are done) — unless that stage sits behind a `deploy` or `plan` stage that has not succeeded (see "Post-deploy hold" and "Plan hold"). Agent stages fire `workflow_dispatch`; human stages walk to `awaiting_approval` directly.
 
 ## Review-first human initialization (#5419)
 
@@ -49,6 +49,14 @@ is owned by server/docs/review.md § Review-first human lifecycle.
 - **Multi-deploy consequence (behavior change).** Because the hold runs before the deploy pre-execution park, a SECOND `deploy` stage behind an in-flight first deploy now stays `pending` instead of parking at `awaiting_deploy_approval`; it parks at its own gate once the first deploy succeeded.
 - **Deploy scope.** This predicate checks only deploy stages. The separate [decomposed-parent ordering rule](#consolidation-before-acceptance-4785) keeps human review behind unfinished acceptance.
 - Pinned by `deploy_hold_test.go` (each non-terminal deploy state, the succeeded twin, the failed-deploy run completion, the second-deploy row, the predicate table) and the pg-backed `server/release_acceptance_integration_test.go`, which drives `docs/spec/examples/workflow-v2-release-acceptance.yaml` through the real deploy approval.
+
+## Plan hold
+
+A stage sequenced after a `plan` stage starts only once that plan stage has `succeeded`: `PlanAheadNotSucceeded(stages, target)` is checked by `Advance` (`OutcomeNoOp`, before every park, short-circuit, fan-out and dispatch), by `TryShortCircuitAcceptance`, and by the host-dispatch marker (409 `plan_not_succeeded`). The repository enforces the same rule for every caller, in the transaction that would start the stage (`run.PlanNotSucceededError`); the checks here give the clear answer earlier. A failed or cancelled plan stage completes the run in the walk, as before.
+
+The three read the stage list and then start the stage in a separate transaction. Nothing can go wrong in between, because `succeeded` is final for a plan stage: the repository refuses to reopen it under the row lock (`run.ErrPlanStageSettled`), so a revision that meets an approval answers 409 `revise_not_applicable`. Runs without a plan stage (decomposed children, `routine_change`, releases) are not affected.
+
+Pinned by `plan_hold_test.go` here and `server/plan_hold_pg_test.go`.
 
 ## Auto-merge stages (#255 / ADR-017)
 
