@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcpserver"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // TestFakeChildProcess is the re-exec test-helper: when GO_FAKE_CHILD=1 the test
@@ -79,11 +80,14 @@ func TestFakeChildProcess(t *testing.T) {
 	}
 }
 
+const shimSpecSupply = "FISHHAWK_RUNNER_SPEC_PROVISIONERS"
+
 // echoedEnvKeys are the variables an echo_env child reports (#5592, #5885):
 // the two sourced host keys, the sourced dev_preview provisioner registrations,
-// the shim's own token, and keys a fixture .env sets that must never reach the
+// the launcher-only supply switch, the shim's token, and keys a fixture .env sets that must never reach the
 // child (including the legacy preview variable and a FISHHAWK_AGENT_ENV_* key).
 var echoedEnvKeys = []string{
+	shimSpecSupply,
 	hostLabelKey, hostCapacityKey, "FISHHAWK_API_TOKEN",
 	"FISHHAWK_HOST_DISPATCH_STATE_DIR", "FISHHAWK_DOTENV_ONLY_PROBE", "FAKE_MARKER",
 	"FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD",
@@ -547,7 +551,7 @@ const (
 )
 
 // isolateHostEnv gives the shim a known token, NO host keys and NO
-// provisioner registration (#5885), so whatever the child reports for them can
+// runner switch or provisioner registration, so what the child reports can
 // only have come from the .env (C6): every FISHHAWK_ACCEPTANCE_PROVISIONER_*
 // and FISHHAWK_ACCEPTANCE_PREVIEW_* variable this host set is unset too.
 // t.Setenv registers the restore; the unset follows it, so these tests are not
@@ -555,7 +559,7 @@ const (
 func isolateHostEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("FISHHAWK_API_TOKEN", fixtureShimToken)
-	keys := []string{hostLabelKey, hostCapacityKey, "FISHHAWK_HOST_DISPATCH_STATE_DIR", "FISHHAWK_DOTENV_ONLY_PROBE", "FISHHAWK_AGENT_ENV_DOTENV_PROBE"}
+	keys := []string{shimSpecSupply, hostLabelKey, hostCapacityKey, "FISHHAWK_HOST_DISPATCH_STATE_DIR", "FISHHAWK_DOTENV_ONLY_PROBE", "FISHHAWK_AGENT_ENV_DOTENV_PROBE"}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "FISHHAWK_ACCEPTANCE_PROVISIONER_") || strings.HasPrefix(k, "FISHHAWK_ACCEPTANCE_PREVIEW_") {
@@ -1089,6 +1093,78 @@ func TestShimDefaultEnvFileReleaseLayoutSourcesNothing(t *testing.T) {
 				t.Errorf("the gate must stop the default before the evaluator runs:\n%s", l)
 			}
 			c.assertNoDotenvLeak(l)
+		})
+	}
+}
+
+func TestShim_SpecSupplyLauncherOnly(t *testing.T) {
+	requireZsh(t)
+	t.Setenv(shimSpecSupply, "ambient-canary") // isolateHostEnv must also clear this switch.
+	const (
+		cmd      = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD"
+		teardown = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_TEARDOWN_CMD"
+		legacy   = "FISHHAWK_ACCEPTANCE_PREVIEW_CMD"
+	)
+	for _, tc := range []struct {
+		name     string
+		launcher envProbe
+		explicit bool
+	}{
+		{"absent", envProbe{}, false},
+		{"empty", envProbe{Set: true}, false},
+		{"zero", envProbe{Set: true, Value: "0"}, true},
+		{"one", envProbe{Set: true, Value: "1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateHostEnv(t)
+			conflict := "1"
+			if tc.launcher.Set {
+				t.Setenv(shimSpecSupply, tc.launcher.Value)
+			}
+			if tc.launcher.Value == "1" {
+				conflict = "0"
+			}
+			if tc.explicit {
+				t.Setenv(cmd, "explicit-canary")
+			}
+			dir := t.TempDir()
+			child := filepath.Join(dir, "child.sh")
+			writeChildScriptWith(t, child, "A", "echo_env_crash_once", "FAKE_CRASH_SENTINEL="+filepath.Join(dir, "crashed"))
+			write := func(epoch string) string {
+				return writeFixtureDotenv(t, dir, "builder-"+epoch, shimSpecSupply+"="+conflict, legacy+"=legacy-canary",
+					cmd+"=named-canary-"+epoch, teardown+"=down-canary-"+epoch)
+			}
+			c, logs := startShimRun(t, "--child", child, "--env-file", write("first"), "--state-dir", filepath.Join(dir, "state"), "--poll-interval", "1h")
+			check := func(id int, epoch string) {
+				t.Helper()
+				_, env := c.callEnv(id, "probe")
+				assertHostEnv(t, env, "builder-"+epoch, "4")
+				if got, ok := env[shimSpecSupply]; !ok || got != tc.launcher {
+					t.Errorf("%s child switch = %+v (echoed %v), want launcher %+v", epoch, got, ok, tc.launcher)
+				}
+				want := "named-canary-" + epoch
+				if tc.explicit {
+					want = "explicit-canary"
+				}
+				if env[legacy].Set || env[cmd] != (envProbe{Set: true, Value: want}) || env[teardown] != (envProbe{Set: true, Value: "down-canary-" + epoch}) {
+					t.Errorf("%s legacy=%+v registration=%+v teardown=%+v", epoch, env[legacy], env[cmd], env[teardown])
+				}
+				if src, ok := mcpserver.ResolveAcceptanceProvisioner(func(k string) string { return env[k].Value }, "dev_preview"); src != "spec" || !ok {
+					t.Errorf("%s registration resolved to %q,%v, want spec,true", epoch, src, ok)
+				}
+				stderr := logs.String()
+				c.assertNoDotenvLeak(stderr)
+				if strings.Contains(stderr, shimSpecSupply) || strings.Contains(stderr, legacy) || strings.Contains(stderr, "canary") ||
+					!strings.Contains(stderr, teardown) || strings.Contains(stderr, cmd) == tc.explicit {
+					t.Errorf("%s stderr must name only sourced settings: %s", epoch, stderr)
+				}
+			}
+			check(2, "first")
+			write("second")
+			c.send(`{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"crash"}}`)
+			c.next("-32603", timescale.D(10*time.Second))
+			c.next("notifications/tools/list_changed", timescale.D(10*time.Second))
+			check(4, "second")
 		})
 	}
 }

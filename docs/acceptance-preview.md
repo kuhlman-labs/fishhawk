@@ -39,7 +39,46 @@ fishhawkd serves the block to the runner as `acceptance_provision`, with the run
 
 - **One source, no fallback.** `target.provision` is the stage's only command source. The runner never reads the named registry or the legacy pair for it, and no refusal or failure falls back to them. Set host-family variables are logged `acceptance_provisioner_legacy_ignored` by name, never by value.
 - **Argv is never logged by the runner.** `acceptance_provisioner_resolved` carries `source: "spec_argv"` and an empty `provisioner`. A hook that cannot start (missing, not executable, not on `PATH`) is reported without its path. **Residual:** a hook that starts and then fails has its own output tail recorded, which may echo its argv or files it read. Never put a secret in argv; reach it through environment indirection.
-- **Rollout.** Do not declare `target.provision` until the MCP dispatch preflight (#5991) has landed and every runner host that can run the repository's acceptance stage is launched with the switch on; fishhawkd's entitlement must list the repository too (`docs/spec/workflow-v2.md` § "Acceptance target (target)").
+
+### Rollout and local dispatch (#5991)
+
+1. Upgrade fishhawkd first. Include the run repository's `owner/name` in
+   `FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`.
+2. Upgrade MCP and every runner that can serve this repository. Set
+   `FISHHAWK_RUNNER_SPEC_PROVISIONERS=1` in each launcher's environment.
+   The switch alone cannot establish binary compatibility. The stdio shim
+   never sources it or the legacy preview variables from a checkout `.env`.
+3. Check `fishhawk_doctor` on operator stdio. Its `acceptance_provisioning`
+   sibling shows `interactive` supply from this process and `dispatcher`
+   supply from the latest usable local tick. An older writer yields
+   `unknown`. The entitlement entry is setup guidance only. Nested paths
+   report `owner_name_required` because the server list accepts `owner/name`.
+4. Only then declare `target.provision`. Keep both deprecated families
+   available until pinned runs drain. The shim still sources missing named
+   registrations, with explicit launcher values taking precedence. To roll
+   back, pause launches and drain or hold runs pinned to the new block first.
+
+The three interactive launchers and the host dispatcher allow server
+settlement before checking provisioning. Existing directory guards still
+apply. If a runner is needed, a nonempty stage entitlement selects
+`spec_argv` before any host hook. MCP checks launch supply, server entitlement,
+then the first host and expected head when admission requests a target,
+then the explicit or bound Git checkout against the run repository. With
+no declared host, admission normally requests no target and the runner
+reports the missing host. The runner receives the checked directory and
+performs provisioning and identity verification. Interactive slot waiters
+recheck supply, the same stage's declaration and entitlement, the original
+target facts and the checkout before launch.
+
+**First-read limitation ([#6648](https://github.com/kuhlman-labs/fishhawk/issues/6648)).**
+A server projection failure can omit both acceptance fields. When the
+selected row lacks a verdict, MCP refreshes that stage ID once before
+admission. A verdict on that read or an admission-error reread governs
+preflight. If none reaches the launcher, including a failed refresh or a
+verdict seen only by a sibling guard, MCP can still give legacy advice,
+probe or launch without spec preflight. The signed prompt enforces both
+consents and the runner rechecks the checkout. Neither falls back to a
+legacy hook for a known spec declaration.
 
 ## Trust (ADR-160 D2, D3)
 
@@ -112,19 +151,20 @@ The teardown is **detached from the runner's cancellation** and **bounded by the
 
 ### `auto_preview`: the loop-side entry point to the same contract (E68.43 / [#3321](https://github.com/kuhlman-labs/fishhawk/issues/3321), #4659)
 
-`fishhawk_dispatch_stage(stage:"acceptance", auto_preview:true)` injects **nothing**: there is no built-in default command. The spawned runner inherits the dispatch host's environment and resolves its provisioning exactly as § Named provisioners describes. The verb resolves the same facts first, in this order:
+`fishhawk_dispatch_stage(stage:"acceptance", auto_preview:true)` injects **nothing**: there is no built-in default command. The spawned runner inherits the dispatch host's environment and resolves its provisioning exactly as § Named provisioners describes. A `target.provision` verdict selects the checks above with either flag value.
+For other sources when admission requests a target and supplies a head, the verb uses this order.
 
 1. **Declared provisioner.** A registered name proceeds without a probe (the runner provisions). An unregistered name refuses `needs_target` with code `acceptance_provisioner_unregistered`, naming the missing variable, whatever `auto_preview` says, because the runner would fail on the same fact.
 2. **Legacy variable.** With no declaration, a set `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` on the dispatch host proceeds as source `legacy_env`.
 3. **Otherwise `preview_unconfigured`.** Under `auto_preview`, an undeclared stage with no legacy variable refuses `needs_target` with code `preview_unconfigured` and no probe. The remediation names the `target.provisioner` declaration and the `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD` registration, or bringing the target up by your own means and re-dispatching without `auto_preview`.
 
-`none` makes `auto_preview` inert: the verb probes the target only. Any refusal's **`run_preview`** action (on the `needs_target` refusal and in `next_actions` before a suggested acceptance dispatch) names the provisioning source and the registry variable, never a command. Details: `backend/internal/mcpserver/README.md`.
+`none` makes `auto_preview` inert: the verb probes the target only. When present, `run_preview` names the provisioning source. A named hook includes its registry variable. For `spec_argv`, the action gives `acceptance_provision_entitlement` and `runner_supply` instead. A future launcher has unknown supply. No action contains command text. See `backend/internal/mcpserver/README.md`.
 
 **Migration note (#4659).** Before #4659, `auto_preview` injected this repository's `scripts/dev preview` / `scripts/dev preview-down` into every repository. Now:
 
-- **Your stack provisions its own preview.** Declare `target: {provisioner: <name>}` on the acceptance stage and register `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD` (and `_TEARDOWN_CMD`) on the dispatch host. The host dispatcher runs under its own environment, so the registration must reach that process too. In this repository `scripts/dev` registers `dev_preview` and defaults the legacy pair there when unset; the interactive MCP process's environment is separate and needs the same two registrations before the declaration merges: under `fishhawk-mcp-shim`, set them in the checkout `.env`, which the shim sources with no default ([#5885](https://github.com/kuhlman-labs/fishhawk/issues/5885)); without the shim, use the registration env (`claude mcp add ... -e`, then `/mcp`).
+- **Pinned runs with a named provisioner.** For `target: {provisioner: <name>}`, retain `FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD` (and `_TEARDOWN_CMD`) on the dispatch host. The host dispatcher runs under its own environment, so the registration must reach that process too. In this repository `scripts/dev` registers `dev_preview` and defaults the legacy pair there when unset; the interactive MCP process's environment is separate and needs the same two registrations until those runs drain: under `fishhawk-mcp-shim`, set them in the checkout `.env`, which the shim sources with no default ([#5885](https://github.com/kuhlman-labs/fishhawk/issues/5885)); without the shim, use the registration env (`claude mcp add ... -e`, then `/mcp`).
 - **Your target is externally managed** (a fixed staging deployment, a preview your CI deploys). Declare `target: {provisioner: none}`: nothing is provisioned and the identity gate still runs.
-- **The host dispatcher keeps refusing an undeclared stage.** Auto-drive's host dispatcher always resolves as `auto_preview`, so an undeclared acceptance stage with no legacy variable on its host is refused `preview_unconfigured` on every tick. Declaring a provisioner (or `none`) is the fix; the legacy `FISHHAWK_ACCEPTANCE_PREVIEW_CMD` on the host is the transitional one.
+- **Undeclared stages.** When admission requests a target and supplies a head, the host dispatcher uses `auto_preview` rules. Without a declared source or legacy hook it refuses `preview_unconfigured`. Preserve the legacy settings for pinned runs and migrate new runs to `target.provision` or an externally managed target.
 
 ### Injected environment
 

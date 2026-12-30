@@ -985,3 +985,25 @@ func TestCheckoutEnvFile_OnlyInsideACheckout(t *testing.T) {
 		t.Fatalf("checkoutEnvFile(\"\") = %q (warn %q), want empty and silent", got, warn.String())
 	}
 }
+
+func TestReadDotenv_SpecSupplyExcluded(t *testing.T) {
+	const registry = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_PREVIEW_CMD"
+	path := writeDotenv(t, t.TempDir(), shimSpecSupply+"=1\nFISHHAWK_ACCEPTANCE_PREVIEW_CMD=legacy-canary\n"+registry+"=named-canary\n")
+	t.Run("malformed_frame", func(t *testing.T) {
+		// Correct count and valid registration, but the switch is never
+		// legal in a registry slot. Reject the whole frame, even without zsh.
+		frame := shFields(dotenvFrameMagic, "scalar-export", "builder", "scalar-export", "4", "2",
+			registry, "scalar-export", "named-canary", shimSpecSupply, "scalar-export", "1")
+		var warn bytes.Buffer
+		got := readDotenv(path, fakeOpts(writeFakeShell(t, frame), dotenvTimeout), &warn)
+		assertRefused(t, got, warn.String(), path, "unexpected output from zsh", shimSpecSupply, "named-canary", "legacy-canary")
+	})
+	t.Run("real_zsh", func(t *testing.T) {
+		requireZsh(t)
+		var warn bytes.Buffer
+		got := readDotenv(path, defaultDotenvOpts, &warn)
+		if !mapsEqual(got, map[string]string{registry: "named-canary"}) || warn.Len() != 0 {
+			t.Fatalf("want only the transitional registration, got %q, warning %q", got, warn.String())
+		}
+	})
+}
