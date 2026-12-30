@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -11,13 +14,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	runpkg "github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // autodrive_e2e_acceptance_test.go is the #5298 cross-boundary proof that the
@@ -584,4 +590,270 @@ func TestAutoDriveE2E_AcceptanceProvisioning(t *testing.T) {
 			t.Errorf("target probe requests = %d, want 0 (a registered provisioner proceeds without a probe)", n)
 		}
 	})
+}
+
+// Start with the real pinned declaration and a matching checkout. Only the
+// launch is emulated. The dispatcher token sees the stage through the API.
+func hdSpecAcceptanceLeg(t *testing.T, entitled bool) (*adE2EHarness, uuid.UUID, uuid.UUID, *int64) {
+	t.Helper()
+	host, hits := countingHealthz(t, adE2EAcceptanceHeadSHA)
+	yaml := adE2EAcceptanceTargetSpecYAML(t, host, "")
+	yaml = strings.Replace(yaml, "        egress:", `        target:
+          provision:
+            argv: ["scripts/dev", "preview", "argv-canary"]
+        egress:`, 1)
+	h := newAdE2EHarnessWith(t, yaml, func(cfg *server.Config, pool *pgxpool.Pool) {
+		if entitled {
+			cfg.AcceptanceSpecProvisionerRepos = []string{adE2ERepo}
+		}
+		cfg.HostDispatcherHeartbeatRepo = dispatcherheartbeat.NewPostgresRepository(pool)
+	})
+	dir := specProvisionCheckout(t, adE2ERepo)
+	h.workDir = filepath.Join(h.root, "local-checkout-canary")
+	if err := os.Symlink(dir, h.workDir); err != nil {
+		t.Fatal(err)
+	}
+	h.loop.core.r.allowedRoots = []string{dir}
+	runID, implID, accID := h.startAcceptanceLeg(true)
+	h.settleImplementRound(runID, implID, false)
+	h.seedAcceptanceHead(runID)
+	return h, runID, accID, hits
+}
+
+func TestAutoDriveE2E_SpecProvision(t *testing.T) {
+	for _, tc := range []struct {
+		name, verdict, supply, code string
+	}{
+		{"denied", "not_enabled", "1", "acceptance_provisioner_not_enabled"},
+		{"off", "enabled", "0", "spec_provisioner_capability_missing"},
+		{"both_missing", "not_enabled", "0", "spec_provisioner_capability_missing"},
+		{"success", "enabled", "1", ""},
+		{"connection_denied", "not_enabled", "1", "acceptance_provisioner_not_enabled"},
+		{"connection_off", "enabled", "0", "spec_provisioner_capability_missing"},
+		{"connection_success", "enabled", "1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, runID, accID, hits := hdSpecAcceptanceLeg(t, tc.verdict == "enabled")
+			core := h.loop.core
+			wantEnv := []string{"PATH=/usr/bin", specProvisionersEnv + "=" + tc.supply}
+			core.environ = func() []string {
+				return append(wantEnv, "FISHHAWK_API_TOKEN="+h.dispatcherBearer, "ALIAS="+h.dispatcherBearer)
+			}
+			core.r.getenv = func(k string) string {
+				if k == specProvisionersEnv && tc.supply == "1" {
+					return "0"
+				}
+				return "1"
+			}
+			offline := strings.HasPrefix(tc.name, "connection_")
+			attempts := 0
+			if offline {
+				failSpecAdmission(core.r, func() {
+					attempts++
+					if st := h.stageOf(runID, runpkg.StageTypeAcceptance); st.State != runpkg.StageStateAwaitingHostDispatch {
+						t.Errorf("admission attempted in state %s", st.State)
+					}
+				})
+			}
+			h.dispatcherTick()
+			if (offline && attempts != 1) || atomic.LoadInt64(hits) != 0 {
+				t.Fatalf("failed admissions=%d target probes=%d", attempts, atomic.LoadInt64(hits))
+			}
+			stages, err := core.r.api.ListRunStages(h.ctx, runID)
+			row := stageByType(stages, "acceptance")
+			if err != nil || row == nil || row.ID != accID.String() || row.AcceptanceProvisionEntitlement != tc.verdict || row.AcceptanceProvisioner != "" {
+				t.Fatalf("dispatcher stage read = %+v, %v, want %s", row, err, tc.verdict)
+			}
+			wantCount := 0
+			wantState := runpkg.StageStateAwaitingHostDispatch
+			if tc.code == "" {
+				wantCount, wantState = 1, runpkg.StageStateDispatched
+				h.requireAcceptanceSpawned(runID, accID)
+				spawn := h.spawner.recorded()[2]
+				dir, err := filepath.EvalSymlinks(h.workDir)
+				if err != nil || spawn.RunID != runID.String() || argvValue(spawn.Argv, "--working-dir") != dir ||
+					argvValue(spawn.Argv, "--stage-id") != accID.String() || !slices.Equal(spawn.Env, wantEnv) {
+					t.Fatalf("wrong acceptance arguments or launch environment (checkout error %v)", err)
+				}
+			} else {
+				h.requireNoAcceptanceSpawn(tc.name)
+				h.requireRunRefusal(runID, accID, tc.code, tc.name)
+			}
+			acc := h.stageOf(runID, runpkg.StageTypeAcceptance)
+			anchors := h.auditRows(runID, server.CategoryAcceptanceDispatched)
+			if row.State != string(wantState) || acc.State != wantState || (acc.DispatchedAt != nil) != (wantCount == 1) ||
+				len(anchors) != wantCount || (len(anchors) == 1 && (anchors[0].StageID == nil || *anchors[0].StageID != accID)) {
+				t.Fatalf("stage=%s stored=%s dispatched_at=%v anchors=%d, want %s with %d markers", row.State, acc.State, acc.DispatchedAt, len(anchors), wantState, wantCount)
+			}
+			acts := 0
+			for _, entry := range h.auditRows(runID, server.CategoryRunAutoDriven) {
+				var act RecordAutoDriveAct
+				if err := json.Unmarshal(entry.Payload, &act); err != nil {
+					t.Fatal(err)
+				}
+				if act.Stage == "acceptance" {
+					acts++
+				}
+			}
+			if acts != wantCount {
+				t.Fatalf("acceptance acts=%d want %d", acts, wantCount)
+			}
+		})
+	}
+}
+
+// Compare the actual tick's refusal on both sides of heartbeat ingest. A
+// plausible project path near the start catches even a clipped origin leak.
+func TestSpecProvisionSafeSurfaces(t *testing.T) {
+	const (
+		mismatch = "acceptance_provisioner_checkout_mismatch"
+		off      = "spec_provisioner_capability_missing"
+	)
+	for _, tc := range []struct{ name, origin string }{
+		{"nested", "https://forge.invalid/engineering/orchard/pear.git"},
+		{"long", "https://forge.invalid/engineering/orchard/" + strings.Repeat("long-segment", 50) + "/pear.git"},
+		{"userinfo", "https://alice:password-canary@forge.invalid/engineering/orchard/pear.git"},
+		{"control", "https://forge.invalid/engineering/orchard/%0acontrol-canary.git"},
+		{"malformed", "file:///engineering/orchard/pear.git"},
+		{"switch", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, runID, accID, hits := hdSpecAcceptanceLeg(t, true)
+			code, repair, supply := mismatch, "working_dir", "1"
+			if tc.origin != "" {
+				realGit(t, h.workDir, "remote", "set-url", "origin", tc.origin)
+			} else {
+				code, repair, supply = off, "FISHHAWK_RUNNER_SPEC_PROVISIONERS=1", "observed-switch-canary"
+			}
+			h.loop.core.environ = func() []string {
+				return []string{specProvisionersEnv + "=" + supply, acceptancePreviewCmdEnv + "=hook-canary"}
+			}
+			logs := &hdLockedLog{}
+			h.loop.cfg.Log = logs
+			deliveries, _, _ := hdStartPublisher(t, h.loop)
+			h.dispatcherTick()
+			// Starting the publisher can also flush the prior implement tick.
+			// Wait for the POST that actually corresponds to this status file.
+			tick := h.dispatcherStatus().LastTickAt
+			var sent hdHeartbeatDelivery
+			deadline := time.After(timescale.D(10 * time.Second))
+			for !sent.hb.LastTickAt.Equal(tick) {
+				select {
+				case sent = <-deliveries:
+					if sent.err != nil {
+						t.Fatal(sent.err)
+					}
+				case <-deadline:
+					t.Fatal("no heartbeat for the acceptance tick")
+				}
+			}
+			h.requireNoAcceptanceSpawn(tc.name)
+			h.requireRunRefusal(runID, accID, code, tc.name)
+			detail := h.dispatcherStatus().RunRefusals[runID.String()].Detail
+			if !strings.HasPrefix(detail, code+": ") || len(detail) > 300 || !strings.HasSuffix(detail, adE2ERepo) ||
+				logs.count(detail) != 1 || atomic.LoadInt64(hits) != 0 {
+				t.Fatalf("unexpected refusal %q, log matches=%d probes=%d", detail, logs.count(detail), atomic.LoadInt64(hits))
+			}
+			hdoContainsAll(t, "published repair", detail, "target.provision", repair)
+			bad := []string{"engineering", "orchard", "pear.git", "long-segment", "alice", "password-canary", "control-canary",
+				"forge.invalid", "local-checkout-canary", h.root, "observed-switch-canary", "hook-canary", "argv-canary",
+				"release-error-canary", "127.0.0.1", adE2EAcceptanceHeadSHA, "could not read", "does not match", "unusable"}
+			raw, err := os.ReadFile(filepath.Join(h.loop.cfg.StateDir, hostDispatchStatusFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hdoContainsNone(t, "status.json", string(raw), bad...)
+			for _, fragment := range bad {
+				if logs.count(fragment) != 0 {
+					t.Errorf("log leaked %q", fragment)
+				}
+			}
+			// The local switch/variable scan belongs only in the status file.
+			bad = append(bad, "acceptance_provisioning", "deprecated_variables", "runner_switch_on", acceptancePreviewCmdEnv)
+			check := func(label string, value any) {
+				t.Helper()
+				data, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hdoContainsNone(t, label, string(data), bad...)
+			}
+			stored, ok, err := dispatcherheartbeat.NewPostgresRepository(h.pool).Get(h.ctx, "", adE2EHeartbeatHost)
+			if err != nil || !ok {
+				t.Fatalf("stored heartbeat present=%v err=%v", ok, err)
+			}
+			for label, hb := range map[string]hostdispatcher.Heartbeat{"sent": sent.hb, "stored": stored.Heartbeat} {
+				check(label, hb)
+				if len(hb.RunRefusals) != 1 {
+					t.Fatalf("%s heartbeat refusals = %+v", label, hb.RunRefusals)
+				}
+				ref := hb.RunRefusals[0]
+				if ref.RunID != runID.String() || ref.StageID != accID.String() || ref.Code != code || ref.Detail != detail || ref.Disposition != hostdispatcher.DispositionRefusing {
+					t.Fatalf("%s refusal = %+v", label, ref)
+				}
+			}
+			op := h.resolver(h.operatorBearer)
+			op.localHostRungs = true
+			op.getenv = envFuncFromMap(map[string]string{hostDispatchStateDirEnv: h.loop.cfg.StateDir})
+			_, out, err := op.getRunStatus(h.ctx, nil, GetRunStatusInput{RunID: runID.String()})
+			obs := out.HostDispatch
+			if err != nil || obs == nil || obs.State != "refusing" || obs.RefusalCode != code || obs.RefusalDetail != detail || obs.RefusalStageID != accID.String() {
+				t.Fatalf("get_run_status.host_dispatch = %+v, %v", obs, err)
+			}
+			check("get_run_status.host_dispatch", obs)
+			runToken := h.mint("mcp:run:"+runID.String(), []string{"read:campaigns", "read:runs"})
+			for _, bearer := range []string{h.operatorBearer, runToken} {
+				rawBlock := h.hdSpecCampaignAwaiting(bearer)
+				reader := op
+				if bearer == runToken {
+					reader = h.resolver(runToken)
+					reader.localHostRungs, reader.runBoundToken = true, true
+				}
+				_, result, err := reader.getCampaignStatus(h.ctx, nil, GetCampaignStatusInput{CampaignID: h.campaign.ID.String()})
+				if err != nil || len(result.Items) != 1 {
+					t.Fatalf("get_campaign_status items=%d err=%v", len(result.Items), err)
+				}
+				for label, block := range map[string]*campaignItemAwaiting{"REST": rawBlock, "MCP": result.Items[0].Awaiting} {
+					if block == nil || block.StageID != accID.String() || block.HostDispatch != nil || block.NextStep != rawBlock.NextStep {
+						t.Fatalf("%s (run-bound=%v) awaiting = %+v", label, bearer == runToken, block)
+					}
+					check(label, block)
+					hdoContainsNone(t, "server next_step", block.NextStep, detail, adE2ERepo)
+					// Run-bound callers see the stage without the heartbeat or local overlay.
+					if bearer == runToken {
+						if !block.DecisionWithheld || block.HostDispatcher != nil || block.Kind != "host_dispatcher" || block.Reason != "host_dispatch" {
+							t.Fatalf("%s run-bound awaiting = %+v", label, block)
+						}
+						hdoContainsNone(t, label, block.NextStep, code, "target.provision", "host_dispatcher.refusal_detail")
+						continue
+					}
+					if block.HostDispatcher == nil || block.Kind != "human" || block.Reason != "host_dispatch_refused" ||
+						block.HostDispatcher.State != "refusing" || block.HostDispatcher.RefusalCode != code || block.HostDispatcher.RefusalDetail != detail {
+						t.Fatalf("%s operator awaiting = %+v", label, block)
+					}
+					hdoContainsAll(t, "server next_step", block.NextStep, "target.provision", "host_dispatcher.refusal_detail", "same refusal")
+				}
+			}
+		})
+	}
+}
+
+func (h *adE2EHarness) hdSpecCampaignAwaiting(bearer string) *campaignItemAwaiting {
+	h.t.Helper()
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.ts.URL+"/v0/campaigns/"+h.campaign.ID.String()+"/status", nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var result CampaignStatus
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || resp.StatusCode != http.StatusOK ||
+		len(result.Items) != 1 || result.Items[0].Awaiting == nil {
+		h.t.Fatalf("raw campaign status %d, items=%d err=%v", resp.StatusCode, len(result.Items), err)
+	}
+	return result.Items[0].Awaiting
 }
