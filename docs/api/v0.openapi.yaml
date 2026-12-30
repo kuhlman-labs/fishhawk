@@ -9069,10 +9069,10 @@ components:
         expires_at:
           type: string
           format: date-time
-          description: The engager's optional expiry. The stop does NOT release itself; it binds until released.
+          description: Optional for humans and required for a watch seat. Expiry never releases a stop.
         expired:
           type: boolean
-          description: True when `expires_at` has passed. An expired stop still binds.
+          description: True at or after `expires_at`. An expired stop still blocks admission.
         reason:
           type: string
           description: The engager's reason, operator free text rendered only as this field.
@@ -9086,20 +9086,15 @@ components:
     AllStopReleaseBy:
       type: object
       description: |
-        Who can release the stops (ADR-151 D5): the human who engaged a stop,
-        from the stop's own partition, or a captain-tier human (the sitting
-        captain, or a human meeting the repository's strictest human gate
-        predicate) in a partition the stop binds. `rule` is one of three
-        server-authored texts naming no subject (#6185): the human rule; the
-        WATCH rule, used when a prose-visible stop was engaged by the officer
-        of the watch (the human rule plus "for a stop the officer of the
-        watch engaged: the watch seat whose current grant generation engaged
-        it, from the stop's own partition, in place of the human who engaged
-        it"); and the OWNER-WITHHELD rule ("the owner who engaged the stop,
-        from the stop's own partition (a human, or the watch seat whose
-        current grant generation engaged it); or a captain-tier human ... in
-        a partition the stop binds"), used whenever the render withholds any
-        stop's owner, the same text for a human and a watch stop.
+        For each stop, its human engager in the same partition or a
+        captain-tier human in a partition it binds may release it. For a
+        watch stop, only the engaging grant generation in that partition
+        replaces the human owner, and only without an applicable active
+        charter lease. The captain-tier option still applies (ADR-151 D5).
+        `rule` names no subject. With all owners visible it gives the human
+        rule and adds the watch condition if any stop is watch-owned.
+        If any owner is withheld, including IDs-only renders, the same
+        conditional guidance covers both kinds without revealing which.
         `owner_subjects` lists only the owner subjects this same render shows
         as a stop's `owner_subject`, in stop order, so a render that
         withholds `owner_subject` carries no subject here either.
@@ -9228,7 +9223,7 @@ components:
         expires_at:
           type: string
           format: date-time
-          description: Optional for a human; must be in the future. Advisory only, the stop binds until released. Required for an officer-of-the-watch seat (#6185) and at most the server's bound `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` / `--watch-all-stop-max-expiry` (default 24h) ahead; beyond it the engage is refused, never clamped.
+          description: Must be in the future. Optional for a human. Watch expiry triggers escalation while engaged and never releases the stop. Required for an officer-of-the-watch seat (#6185) and at most the server's bound `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` / `--watch-all-stop-max-expiry` (default 24h) ahead; beyond it the engage is refused, never clamped.
 
     AllStopReleaseRequest:
       type: object
@@ -9268,14 +9263,14 @@ components:
           description: The appended `repository_all_stop_engaged` or `repository_all_stop_released` row's sequence on the global chain.
         stop_reason:
           type: string
-          description: Release only, always present for the caller whose release succeeded (cross-partition included; it passed captain tier for this stop and acknowledged its reason). The released stop's reason, copied onto the release row.
+          description: Release only. The stop's reason, copied onto the release row and returned even to a captain-tier human releasing across partitions.
         acknowledgment:
           type: string
           description: Release only. The recorded acknowledgment.
         release_basis:
           type: string
           enum: [owner, captain, strictest_gate_predicate]
-          description: Release only.
+          description: Release only. A successful watch release always uses `owner`.
         identity_verified:
           type: boolean
           description: Release only. False for a captain tier resting on a trivial strictest-gate predicate.
@@ -25204,7 +25199,7 @@ paths:
   /v0/audit:
     get:
       operationId: listGlobalAudit
-      summary: Search the cross-chain audit log
+      summary: Search the cross-chain audit log (watch all-stop page history requires read:audit and excludes run-bound callers and watch seats)
       description: |
         Cross-chain feed for the audit-log search surface (#211): returns
         per-run rows AND global-chain rows (token issuance, OAuth sign-in,
@@ -25282,6 +25277,15 @@ paths:
         are unaffected. All of these run-less entries are also withheld
         from a caller lacking `read:audit` (anonymous and scopeless bearers),
         and those that belong to no account from a caller signed in to one.
+        Watch all-stop page history (`repository_all_stop_watch_page`)
+        is run-less. Even if a row has a run anchor, the feed omits it
+        for run-bound callers, watch seats and callers lacking `read:audit`,
+        before pagination and even when the request names the category.
+        An authorized operator bound to an account sees only that account's
+        run-less pages. An unpartitioned operator can also read pages
+        without an account. The exception for rows without an account
+        applies to a page incorrectly anchored to a run. An authorized
+        operator with `read:audit` can see it even when bound to an account.
         A watch bearer is refused this route `403 watch_route_forbidden`.
 
         **Run-less entries need `read:audit`.** An entry without a `run_id`
@@ -25291,7 +25295,7 @@ paths:
         `split_parent_closed`. Read the others, such as
         `ops_probe_failed`, with a token holding `read:audit` or a
         signed-in session (an admin one where repo-scoped visibility
-        applies). Run-anchored entries are unaffected.
+        applies). Run-anchored entries remain subject to category restrictions.
 
         **Repository all stop rows (E116.1 / #5710).** The run-less
         global-chain categories `repository_all_stop_engaged` and
@@ -34218,6 +34222,23 @@ paths:
                 decision:
                   type: string
                   enum: [approve, reject]
+                plan_artifact_id:
+                  type: string
+                  format: uuid
+                  description: |
+                    The plan artifact the caller read and decided on; plan
+                    stages only (`400 validation_failed` elsewhere). The
+                    decision applies to that plan and no other: when it is
+                    not the stage's newest plan the request is refused
+                    `409 plan_changed` and nothing is recorded. Send the id
+                    of the plan that was shown; do not look it up only to
+                    send it. When omitted, an `approve` is accepted only
+                    while the current planning attempt holds exactly one
+                    plan (`409 plan_artifact_id_required` otherwise), and a
+                    `reject` names no plan and stops the stage. A named reject
+                    is compared when it is recorded. Once recorded, a reject
+                    stops the stage unless it has already finished, also
+                    when another plan or a revision arrived in between.
                 comment:
                   type: string
                   description: |
@@ -35077,6 +35098,17 @@ paths:
               and `state` (the drifted actual state). The losing
               approval row and its `approval_submitted` audit entry
               are still recorded — only the advance is refused.
+              A decision on a PLAN stage is checked before it is
+              recorded: when the stage changed its state or was
+              dispatched again after this request read it, or when
+              an approve finds a stage that is not waiting for a
+              decision, nothing is recorded and the same person
+              can decide again. If another plan or a revision
+              arrives between an approve and its advance, the
+              approve stays on record but does not advance the run. An
+              approver has one vote per stage: another approver has
+              to decide on the newest plan, or the run is cancelled
+              and a new one started.
             - `review_stage_managed_by_github` — the target stage is
               a review stage that FAILS the human-executor admission
               conjunction (E54.53 / #3041). ADR-018 / #311 moved review-
@@ -35113,19 +35145,37 @@ paths:
               or `pull_request_managed`. The code, message and
               `pull_request_url` detail are byte-identical to pre-#3041
               for every reason.
+            - `plan_changed` — `plan_artifact_id` is not the plan
+              stage's newest plan. Nothing is recorded. `details`
+              carries `stage_id`, `plan_artifact_id` and
+              `newest_plan_artifact_id`, which is absent when the
+              stage holds no plan. Read the newest plan and its
+              reviews, then decide again.
+            - `plan_artifact_id_required` — an `approve` named no plan
+              and the current planning attempt holds more than one, so
+              the server cannot tell which one was read. Nothing is
+              recorded. Read the newest plan and send its id.
+              When the plans or the audit log cannot be read the answer
+              is `plan_binding_unverifiable`, with status 500, or 503
+              when no artifact store is configured.
             - `agent_review_pending` — ADR-036 / #875: the target is
-              a plan stage whose workflow declares `reviewers.agent`
-              > 0, a plan review was dispatched
-              (`plan_review_started` present), and fewer than the
-              configured agent count of TERMINAL review verdicts
-              (`plan_reviewed` / `plan_review_failed` /
-              `plan_review_skipped`) have landed. The approval is
+              a plan stage whose workflow declares agent reviewers
+              and the newest plan's own review round is open:
+              fewer than the configured agent count of TERMINAL
+              review verdicts (`plan_reviewed` / `plan_review_failed`
+              / `plan_review_skipped`) have landed for that plan. An
+              earlier plan's verdicts do not count. When a reviewer
+              is wired and the round has no `plan_review_started`
+              row, the gate waits for one, unless a failure before
+              the round was recorded.
+              The approval is
               refused before any row is recorded — poll until the
               review reaches a terminal state, then retry; the retry
               is idempotent. `details` includes `stage_id`,
               `configured_agents`, and `landed_terminal`. A hard
               backstop (`ReviewBudget.Cap` × configured agents,
-              measured from the earliest `plan_review_started`)
+              measured from the round's latest `plan_review_started`,
+              or from the time the plan was recorded when missing)
               allows the approval once elapsed even if no terminal
               verdict landed, recording a
               `plan_review_backstop_elapsed` audit entry — so a
@@ -37034,7 +37084,7 @@ paths:
   /v0/all-stop:
     get:
       operationId: getRepositoryAllStop
-      summary: Read the repository all stops binding runs the caller can see
+      summary: Read repository all stops and release rules, including watch stops
       description: |
         The repository all stop (ADR-151 D5, E116.1 / #5710): an audited
         per-repository dispatch freeze. While any stop binds a repository,
@@ -37065,7 +37115,17 @@ paths:
         **Authorization.** `read:runs`. A run-bound caller is refused `403
         run_token_forbidden` by its `mcp:run:` subject prefix (a malformed
         suffix included). The repository-visibility mirror gates THIS read
-        only; it never decides engage or release.
+        only. A watch seat needs the live `all_stop` grant and its exact
+        repository in `repo`. A watch refusal makes one `watch_action_refused`
+        append attempt. Persistence depends on the audit store.
+
+        **Release guidance.** An expired stop still blocks admission until
+        released. While frozen, `release_by` includes the watch condition for
+        visible watch stops and when ownership is withheld. Only the engaging
+        grant generation in the same partition may release as watch, subject
+        to the charter lease check. A captain-tier human can still release.
+        Status does not check leases. After a timeout or lost connection on
+        either POST, read this status first, then decide whether to repeat.
 
         **Not the pause file.** A stop is independent of the host
         dispatcher's pause file and of the charter kill switch.
@@ -37089,12 +37149,12 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden` (a run-bound `mcp:run:` subject), `insufficient_scope` (no `read:runs`), or the repository-visibility mirror''s refusal for a repository the caller cannot read. An officer-of-the-watch seat (#6185; the route is pending until #6186, so a watch token is refused `watch_verb_unavailable` or `watch_grant_not_held` first): `all_stop_agent_forbidden` (no resolved seat), `watch_grant_not_held`, `watch_repository_mismatch` (not the seat''s repository).'
+          description: '`run_token_forbidden` (a run-bound `mcp:run:` subject), `insufficient_scope` (no `read:runs`), or the repository-visibility mirror''s refusal for a repository the caller cannot read. For a watch seat: `all_stop_agent_forbidden` (no resolved seat), `watch_grant_not_held`, `watch_repository_mismatch` (not the seat''s repository).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record could not be read, or no all stop store is wired. It is unknown whether the repository is stopped: retry, and do not rely on a stop until the read succeeds.'
+          description: '`repository_all_stop_unavailable` — the stop record could not be read, or no all stop store is wired. It is unknown whether the repository is stopped. Retry and do not rely on a stop until the read succeeds. `watch_seat_unverifiable` means the watch seat could not be verified.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -37102,7 +37162,7 @@ paths:
   /v0/all-stop/engage:
     post:
       operationId: engageRepositoryAllStop
-      summary: Engage a repository all stop
+      summary: Engage a repository all stop with bounded expiry for watch seats
       description: |
         Engages a repository all stop (ADR-151 D5, E116.1 / #5710) and records
         a `repository_all_stop_engaged` row `{repo, stop_id, reason,
@@ -37111,12 +37171,12 @@ paths:
         stop takes effect at every admission point's next read. MCP:
         `fishhawk_all_stop` action `engage`.
 
-        **Who may engage.** Any human credential the route accepts, as ADR-151
+        **Human engagement.** Any human credential the route accepts, as ADR-151
         D5 is ratified: there is no relation check and no workspace-admin
         requirement. Refused, in order and each before anything is written: a
         run-bound subject (`403 run_token_forbidden`); a caller without
-        `write:runs` (`403 insufficient_scope`); any other agent subject, an
-        operator-agent, first-officer seat or host-dispatcher token (`403
+        `write:runs` (`403 insufficient_scope`); an operator-agent,
+        first-officer seat or host-dispatcher token (`403
         all_stop_agent_forbidden`); a cookie session with no resolved account
         (`403 account_unresolved`). **Residual:** a human holding any
         credential, including one from another account, may engage a stop on
@@ -37125,22 +37185,48 @@ paths:
         **Race.** Admission reads are lock-free. An admission already past its
         stop read when the engage commits can still complete.
 
-        **Officer of the watch (ADR-151 D2(b)/D5, #6185).** The route is
-        PENDING on the watch allow-list until #6186. The arm it will enable:
-        a watch seat holding `all_stop` acts on its own repository only. An
-        engage needs `expires_at` within `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY`
-        (default 24h); a release needs a stop this seat's grant generation
-        engaged. The act runs on the seat's transaction (`401
-        watch_seat_retired` when the seat retired before commit, `401
-        watch_seat_invalid` for an invalid owner) and computes its notice
-        audience (`notice_runs`, every non-terminal run the stop binds, never
-        capped) under the record lock. A non-positive server bound is `500
-        watch_all_stop_bound_invalid`. Every refusal a watch request
-        receives makes exactly one `watch_action_refused` append attempt; the
-        row persists whenever the audit store accepts it (a nil audit store
-        and the RLS-enforced-role case, residual H2 #6191, log only). A
-        refused act records no stop event; after `503
-        repository_all_stop_unavailable` the act is unconfirmed instead.
+        **Watch engagement (#6186).** A seat needs the live `all_stop` grant,
+        `write:runs` and its exact repository in the body. Supply a future
+        `expires_at` no more than `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY`
+        (`--watch-all-stop-max-expiry`, default 24h) ahead. Equality at the
+        upper bound is allowed. Humans may omit expiry and have no such cap.
+        A non-positive server bound is `500 watch_all_stop_bound_invalid`.
+
+        The watch owes the captain reports at engagement and expiry even
+        with no runs. An expired stop still blocks admission until released.
+        Only a still-engaged stop can receive its first expiry claim.
+        Release cancels only an unclaimed expiry. Historical reports
+        can arrive after release, so check status before acting. A durable
+        crew escalation does not confirm push receipt. Account-bound readers,
+        including watch seats, cannot read an untenanted escalation (#6635).
+
+        Human acts and watch engagement take only the target partition's
+        exclusive record lock, after the seat gate and row for the watch
+        and before the audit chain lock.
+
+        Each watch act uses the live seat transaction (`401 watch_seat_retired`
+        or `401 watch_seat_invalid` for a retired seat or invalid owner).
+        Under the record lock it captures every bound non-terminal run in
+        `notice_runs`. Each is owed a crew notice with stop ID, expiry and
+        release guidance. A tenanted recipient cannot follow the reason
+        reference to an untenanted act. Each watch refusal makes one
+        `watch_action_refused` append attempt. Missing audit storage or
+        enforced row security (#6191) can leave only a log.
+
+        The new 15 s record-lock limit covers all keys together for humans
+        and watch seats. A confirmed lock timeout precedes any write. The
+        watch deadline is 23 s from handler entry through commit, including
+        prechecks and seat waits. Watch writers retry without queuing on
+        the record. A human can wait for its current holder and earlier
+        human acts in the same partition. The 12 s watch and page record
+        hold includes outer commit or rollback and cleanup. The lock wait
+        and 10 s audience scan end earlier if needed. Both rollbacks share
+        5 s beyond the act deadline within the hold. Refusal append,
+        post-commit queue resume and status read each get 1 s. A failed
+        status read returns 503. After a known commit this read failure
+        does not append a `watch_action_refused` row.
+        A timeout during commit can hide success. After a timeout or lost
+        connection read all-stop status first, then decide whether to repeat.
       tags: [runs]
       requestBody:
         required: true
@@ -37160,12 +37246,17 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden` (a run-bound subject), `insufficient_scope` (no `write:runs`), `all_stop_agent_forbidden` (an operator-agent, first-officer seat or host-dispatcher subject, or a watch subject with no resolved seat), or `account_unresolved` (a cookie session with no resolved account). An officer-of-the-watch seat (#6185; pending until #6186): `watch_grant_not_held`, `watch_repository_mismatch`. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
+          description: '`run_token_forbidden` (a run-bound subject), `insufficient_scope` (no `write:runs`), `all_stop_agent_forbidden` (an operator-agent, first-officer seat or host-dispatcher subject, or a watch subject with no resolved seat), or `account_unresolved` (a cookie session with no resolved account). For a watch seat: `watch_grant_not_held`, `watch_repository_mismatch`. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`watch_all_stop_bound_invalid` — the configured watch expiry bound is not positive.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. The stop is unconfirmed: do not assume that the repository is stopped; read `GET /v0/all-stop` and engage again if no stop is listed with you as its owner and with your reason. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope; no stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
+          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. The stop may already be in force. Read the status with `GET /v0/all-stop` and do not assume that the repository is stopped. Engaging again is safe, but if the first engage succeeded it adds a second stop. Each needs its own release. `watch_seat_unverifiable` — the seat store is unavailable. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope; no stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -37173,7 +37264,7 @@ paths:
   /v0/all-stop/release:
     post:
       operationId: releaseRepositoryAllStop
-      summary: Release a repository all stop
+      summary: Release a repository all stop with charter lease checks for watch owners
       description: |
         Releases one repository all stop (ADR-151 D5, E116.1 / #5710) and
         records a `repository_all_stop_released` row in the STOP's partition,
@@ -37183,10 +37274,10 @@ paths:
         `notice_to_kind` naming the engager, who reads the notice on `GET
         /v0/all-stop`. MCP: `fishhawk_all_stop` action `release`.
 
-        **Who may release.** The stop must bind the caller's partition; any
+        **Human release.** The stop must bind the caller's partition; any
         other stop answers `404` (the same answer as an unknown stop). Then:
         the human who engaged the stop, from the stop's own partition (same
-        subject and same partition), may release it. Any other release needs
+        subject and same partition), may release it. Other humans need
         captain tier computed in the caller's own partition: the sitting
         captain (ADR-083 rule 2), or a caller meeting the repository's
         strictest human gate predicate (rule 4), read from the repository's
@@ -37206,33 +37297,65 @@ paths:
         `cross_partition: true`). The same credential refusals as engage
         apply first.
 
-        **Queue resume.** After the release commits, the server pumps the
+        **Queue resume.** After confirmed commit, the server pumps the
         merge-candidate queue for every active base of the repository. Each
         pump re-reads the stop before every fresh admission and admits
         nothing while another stop still binds, so only the last binding
         release resumes held admissions. The resume adds no state and is
         idempotent; when the active bases cannot be listed
         (`queue_resume_started: false`) the one-minute periodic pump resumes
-        them. Parked local stages are re-posted by the host dispatcher on its
+        them. This periodic pump also covers a lost commit acknowledgment.
+        Parked local stages are re-posted by the host dispatcher on its
         next tick; a slot waiter or `drive_run` does not retry, so anything
         else is a manual re-dispatch.
 
-        **Officer of the watch (ADR-151 D2(b)/D5, #6185).** The route is
-        PENDING on the watch allow-list until #6186. The arm it will enable:
-        a watch seat holding `all_stop` acts on its own repository only. An
-        engage needs `expires_at` within `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY`
-        (default 24h); a release needs a stop this seat's grant generation
-        engaged. The act runs on the seat's transaction (`401
-        watch_seat_retired` when the seat retired before commit, `401
-        watch_seat_invalid` for an invalid owner) and computes its notice
-        audience (`notice_runs`, every non-terminal run the stop binds, never
-        capped) under the record lock. A non-positive server bound is `500
-        watch_all_stop_bound_invalid`. Every refusal a watch request
-        receives makes exactly one `watch_action_refused` append attempt; the
-        row persists whenever the audit store accepts it (a nil audit store
-        and the RLS-enforced-role case, residual H2 #6191, log only). A
-        refused act records no stop event; after `503
-        repository_all_stop_unavailable` the act is unconfirmed instead.
+        **Watch release (#6186).** A seat needs the live `all_stop` grant,
+        `write:runs` and its exact repository in the body. Only the same
+        subject, partition and grant generation that engaged a watch stop
+        can release it as watch. A replacement seat cannot. The watch
+        never uses captain authority.
+
+        For this repository an applicable active charter lease blocks watch
+        release only. An account stop checks its own account and NULL.
+        An untenanted stop checks every partition. Until ADR-101 storage
+        ships, no lease check runs without a configured reader. After both
+        locks the server rechecks the engaged stop ID and owner before
+        checking leases or scanning the audience. A concurrent release
+        that won the lock gives `409 all_stop_already_released` first. The deciding read needs a
+        fresh, complete READ COMMITTED view on the seat transaction after
+        locking and before the audience scan. Either lease refusal leaves
+        the stop engaged and starts no queue pump or notices.
+
+        Watch release takes no captain lock. It takes the shared seat gate
+        and row FOR SHARE, then the exact repository ordering key shared
+        for an account or exclusive for NULL, then the exclusive record
+        key of the target partition. Only watch release and charter lease
+        writers take the ordering key. The audit chain lock comes last.
+        Locks last through outer commit or rollback.
+
+        Each watch act uses the live seat transaction (`401 watch_seat_retired`
+        or `401 watch_seat_invalid` for a retired seat or invalid owner).
+        Under the record lock it captures every bound non-terminal run in
+        `notice_runs`. Each is owed a crew notice with stop ID, expiry and
+        release guidance. A tenanted recipient cannot follow the reason
+        reference to an untenanted act. Each watch refusal makes one
+        `watch_action_refused` append attempt. Missing audit storage or
+        enforced row security (#6191) can leave only a log.
+
+        The new 15 s record-lock limit covers all keys together for humans
+        and watch seats. A confirmed lock timeout precedes any write. The
+        watch deadline is 23 s from handler entry through commit, including
+        prechecks and seat waits. Watch writers retry without queuing on
+        the record. A human can wait for its current holder and earlier
+        human acts in the same partition. The 12 s watch and page record
+        hold includes outer commit or rollback and cleanup. The lock wait
+        and 10 s audience scan end earlier if needed. Both rollbacks share
+        5 s beyond the act deadline within the hold. Refusal append,
+        post-commit queue resume and status read each get 1 s. A failed
+        status read returns 503. After a known commit this read failure
+        does not append a `watch_action_refused` row.
+        A timeout during commit can hide success. After a timeout or lost
+        connection read all-stop status first, then decide whether to repeat.
       tags: [runs]
       requestBody:
         required: true
@@ -37252,7 +37375,20 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden`, `insufficient_scope`, `all_stop_agent_forbidden` or `account_unresolved` (as on engage), or `all_stop_release_forbidden` — the caller neither engaged the stop nor holds captain tier in its own partition (`details.predicate_basis`, `details.release_by`, `details.next_step`). An officer-of-the-watch seat (#6185; pending until #6186): `watch_grant_not_held`, `watch_repository_mismatch`, or `watch_all_stop_not_owned` — the stop was not engaged by this seat''s current grant generation (a human-owned stop included; the watch never uses the captain tier). No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
+          description: |
+            `run_token_forbidden`, `insufficient_scope`, `all_stop_agent_forbidden`
+            or `account_unresolved` as on engage. `all_stop_release_forbidden`
+            means the human caller lacks both ownership and captain tier
+            (`details.predicate_basis`, `details.release_by`, `details.next_step`).
+
+            A watch seat can receive `watch_grant_not_held` or
+            `watch_repository_mismatch`. For `watch_all_stop_not_owned` the
+            seat's current grant generation did not engage the stop. This
+            includes human stops. For `watch_all_stop_release_charter_lease`
+            an applicable charter lease is active. Ask an authorized
+            captain-tier human to release. No stop event was written.
+            A watch refusal makes one `watch_action_refused` append attempt,
+            persisted when the audit store accepts it.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -37267,7 +37403,22 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record, the captain basis or the strictest-gate predicate could not be read, the release could not be written, or no all stop store is wired. The release is unconfirmed: do not assume that the stop is released; read `GET /v0/all-stop` and release again if it is still engaged. `watch_notice_audience_unverifiable` (an officer-of-the-watch release, #6185) — the decision-point notice audience could not read every account in scope; no stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
+          description: |
+            `repository_all_stop_unavailable` — the stop record, the captain
+            basis or the strictest-gate predicate could not be read, the
+            release could not be written, or no all stop store is wired.
+            The release may already be in force. Read the status with
+            `GET /v0/all-stop` and do not assume that the stop is released.
+            Repeating a release for one `stop_id` never releases another stop.
+
+            `charter_lease_unverifiable` — lease status, transaction isolation
+            or completeness could not be verified. Check lease status before
+            retrying. `watch_seat_unverifiable` means the seat store is
+            unavailable. `watch_notice_audience_unverifiable` means the
+            decision-point notice audience could not read every account
+            in scope. These three refusals write no stop event. A watch
+            refusal makes one `watch_action_refused` append attempt,
+            persisted when the audit store accepts it.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

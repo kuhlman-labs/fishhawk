@@ -1,9 +1,11 @@
 package allstop
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -17,13 +19,17 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 )
 
-// Store is the all-stop record's serialization domain. Apply runs
-// read -> derive -> decide -> append inside ONE postgres.WithTenant
-// transaction holding pg_advisory_xact_lock on a domain-separated
-// (stop partition, repo) key, so two releases of one stop cannot both
-// append. Read, ReadAdmission, ReadVisible and Related are lock-free reads.
+// Store serializes acts and watch page decisions on the stop's partition
+// and exact repository. Apply can additionally order a watch release with
+// charter publication (see LockRecord). Reads remain lock-free.
 type Store struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	lockWait time.Duration
+	// The same pool in production. Tests wrap only page transactions to
+	// distinguish a rejected commit from a lost acknowledgement.
+	pageDB interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	}
 	// afterRead is a TEST-ONLY seam, called immediately after Apply reads and
 	// derives the state and before decide/append. The concurrency test parks
 	// every caller on a barrier here to force overlapping reads when the read
@@ -33,7 +39,7 @@ type Store struct {
 
 // NewStore returns a Store over pool.
 func NewStore(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+	return &Store{pool: pool, pageDB: pool, lockWait: 15 * time.Second}
 }
 
 var (
@@ -78,7 +84,13 @@ type ApplyParams struct {
 	ActorKind audit.ActorKind
 	Timestamp time.Time
 	Tx        pgx.Tx
-	InLock    func(ctx context.Context, tx pgx.Tx) error
+	// CheckLocked rejects a stale release target on the fresh fold before
+	// InLock checks the lease or scans the audience. decide still checks it.
+	CheckLocked func(State) error
+	InLock      func(ctx context.Context, tx pgx.Tx) error
+	// OrderWithCharter selects LockRecord for watch release, even without
+	// a lease reader. Human acts and watch engage leave it false.
+	OrderWithCharter bool
 }
 
 // Applied is the outcome of a successful Apply: the event recorded, the
@@ -133,12 +145,130 @@ func allStopLockKey(partition *uuid.UUID, repo string) int64 {
 	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // deliberate wrap: advisory-lock keys are opaque int64s
 }
 
+// lockPartition queues a human behind this record's holder and earlier humans.
+func lockPartition(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, repo string) error {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", allStopLockKey(partition, repo)); err != nil {
+		return fmt.Errorf("allstop: acquire record lock: %w", err)
+	}
+	return nil
+}
+
+// The ordering domain never doubles as the untenanted record.
+func charterOrderKey(repo string) int64 {
+	sum := sha256.Sum256([]byte("fishhawk:allstop-order:" + repo))
+	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // signed advisory key
+}
+
+// WatchRecordHold bounds the entire record hold. WatchCleanupLimit is the
+// shared rollback allowance beyond the act deadline, within that hold.
+const (
+	WatchRecordHold   = 12 * time.Second
+	WatchCleanupLimit = 5 * time.Second
+)
+
+type watchBudgetKey struct{}
+type watchBudget struct {
+	cancel     context.CancelFunc
+	timer      *time.Timer
+	hold       time.Duration
+	cleanupEnd time.Time
+}
+
+// WithWatchBudget wraps one outer transaction. Pass this context to the
+// transaction owner, including commit, and defer done until it returns.
+// The successful record attempt arms cancellation of that same context.
+func WithWatchBudget(ctx context.Context, hold time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	b := &watchBudget{cancel: cancel, hold: hold}
+	if end, ok := ctx.Deadline(); ok {
+		b.cleanupEnd = end.Add(WatchCleanupLimit)
+	}
+	return context.WithValue(ctx, watchBudgetKey{}, b), func() {
+		if b.timer != nil {
+			b.timer.Stop()
+		}
+		cancel()
+	}
+}
+
+// WatchCleanup detaches savepoint rollback from a failed statement. Both
+// savepoints share one absolute cutoff, also capped by the record hold.
+func WatchCleanup(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	end := time.Now().Add(limit)
+	if b, ok := ctx.Value(watchBudgetKey{}).(*watchBudget); ok && !b.cleanupEnd.IsZero() && b.cleanupEnd.Before(end) {
+		end = b.cleanupEnd
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), end)
+}
+
+// Watch writers stay out of the record wait queue. A queued human takes
+// precedence over the next try, even when many watch requests are pending.
+func tryPartition(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, repo string) error {
+	key := allStopLockKey(partition, repo)
+	b, _ := ctx.Value(watchBudgetKey{}).(*watchBudget)
+	for {
+		// Start before the round trip: the server may have granted the
+		// lock even if the reply stalls. Disarm only on a confirmed miss.
+		var previous time.Time
+		if b != nil {
+			previous = b.cleanupEnd
+			end := time.Now().Add(b.hold)
+			if previous.IsZero() || end.Before(previous) {
+				b.cleanupEnd = end
+			}
+			b.timer = time.AfterFunc(time.Until(end), b.cancel)
+		}
+		tag, err := tx.Exec(ctx, "SELECT 1 WHERE pg_try_advisory_xact_lock($1)", key)
+		if err != nil {
+			return fmt.Errorf("allstop: acquire record lock: %w", err)
+		}
+		if tag.RowsAffected() == 1 {
+			return ctx.Err()
+		}
+		if b != nil {
+			b.timer.Stop()
+			b.cleanupEnd = previous
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("allstop: acquire record lock: %w", ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// LockRecord orders watch release with charter lease activation and
+// reactivation. Take these locks in order, skipping unused levels, and hold
+// through outer commit or rollback. Never acquire them in reverse order.
+//
+//  1. Captain fencing when required: captainLockKey for the account and repo.
+//     Watch release takes no captain lock.
+//  2. Watch seat advisory gate, then seat row: shared and FOR SHARE for
+//     watch acts, exclusive and FOR UPDATE for retirement.
+//  3. Only watch release and lease activation: exact repository ordering
+//     key, shared for an account and exclusive for NULL.
+//  4. Exclusive record key of the target partition only. Humans queue for
+//     up to 15s. Watch acts, pages and future lease writers must retry
+//     without queuing and use WithWatchBudget around the outer transaction
+//     for a 12s hold including commit, rollback and cleanup.
+//  5. Global audit chain partition lock in audit.AppendGlobalChainedTx.
+func LockRecord(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, repo string) error {
+	sql := "SELECT pg_advisory_xact_lock($1)"
+	if partition != nil {
+		sql = "SELECT pg_advisory_xact_lock_shared($1)"
+	}
+	if _, err := tx.Exec(ctx, sql, charterOrderKey(repo)); err != nil {
+		return fmt.Errorf("allstop: acquire record lock ordering key: %w", err)
+	}
+	return tryPartition(ctx, tx, partition, repo)
+}
+
 type queryer interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-// The three entry reads. category = ANY is served by
+// The entry reads. category = ANY is served by
 // audit_entries_category_idx (migration 0002); payload->>'repo' is a JSON
 // filter over those rows. Repo keys are exact text (see README, ADR-105).
 const (
@@ -150,6 +280,11 @@ WHERE run_id IS NULL
 	// partitionEntriesSQL reads exactly one partition.
 	partitionEntriesSQL = selectEntries + `
   AND account_id IS NOT DISTINCT FROM $3
+ORDER BY sequence ASC`
+	// stopEntriesSQL restricts both the act fold and page history to one stop.
+	stopEntriesSQL = selectEntries + `
+  AND account_id IS NOT DISTINCT FROM $3
+  AND payload->>'stop_id' = $4
 ORDER BY sequence ASC`
 	// tenantedAdmissionSQL reads an account's own partition plus the
 	// untenanted one: the stops that bind that account's runs.
@@ -312,17 +447,74 @@ func (s *Store) Related(ctx context.Context, partition *uuid.UUID, repo string) 
 	return related, nil
 }
 
-// Apply runs one verb atomically: inside ONE WithTenant(stop partition)
-// transaction (or a savepoint of p.Tx) it (a) takes the record's advisory
-// lock, (b) reads the partition's entries, (c) derives State, (d) runs
-// p.InLock under the lock, (e) calls decide on state that cannot change
-// before the append, (f) returns an InLock or decide error so the
-// transaction ROLLS BACK with nothing appended, and (g) appends the event via
-// audit.AppendGlobalChainedTx into the stop's partition in the SAME
-// transaction. Lock order is fixed (the all-stop key, then the global-chain
-// partition key inside AppendGlobalChainedTx) and no other path takes the
-// all-stop key, so no deadlock cycle exists. The only caller passing p.Tx
-// (WithLiveSeat) takes its seat FOR SHARE lock before both.
+// AppendWatchPage serializes one claim or outcome with the stop's release
+// and other pages. The callback sees fresh, ordered reads of just this stop
+// after acquiring its exclusive key. It must not send under the lock. Only
+// a successful commit returns an entry. On an ambiguous error, reconcile
+// from persisted history before attempting delivery.
+func (s *Store) AppendWatchPage(ctx context.Context, partition *uuid.UUID, repo, stopID string, stamp time.Time,
+	decide func(State, []ChainEntry) (json.RawMessage, error),
+) (*audit.Entry, error) {
+	if repo == "" {
+		return nil, ErrRepoRequired
+	}
+	if stopID == "" {
+		return nil, ErrStopIDRequired
+	}
+	if decide == nil {
+		return nil, ErrDecideRequired
+	}
+	partition = copyUUID(partition)
+	ctx, done := WithWatchBudget(ctx, WatchRecordHold)
+	defer done()
+	var entry *audit.Entry
+	err := pgx.BeginTxFunc(ctx, s.pageDB, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL row_security = off"); err != nil {
+			return fmt.Errorf("allstop: page row_security off: %w", err)
+		}
+		if err := tryPartition(ctx, tx, partition, repo); err != nil {
+			return err
+		}
+		acts, err := readEntries(ctx, tx, stopEntriesSQL, Categories(), repo, partition, stopID)
+		if err != nil {
+			return err
+		}
+		pages, err := readEntries(ctx, tx, stopEntriesSQL, []string{CategoryWatchPage}, repo, partition, stopID)
+		if err != nil {
+			return err
+		}
+		payload, err := decide(Derive(repo, acts), pages)
+		if err != nil {
+			return err
+		}
+		// Pin the callback bytes and check the exact JSON keys PostgreSQL reads.
+		payload = bytes.Clone(payload)
+		var fields map[string]json.RawMessage
+		var gotRepo, gotStop string
+		if json.Unmarshal(payload, &fields) != nil || json.Unmarshal(fields["repo"], &gotRepo) != nil ||
+			json.Unmarshal(fields["stop_id"], &gotStop) != nil || gotRepo != repo || gotStop != stopID {
+			return errors.New("allstop: watch page does not name the locked repository and stop")
+		}
+		kind := audit.ActorSystem
+		entry, err = audit.AppendGlobalChainedTx(ctx, tx, audit.GlobalChainAppendParams{
+			Timestamp: stamp, Category: CategoryWatchPage, ActorKind: &kind, Payload: payload, AccountID: partition,
+		})
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("allstop: append watch page: %w", err)
+	}
+	return entry, nil
+}
+
+// Apply serializes the fold, InLock, decision and chained append inside
+// WithTenant(stop partition) or a savepoint of p.Tx. See LockRecord for
+// the separate charter ordering key before the exclusive partition key.
+// One caller-capped 15s budget covers acquisition, including both waits
+// when ordered. Prechecks, pool checkout, work after
+// acquisition and rollback are outside it. A lock failure precedes the fold
+// and decision and leaves no act. A successful savepoint keeps the locks
+// until the caller ends the outer transaction.
 func (s *Store) Apply(ctx context.Context, p ApplyParams, decide func(State) (Event, error)) (*Applied, error) {
 	if p.Repo == "" {
 		return nil, ErrRepoRequired
@@ -358,7 +550,7 @@ const txTenantSQL = `SELECT current_setting('` + postgres.TenantGUC + `', true)`
 // back) that carries this short deadline of its own, so a PostgreSQL that
 // stops answering cannot hold the caller, and the record lock its
 // transaction holds, past it. A package variable so tests can shorten it.
-var applyCleanupTimeout = 5 * time.Second
+var applyCleanupTimeout = WatchCleanupLimit
 
 // applyInTx runs body in a savepoint of the caller's transaction after
 // checking that the transaction is scoped to partition: app.account_id
@@ -384,7 +576,7 @@ func applyInTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, body func(p
 		return fmt.Errorf("allstop: savepoint: %w", err)
 	}
 	if err := body(sp); err != nil {
-		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), applyCleanupTimeout)
+		cleanup, done := WatchCleanup(ctx, applyCleanupTimeout)
 		defer done()
 		if rbErr := sp.Rollback(cleanup); rbErr != nil {
 			return fmt.Errorf("%w (savepoint rollback also failed: %v)", err, rbErr)
@@ -402,8 +594,17 @@ func applyInTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, body func(p
 func (s *Store) applyLocked(ctx context.Context, tx pgx.Tx, p ApplyParams, decide func(State) (Event, error)) (*Applied, error) {
 	var applied *Applied
 	err := func() error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", allStopLockKey(p.Partition, p.Repo)); err != nil {
-			return fmt.Errorf("allstop: acquire record lock: %w", err)
+		lock := lockPartition
+		if p.OrderWithCharter {
+			lock = LockRecord
+		} else if p.ActorKind == audit.ActorAgent {
+			lock = tryPartition
+		}
+		wait, cancel := context.WithTimeout(ctx, s.lockWait)
+		err := lock(wait, tx, p.Partition, p.Repo)
+		cancel()
+		if err != nil {
+			return err
 		}
 		entries, err := readEntries(ctx, tx, partitionEntriesSQL, Categories(), p.Repo, p.Partition)
 		if err != nil {
@@ -412,6 +613,11 @@ func (s *Store) applyLocked(ctx context.Context, tx pgx.Tx, p ApplyParams, decid
 		state := Derive(p.Repo, entries)
 		if s.afterRead != nil {
 			s.afterRead()
+		}
+		if p.CheckLocked != nil {
+			if err := p.CheckLocked(state); err != nil {
+				return err
+			}
 		}
 		if p.InLock != nil {
 			if err := p.InLock(ctx, tx); err != nil {

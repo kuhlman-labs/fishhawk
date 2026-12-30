@@ -108,11 +108,11 @@ Flags: `--backend-url`, `--token`, `--timeout`, `--stage`, `--until`, `--poll`, 
 
 #### `fishhawk plan approve`
 
-Flags: `--backend-url`, `--token`, `--timeout`, `--reason`, `--output`, `--o`
+Flags: `--backend-url`, `--token`, `--timeout`, `--plan-artifact-id`, `--reason`, `--output`, `--o`
 
 #### `fishhawk plan reject`
 
-Flags: `--backend-url`, `--token`, `--timeout`, `--reason`, `--output`, `--o`
+Flags: `--backend-url`, `--token`, `--timeout`, `--plan-artifact-id`, `--reason`, `--output`, `--o`
 
 #### `fishhawk plan revise`
 

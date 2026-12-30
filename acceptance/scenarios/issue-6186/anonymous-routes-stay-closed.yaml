@@ -1,0 +1,15 @@
+id: scenario:issue-6186/anonymous-routes-stay-closed
+statement: Without credentials, GET /v0/all-stop?repo=sample/project, POST /v0/all-stop/engage and POST /v0/all-stop/release each return 401 authentication_required.
+verify_hint: Decide by localhost HTTP status and error.code using valid bodies without cookies or bearer.
+steps: Use REPO=sample/project without Authorization or cookies. GET /v0/all-stop?repo=REPO, POST /v0/all-stop/engage with JSON {repo:REPO,reason:"Acceptance check",expires_at:UTC RFC3339 one hour ahead}, then POST /v0/all-stop/release with {repo:REPO,stop_id:"11111111-2222-4333-8444-555555555555",acknowledgment:"Acknowledged acceptance check"}. Inspect HTTP status and error.code on all three.
+steps_carried_from: head c198e9f9bbccf5176482226097cb8960a5f47b74 recorded_at 2026-12-30T02:47:40Z
+assertions:
+    expected: All three routes return 401 authentication_required without credentials.
+    observed_at_record: All three returned 401 authentication_required.
+    repro_handle: Without cookies or Authorization use R=sample/project. GET /v0/all-stop?repo=R. POST /v0/all-stop/engage with repo R, reason Acceptance check and RFC3339 expires_at one hour ahead. POST /v0/all-stop/release with repo R, stop_id 852364ac-69dc-49ea-9f23-f76ba2b0d498 and acknowledgment Reviewed the stop.
+origin:
+    issue: 6186
+    pr: 6676
+    run_id: 0c366672-71c8-49dd-a77b-6877a5513fbe
+    head_sha: 1a770144ed6a16aa1053ed855438a5c881b0870c
+    recorded_at: 2026-12-30T08:32:55Z

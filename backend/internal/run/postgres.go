@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
@@ -945,6 +946,33 @@ var _ StageAttemptCASTransitioner = (*postgresRepo)(nil)
 // mutates nothing. An empty expectedAttempt degrades to TransitionStageFrom.
 func (r *postgresRepo) TransitionStageFromAttempt(ctx context.Context, id uuid.UUID, from, to StageState, expectedAttempt string, completion *StageCompletion) (*Stage, error) {
 	return r.transitionStage(ctx, id, to, completion, &from, expectedAttempt)
+}
+
+var _ StagePlanCASTransitioner = (*postgresRepo)(nil)
+
+// TransitionStageFromPlan implements StagePlanCASTransitioner. The transition
+// comes first because it takes the stage lock; a changed plan rolls it back.
+func (r *postgresRepo) TransitionStageFromPlan(ctx context.Context, id uuid.UUID, from, to StageState, expectedAttempt string, planArtifactID uuid.UUID) (*Stage, error) {
+	if err := validateStageCompletion(to, nil); err != nil {
+		return nil, err
+	}
+	var result *Stage
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		var err error
+		if result, err = transitionStageTx(ctx, tx, id, to, nil, &from, expectedAttempt); err != nil {
+			return err
+		}
+		newest, err := artifact.NewestPlanTx(ctx, tx, id)
+		if err == nil && newest != planArtifactID {
+			err = StagePlanChangedError{StageID: id, Expected: planArtifactID, Newest: newest}
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.notifyStageTerminal(ctx, result)
+	return result, nil
 }
 
 // StageEdgeGuardRow is one audit row a StageEdgeGuard's Decide reads.

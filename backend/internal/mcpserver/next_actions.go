@@ -1447,7 +1447,7 @@ func planStageNextActions(run *Run, plan *Stage, planReviewStatus *ReviewStatus)
 				{
 					Action:       "fishhawk_approve_plan",
 					Params:       map[string]string{"run_id": run.ID},
-					Precondition: "read fishhawk_get_plan and the reviewer verdicts first; scope amendments in the approval reason must name files as dir/name.ext (or use add_scope_files)" + planGateApprovePreconditionRules,
+					Precondition: "read fishhawk_get_plan and the reviewer verdicts first and pass its plan_artifact_id; scope amendments in the approval reason must name files as dir/name.ext (or use add_scope_files)" + planGateApprovePreconditionRules,
 					Consumes:     consumesApprovalSlot,
 					Reason:       "the plan is parked at its approval gate" + reviewVerdictSummary(planReviewStatus) + approveArbitration,
 				},

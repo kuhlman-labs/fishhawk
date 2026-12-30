@@ -730,7 +730,7 @@ Notes:
 - The typed-reply approval path (`+1` / `lgtm` per E17.4) does NOT post its
   own slash reply (`silent=true`) — the user's typed reply *is* the
   acknowledgment. The plan-on-issue comment edit covers the broadcast.
-- **The three cases where the slash-command reply surface deliberately posts
+- **The four cases where the slash-command reply surface deliberately posts
   NOTHING at all**, all refusals on the typed-reply (`silent=true`) channel
   before `Submit`, because a passer-by `+1` should not draw an unsolicited bot
   comment: (1) an over-cap approve comment (E67.24 / #2621; #2583 — the
@@ -750,8 +750,13 @@ Notes:
   `artifact_store_unconfigured` / `artifact_read_failed` /
   `plan_artifact_undecodable` / `no_plan_artifact` (plus `sub_plan_count`
   and `split_phase_count` on `carries_both`, which also appends a
-  `plan_decomposition_with_split_proposal` row with `channel:"issue_comment"`).
-  The standing-in machine record for all three is the `approval_comment_refused`
+  `plan_decomposition_with_split_proposal` row with `channel:"issue_comment"`);
+  (4) a plan-stage approve for which the server cannot tell which plan was
+  read, or whose plan was replaced meanwhile — payload
+  `reason:"plan_binding"` with `cause` ∈ `plan_changed` /
+  `plan_artifact_id_required` / `plan_binding_unverifiable` /
+  `invalid_state_transition` (the stage is not waiting for a decision).
+  The standing-in machine record for all four is the `approval_comment_refused`
   audit category (`Server.writeApprovalCommentRefusedAudit`, also written on
   the non-silent slash variant with `silent:false`, which additionally posts
   the refusal reply) — so the drop is visible in the run record even though
@@ -835,8 +840,8 @@ Notes:
   `plan_review_backstop_elapsed` (ADR-036 / #875), written by the approval
   handler (`server/approvals.go::checkPlanReviewSettled`) when a plan-stage
   approve is allowed because the hard backstop (`ReviewBudget.Cap` ×
-  configured agents, measured from the earliest `plan_review_started`)
-  elapsed before the configured agent reviews all reached a terminal state —
+  configured agents, measured from the round's latest `plan_review_started`,
+  or from the time the plan was stored when that row is missing) elapsed before the configured agent reviews all reached a terminal state —
   is an **internal, degrade-record audit kind, not an issue-comment
   surface**. Nothing in `issuecomment` posts it to the issue thread. Payload:
   `{stage_id, configured_agents, landed_terminal, started_at,

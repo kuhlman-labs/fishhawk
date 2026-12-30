@@ -22,16 +22,17 @@ import (
 	"github.com/google/uuid"
 )
 
-// The two all-stop audit categories. Each is a run-less (global-chain) entry
+// The all-stop audit categories. Each is a run-less (global-chain) entry
 // keyed by payload.repo and registered in audit.KnownCategories. A stop's
 // rows live in the partition (account_id) of the account that engaged it.
 const (
 	CategoryEngaged  = "repository_all_stop_engaged"
 	CategoryReleased = "repository_all_stop_released"
+	// CategoryWatchPage records delivery history and never changes stop state.
+	CategoryWatchPage = "repository_all_stop_watch_page"
 )
 
-// Categories returns the two all-stop categories in a stable order: the set
-// the Store's reads filter audit_entries on.
+// Categories returns the two state-changing categories in a stable order.
 func Categories() []string {
 	return []string{CategoryEngaged, CategoryReleased}
 }

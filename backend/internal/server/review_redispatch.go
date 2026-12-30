@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -572,6 +573,7 @@ func (s *Server) closeUnstartedRedispatch(ctx context.Context, runID uuid.UUID, 
 		return
 	}
 	missing := payload.ConfiguredAgents - landed
+	ctx = withReviewedPlan(ctx, planreview.PlanArtifactID(latest.Payload))
 	reason := orphanedReviewRedispatchFallbackReason(slug)
 	for i := 0; i < missing; i++ {
 		s.emitReviewFailedLocked(ctx, runID, *latest.StageID, stage.failed, payload.Authority, "", reason, false)
@@ -611,6 +613,9 @@ func (s *Server) redispatchPlanRound(ctx context.Context, runID uuid.UUID, orpha
 	if err != nil {
 		return redispatchSlugPlanArtifactUnavail
 	}
+	if id := planreview.PlanArtifactID(orphaned.Payload); id != "" {
+		generated = slices.DeleteFunc(slices.Clone(generated), func(e *audit.Entry) bool { return payloadArtifactID(e) != id })
+	}
 	gen := newestStageEntryBefore(generated, stageID, 0, orphanedSeq)
 	if gen == nil {
 		return redispatchSlugPlanArtifactUnavail
@@ -640,6 +645,7 @@ func (s *Server) redispatchPlanRound(ctx context.Context, runID uuid.UUID, orpha
 	loadPlanGatePayload(ctx, s, runID, categoryPlanAcceptancePrecheck, stageID, gen.Sequence, orphanedSeq, &acceptance)
 
 	// A re-dispatched round owns no stage edge; its outcome is not read.
+	ctx = withReviewedPlan(ctx, art.ID.String())
 	s.runPlanReviews(ctx, runID, stageID, []byte(art.Content), precheck, sweep, testSweep, regression, acceptance)
 	return ""
 }

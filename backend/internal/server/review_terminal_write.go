@@ -192,6 +192,7 @@ func (s *Server) appendReviewTerminal(ctx context.Context, p audit.ChainAppendPa
 // appendReviewTerminalWith is appendReviewTerminal with an explicit schedule.
 func (s *Server) appendReviewTerminalWith(ctx context.Context, p audit.ChainAppendParams, cfg reviewTerminalWriteConfig) (*audit.Entry, error) {
 	p.Timestamp = nextReviewTerminalTimestamp()
+	p.Payload = stampReviewedPlan(ctx, p.Category, p.Payload)
 	start := time.Now()
 	attempts := 1
 	entry, err := s.boundedAppend(ctx, p, cfg)
@@ -257,6 +258,7 @@ phase1:
 // context.WithoutCancel(ctx), so a cancelled request still registers.
 func (s *Server) appendReviewTerminalSingleWith(ctx context.Context, p audit.ChainAppendParams, cfg reviewTerminalWriteConfig) (*audit.Entry, error) {
 	p.Timestamp = nextReviewTerminalTimestamp()
+	p.Payload = stampReviewedPlan(ctx, p.Category, p.Payload)
 	start := time.Now()
 	detached := context.WithoutCancel(ctx)
 	entry, err := s.boundedAppend(detached, p, cfg)
@@ -426,7 +428,7 @@ func buildVerdictWriteFailedParams(original audit.ChainAppendParams, attempts in
 		Timestamp: nextReviewTerminalTimestamp(),
 		Category:  stage.failed,
 		ActorKind: &systemKind,
-		Payload:   payload,
+		Payload:   planreview.WithPlanArtifactID(payload, planreview.PlanArtifactID(original.Payload)),
 	}, stage, true
 }
 

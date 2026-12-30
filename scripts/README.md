@@ -5057,9 +5057,14 @@ The session is served fishhawkd's watch-fenced HTTP `/mcp` route, never a
 stdio `fishhawk-mcp`. The server's `/mcp` gate (`authorizeWatchMCPTool`)
 refuses any tool outside `watchseat.Tools()` with 403 `watch_tool_forbidden`
 before it builds a registry, and none of the nine table tools takes a local
-path (`fishhawk_all_stop` answers `watch_verb_unavailable` until #6186). The
-launcher is an operator convenience inside ADR-151's grant and creates no new
-authority: it neither attaches nor retires a seat.
+path. The launcher already pre-approves `fishhawk_all_stop`. The server
+requires the `all_stop` grant, the seat's exact repository and `read:runs`
+for status or `write:runs` for engage and release. The launcher neither
+attaches nor retires a seat. Only the owning generation releases as watch.
+Engagement and expiry while still engaged alert the captain. Expired stops
+still block admission. After a timeout or lost connection read status before
+deciding whether to repeat. See [the operating model](../docs/OPERATING_MODEL.md#11-the-officer-of-the-watch)
+for lease refusals and notice visibility.
 
 ### Requirements
 

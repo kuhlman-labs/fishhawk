@@ -38,13 +38,14 @@ const (
 	// seat of the engaging grant generation. It names no subject.
 	allStopReleaseRuleWatch = allStopReleaseRule + "; for a stop the officer of the watch engaged: " +
 		"the watch seat whose current grant generation engaged it, from the stop's own partition, " +
-		"in place of the human who engaged it"
+		"in place of the human who engaged it, but only if there is no applicable active charter lease"
 	// allStopReleaseRuleOwnerWithheld is the rule whenever a render withholds
 	// any stop's owner (renderIDsOnly, or a stop whose prose the caller may not
 	// read). It is the SAME text for a withheld human stop and a withheld
 	// watch stop, so it discloses no owner kind.
 	allStopReleaseRuleOwnerWithheld = "the owner who engaged the stop, from the stop's own partition " +
-		"(a human, or the watch seat whose current grant generation engaged it); " +
+		"(a human, or, if there is no applicable active charter lease, " +
+		"the watch seat whose current grant generation engaged it); " +
 		"or a captain-tier human (the sitting captain, or a human meeting the repository's " +
 		"strictest human gate predicate) in a partition the stop binds"
 	// allStopReleaseVerb is how a release is asked for.
@@ -241,7 +242,7 @@ func renderAllStopBlock(id Identity, repo string, stops []allstop.Stop, now time
 // details are the caller-aware all_stop block (repo, stops, release_by and
 // next_step fishhawk_all_stop); opts may force renderIDsOnly.
 func (s *Server) writeRepositoryAllStop(w http.ResponseWriter, r *http.Request, repo string, stops []allstop.Stop, opts ...allStopRenderOption) {
-	b := renderAllStopBlock(IdentityFrom(r.Context()), repo, stops, time.Now().UTC(), opts...)
+	b := renderAllStopBlock(IdentityFrom(r.Context()), repo, stops, s.nowFunc().UTC(), opts...)
 	s.writeError(w, r, http.StatusConflict, allStopCode,
 		"a repository all stop is engaged on this repository; nothing new is admitted until every binding stop is released",
 		map[string]any{
@@ -279,5 +280,5 @@ func (s *Server) allStopStatusBlock(ctx context.Context, id Identity, accountID,
 	if len(stops) == 0 {
 		return nil, false
 	}
-	return renderAllStopBlock(id, repo, stops, time.Now().UTC()), false
+	return renderAllStopBlock(id, repo, stops, s.nowFunc().UTC()), false
 }

@@ -71,6 +71,10 @@ type approvalRequest struct {
 	// unclassified rejection indexes as unclassified. Declared here so the
 	// DisallowUnknownFields decode accepts it; callers omit it (omitempty).
 	RejectClass string `json:"reject_class,omitempty"`
+	// PlanArtifactID is the plan the caller read and decided on. When it is not
+	// the plan stage's newest plan the decision is refused 409 plan_changed and
+	// nothing is recorded. See bindPlanDecision for a caller that omits it.
+	PlanArtifactID *uuid.UUID `json:"plan_artifact_id,omitempty"`
 	// ApproverGithubLogin is the resolved GitHub login of the acting
 	// operator, threaded through by the MCP approve/reject tools (#751)
 	// so the issue-thread status footer `@`-mentions the real login
@@ -574,6 +578,14 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Name the plan BEFORE any gate reads it: each gate loads the newest plan,
+	// and Submit compares this id with the newest one under the stage lock.
+	planArtifactID, refusal := s.bindPlanDecision(r.Context(), stage, decision, req.PlanArtifactID)
+	if refusal != nil {
+		s.writeError(w, r, refusal.status, refusal.code, refusal.message, refusal.details)
+		return
+	}
+
 	// First-officer hold (ADR-089 D4, E85.6 / #4148): an APPROVE on a plan
 	// stage (plan-kind) or a review stage (implement-kind) refuses 409
 	// first_officer_finding_open while a first_officer concern is open — a
@@ -608,12 +620,23 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 				map[string]any{"field": "delegated", "decision": req.Decision})
 			return
 		}
+		// Read before the rule: the rule reads the run's latest round, so the
+		// verdicts it accepts are this plan's when this plan's round is already
+		// complete. A plan stored later is refused by Submit.
+		ownRound := stage.Type != run.StageTypePlan || s.planReviewSettled(r.Context(), stage).delegable()
 		rule, ok := s.checkDelegation(w, r, stage.RunID, delegation.ActionApprove)
 		if !ok {
 			return
 		}
 		delegatedRule = rule
 		if !s.refuseDelegatedArchitecturalDecision(w, r, stage) {
+			return
+		}
+		if !ownRound {
+			s.writeError(w, r, http.StatusForbidden, "delegation_condition_unmet",
+				"the newest plan has no complete review round of its own; a human decides this plan",
+				delegationRefusalDetails(delegation.ActionApprove, map[string]any{
+					"action": delegation.ActionApprove, "stage_id": stageID.String()}))
 			return
 		}
 	}
@@ -1041,8 +1064,22 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 		PlanModel:                 req.PlanModel,
 		ReviewModel:               req.ReviewModel,
 		PredicateResolution:       predicateRes,
+		PlanArtifactID:            planArtifactID,
 	})
 	if err != nil {
+		var changed *approval.PlanChangedError
+		if errors.As(err, &changed) {
+			ref := planChangedRefusal(stageID, changed.Expected, changed.Newest)
+			s.writeError(w, r, ref.status, ref.code, ref.message, ref.details)
+			return
+		}
+		var changedStage *approval.StageMovedError
+		if errors.As(err, &changedStage) {
+			s.writeError(w, r, http.StatusConflict, "invalid_state_transition",
+				"the plan stage changed while this decision was made and nothing was recorded; read the newest plan and decide again",
+				map[string]any{"stage_id": stageID.String(), "from": string(stage.State), "state": changedStage.State})
+			return
+		}
 		var aerr *approveActionError
 		if errors.As(err, &aerr) && aerr.failedAt == gateActionAdvance {
 			// Raced second approval (E50.15 / #2656): the approve advance is a
@@ -1051,6 +1088,11 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 			// instead of silently re-running the post-approval hooks. Rendered
 			// as the endpoint's ALREADY-DOCUMENTED 409 invalid_state_transition
 			// — the losing approval is recorded, but it did not advance the run.
+			if overtakenDecision(aerr.err) {
+				s.writeError(w, r, http.StatusConflict, "invalid_state_transition", overtakenDecisionMessage,
+					map[string]any{"stage_id": stageID.String()})
+				return
+			}
 			var sce run.StageStateChangedError
 			if errors.As(aerr.err, &sce) {
 				s.writeError(w, r, http.StatusConflict, "invalid_state_transition",
@@ -1155,8 +1197,11 @@ type approveActionParams struct {
 	Comment             string
 	CommentPtr          *string
 	ApproverGithubLogin string
-	AddScopeFiles       []string
-	RemoveScopeFiles    []string
+	// PlanArtifactID is the plan the decision applies to, or nil for a stage or
+	// decision that is not bound to one (bindPlanDecision).
+	PlanArtifactID   *uuid.UUID
+	AddScopeFiles    []string
+	RemoveScopeFiles []string
 	// SliceAddScopeFiles is the CANONICAL (index-keyed) per-slice add map the
 	// #2515 gate produced, or nil when the approve carried none. Recorded on the
 	// approval_submitted payload; the in-process campaign auto-driver leaves it
@@ -1287,6 +1332,7 @@ func (s *Server) approveStageAs(ctx context.Context, id Identity, p approveActio
 		Decision:        p.Decision,
 		Comment:         p.CommentPtr,
 		Surface:         approval.SurfaceAPI,
+		Observed:        observedPlanStage(p.Stage, p.PlanArtifactID),
 	})
 	if err != nil {
 		return nil, err
@@ -1600,7 +1646,7 @@ func (s *Server) finishApprovalAdvance(ctx context.Context, p approveActionParam
 		}
 	}()
 
-	advanced, err := s.advanceForDecision(ctx, p.Stage, p.Decision)
+	advanced, err := s.advanceForDecision(ctx, p.Stage, p.Decision, p.PlanArtifactID)
 	if err != nil {
 		return nil, &approveActionError{failedAt: gateActionAdvance, err: err}
 	}
@@ -2428,13 +2474,33 @@ func (s *Server) findPriorApproval(ctx context.Context, stageID uuid.UUID, subje
 // a second time. Anchoring on the observed state — not on the literal
 // awaiting_approval — keeps every transition the endpoint admits today
 // admissible: an approve of a non-parked stage that succeeds now still
-// succeeds, so no live-surface 200 becomes a 409.
+// succeeds. A plan stage is the exception: bindPlanDecision and Submit refuse an
+// approve there unless the gate is open, the stage has succeeded, or it is running
+// with a plan of its current attempt.
 //
-// The REJECT leg is deliberately left on run.FailStage, which already CASes
-// internally (backend/internal/run/failure.go:113, re-anchoring on the actual
-// state) and additionally refuses a terminal stage via ValidStageTransition. It
-// needs no change here.
-func (s *Server) advanceStage(ctx context.Context, stage *run.Stage, decision approval.Decision) (*run.Stage, error) {
+// The REJECT leg is deliberately left on
+// run.FailStage, which already CASes internally (backend/internal/run/failure.go,
+// re-anchoring on the actual state) and additionally refuses a terminal stage via
+// ValidStageTransition. It needs no change here.
+//
+// So a recorded reject stops a plan stage whatever arrives after the vote, unless
+// the stage has already finished.
+//
+// An APPROVE of a plan stage that has not succeeded is also pinned to the attempt
+// the caller observed and to planArtifactID, under the same lock: a revision or
+// another plan after the vote was not approved, and implement works from the
+// newest plan.
+func (s *Server) advanceStage(ctx context.Context, stage *run.Stage, decision approval.Decision, planArtifactID *uuid.UUID) (*run.Stage, error) {
+	if decision == approval.DecisionApprove && stage.Type == run.StageTypePlan && stage.State != run.StageStateSucceeded {
+		out, pinned, err := s.advancePlanApprove(ctx, stage, planArtifactID)
+		if overtakenDecision(err) {
+			// Callers that know only the state error treat it as a lost race.
+			return nil, errors.Join(err, run.StageStateChangedError{StageID: stage.ID, Expected: stage.State, Actual: stage.State})
+		}
+		if pinned {
+			return out, err
+		}
+	}
 	switch decision {
 	case approval.DecisionApprove:
 		return s.casTransitionFromObserved(ctx, stage, run.StageStateSucceeded)
@@ -2464,6 +2530,31 @@ func (s *Server) casTransitionFromObserved(ctx context.Context, stage *run.Stage
 	return s.cfg.RunRepo.TransitionStage(ctx, stage.ID, to, nil)
 }
 
+// advancePlanApprove is advanceStage's pinned transition for an approved plan
+// stage. pinned is false when the repository cannot pin (an in-memory one) or the
+// stage has no dispatch time.
+func (s *Server) advancePlanApprove(ctx context.Context, stage *run.Stage, planArtifactID *uuid.UUID) (out *run.Stage, pinned bool, err error) {
+	attempt := run.StageAttemptToken(stage.DispatchedAt)
+	if byPlan, ok := s.cfg.RunRepo.(run.StagePlanCASTransitioner); ok && planArtifactID != nil {
+		out, err = byPlan.TransitionStageFromPlan(ctx, stage.ID, stage.State, run.StageStateSucceeded, attempt, *planArtifactID)
+		return out, true, err
+	}
+	cas, ok := s.cfg.RunRepo.(run.StageAttemptCASTransitioner)
+	if !ok || attempt == "" {
+		return nil, false, nil
+	}
+	out, err = cas.TransitionStageFromAttempt(ctx, stage.ID, stage.State, run.StageStateSucceeded, attempt, nil)
+	return out, true, err
+}
+
+// overtakenDecision reports whether err means that another plan or another
+// planning attempt came between a recorded approve and its advance.
+func overtakenDecision(err error) bool {
+	var attempt run.StageAttemptChangedError
+	var plan run.StagePlanChangedError
+	return errors.As(err, &attempt) || errors.As(err, &plan)
+}
+
 // advanceForDecision applies the gate decision for a stage, special-casing
 // the DEPLOY pre-execution gate (ADR-038 / #1384): an approved deploy advances
 // awaiting_deploy_approval → dispatched, then IMMEDIATELY fires the external
@@ -2481,7 +2572,7 @@ func (s *Server) casTransitionFromObserved(ctx context.Context, stage *run.Stage
 // gets the same observed-state compare-and-swap (E50.15 / #2656): the hook it
 // guards is an EXTERNAL delegating-pipeline fire, so a silently-succeeding
 // second advance means a duplicate release trigger.
-func (s *Server) advanceForDecision(ctx context.Context, stage *run.Stage, decision approval.Decision) (*run.Stage, error) {
+func (s *Server) advanceForDecision(ctx context.Context, stage *run.Stage, decision approval.Decision, planArtifactID *uuid.UUID) (*run.Stage, error) {
 	if decision == approval.DecisionApprove && stage.Type == run.StageTypeDeploy {
 		dispatched, err := s.casTransitionFromObserved(ctx, stage, run.StageStateDispatched)
 		if err != nil {
@@ -2489,7 +2580,7 @@ func (s *Server) advanceForDecision(ctx context.Context, stage *run.Stage, decis
 		}
 		return s.triggerDeploy(ctx, dispatched)
 	}
-	return s.advanceStage(ctx, stage, decision)
+	return s.advanceStage(ctx, stage, decision, planArtifactID)
 }
 
 // checkApproverAuthorization returns true when subject is allowed
@@ -2712,6 +2803,9 @@ func (s *Server) writeApprovalAudit(ctx context.Context, stage *run.Stage, app *
 		"decision": string(app.Decision),
 		"surface":  string(app.Surface),
 		"approver": app.ApproverSubject,
+	}
+	if app.PlanArtifactID != nil {
+		auditPayload["plan_artifact_id"] = app.PlanArtifactID.String()
 	}
 	if authMethod != "" {
 		auditPayload["auth_method"] = authMethod
@@ -5278,15 +5372,11 @@ func (s *Server) checkPlanRequiredTests(w http.ResponseWriter, r *http.Request, 
 //
 // Posture mirrors checkPlanBudget / checkApproverAuthorization: every read
 // failure fails OPEN (WARN-log, return true) so a transient backend hiccup
-// can never brick the approval gate. The gate fires only when ALL of:
-//   - the run's plan stage declares reviewers.agent > 0, AND
-//   - at least one plan_review_started entry exists (the review was
-//     dispatched), AND
-//   - fewer than reviewers.agent TERMINAL review entries
-//     (plan_reviewed | plan_review_failed | plan_review_skipped) have
-//     landed, AND
-//   - the elapsed time since the earliest plan_review_started is within
-//     the backstop bound.
+// can never brick the approval gate. planReviewSettled decides: the gate fires
+// while fewer than the configured TERMINAL review entries (plan_reviewed |
+// plan_review_failed | plan_review_skipped) of the newest plan's own round have
+// landed and the backstop bound, measured from that round's latest
+// plan_review_started or from the time the plan was stored, has not elapsed.
 //
 // ANY terminal review kind counts toward the unblock, so a timed-out
 // reviewer (the #747 budget kill emits a terminal plan_review_failed) never
@@ -5294,77 +5384,19 @@ func (s *Server) checkPlanRequiredTests(w http.ResponseWriter, r *http.Request, 
 // emitting NO terminal entry at all: past the bound, approval is ALLOWED and
 // a plan_review_backstop_elapsed audit entry records the degrade.
 func (s *Server) checkPlanReviewSettled(w http.ResponseWriter, r *http.Request, stage *run.Stage) bool {
-	ctx := r.Context()
-	runRow, err := s.cfg.RunRepo.GetRun(ctx, stage.RunID)
-	if err != nil {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "plan-review gate: get run failed",
-			slog.String("stage_id", stage.ID.String()),
-			slog.String("error", err.Error()),
-		)
+	st := s.planReviewSettled(r.Context(), stage)
+	if st.elapsed > 0 {
+		s.appendPlanReviewBackstopElapsed(r.Context(), stage, st.configured, st.landed, st.anchor, st.elapsed)
+	}
+	if !st.pending {
 		return true
 	}
-
-	reviewersCfg := s.resolveStageReviewers(ctx, runRow, spec.StageTypePlan)
-	if reviewersCfg == nil || reviewersCfg.Agent == 0 {
-		// No agent reviewer configured — byte-for-byte the pre-ADR-036
-		// approve path (gating reviewers with human==0 included: the
-		// gate is keyed on a present plan_review_started entry, not on
-		// the authority class).
-		return true
-	}
-
-	started, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, stage.RunID, "plan_review_started")
-	if err != nil {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "plan-review gate: list plan_review_started failed",
-			slog.String("stage_id", stage.ID.String()),
-			slog.String("error", err.Error()),
-		)
-		return true
-	}
-	if len(started) == 0 {
-		// Configured but not dispatched — nothing to wait for.
-		return true
-	}
-
-	terminalCount := 0
-	for _, cat := range []string{"plan_reviewed", "plan_review_failed", "plan_review_skipped"} {
-		entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, stage.RunID, cat)
-		if err != nil {
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "plan-review gate: list terminal review entries failed",
-				slog.String("stage_id", stage.ID.String()),
-				slog.String("category", cat),
-				slog.String("error", err.Error()),
-			)
-			return true
-		}
-		terminalCount += len(entries)
-	}
-	if terminalCount >= reviewersCfg.Agent {
-		// Every configured agent review reached a terminal state.
-		return true
-	}
-
-	// Backstop: the earliest plan_review_started timestamp anchors the
-	// hard deadline. Past it, a reviewer that died emitting nothing can
-	// never strand the gate.
-	earliest := started[0].Timestamp
-	for _, e := range started {
-		if e.Timestamp.Before(earliest) {
-			earliest = e.Timestamp
-		}
-	}
-	bound := s.planReviewBackstop(reviewersCfg.Agent)
-	if elapsed := time.Now().UTC().Sub(earliest); elapsed > bound {
-		s.appendPlanReviewBackstopElapsed(ctx, stage, reviewersCfg.Agent, terminalCount, earliest, elapsed)
-		return true
-	}
-
 	s.writeError(w, r, http.StatusConflict, "agent_review_pending",
 		"a configured agent plan review is still in-flight; poll fishhawk_get_plan / fishhawk_await_review until the review reaches a terminal state, then retry the approval",
 		map[string]any{
 			"stage_id":          stage.ID.String(),
-			"configured_agents": reviewersCfg.Agent,
-			"landed_terminal":   terminalCount,
+			"configured_agents": st.configured,
+			"landed_terminal":   st.landed,
 		})
 	return false
 }
