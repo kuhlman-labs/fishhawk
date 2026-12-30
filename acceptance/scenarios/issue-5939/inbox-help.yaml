@@ -2,13 +2,14 @@ id: scenario:issue-5939/inbox-help
 statement: CLI help lists inbox, inbox answer and inbox dismiss together. Each command's help shows its flags. List help warns that entries can change between pages. Dismiss help explains that the reason code supplies the note unless --note overrides it.
 verify_hint: Compare top-level help stdout and each command's help on stderr with the three inventory entries. Check the pagination warning in list help and cli/README.md and the default note and override in dismiss help.
 steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go build -o <tmp>/fishhawk ./cmd/fishhawk. Capture <tmp>/fishhawk --help stdout and stderr of <tmp>/fishhawk inbox --help, inbox answer --help and inbox dismiss --help. Compare with cli/README.md and command inventory. In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestRun_Help_ListsInbox|TestInboxInventory|TestInventoryCoversDispatch|TestGroupLeafCasesMatchInventory|TestCredentialsAreNotPrintedAsFlagDefaults)$' ./cmd/fishhawk ./internal/cmdinfo. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Contiguous commands and matching flags, pagination warning in help and README, default note and override in dismiss help.
+steps_carried_from: head 42f82be0dc0d49fce738b4860491eff80577f9e7 recorded_at 2026-12-30T05:38:30Z
 assertions:
-    expected: Contiguous commands and matching flags, pagination warning in help and README, default note and override in dismiss help.
-    observed_at_record: Adjacent list, answer and dismiss entries. Five, seven and seven flags respectively. Both pagination warnings present. Dismiss explains reason-code default and note override. All six inbox credential display subtests passed.
-    repro_handle: go test -count=1 -v -run '^(TestRun_Help_ListsInbox|TestInboxInventory|TestInventoryCoversDispatch|TestGroupLeafCasesMatchInventory|TestCredentialsAreNotPrintedAsFlagDefaults)$' ./cmd/fishhawk ./internal/cmdinfo
+    expected: Contiguous top-level commands, matching inventory and flags, pagination warning in help and README, default dismissal note and override.
+    observed_at_record: Top-level stdout groups all three commands. Stderr help has 5, 7 and 7 flags. List and README warn entries can change between pages. Dismiss describes the reason code default and --note override. Inventory and all six inbox credential checks passed.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Set tmp=$(mktemp -d). Run each parenthesized command from the root. (cd cli && go build -o "$tmp/fishhawk" ./cmd/fishhawk) && (cd cli && "$tmp/fishhawk" --help) && (cd cli && "$tmp/fishhawk" inbox --help) && (cd cli && "$tmp/fishhawk" inbox answer --help) && (cd cli && "$tmp/fishhawk" inbox dismiss --help) && (cd cli && go test -count=1 -v -run '^Test(Run_Help_ListsInbox|InventoryCoversDispatch|GroupLeafCasesMatchInventory|CredentialsAreNotPrintedAsFlagDefaults|InboxInventory)$' ./cmd/fishhawk ./internal/cmdinfo). Compare top-level stdout and command stderr with cli/README.md and inventory tests. Contiguous top-level commands, matching inventory and flags, pagination warning in help and README, default dismissal note and override.
 origin:
     issue: 5939
     pr: 6686
     run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
-    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
-    recorded_at: 2026-12-30T05:38:30Z
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

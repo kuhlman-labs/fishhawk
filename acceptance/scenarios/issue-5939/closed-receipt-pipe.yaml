@@ -1,14 +1,14 @@
 id: scenario:issue-5939/closed-receipt-pipe
 statement: When stdout closes before the CLI can print a successful answer or dismissal receipt, the CLI exits 1, warns on stderr that the reply may have been recorded and sends nothing again.
 verify_hint: In the repository-local TestInboxClosedPipe subprocess transcript inspect the CLI exit code and stderr for both verbs with the pipe reader closed. Check the HTTP log and resulting state for one POST and one recorded close.
-steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxClosedPipe|TestInboxErrors)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Close subprocess stdout reader for both verbs. Require exit 1, one POST, one closure and a possible-recording warning.
+steps: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxClosedPipe$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Close the subprocess stdout reader for both verbs. Require exit 1, one POST, one closure and a warning that the reply may have been recorded.
 assertions:
-    expected: Close subprocess stdout reader for both verbs. Require exit 1, one POST, one closure and a possible-recording warning.
-    observed_at_record: Each process returned 1 after one POST, respectively answered and dismissed. Both reported cannot write reply receipt and reply may have been recorded. Timeout, reset, read, decode, redirect, damage and pipe checks also passed for both verbs.
-    repro_handle: go test -count=1 -v -run '^(TestInboxClosedPipe|TestInboxErrors)$' ./cmd/fishhawk
+    expected: Close the subprocess stdout reader for both verbs. Require exit 1, one POST, one closure and a warning that the reply may have been recorded.
+    observed_at_record: D7 entered answered and A3 dismissed with one POST each. Both exited 1 and printed cannot write reply receipt and reply may have been recorded.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxClosedPipe$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Close the subprocess stdout reader for both verbs. Require exit 1, one POST, one closure and a warning that the reply may have been recorded.
 origin:
     issue: 5939
     pr: 6686
     run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
-    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
-    recorded_at: 2026-12-30T05:38:30Z
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

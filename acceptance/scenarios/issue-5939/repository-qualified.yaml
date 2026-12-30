@@ -2,13 +2,14 @@ id: scenario:issue-5939/repository-qualified
 statement: Answer and dismiss use the checkout path unless --repo overrides it. If the target cannot be resolved the CLI exits 2 and suggests --repo. On captain_request_not_found it exits 1, names the repository used and explains that --repo must match its spelling exactly.
 verify_hint: Inspect CLI stderr, exit code and the recorded repository on GET and POST for two origins, an override and no origin in the repository-local TestInboxRepository transcript. Compare both kinds of 404 in TestInboxErrors/not-found with the mixed-case path used.
 steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxRepository|TestInboxErrors)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Check both verbs against two origins, explicit override, missing origin and 404s. GET and POST must preserve repository case. Require exit 2 and --repo when unresolved and exit 1 with exact spelling advice on captain_request_not_found.
+steps_carried_from: head 42f82be0dc0d49fce738b4860491eff80577f9e7 recorded_at 2026-12-30T05:38:30Z
 assertions:
-    expected: Check both verbs against two origins, explicit override, missing origin and 404s. GET and POST must preserve repository case. Require exit 2 and --repo when unresolved and exit 1 with exact spelling advice on captain_request_not_found.
-    observed_at_record: Repository checks passed. Group/Sub/Project and Org/Team/Repo survived GET and POST. Unresolved targets produced 2 with --repo and no calls. Both verbs named MiX/Case/Repo and exact spelling and case on request-specific 404s.
-    repro_handle: go test -count=1 -v -run '^(TestInboxRepository|TestInboxErrors)$' ./cmd/fishhawk
+    expected: Check both verbs against origins, --repo override, no origin and 404. Preserve case on GET and POST, suggest --repo on exit 2 and exact spelling on exit 1.
+    observed_at_record: Repository suite passed. GET and POST retained Group/Sub/Project, Org/Team/Repo and A/B. Missing resolution gave status 2 and --repo without calls. Both verbs reported MiX/Case/Repo and exact case and spelling advice on GET and POST 404, exit 1.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxRepository$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxErrors$/^(not-found)$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Check both verbs against origins, --repo override, no origin and 404. Preserve case on GET and POST, suggest --repo on exit 2 and exact spelling on exit 1.
 origin:
     issue: 5939
     pr: 6686
     run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
-    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
-    recorded_at: 2026-12-30T05:38:30Z
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

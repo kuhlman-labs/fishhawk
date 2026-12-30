@@ -1,14 +1,14 @@
 id: scenario:issue-5939/redirected-envelope
 statement: Redirected CLI stdout preserves each valid list envelope and each valid answer and dismiss receipt byte for byte, exactly once. Reworded framing and the unresolved reference attribution remain valid. Diagnostics contain no enclosed text.
 verify_hint: Compare single-item list, answer and dismiss stdout with the corresponding decoded HTTP request.rendered.text, including heading, attribution, framing, delimiters and last newline, in the repository-local TestInboxList and TestInboxReceipts transcripts. Repeat with different framing and unresolved attribution. Inspect stderr for metadata only.
-steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxList|TestInboxReceipts|TestInboxEnvelope)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Check single list and both receipts for exact once-only rendered bytes including final newline, revised framing and unresolved attribution, with metadata-only diagnostics.
+steps: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxList$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxReceipts$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxEnvelope$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Check exact rendered bytes once through final newline for single list and both receipts, including changed framing and unresolved attribution. Only metadata on stderr.
 assertions:
-    expected: Check single list and both receipts for exact once-only rendered bytes including final newline, revised framing and unresolved attribution, with metadata-only diagnostics.
-    observed_at_record: Single-item and receipt equality checks passed. Revised warning, inline delimiter examples and unresolved reference survived in complete blocks. Diagnostics contained metadata.
-    repro_handle: go test -count=1 -v -run '^(TestInboxList|TestInboxReceipts|TestInboxEnvelope)$' ./cmd/fishhawk
+    expected: Check exact rendered bytes once through final newline for single list and both receipts, including changed framing and unresolved attribution. Only metadata on stderr.
+    observed_at_record: Single-item and both receipt fixture comparisons passed. The extra warning, inline delimiters, unresolved reference and terminating newline survived. Diagnostics contained notice/count or receipt metadata.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxList$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxReceipts$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxEnvelope$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Check exact rendered bytes once through final newline for single list and both receipts, including changed framing and unresolved attribution. Only metadata on stderr.
 origin:
     issue: 5939
     pr: 6686
     run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
-    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
-    recorded_at: 2026-12-30T05:38:30Z
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

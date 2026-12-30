@@ -1,14 +1,14 @@
 id: scenario:issue-5939/generated-cli-reference
 statement: The generated CLI reference lists fishhawk inbox, fishhawk inbox answer and fishhawk inbox dismiss with the flags each command accepts, and the reference checker exits 0.
 verify_hint: Check the reference generator's check-mode exit code and up-to-date stdout. Compare the generated command rows and individual flags sections in site/src/content/docs/reference/cli.md with CLI help. Expect --backend-url, --token, --timeout and --repo throughout, --state for list, --text for answer, --note for dismiss and --reason and --yes for both reply verbs.
-steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go build -o <tmp>/fishhawk ./cmd/fishhawk. Capture <tmp>/fishhawk --help stdout and stderr of <tmp>/fishhawk inbox --help, inbox answer --help and inbox dismiss --help. Compare command rows and individual flag sections in site/src/content/docs/reference/cli.md as sets against help. Run scripts/gen-site-reference --check from candidate root.
+steps: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Set tmp=$(mktemp -d). Run each parenthesized command from the root. (cd cli && go build -o "$tmp/fishhawk" ./cmd/fishhawk) && (cd cli && "$tmp/fishhawk" --help) && (cd cli && "$tmp/fishhawk" inbox --help) && (cd cli && "$tmp/fishhawk" inbox answer --help) && (cd cli && "$tmp/fishhawk" inbox dismiss --help) && (scripts/gen-site-reference --check). Compare top-level stdout and command stderr with site/src/content/docs/reference/cli.md rows and flag sets. Three generated rows and exact flag sets match command help. Checker exits 0 and reports up to date.
 assertions:
-    expected: All three rows and exact flag sets agree with help. Checker exits 0 and says up to date.
-    observed_at_record: Three rows matched. Common backend-url, token, timeout and repo plus state for list, text for answer, note for dismiss and reason and yes for both verbs. Exit 0, all generated reference pages are up to date.
-    repro_handle: scripts/gen-site-reference --check
+    expected: Three generated rows and exact flag sets match command help. Checker exits 0 and reports up to date.
+    observed_at_record: All three rows matched. Shared backend-url, token, timeout and repo plus state for list, reason and yes for both replies, text for answer and note for dismiss. Checker exited 0 with all generated reference pages up to date.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Set tmp=$(mktemp -d). Run each parenthesized command from the root. (cd cli && go build -o "$tmp/fishhawk" ./cmd/fishhawk) && (cd cli && "$tmp/fishhawk" --help) && (cd cli && "$tmp/fishhawk" inbox --help) && (cd cli && "$tmp/fishhawk" inbox answer --help) && (cd cli && "$tmp/fishhawk" inbox dismiss --help) && (scripts/gen-site-reference --check). Compare top-level stdout and command stderr with site/src/content/docs/reference/cli.md rows and flag sets. Three generated rows and exact flag sets match command help. Checker exits 0 and reports up to date.
 origin:
     issue: 5939
     pr: 6686
     run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
-    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
-    recorded_at: 2026-12-30T05:38:30Z
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z
