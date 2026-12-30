@@ -1577,14 +1577,14 @@ func (s *Server) notifyPlanReadyIfReady(r *http.Request, runID uuid.UUID, stage 
 //
 // The one exception is a stage that failed while the upload was processed: it
 // stays failed, the refusal is written to w and ok is false. The caller returns
-// without a further answer. See settlePlanStage.
+// without a further answer. See settleStage.
 func (s *Server) advancePlanStageTerminal(w http.ResponseWriter, r *http.Request, runID uuid.UUID, stage *run.Stage) (settled *run.Stage, ok bool) {
 	terminal := run.StageStateAwaitingApproval
 	if !stage.RequiresApproval {
 		terminal = run.StageStateSucceeded
 	}
-	updated, err := s.settlePlanStage(r.Context(), stage.ID, terminal)
-	if errors.Is(err, errPlanStageFailed) {
+	updated, err := s.settleStage(r.Context(), stage.ID, terminal)
+	if errors.Is(err, errStageFailed) {
 		s.writeUploadToFailedStage(w, r, stage)
 		return stage, false
 	}

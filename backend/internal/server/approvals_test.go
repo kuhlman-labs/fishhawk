@@ -2264,17 +2264,19 @@ func TestSubmitApproval_Approve_FallsOpenWhenStageCheckRepoNil(t *testing.T) {
 
 // seedBudgetPlanArtifact inserts a standard_v1 plan artifact with real content
 // into art for stageID. Uses fakeArtifactRepo.Create so the ListForStage path
-// in loadApprovedPlanForRun finds the decoded plan fields.
+// in loadApprovedPlanForRun finds the decoded plan fields. The plan is of the
+// stage's first attempt.
 func seedBudgetPlanArtifact(t *testing.T, art *fakeArtifactRepo, stageID uuid.UUID, p *plan.Plan) {
 	t.Helper()
 	b, _ := json.Marshal(p)
-	sv := "standard_v1"
+	sv, first := "standard_v1", 1
 	if _, err := art.Create(context.Background(), artifact.CreateParams{
 		StageID:       stageID,
 		Kind:          artifact.KindPlan,
 		SchemaVersion: &sv,
 		Content:       b,
 		ContentHash:   "hash",
+		Execution:     &first,
 	}); err != nil {
 		t.Fatalf("seedBudgetPlanArtifact: %v", err)
 	}

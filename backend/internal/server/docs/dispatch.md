@@ -1384,21 +1384,32 @@ The SDK-independent REST analogue of the scope-amendment `?wait` long-poll, appl
 
 ## Attempts of a plan stage (`plan_execution.go`)
 
-Every plan upload, prompt request and failure report is about one attempt of a stage, `stages.execution`
+Every plan upload, trace upload, prompt request and failure report is about one attempt of a stage, `stages.execution`
 (`run/README.md` § "Stage attempts"). It counts only while the stage is in that attempt.
 
 | Request | Names the attempt with | Without it |
 |---|---|---|
 | plan upload | `X-Fishhawk-Stage-Execution`: the prompt's `stage_execution` | accepted in the first attempt, then 409 `stage_attempt_required` |
+| trace upload | the same | plan stages: as above. Other stages: accepted |
 | prompt | the same header: the number of the host's admission, `manual`, or `unknown` | plan stages: as above. Other stages: accepted |
 | `reap-failure` | `expected_execution`: the number of the host's admission | plan stages, unless `expected_state` is sent: as above. Other stages: accepted |
 
 A number that is not the stage's current attempt is 409 `stage_attempt_superseded`. A refused request does not change the current attempt; what it had stored before the stage was reopened stays with the earlier one.
 
-- **The control is the comparison under the stage lock**, in every write; the check at the start of the request is the
+- **The control is the comparison under the stage lock**, in every stage change, stored plan and entry that starts a
+  review or accepts the upload. Entries that only report something are not compared. The check at the start of the request is the
   fast path. The uploads' branches log a failed transition and go on, so `attemptWriter` replaces their answer with the
   refusal once a write was refused.
-- **A refused upload leaves a `plan_upload_refused` entry** with its hash and size, never its text.
+- **A refused upload leaves a `plan_upload_refused` or `trace_upload_refused` entry** with its hash and size, never its
+  text. What the runner of a refused trace has spent is still recorded (`cost_recorded`) and counts for the budgets.
+- **A trace settles a plan stage only with a plan of the same attempt** (`planArtifactExists`): the runner sends the
+  trace first, and the plan of the attempt before would open the gate or, without one, start the next stage.
+- **No upload moves a stage out of `failed`** (`settleStage`). A failure that arrives while a trace or a plan is
+  processed stands. A failed fix-up still goes back to its gate (`run.RestoreFixupStage`).
+- **The Advance that a trace triggers and the answer to the trace** write nothing to the stage, so they are not under its
+  lock. The attempt is read again right before each of them. If the read before the Advance finds the stage reopened,
+  the run is not advanced and the runner gets the 409; if only the read before the answer finds it, the run has been
+  advanced and the answer becomes the 409. A reopening after a read, or a read that fails, is not noticed by it.
 - **A plan belongs to its attempt** (`artifacts.execution`). The same bytes in the same attempt return the stored plan;
   in a new attempt they are stored again, with their own id and review round.
 - **Automatic retries** (`plan_schema_retry`, `plan_scope_retry`, `plan_generated_surface_retry`) spend their entry and
@@ -1407,7 +1418,7 @@ A number that is not the stage's current attempt is 409 `stage_attempt_supersede
   cannot, so clear it with `fishhawk_reap_stage`.
 - **Not signed.** The header protects an attempt from a runner that comes back late, not from a holder of the run's key.
 
-Tests: `plan_upload_attempt_pg_test.go`.
+Tests: `plan_upload_attempt_pg_test.go`, `trace_attempt_pg_test.go`.
 
 ## Reap-path fix-up recovery (`reap_failure.go`, [#4856](https://github.com/kuhlman-labs/fishhawk/issues/4856))
 

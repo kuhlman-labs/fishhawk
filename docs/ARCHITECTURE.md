@@ -243,7 +243,7 @@ fallback decode path (and claudecode's primary).
 
 - **Plan stage** (#603): the terminal transition is driven by a valid `standard_v1` plan artifact landing via
   `handleShipPlan`, never by trace upload alone (`advanceStageAfterTrace` holds a plan stage in `running` until
-  `planArtifactExists`). An invalid plan fails the stage category-B and walks the run to terminal `failed`.
+  `planArtifactExists` finds a plan of the stage's current attempt). An invalid plan fails the stage category-B and walks the run to terminal `failed`.
 - **Implement stage that will push** (#742 family): the terminal transition is driven by the **`/pull-request`
   upload**, not trace upload — the runner ships the trace before it commits/pushes, so advancing on trace would
   strand a run whose push/PR-open then fails. Three mutually-exclusive bundle-manifest flags select the gate:

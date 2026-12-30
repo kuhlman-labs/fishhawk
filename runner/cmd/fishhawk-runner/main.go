@@ -3871,6 +3871,12 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				if planPath, ok := retainPlanArtifact(cfg, logSink); ok {
 					detail += "; plan artifact retained at " + planPath
 				}
+				// A trace refused for its attempt is no failure of the current one: both
+				// reports below would fail a stage that another runner works on.
+				if errors.Is(err, upload.ErrStageAttemptSuperseded) {
+					logCompletion(logSink, res, invokeErr)
+					return exitFailure
+				}
 				// Name the pre-trace pin in the self-report too (#5535).
 				detail += preTracePinClause(detail, preTracePin, preTracePinned, false)
 				// Y6: an EARLIER variant (raw) already answered that the stage is
@@ -4554,11 +4560,12 @@ func uploadTrace(ctx context.Context, cfg config, variant string, bundleBytes []
 	}
 
 	args := upload.ShipArgs{
-		RunID:      cfg.runID,
-		StageID:    cfg.stageID,
-		Variant:    variant,
-		Bundle:     bundleBytes,
-		PrivateKey: issued.PrivateKey,
+		RunID:          cfg.runID,
+		StageID:        cfg.stageID,
+		Variant:        variant,
+		Bundle:         bundleBytes,
+		PrivateKey:     issued.PrivateKey,
+		StageExecution: cfg.stageExecution,
 	}
 	if variant == "redacted" {
 		args.ChildPR, args.ChildBundle = cfg.childPR, cfg.childBundle
