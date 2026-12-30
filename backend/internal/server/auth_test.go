@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -47,6 +48,31 @@ func newFakeAuthRepo() *fakeAuthRepo {
 		sessions: map[string]*auth.Session{},
 		byHash:   map[string]*auth.Session{},
 	}
+}
+
+// Receipt state belongs to this issuance alone. Direct fixture SignIn
+// calls use fakeAuthRepo and have no admission.
+type fakeAdmissionIssuer struct {
+	repo      *fakeAuthRepo
+	admission auth.Admission
+	receipt   auth.StoredAdmission
+}
+
+func (f *fakeAuthRepo) ForAdmission(a auth.Admission) (auth.AdmissionIssuer, error) {
+	return &fakeAdmissionIssuer{repo: f, admission: a}, nil
+}
+
+func (i *fakeAdmissionIssuer) SignIn(ctx context.Context, provider string, p auth.GitHubProfile, accountID uuid.UUID) (*auth.User, *auth.Session, error) {
+	u, s, err := i.repo.SignIn(ctx, provider, p, accountID)
+	if err == nil {
+		i.receipt = auth.StoredAdmission{SessionID: uuid.MustParse(s.ID), UserID: uuid.MustParse(u.ID),
+			AccountID: i.admission.AccountID, GrantID: i.admission.GrantID}
+	}
+	return u, s, err
+}
+
+func (i *fakeAdmissionIssuer) StoredAdmission() (auth.StoredAdmission, bool) {
+	return i.receipt, i.receipt.SessionID != uuid.Nil
 }
 
 func (f *fakeAuthRepo) SignIn(_ context.Context, provider string, p auth.GitHubProfile, accountID uuid.UUID) (*auth.User, *auth.Session, error) {
@@ -147,13 +173,13 @@ func (f *fakeAuthRepo) EvictExpired(_ context.Context, _ int64) (int64, error) {
 // exchange + profile fetch.
 func stubGitHubOAuthServer(t *testing.T) (*httptest.Server, *auth.GitHubOAuth) {
 	t.Helper()
-	return stubGitHubOAuthServerWithLogin(t, "octocat")
+	return stubGitHubOAuthServerWithLogin(t, "octocat", &e2eOrgLister{})
 }
 
 // stubGitHubOAuthServerWithLogin is stubGitHubOAuthServer with a
 // caller-chosen profile login, so the EMU case can drive an
 // "<username>_<shortcode>" login through the real callback.
-func stubGitHubOAuthServerWithLogin(t *testing.T, login string) (*httptest.Server, *auth.GitHubOAuth) {
+func stubGitHubOAuthServerWithLogin(t *testing.T, login string, orgs *e2eOrgLister) (*httptest.Server, *auth.GitHubOAuth) {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login/oauth/access_token", func(w http.ResponseWriter, _ *http.Request) {
@@ -170,14 +196,16 @@ func stubGitHubOAuthServerWithLogin(t *testing.T, login string) (*httptest.Serve
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
 	})
-	srv := httptest.NewServer(mux)
+	mux.Handle("/user/orgs", orgs)
+	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
 	gh := auth.NewGitHubOAuth("client-id", "secret", "https://example.com/cb",
 		auth.OAuthURLs{
 			AuthorizeURL: srv.URL + "/login/oauth/authorize",
 			TokenURL:     srv.URL + "/login/oauth/access_token",
 			UserURL:      srv.URL + "/user",
-		})
+			OrgsURL:      srv.URL + "/user/orgs",
+		}, auth.WithOAuthTransport(srv.Client().Transport))
 	return srv, gh
 }
 
@@ -198,6 +226,63 @@ func (f *fakeMembershipResolver) ResolveAccounts(_ context.Context, provider, ac
 	f.gotToken = accessToken
 	f.gotLogin = profile.Login
 	return f.ids, f.err
+}
+
+func (f *fakeMembershipResolver) ResolveAdmissions(ctx context.Context, provider, accessToken string, profile auth.GitHubProfile) ([]auth.Admission, error) {
+	ids, err := f.ResolveAccounts(ctx, provider, accessToken, profile)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]auth.Admission, len(ids))
+	for i, id := range ids {
+		out[i] = auth.Admission{AccountID: id, GrantID: uuid.New()}
+	}
+	return out, nil
+}
+
+var (
+	_ auth.AdmissionResolver   = (*fakeMembershipResolver)(nil)
+	_ auth.AdmissionRepository = (*fakeAuthRepo)(nil)
+)
+
+func TestMembershipAdmissionDoubles(t *testing.T) {
+	repo := newFakeAuthRepo()
+	r := &fakeMembershipResolver{ids: []uuid.UUID{testAccountID, uuid.New()}}
+	p := auth.GitHubProfile{ID: 42, Login: "octocat"}
+	got, err := r.ResolveAdmissions(t.Context(), "github", "token", p)
+	if err != nil || len(got) != 2 || got[0].AccountID != testAccountID || got[0].GrantID == uuid.Nil || got[1].GrantID == got[0].GrantID {
+		t.Fatalf("admissions=%+v err=%v", got, err)
+	}
+	first, err := repo.ForAdmission(got[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := repo.ForAdmission(got[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, s, err := first.SignIn(t.Context(), "github", p, testAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := auth.StoredAdmission{SessionID: uuid.MustParse(s.ID), UserID: uuid.MustParse(u.ID), AccountID: testAccountID, GrantID: got[0].GrantID}
+	if rec, ok := first.StoredAdmission(); !ok || rec != want {
+		t.Errorf("receipt = %+v, %t, want %+v", rec, ok, want)
+	}
+	if _, ok := second.StoredAdmission(); ok {
+		t.Error("receipt leaked to another request")
+	}
+	repo.signInErr = errors.New("write failed")
+	if _, _, err := second.SignIn(t.Context(), "github", p, got[1].AccountID); !errors.Is(err, repo.signInErr) {
+		t.Errorf("issuer error = %v", err)
+	}
+	if _, ok := second.StoredAdmission(); ok {
+		t.Error("receipt after failed sign-in")
+	}
+	r.err = errors.New("resolution failed")
+	if got, err := r.ResolveAdmissions(t.Context(), "github", "token", p); !errors.Is(err, r.err) || len(got) != 0 {
+		t.Errorf("resolver failure = %v, %v", got, err)
+	}
 }
 
 // testAccountID is the account the default test resolver admits.
@@ -734,7 +819,7 @@ func TestGitHubCallback_NoAdmittingAccount_RedirectsAccessDenied(t *testing.T) {
 func newDenialLogServer(t *testing.T, login string, profile account.SingleTenantConfig) (*Server, *fakeAuthRepo, *bytes.Buffer) {
 	t.Helper()
 	repo := newFakeAuthRepo()
-	_, gh := stubGitHubOAuthServerWithLogin(t, login)
+	_, gh := stubGitHubOAuthServerWithLogin(t, login, &e2eOrgLister{})
 	var buf bytes.Buffer
 	s := New(Config{
 		Addr:                "127.0.0.1:0",
@@ -1072,10 +1157,77 @@ func assertNoAuthCookies(t *testing.T, w *httptest.ResponseRecorder) {
 	}
 }
 
+// The TLS profile and the minted grant must identify the same holder.
+// EMU automatic grants stay unbound even with a direct session observation.
+func checkCallbackProof(t *testing.T, pool *pgxpool.Pool, accountID uuid.UUID, subject string, id int64, bound bool) {
+	t.Helper()
+	var sessionHost string
+	var grantHost *string
+	var grantUserID *int64
+	if err := pool.QueryRow(t.Context(), `SELECT s.forge_host,m.forge_host,m.forge_user_id
+		FROM sessions s JOIN account_members m ON m.account_id=s.account_id
+		WHERE s.account_id=$1 AND s.forge_subject=$2 AND s.forge_user_id=$3`, accountID, subject, id).Scan(&sessionHost, &grantHost, &grantUserID); err != nil {
+		t.Fatalf("read session observation and grant: %v", err)
+	}
+	if bound {
+		if grantHost == nil || *grantHost != sessionHost || grantUserID == nil || *grantUserID != id {
+			t.Errorf("grant does not match %s on %s with ID %d", subject, sessionHost, id)
+		}
+	} else if grantHost != nil || grantUserID != nil {
+		t.Error("enterprise automatic grant acquired a binding")
+	}
+}
+
+// Seed independently of the grant writer. The live list and policy would
+// admit this login if the resolver ignored a revoked automatic grant.
+func checkRevokedCallback(t *testing.T, s *Server, pool *pgxpool.Pool, provider, login, key, grain string, callback func(*testing.T, *Server) *httptest.ResponseRecorder) {
+	t.Helper()
+	a := uuid.New()
+	if _, err := pool.Exec(t.Context(), `INSERT INTO accounts(id,provider,account_key,granularity,auto_join_role)
+		VALUES($1,$2,$3,$4,'member')`, a, provider, key, grain); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), `INSERT INTO account_members(id,account_id,provider,member_ref,origin,role,revoked_at)
+		VALUES($1,$2,$3,$4,'auto_join','member',now())`, uuid.New(), a, provider, login); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	q := accountdb.New(conn)
+	before, err := q.ListGrantInventory(t.Context())
+	if err != nil || len(before) != 1 {
+		t.Fatalf("inventory = %v, %v", before, err)
+	}
+	var logs bytes.Buffer
+	s.cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	s.cfg.SingleTenantProfile = account.SingleTenantConfig{Provider: provider, AccountKey: key, Granularity: grain}
+	w := callback(t, s)
+	if w.Code != http.StatusFound || w.Header().Get("Location") != "/access-denied?reason=no_admitting_account" {
+		t.Errorf("revoked sign-in: status %d, location %q", w.Code, w.Header().Get("Location"))
+	}
+	assertNoAuthCookies(t, w)
+	after, err := q.ListGrantInventory(t.Context())
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Errorf("revoked grant changed: %+v, %v", after, err)
+	}
+	var writes int
+	if err := conn.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM users)+(SELECT count(*) FROM sessions)`).Scan(&writes); err != nil || writes != 0 {
+		t.Errorf("users + sessions = %d, err = %v", writes, err)
+	}
+	record := denialLogRecord(t, &logs)
+	if record["provider"] != provider || record["login"] != login || record["configured_provider"] != provider ||
+		record["configured_account_key"] != key || record["configured_granularity"] != grain {
+		t.Errorf("wrong denial log: %+v", record)
+	}
+}
+
 // TestGitHubCallback_MembershipGate_PostgresE2E drives the FULL
 // callback against a real migrated database: real auth repo, real
 // membership resolver + account/db store, fake GitHub OAuth endpoints,
-// fake forge lister. The admission source is real account_members /
+// paired TLS org list. The admission source is real account_members /
 // accounts rows — the cross-boundary seam the per-layer units can't
 // cover (sessions.account_id persisted end-to-end).
 func TestGitHubCallback_MembershipGate_PostgresE2E(t *testing.T) {
@@ -1092,14 +1244,14 @@ func TestGitHubCallback_MembershipGate_PostgresE2E(t *testing.T) {
 			t.Fatalf("pool: %v", err)
 		}
 		t.Cleanup(pool.Close)
-		_, gh := stubGitHubOAuthServerWithLogin(t, login)
+		_, gh := stubGitHubOAuthServerWithLogin(t, login, lister)
 		s := New(Config{
 			Addr:        "127.0.0.1:0",
 			AuthRepo:    auth.NewPostgresRepository(pool),
 			GitHubOAuth: gh,
 			AuthMembership: auth.NewMembershipResolver(
 				auth.NewAccountMembershipStore(accountdb.New(pool)),
-				map[string]auth.ForgeMembershipLister{"github": lister},
+				map[string]auth.ForgeMembershipLister{"github": gh},
 				auth.WithEMUOAuthHost(emuOAuthHost)),
 			AuthRedirectAfterLogin: "/app",
 		})
@@ -1126,6 +1278,11 @@ func TestGitHubCallback_MembershipGate_PostgresE2E(t *testing.T) {
 		return seedAccountAt(t, pool, key, "organization", autoJoinRole)
 	}
 
+	t.Run("revoked", func(t *testing.T) {
+		s, pool := newPGAuthServer(t, &e2eOrgLister{keys: []string{"acme-corp"}})
+		checkRevokedCallback(t, s, pool, "github", "octocat", "acme-corp", "organization", callbackRequest)
+	})
+
 	// EMU end-to-end: an "<username>_<shortcode>" login under EMU
 	// posture resolves profile → short code → the pair-wise auto-join
 	// SQL → minted grant → session bound to the ENTERPRISE account,
@@ -1149,6 +1306,7 @@ func TestGitHubCallback_MembershipGate_PostgresE2E(t *testing.T) {
 		if persisted == nil || *persisted != accountID {
 			t.Errorf("sessions.account_id = %v, want the enterprise account %s", persisted, accountID)
 		}
+		checkCallbackProof(t, pool, accountID, "github:alice_acme", 42, false)
 		var origin string
 		if err := pool.QueryRow(context.Background(),
 			`SELECT origin FROM account_members WHERE account_id = $1 AND member_ref = 'alice_acme'`,
@@ -1210,6 +1368,7 @@ func TestGitHubCallback_MembershipGate_PostgresE2E(t *testing.T) {
 		if persisted == nil || *persisted != accountID {
 			t.Errorf("sessions.account_id = %v, want %s", persisted, accountID)
 		}
+		checkCallbackProof(t, pool, accountID, "github:octocat", 42, true)
 		// The minted grant is audited as auto_join.
 		var origin string
 		if err := pool.QueryRow(context.Background(),
@@ -1296,18 +1455,26 @@ func TestGitHubCallback_MembershipGate_PostgresE2E(t *testing.T) {
 	})
 }
 
-// e2eOrgLister is the fake ForgeMembershipLister for the postgres
-// end-to-end callback tests.
+// e2eOrgLister serves the orgs endpoint for the real GitHub client.
 type e2eOrgLister struct {
 	keys []string
 	err  error
 }
 
-func (f *e2eOrgLister) ListUserOrgKeys(context.Context, string) ([]string, error) {
-	if f.err != nil {
-		return nil, f.err
+func (f *e2eOrgLister) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer gho_xxx" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
 	}
-	return f.keys, nil
+	if f.err != nil {
+		http.Error(w, f.err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	rows := make([]map[string]string, 0, len(f.keys))
+	for _, key := range f.keys {
+		rows = append(rows, map[string]string{"login": key})
+	}
+	_ = json.NewEncoder(w).Encode(rows)
 }
 
 // ---- login-time repo-ACL mirror purge (ADR-057 Amendment A2 / #2071) ------
@@ -1565,10 +1732,10 @@ func stubGitLabOAuthServer(t *testing.T, username string, groups []string) (*htt
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
 	gl := auth.NewGitLabOAuth(srv.URL, "gitlab-client", "gitlab-secret",
-		"https://example.com/gitlab/cb", auth.GitLabOAuthURLs{})
+		"https://example.com/gitlab/cb", auth.GitLabOAuthURLs{}, auth.WithOAuthTransport(srv.Client().Transport))
 	return srv, gl, rec
 }
 
@@ -1755,11 +1922,16 @@ func TestGitLabCallback_MembershipGate_PostgresE2E(t *testing.T) {
 			GitLabOAuth: gl,
 			AuthMembership: auth.NewMembershipResolver(
 				auth.NewAccountMembershipStore(accountdb.New(pool)),
-				map[string]auth.ForgeMembershipLister{"gitlab": auth.NewGitLabMembershipLister(srv.URL)}),
+				map[string]auth.ForgeMembershipLister{"gitlab": auth.NewGitLabMembershipLister(srv.URL, auth.WithOAuthTransport(srv.Client().Transport))}),
 			AuthRedirectAfterLogin: "/app",
 		})
 		return s, pool, rec
 	}
+
+	t.Run("revoked", func(t *testing.T) {
+		s, pool, _ := newPGGitLabServer(t, "gluser", []string{"acme-group/team"})
+		checkRevokedCallback(t, s, pool, "gitlab", "gluser", "acme-group/team", "group", gitlabCallbackRequest)
+	})
 
 	t.Run("group auto-join admits and binds the session", func(t *testing.T) {
 		s, pool, rec := newPGGitLabServer(t, "gluser", []string{"acme-group/team"})
@@ -1806,6 +1978,7 @@ func TestGitLabCallback_MembershipGate_PostgresE2E(t *testing.T) {
 		if persisted == nil || *persisted != accountID {
 			t.Errorf("sessions.account_id = %v, want the group account %s", persisted, accountID)
 		}
+		checkCallbackProof(t, pool, accountID, "gitlab:gluser", 4242, true)
 		// The minted grant is provider=gitlab, origin=auto_join.
 		var origin, provider string
 		if err := pool.QueryRow(context.Background(),
