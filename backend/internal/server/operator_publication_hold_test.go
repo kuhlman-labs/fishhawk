@@ -57,9 +57,14 @@ var ophBot = mcqActor{Typename: "Bot", Login: "fishhawk-dev", ID: 77}
 type ophFixture struct {
 	*mcqFixture
 	r *mcqRun
+	// other approves in alice's place, for a gate with a second member.
+	other string
 }
 
 func (o *ophFixture) snapshot(opener mcqActor, approver string) {
+	if approver == "alice" && o.other != "" {
+		approver = o.other
+	}
 	o.gh.setReviewSnapshot(o.r.pr, mcqReviewSnapshot{Author: opener,
 		Reviews: []mcqReviewNode{faUser(1, "APPROVED", o.gh.prs[o.r.pr].head, approver, 10)}})
 	o.gh.setPermission(approver, "admin", "admin")
@@ -207,8 +212,8 @@ func TestOperatorPublicationHold_Commits(t *testing.T) {
 			ophPublish(t, o.mcqFixture, o.r, "github:alice", mcqBase, ophC1, ophHead)
 			ophVouch(t, o.mcqFixture, o.r, audit.ActorUser, "github:alice", 0, ophC1, ophHead)
 		}, want: publicationReasonUndeclared},
-		{name: "zero vouches", doc: ophSpec(ophBoth, ""), setup: func(t *testing.T, o *ophFixture) {
-			ophPublish(t, o.mcqFixture, o.r, "github:bob", mcqBase, ophC1, ophHead)
+		{name: "zero vouches", setup: func(t *testing.T, o *ophFixture) {
+			ophPublish(t, o.mcqFixture, o.r, "github:alice", mcqBase, ophC1, ophHead)
 		}, want: publicationReasonUndeclared},
 		{name: "vouch missing at the head", setup: func(t *testing.T, o *ophFixture) {
 			seq := ophPublish(t, o.mcqFixture, o.r, "github:alice", mcqBase, ophC1, ophHead)
@@ -224,7 +229,7 @@ func TestOperatorPublicationHold_Commits(t *testing.T) {
 		}, want: publicationReasonUndeclared},
 		{name: "vouched by someone else", setup: func(t *testing.T, o *ophFixture) {
 			seq := ophPublish(t, o.mcqFixture, o.r, "github:alice", mcqBase, ophC1, ophHead)
-			ophVouch(t, o.mcqFixture, o.r, audit.ActorUser, "github:bob", seq, ophC1, ophHead)
+			ophVouch(t, o.mcqFixture, o.r, audit.ActorUser, "github:carol", seq, ophC1, ophHead)
 		}, want: publicationReasonUndeclared},
 		{name: "vouched by an agent row", setup: func(t *testing.T, o *ophFixture) {
 			seq := ophPublish(t, o.mcqFixture, o.r, "github:alice", mcqBase, ophC1, ophHead)
@@ -380,12 +385,8 @@ func TestOperatorPublicationHold_Commits(t *testing.T) {
 			o.srv.cfg.AuditRepo = ophFailAudit{Repository: o.audit, category: CategoryConflictResolutionPushed}
 		}, want: "refused"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			doc := tc.doc
-			if doc == "" {
-				doc = ophSpec(ophAlice, "")
-			}
-			o := newOPH(t, doc)
+		judge := func(t *testing.T, o *ophFixture) {
+			t.Helper()
 			tc.setup(t, o)
 			d := faFold(t, o.mcqFixture, o.r, o.gh.prs[o.r.pr].head)
 			switch tc.want {
@@ -405,7 +406,19 @@ func TestOperatorPublicationHold_Commits(t *testing.T) {
 					t.Fatalf("prose = %q", prose)
 				}
 			}
-		})
+		}
+		doc := tc.doc
+		if doc == "" {
+			doc = ophSpec(ophAlice, "")
+			// The same case with a second listed member, who approves.
+			t.Run(tc.name+", two members", func(t *testing.T) {
+				o := newOPH(t, ophSpec(ophBoth, ""))
+				o.other = "bob"
+				o.snapshot(ophBot, "alice")
+				judge(t, o)
+			})
+		}
+		t.Run(tc.name, func(t *testing.T) { judge(t, newOPH(t, doc)) })
 	}
 }
 

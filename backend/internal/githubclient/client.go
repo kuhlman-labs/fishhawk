@@ -1963,6 +1963,7 @@ func (c *Client) GetPullRequest(ctx context.Context, scope forge.CredentialScope
 		Base struct {
 			Ref string `json:"ref"`
 		} `json:"base"`
+		AutoMerge *struct{} `json:"auto_merge"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return nil, fmt.Errorf("githubclient: decode pr: %w", err)
@@ -1992,6 +1993,7 @@ func (c *Client) GetPullRequest(ctx context.Context, scope forge.CredentialScope
 		MergedAt:         body.MergedAt,
 		MergeCommitSHA:   body.MergeCommitSHA,
 		MergedBy:         mergedBy,
+		AutoMergeSet:     body.AutoMerge != nil,
 	}, nil
 }
 
@@ -2910,6 +2912,17 @@ func (c *Client) MergeBranch(ctx context.Context, scope forge.CredentialScope,
 // duplicate sniff is a 4xx, so the transport never retries it.
 func (c *Client) CreatePullRequest(ctx context.Context, scope forge.CredentialScope,
 	repo RepoRef, head, base, title, body string) (*PullRequest, error) {
+	// Opt this POST into transport-level transient retry: the already-exists 422
+	// sniff makes a re-applied create a benign no-op, so an isolated 5xx /
+	// rate-limit blip is absorbed instead of failing the consolidated PR open.
+	return c.CreatePullRequestOnce(withRetryableMutation(ctx), scope, repo, head, base, title, body)
+}
+
+// CreatePullRequestOnce is CreatePullRequest without the transport retry: it
+// sends one request. A 422 then means that this call created nothing, and any
+// other error leaves open whether it did.
+func (c *Client) CreatePullRequestOnce(ctx context.Context, scope forge.CredentialScope,
+	repo RepoRef, head, base, title, body string) (*PullRequest, error) {
 	installationID, err := installationIDForScope(scope)
 	if err != nil {
 		return nil, err
@@ -2940,10 +2953,6 @@ func (c *Client) CreatePullRequest(ctx context.Context, scope forge.CredentialSc
 	endpoint := c.endpoint("/repos/" + url.PathEscape(repo.Owner) +
 		"/" + url.PathEscape(repo.Name) + "/pulls")
 
-	// Opt this POST into transport-level transient retry: the already-exists 422
-	// sniff below makes a re-applied create a benign no-op, so an isolated 5xx /
-	// rate-limit blip is absorbed instead of failing the consolidated PR open.
-	ctx = withRetryableMutation(ctx)
 	req, err := c.buildRequest(ctx, http.MethodPost, endpoint, bytes.NewReader(raw), installationID)
 	if err != nil {
 		return nil, err

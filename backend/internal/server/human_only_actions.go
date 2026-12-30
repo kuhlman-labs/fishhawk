@@ -134,10 +134,10 @@ var humanOnlyExclusions = []humanOnlyExclusion{
 	},
 	{
 		Clause: "(v)",
-		Reason: "actions whose own decided record states a credential kind or a channel (ADR-126 D5 security dispositions, ADR-139 human acts, ADR-151 D2(a) watch-hold clear and renew authority, ADR-151 D5 repository all stop engage and release), and the compliance export's agent refusal (#6009, Captain ruling D25 A: every agent identity refused, a human token or session admitted), and the captain-request answer and dismiss agent refusal (ADR-159 D3 states the credential kind and channel of a reply: every agent identity refused, a human token or session admitted; #5934). #5920 first fan-in repair exception (Captain ruling 2026-12-24 on #5920: every agent identity refused the exception, a non-agent operator admitted; ordinary fix-ups unchanged). Only a nondelegated non-agent operator is admitted to the exception. Every agent identity is refused the exception. Ordinary fix-ups by agents and delegated callers are unchanged.",
+		Reason: "actions whose own decided record states a credential kind or a channel (ADR-126 D5 security dispositions, ADR-139 human acts, ADR-151 D2(a) watch-hold clear and renew authority, ADR-151 D5 repository all stop engage and release), and the compliance export's agent refusal (#6009, Captain ruling D25 A: every agent identity refused, a human token or session admitted), and the captain-request answer and dismiss agent refusal (ADR-159 D3 states the credential kind and channel of a reply: every agent identity refused, a human token or session admitted; #5934). #5920 first fan-in repair exception (Captain ruling 2026-12-24 on #5920: every agent identity refused the exception, a non-agent operator admitted; ordinary fix-ups unchanged). Only a nondelegated non-agent operator is admitted to the exception. Every agent identity is refused the exception. Ordinary fix-ups by agents and delegated callers are unchanged. Operator publication (ADR-180 point 2 states the credential kinds: a device-login or OAuth token bound to a GitHub identity, for now a device-login token only; #5444).",
 		Sites: []string{
 			"server.dispatchHoldClearAuthority", "server.allStopVerbGuard", "server.refuseAgentAuditExport",
-			"server.refuseAgentCaptainRequestReply", "server.handleFixupStage",
+			"server.refuseAgentCaptainRequestReply", "server.handleFixupStage", "server.publicationCaller",
 		},
 	},
 	{

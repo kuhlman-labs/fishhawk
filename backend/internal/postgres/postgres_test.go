@@ -703,6 +703,7 @@ func TestMigrations_EmbeddedFiles(t *testing.T) {
 	t.Parallel()
 	checkClockPair(t)
 	checkCutoverPair(t)
+	keyFiles(t).pairs(t)
 	mfs := postgres.Migrations()
 	var entries []string
 	if err := fs.WalkDir(mfs, ".", func(path string, d fs.DirEntry, err error) error {
@@ -13783,6 +13784,95 @@ func TestSession0142Compatibility_Postgres(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestMigrateDown_ReceiptKeyOccupancyReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	m := keyFiles(t)
+	url := pgtest.NewURL(t)
+	downThrough(t, url, m.prefix)
+	db := historicalOpen(t, timer, url, m.version-1)
+	populateProgressHistory(t, db)
+	db.boundRun(t)
+	keySeed(t, db.writer, "Owner/Repo", "occupied")
+	prior := func() opCatState {
+		read := clockRead(t, url)
+		defer read.Close(t.Context())
+		checkReceiptVersion(t, url, read, m.version-1, false)
+		for _, fn := range keyFunctions {
+			if got := keyBehavior(t, read, fn); got != keyAbsent {
+				t.Fatalf("%s before up: %s", fn, got)
+			}
+		}
+		state := opCatSnapshot(t, read)
+		state.journal = ""
+		return state
+	}
+	before := prior()
+	install := func() opCatState {
+		historicalPrefix(t, url, m.prefix)
+		read := clockRead(t, url)
+		defer read.Close(t.Context())
+		checkReceiptVersion(t, url, read, m.version, false)
+		keyInstalled(t, read)
+		for _, fn := range keyFunctions {
+			if got := keyBehavior(t, read, fn); got != keyLive {
+				t.Fatalf("%s after up: %s", fn, got)
+			}
+		}
+		after := opCatSnapshot(t, read)
+		keyPrevious(t, read, before, after)
+		return after
+	}
+	if first := install(); first != install() {
+		t.Fatal("repeated up changed OIDs, journal or earlier state")
+	}
+
+	// I9. Omit each target in turn. A clean marker alone cannot prove
+	// either signature disappeared. Preserve an unrelated overload even
+	// in the permissive trial and remove it before comparing prefixes.
+	const targets = keyStart + keyArgs + ",\n              " + keyLegacy + keyArgs
+	for i, fn := range keyFunctions {
+		other := keyFunctions[1-i]
+		keyCounterfactual(t, "I9 "+fn, "callable survivor", func(edited bool) string {
+			repositoryExec(t, db.writer, "CREATE FUNCTION "+fn+"(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1'")
+			sentinel := repositoryValue[uint32](t, db.writer, "SELECT $1::regprocedure::oid", fn+"(integer)")
+			var err error
+			if edited {
+				err = op137Step(url, migrationVariant(t, m.pairs(t), m.down, targets, other+keyArgs), false)
+			} else {
+				err = postgres.MigrateDown(url)
+			}
+			if err != nil {
+				t.Fatalf("down: %s", pg16ErrorCode(err))
+			}
+			read := clockRead(t, url)
+			defer read.Close(t.Context())
+			checkReceiptVersion(t, url, read, m.version-1, false)
+			if !repositoryValue[bool](t, read, "SELECT "+fn+"(42)=42 AND $1::regprocedure::oid=$2", fn+"(integer)", sentinel) {
+				t.Fatal("unrelated overload changed")
+			}
+			if got := keyBehavior(t, read, other); got != keyAbsent {
+				t.Fatalf("other signature survived: %s", got)
+			}
+			diff := ""
+			switch got := keyBehavior(t, read, fn); got {
+			case keyAbsent:
+			case keyLive:
+				diff = "callable survivor"
+				repositoryExec(t, db.writer, "DROP FUNCTION "+fn+keyArgs)
+			default:
+				t.Fatalf("unexpected survivor: %s", got)
+			}
+			repositoryExec(t, db.writer, "DROP FUNCTION "+fn+"(integer)")
+			if prior() != before {
+				t.Fatal("down changed earlier catalog, dependencies or rows")
+			}
+			install()
+			return diff
 		})
 	}
 }
