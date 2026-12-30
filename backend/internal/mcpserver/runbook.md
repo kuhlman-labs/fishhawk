@@ -118,6 +118,10 @@ One issue → one run → one PR.
    or a refusal stalls, read "Merge and acceptance: approve, wait and recover"
    in the edge-case playbook.
 
+For your own branch, one that no implement stage wrote,
+`fishhawk_publish_pull_request` opens the pull request on a human-led run. In the
+Fishhawk repository, the skill `human-led-pr` has the whole procedure.
+
 ## Captain requests
 
 Use `fishhawk_captain_request` when an operator or operator agent needs a
