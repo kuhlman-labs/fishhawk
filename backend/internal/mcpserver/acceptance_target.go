@@ -14,8 +14,10 @@ import (
 /*
  * Verb-side acceptance target-identity gate (E48.6 / #1953).
  *
- * When the acceptance-admission endpoint reports needs_target (the approved
- * plan needs LIVE validation and the spec declares egress target hosts), a
+ * For target.provision the runner owns both provisioning and identity.
+ * MCP checks the two consents, available target facts and dispatch checkout.
+ * For other sources, when admission reports needs_target (the approved plan
+ * needs LIVE validation and the spec declares egress target hosts), a
  * dispatch verb must not spawn a runner that would immediately fail
  * category-C acceptance_target_unreachable (evidence run 27da3ecc). Instead
  * the verb probes the first declared target host FROM THE DISPATCH HOST — the
@@ -30,13 +32,8 @@ import (
  * acceptance_target_test.go; a semantic divergence fails that table.
  */
 
-// acceptancePreviewCmdEnv is the LEGACY runner-host provision hook (#1569).
-// When set in the verb's environment and the acceptance stage declares no
-// target.provisioner, the SPAWNED runner provisions the target itself: the
-// runner inherits os.Environ() from the verb (run_stage.go / dispatch_stage.go /
-// drive_run.go each spawn with append(os.Environ(), …)), so a value visible
-// here is visible to the runner. resolveAcceptanceProvisioning reads it as
-// source legacy_env; a declared provisioner (or `none`) beats it.
+// acceptancePreviewCmdEnv is the legacy runner-host provision hook (#1569).
+// It applies only without target.provision or target.provisioner.
 const acceptancePreviewCmdEnv = "FISHHAWK_ACCEPTANCE_PREVIEW_CMD"
 
 // acceptanceReasonHeadUnresolved names the #3091 fail-closed refusal: the
@@ -108,29 +105,15 @@ type acceptanceProbeResult struct {
 	gitSHA  string
 }
 
-// AcceptanceNeedsTarget is the structured pre-spawn refusal a dispatch verb
-// returns when the acceptance target is unreachable or stale (E48.6 / #1953).
-// It names the host to bring up and the head SHA it must serve so the operator
-// can provision and re-dispatch cleanly — the stage stays parked at
-// awaiting_host_dispatch (the refusal fires BEFORE any spawn evidence).
+// AcceptanceNeedsTarget describes a pre-spawn refusal. The stage remains
+// parked while the operator repairs provisioning or the target.
 type AcceptanceNeedsTarget struct {
-	TargetHost      string `json:"target_host" jsonschema:"the spec-declared acceptance egress target host that must serve the merge candidate before the runner can spawn"`
-	ExpectedHeadSHA string `json:"expected_head_sha" jsonschema:"the merge-candidate head SHA the target's /healthz git_sha must match; empty when the backend could not resolve it"`
-	Detail          string `json:"detail" jsonschema:"the probe classification detail (unreachable or stale, with the URL probed and the observed git_sha)"`
-	Remediation     string `json:"remediation" jsonschema:"the operator action that unblocks the dispatch: bring up the target at the expected head SHA, or register or declare its provisioner, then re-dispatch"`
-	// Code names the provisioning refusal (#4659 / #3796):
-	// preview_unconfigured (auto_preview or the host dispatcher, with neither a
-	// declared target.provisioner nor the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD)
-	// or acceptance_provisioner_unregistered (a declared provisioner whose
-	// registry _CMD variable is unset on the dispatch host). Absent on the
-	// stale, unreachable and head-unresolved refusals.
-	Code string `json:"code,omitempty" jsonschema:"preview_unconfigured (auto_preview or the host dispatcher found neither a declared target.provisioner nor FISHHAWK_ACCEPTANCE_PREVIEW_CMD) or acceptance_provisioner_unregistered (the declared provisioner's FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD is unset on the dispatch host); absent on the stale, unreachable and head-unresolved refusals"`
-	// PreviewAction names the bring-up step for the stale/unreachable refusal
-	// (E68.43 / #3321): the provisioning source, the declared provisioner and
-	// its registry variable, never command text. ABSENT on the #3091
-	// empty-head refusal and on both coded refusals, whose remediation is a
-	// declaration or registration rather than a preview run.
-	PreviewAction *SuggestedAction `json:"preview_action,omitempty" jsonschema:"the acceptance-preview bring-up step to take on the dispatch host before re-dispatching; its params name the provisioner_source, the provisioner and its registry variable, never a command. Absent when the refusal is not remediable by a preview run"`
+	TargetHost      string           `json:"target_host" jsonschema:"first acceptance egress target host when reported"`
+	ExpectedHeadSHA string           `json:"expected_head_sha" jsonschema:"merge-candidate head SHA the target must serve when available"`
+	Detail          string           `json:"detail" jsonschema:"target identity or provisioning failure, including the refusal code when available"`
+	Remediation     string           `json:"remediation" jsonschema:"how to repair provisioning or bring up the expected target before dispatch"`
+	Code            string           `json:"code,omitempty" jsonschema:"target.provision refusal (spec_provisioner_capability_missing, acceptance_provisioner_not_enabled, acceptance_target_unverifiable, acceptance_expected_head_unresolved or acceptance_provisioner_checkout_mismatch), preview_unconfigured or acceptance_provisioner_unregistered. Absent for uncoded target probe and legacy head refusals"`
+	PreviewAction   *SuggestedAction `json:"preview_action,omitempty" jsonschema:"run_preview setup advice for target.provision or a stale or unreachable target. Includes the source and applicable consent or registry metadata, never command text"`
 }
 
 // acceptanceProbeSchemeOrder returns the scheme attempt order for a declared
@@ -261,7 +244,7 @@ func acceptanceSleepCtx(ctx context.Context, d time.Duration) bool {
 }
 
 // acceptanceTargetOpts carries the caller-resolved inputs to the verb-side
-// acceptance gate. provisioning comes from resolveAcceptanceProvisioning;
+// acceptance gate. provisioning comes from resolveStageProvisioning;
 // autoPreview is true for an auto_preview dispatch and for the host dispatcher,
 // which then refuse preview_unconfigured rather than probing an undeclared
 // stage; workingDir names the checkout the bring-up step runs in.
@@ -269,17 +252,69 @@ type acceptanceTargetOpts struct {
 	workingDir   string
 	provisioning acceptanceProvisioning
 	autoPreview  bool
+	dirProvided  bool // explicit or run-bound, never implicit cwd
+	dispatcher   bool // enforce allowed roots even outside HTTP
 }
 
-// checkAcceptanceTarget is the verb-side pre-spawn gate (E48.6 / #1953). Given a
-// needs_target admission result, it decides whether to PROCEED to spawn (nil
-// refusal), optionally with a warning, or to REFUSE (non-nil
-// *AcceptanceNeedsTarget) so the caller returns a needs_target signal without
-// recording spawn evidence or spawning. The arms, in order:
+// checkAcceptanceTarget preserves the two-result interface for callers
+// that do not need to carry the verified directory into runner argv.
+func (r *runResolver) checkAcceptanceTarget(ctx context.Context, admission *AcceptanceAdmissionResult, opts acceptanceTargetOpts) (*AcceptanceNeedsTarget, string) {
+	_, refusal, warning := r.checkAcceptanceDispatch(ctx, admission, opts)
+	return refusal, warning
+}
+
+// checkAcceptanceDispatch runs after admission settlement. With no target
+// facts (including a transport failure), a known declaration still requires
+// both consents and a matching checkout. Never probe the unprovisioned host.
+func (r *runResolver) checkAcceptanceDispatch(ctx context.Context, admission *AcceptanceAdmissionResult, opts acceptanceTargetOpts) (checkedDir string, refusal *AcceptanceNeedsTarget, warning string) {
+	prov := opts.provisioning
+	if prov.Source != acceptanceProvisionerSourceSpecArgv {
+		refusal, warning = checkLegacyAcceptanceTarget(ctx, admission, opts)
+		return opts.workingDir, refusal, warning
+	}
+
+	var host, head string
+	needsTarget := admission != nil && admission.NeedsTarget
+	if needsTarget {
+		head = admission.ExpectedHeadSHA
+		if len(admission.TargetHosts) > 0 {
+			host = admission.TargetHosts[0]
+		}
+	}
+	refuse := func(code, diagnosis string) (string, *AcceptanceNeedsTarget, string) {
+		var dir string
+		if opts.dirProvided {
+			dir = opts.workingDir
+		}
+		action := acceptancePreviewAction(prov, head, dir, host)
+		return "", &AcceptanceNeedsTarget{
+			Code: code, Detail: code + ": " + diagnosis,
+			Remediation: specProvisionRemedy(code, prov.repo),
+			TargetHost:  host, ExpectedHeadSHA: head, PreviewAction: &action,
+		}, ""
+	}
+	switch {
+	case prov.supply != "on":
+		return refuse(specProvisionCapabilityMissing, "the launcher does not supply target.provision")
+	case prov.entitlement != "enabled":
+		return refuse(specProvisionNotEnabled, "fishhawkd has not enabled target.provision for this repository")
+	case needsTarget && strings.TrimSpace(host) == "":
+		return refuse(specProvisionUnverifiable, "admission supplied no first target host")
+	case needsTarget && strings.TrimSpace(head) == "":
+		return refuse(acceptanceReasonHeadUnresolved, "admission supplied no merge-candidate head")
+	}
+	dir, diagnosis := r.checkSpecProvisionCheckout(ctx, opts)
+	if diagnosis != "" {
+		return refuse(specProvisionCheckoutMismatch, diagnosis)
+	}
+	return dir, nil, ""
+}
+
+// checkLegacyAcceptanceTarget retains the pre-ADR-160 policy for other sources.
 //
 //  1. admission nil / !NeedsTarget / no declared hosts: proceed silently.
 //  2. empty ExpectedHeadSHA (#3091): refuse. A provisioner cannot provision an
-//     unknown head, so this outranks every provisioning arm.
+//     unknown head, so this outranks every legacy provisioning arm.
 //  3. declared provisioner not registered (or not a valid name): refuse with
 //     Code acceptance_provisioner_unregistered, no probe, whatever
 //     autoPreview says: the runner would fail category C on the same fact.
@@ -291,10 +326,7 @@ type acceptanceTargetOpts struct {
 //  6. `none`, or unconfigured without autoPreview: probe. Verified proceeds,
 //     unverifiable proceeds with a warning, stale/unreachable refuses with a
 //     PreviewAction naming the provisioning.
-//
-// The receiver is deliberately blank: the caller resolves the provisioning
-// once, so one resolution feeds every verb's decision.
-func (*runResolver) checkAcceptanceTarget(ctx context.Context, admission *AcceptanceAdmissionResult, opts acceptanceTargetOpts) (refusal *AcceptanceNeedsTarget, warning string) {
+func checkLegacyAcceptanceTarget(ctx context.Context, admission *AcceptanceAdmissionResult, opts acceptanceTargetOpts) (refusal *AcceptanceNeedsTarget, warning string) {
 	if admission == nil || !admission.NeedsTarget || len(admission.TargetHosts) == 0 {
 		return nil, ""
 	}

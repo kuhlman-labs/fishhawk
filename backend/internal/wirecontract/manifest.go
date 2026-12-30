@@ -122,7 +122,6 @@ func SeedManifest() Manifest {
 				AllowedEmitterOnly: []Allowance{
 					{JSONName: "gate", Reason: "the MCP stage DTO does not consume gate rendering"},
 					{JSONName: "resolved_model", Reason: "the MCP stage DTO does not consume model rendering"},
-					{JSONName: "acceptance_provision_entitlement", Reason: "consumed by the MCP dispatch preflight (#5991), which adds the Stage DTO field; this slice (#5989) does not touch backend/internal/mcpserver"},
 				},
 			},
 			// ---- ModeExact leaf pairs (round-trip both ways) ----

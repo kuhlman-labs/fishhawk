@@ -52,9 +52,10 @@ ADR-160's spec-declared acceptance provisioner (#5989) adds the ModeExact pair
 `upload.AcceptanceProvision`, which the runner executes since #5990), also
 pinned by the shared golden `testdata/wire/acceptance_provision_prompt.json`
 (the backend test renders it from the real signed `/prompt`; the runner test
-decodes it into `FetchedPrompt`). The `stage_read_api` pair carries an
-`acceptance_provision_entitlement` emitter-only allowance until the MCP
-dispatch preflight (#5991) adds the field to its `Stage` DTO.
+decodes it into `FetchedPrompt`). The `stage_read_api` pair checks that the MCP
+`Stage` consumes the server's `acceptance_provision_entitlement` verdict for
+dispatch preflight (#5991). Only `gate` and `resolved_model` remain emitter-only
+in this ModeSubset pair. `TestSeedManifest_StageReadEntitlement` pins the list.
 
 The inbox (#5939) adds seven pairs consumed by `cli/internal/httpclient/inbox.go`.
 `TestSeedManifest_Inbox` checks their modes, allowances and covered files.
