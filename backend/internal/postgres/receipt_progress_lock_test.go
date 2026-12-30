@@ -186,7 +186,7 @@ func checkProgressRelease(t *testing.T, ctx context.Context, db historicalDB, pi
 }
 
 func TestReceiptProgressLockTiming(t *testing.T) {
-	for _, tc := range []struct {
+	cases := []struct {
 		name      string
 		up, late  bool
 		inherited int
@@ -200,7 +200,9 @@ func TestReceiptProgressLockTiming(t *testing.T) {
 		{"late-writer", false, true, 0},
 		{"free-up", true, false, 0},
 		{"free-down", false, false, 0},
-	} {
+	}
+	runLockCases(len(cases), func(i int) {
+		tc := cases[i]
 		t.Run(tc.name, func(t *testing.T) {
 			timer := pg16StartTiming(t)
 			defer timer.done()
@@ -240,7 +242,7 @@ func TestReceiptProgressLockTiming(t *testing.T) {
 			}
 			checkReversalFailure(t, dsn, before, target, err, code, reason)
 		})
-	}
+	})
 }
 
 // Use one simple Query message for the shipped prologue and observation.

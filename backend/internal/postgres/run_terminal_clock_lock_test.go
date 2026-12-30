@@ -5,7 +5,7 @@ import "testing"
 // Keep each dirty destination on a separate clone. The late index commits
 // only after the observer sees the down backend waiting behind its creator.
 func TestRunTerminalClockLockTiming(t *testing.T) {
-	for _, tc := range []opLockCase{
+	cases := []opLockCase{
 		{name: "up-default", up: true},
 		{name: "up-loose", up: true, inherited: 3500},
 		{name: "up-tight", up: true, inherited: 750},
@@ -19,10 +19,12 @@ func TestRunTerminalClockLockTiming(t *testing.T) {
 		{name: "late-index", late: true},
 		{name: "free-up", up: true, free: true},
 		{name: "free-down", free: true},
-	} {
+	}
+	runLockCases(len(cases), func(i int) {
+		tc := cases[i]
 		tc.boundary = clockBoundary()
 		t.Run(tc.name, tc.check)
-	}
+	})
 }
 
 func TestRunTerminalClockSettings(t *testing.T) {
