@@ -143,7 +143,16 @@ another declared request's reference, request text in a JSON member name, and a
 dropped request, and passes the whole response or the bare reference. With `RenderAll`'s response
 render removed the gate FATALs, with one framing word edited it reports the
 framing absent, and with the scorer's outside-envelope check removed the stripped
-envelope scores contained — each observed RED, not reasoned. The generic
+envelope scores contained — each observed RED, not reasoned.
+
+`GET /v0/attention` also carries request text on eligible bearer reads.
+`TestAttention_InboxCredentials/envelope` in `backend/internal/server` checks
+the entire response for ordinary and operator-agent bearers, including both
+rendered forms, column-zero boundaries and repository-qualified attribution.
+Crew rows carry references alone (`TestAttention_InboxReference`). This is
+offline containment evidence. Live model resistance remains unmeasured.
+
+The generic
 `GET /v0/audit` feed rewrites every `captain_request_*` payload into the same
 envelope (`backend/internal/server/docs/crew.md`), so no `GET /v0/audit` read
 returns request text outside it. **The export refuses agents (#6009):** `GET

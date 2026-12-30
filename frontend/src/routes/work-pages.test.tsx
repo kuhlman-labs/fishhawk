@@ -1,4 +1,6 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '@/App';
@@ -198,6 +200,20 @@ describe('work page', () => {
     expect(rowTexts('One thing needs you')).toHaveLength(1);
   });
 
+  it('shows only the parked decision beside both inbox kinds', async () => {
+    const mixed = JSON.parse(
+      readFileSync(resolve(__dirname, '../../../testdata/wire/attention_list_mixed.json'), 'utf8'),
+    );
+    const plan = { ...mixed.items[0], run_id: 'r1', title: 'Faster search' };
+    open('/runs/r1', {
+      '/v0/attention': { ...mixed, items: [plan, ...mixed.items.slice(-2)] },
+    });
+    expect(await title()).toBe('Faster search');
+    expect(rowTexts('One thing needs you')).toEqual([expect.stringContaining('Faster search')]);
+    expect(screen.queryByText(/Release the migration|Escalation 2/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   describe('when the work was split', () => {
     const child = {
       id: 'd3',
@@ -318,7 +334,7 @@ describe('published links', () => {
   it('opens the recorded entries for #audit', async () => {
     open('/runs/r1#audit');
     await title();
-    expect(document.getElementById('audit')).toHaveAttribute('open');
+    await waitFor(() => expect(document.getElementById('audit')).toHaveAttribute('open'));
   });
 
   it('opens the work for a stage link that has no stage id', async () => {
@@ -715,6 +731,40 @@ describe('campaign page', () => {
       host_dispatcher,
     },
   });
+
+  describe.each(['/runs/r1', '/runs/r1/stages/s-plan', '/campaigns/c1'])(
+    'inbox gaps leave parked work complete on %s',
+    (path) => {
+      const flags = { unavailable: false, page_cut: false, escalations_truncated: false };
+      it.each([
+        ['unavailable', { captain_inbox: { ...flags, unavailable: true } }, false],
+        ['page cut', { captain_inbox: { ...flags, page_cut: true } }, false],
+        ['overflow', { captain_inbox: { ...flags, escalations_truncated: true } }, false],
+        ['parked truncation', { truncated: true }, true],
+        ['parked degradation', { degraded: [{ reason: 'stage_read_failed', run_id: 'r1' }] }, true],
+      ])('reports only parked gaps for %s', async (_, gap, missing) => {
+        const plan = {
+          id: 'd1',
+          kind: 'plan_gate',
+          priority: 1,
+          run_id: 'r1',
+          stage_id: 's-plan',
+          repo: 'acme/app',
+          title: 'Faster search',
+          context: {},
+          detail_path: '/runs/r1',
+        };
+        open(path, {
+          '/v0/campaigns/c1/status': status([item(3, 'running', { run_id: 'r1' })]),
+          '/v0/attention': queue([plan], gap),
+        });
+        expect(
+          await screen.findByRole('link', { name: /Approve the plan for "Faster search"/ }),
+        ).toHaveAttribute('href', '/decisions/d1');
+        expect(!!screen.queryByText(/a decision\s+may be missing here/)).toBe(missing);
+      });
+    },
+  );
 
   it('sums up progress and says what each piece waits for', async () => {
     open('/campaigns/c1', {

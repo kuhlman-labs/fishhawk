@@ -12684,30 +12684,69 @@ components:
         pull_request_url: { type: string }
     AttentionList:
       type: object
-      description: GET /v0/attention body (E40.1 / #1713).
+      description: Read-only Needs You queue with independent parked and captain inbox completeness.
       required: [items, degraded, truncated, scanned_runs]
+      if:
+        properties:
+          items:
+            contains:
+              properties:
+                kind: { enum: [captain_request, crew_escalation] }
+      then:
+        required: [captain_inbox]
+        properties:
+          captain_inbox:
+            properties:
+              unavailable: { const: false }
       properties:
         items:
           type: array
           description: |
-            Ranked by `priority` ASC, then `since` ASC, then `id` ASC. An item
-            without `since` ranks before every timed item of its priority.
+            Parked decisions first by priority, since (unknown first) and id
+            ascending. Priority 11 follows in the combined captain list order.
           items: { $ref: '#/components/schemas/AttentionItem' }
         degraded:
           type: array
-          description: |
-            Contributions the response could not include. Non-empty means the
-            list is INCOMPLETE — render it as such even when `items` is empty.
+          description: Missing parked contributions, even when no parked item is present.
           items: { $ref: '#/components/schemas/AttentionDegraded' }
         truncated:
           type: boolean
           description: |
-            The candidate-run scan hit its 100-run cap (the oldest runs are
-            kept, the newest left out), or the ranked list was cut at `limit`. Campaign-scan truncation is reported in `degraded`
-            as `campaign_scan_truncated` instead.
+            The candidate-run scan hit its 100-run cap (oldest kept) or
+            parked decisions alone exceeded the page limit. Campaign scan
+            truncation appears in degraded as campaign_scan_truncated.
         scanned_runs:
           type: integer
           description: Candidate runs examined after account and repo narrowing.
+        captain_inbox:
+          type: object
+          description: |
+            Present only for an eligible caller with a configured Desk.
+            Success includes the visible history count and fixed notice even
+            on an empty page. An unavailable inbox contributes no items.
+          additionalProperties: false
+          required: [unavailable, page_cut, escalations_truncated]
+          properties:
+            unavailable: { type: boolean, description: Desk failure including scan overflow or local deadline. }
+            page_cut: { type: boolean, description: Visible Desk rows exceeded the slots left after parked decisions. }
+            escalations_truncated: { type: boolean, description: The Desk capped visible references before paging. }
+            closed_escalation_count: { type: integer, minimum: 0 }
+            escalation_completeness_notice:
+              $ref: '#/components/schemas/CaptainRequestList/properties/escalation_completeness_notice'
+          if:
+            properties:
+              unavailable: { const: true }
+          then:
+            properties:
+              page_cut: { const: false }
+              escalations_truncated: { const: false }
+              closed_escalation_count: false
+              escalation_completeness_notice: false
+          else:
+            required: [closed_escalation_count, escalation_completeness_notice]
+            properties:
+              closed_escalation_count: true
+              escalation_completeness_notice: true
     AttentionDegraded:
       type: object
       required: [reason]
@@ -12737,11 +12776,52 @@ components:
         detail: { type: string, description: 'Human-readable detail: an error message, a gap list, or a count.' }
     AttentionItem:
       type: object
-      required: [id, kind, priority, repo, title, context, detail_path]
+      required: [id, kind, priority, repo, title, context]
+      if:
+        properties:
+          kind: { enum: [captain_request, crew_escalation] }
+      then:
+        properties:
+          priority: { const: 11 }
+          detail_path: false
+          run_id: false
+          campaign_id: false
+          stage_id: false
+          concern_id: false
+          amendment_id: false
+          context: { maxProperties: 1 }
+        if:
+          properties:
+            kind: { const: captain_request }
+        then:
+          required: [since]
+          properties:
+            since: true
+            context:
+              required: [captain_request]
+              properties:
+                captain_request: true
+        else:
+          properties:
+            context:
+              required: [crew_escalation]
+              properties:
+                crew_escalation: true
+            repo: { const: '' }
+            since: false
+      else:
+        required: [detail_path]
+        properties:
+          detail_path: { minLength: 1 }
+          priority: { maximum: 10 }
+          context:
+            properties:
+              captain_request: false
+              crew_escalation: false
       properties:
         id:
           type: string
-          description: Stable identity of the decision's subject (stage, amendment, concern or campaign id).
+          description: 'Parked subject ID, captain_request:<ID> or crew_escalation:<sequence>.'
         kind:
           type: string
           enum:
@@ -12755,11 +12835,13 @@ components:
             - paged_concern
             - review_gate
             - attend_human_led_campaign
+            - captain_request
+            - crew_escalation
         priority:
           type: integer
           minimum: 1
-          maximum: 10
-          description: Fixed per kind, 1 = most urgent (order as in the `kind` enum).
+          maximum: 11
+          description: Parked priorities 1 through 10 in enum order, then both inbox kinds at 11.
         run_id: { $ref: '#/components/schemas/UUID' }
         campaign_id: { $ref: '#/components/schemas/UUID' }
         stage_id: { $ref: '#/components/schemas/UUID' }
@@ -12771,7 +12853,7 @@ components:
         detail_path:
           type: string
           description: |
-            SPA-relative link target — `/runs/{run_id}`,
+            Required for every parked kind. SPA-relative link target — `/runs/{run_id}`,
             `/runs/{run_id}/stages/{stage_id}` or `/campaigns/{campaign_id}`.
             No kind links to an audit entry.
         since:
@@ -12786,6 +12868,7 @@ components:
               `deploy_approval`, `review_gate`: when the stage entered its
               parked state. For a `review_gate` the agent reviews that follow
               the park are included in the wait.
+            - `captain_request` uses raised_at. Crew references omit since.
             - `scope_amendment`: when the agent requested it.
             - `acceptance_disposition`: when the acceptance stage ended.
             - `split_verdict`, `paged_concern`: when the concern was raised.
@@ -12818,6 +12901,19 @@ components:
         and for a split additionally `confirmation_note`, `dispute_reasons`;
         `attend_human_led_campaign` → `epic_ref`, `human_led_refs`, `detail`.
       properties:
+        captain_request:
+          allOf:
+            - $ref: '#/components/schemas/CaptainRequestResponse'
+            - type: object
+              required: [open_blocks]
+              properties:
+                open_blocks: { type: integer, minimum: 0 }
+                sent_sequence: false
+                state: { const: open }
+                request:
+                  properties:
+                    state: { const: open }
+        crew_escalation: { $ref: '#/components/schemas/EscalationReference' }
         plan_summary: { type: string }
         review_verdicts:
           type: array
@@ -16241,6 +16337,30 @@ components:
       oneOf:
         - $ref: '#/components/schemas/CaptainRequest'
         - $ref: '#/components/schemas/CaptainRequestAgentResponse'
+    EscalationReference:
+      type: object
+      additionalProperties: false
+      required: [sent_sequence, sender_role, anchor, age_seconds]
+      properties:
+        sent_sequence: { type: integer, format: int64, minimum: 1 }
+        sender_role: { type: string, description: Validated crew sender role. }
+        age_seconds: { type: integer, format: int64, minimum: 0, description: 'Whole seconds since send, floored at zero.' }
+        anchor:
+          type: object
+          additionalProperties: false
+          minProperties: 1
+          maxProperties: 1
+          properties:
+            run_id: { type: string, format: uuid }
+            repository:
+              type: string
+              description: Repository path including nested paths.
+              maxLength: 255
+              pattern: '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$'
+            issue_ref:
+              type: string
+              description: 'Exactly owner/name#<n> with a positive decimal int64 issue number.'
+              pattern: '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[1-9][0-9]*$'
     CaptainRequestList:
       type: object
       description: |
@@ -16272,29 +16392,7 @@ components:
                       open_blocks: { type: integer }
                       kind: false
                       sent_sequence: false
-              - type: object
-                additionalProperties: false
-                required: [sent_sequence, sender_role, anchor, age_seconds]
-                properties:
-                  sent_sequence: { type: integer, format: int64, minimum: 1 }
-                  sender_role: { type: string, description: Validated crew sender role. }
-                  age_seconds: { type: integer, format: int64, minimum: 0, description: 'Whole seconds since send, floored at zero.' }
-                  anchor:
-                    type: object
-                    additionalProperties: false
-                    minProperties: 1
-                    maxProperties: 1
-                    properties:
-                      run_id: { type: string, format: uuid }
-                      repository:
-                        type: string
-                        description: Repository path including nested paths.
-                        maxLength: 255
-                        pattern: '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$'
-                      issue_ref:
-                        type: string
-                        description: 'Exactly owner/name#<n> with a positive decimal int64 issue number.'
-                        pattern: '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[1-9][0-9]*$'
+              - $ref: '#/components/schemas/EscalationReference'
         next_cursor: { type: string, description: Absent on the last page. }
         closed_escalation_count:
           type: integer
@@ -25382,12 +25480,12 @@ paths:
   /v0/attention:
     get:
       operationId: listAttention
-      summary: Cross-run attention queue ("Needs You")
+      summary: List parked decisions, captain requests and crew escalations
       description: |
-        E40.1 / #1713. One prioritized list of every decision currently parked
-        on a human, across runs and campaigns. A pure read-only PROJECTION of
+        Needs You combines parked run and campaign decisions with the
+        eligible caller’s captain inbox. A pure read-only PROJECTION of
         already-recorded state: it writes nothing and mints no audit entry.
-        Ten item kinds, ranked by a fixed priority then oldest-first then `id`:
+        Ten parked kinds rank by fixed priority then oldest-first then `id`:
         `plan_gate` (1, a plan stage in `awaiting_approval`), `clarification`
         (2, a stage in `awaiting_input`), `scope_amendment` (3, a mid-stage
         amendment still `pending`), `scope_completeness` (4, a stage in
@@ -25422,10 +25520,28 @@ paths:
         stage waiting for a retry, a dispatch hold, a stopped host dispatcher,
         and a campaign's run-level decision marker.
 
-        **Outside this queue.** Read `GET /v0/captain-requests` for open captain
-        requests and captain-addressed escalation references. Now skips the
-        references until #5940.
-        An empty, complete list says nothing about either.
+        **Captain inbox (ADR-159 D5).** After the parked scans, one open
+        Desk list uses the same account (NULL only for an accountless reader)
+        and repository visibility before counts and limits. A missing Desk or
+        an admitted run-bound, first-officer seat, watch seat or host dispatcher
+        subject omits both `captain_inbox` and its rows without an audit append.
+        Existing route fences still apply.
+
+        Both inbox kinds have priority 11, a fixed title and no work IDs or
+        `detail_path`. The `captain_request` context carries the list response
+        with open_blocks, structured for sessions and both complete CAPTAIN
+        REQUEST envelopes for every bearer. The display-only `crew_escalation`
+        context carries only sequence, role, one anchor and age. Order by open
+        blocks descending, exact raise or send time ascending, source (request
+        first), then kind and numeric ID or numeric sequence.
+
+        The supplemental read gets 250 ms or the shorter parent deadline.
+        Local expiry (including during visibility), request scan overflow and
+        Desk errors discard the inbox and set only `unavailable` true. An
+        independent visibility failure still fails the whole read with 503.
+        On success `page_cut` reports an inbox cut even with zero slots left.
+        `escalations_truncated` reports only the Desk reference cap. Check
+        these flags separately from parked `truncated` and `degraded`.
 
         **Server-check concerns (ADR-143 D1 / #5228).** A concern with
         `provenance: server_check` can be cleared only from a Web UI session,
@@ -25447,7 +25563,7 @@ paths:
 
         **Bounded scans, visible completeness.** At most 100 non-terminal runs
         (`pending` + `running`) are scanned, and the OLDEST are kept — a bite
-        sets `truncated: true`, as does cutting the ranked list at `limit`. At most
+        sets `truncated: true`, as does cutting the parked list at `limit`. At most
         25 runs build a gate view for concern items per request; the rest
         contribute no reviewer-raised concern items and are reported as a
         `gate_view_budget_exhausted` entry in `degraded` (their server-check
@@ -25456,10 +25572,10 @@ paths:
         50 campaigns are scanned in each of `pending`, `running`, `paused` and
         `awaiting_human`, the newest kept; a bite appends
         `campaign_scan_truncated` to `degraded`. A client MUST treat
-        `truncated: true` or a non-empty `degraded` as "this list is
+        `truncated: true` or a non-empty `degraded` as "the parked list is
         incomplete", including when `items` is empty.
 
-        **Visible degradation.** Only the run repository is required. Every
+        **Parked degradation.** Only the run repository is required. Every
         other store is optional and every per-run read is independent: a nil
         store or a failed read appends a named reason to `degraded` and drops
         only that contribution — the page still renders.
@@ -25477,7 +25593,7 @@ paths:
       parameters:
         - name: limit
           in: query
-          description: Maximum items returned after ranking. A cut sets `truncated`.
+          description: Global item limit. Parked decisions take the first slots.
           schema: { type: integer, minimum: 1, default: 100, maximum: 500 }
       responses:
         '200':

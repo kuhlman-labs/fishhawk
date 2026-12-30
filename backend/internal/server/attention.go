@@ -21,17 +21,17 @@ import (
 
 // GET /v0/attention (E40.1 / #1713) is the cross-run "Needs You" queue: one
 // prioritized, account- and repo-narrowed list of every decision currently
-// parked on a human. It is a pure PROJECTION of already-recorded state — it
-// writes nothing, mints no audit entry, and reuses the existing derivations
+// parked on a human followed by the eligible caller's captain inbox. This
+// projection writes nothing, mints no audit entry and reuses the derivations
 // (acceptanceGateState, buildGateView, campaign.NextEligible) rather than
 // re-deriving any gate rule. Long-form contract: backend/internal/server/README.md
 // § "Attention queue".
 //
-// Every read beyond the run scan is INDEPENDENTLY degradable: a nil store or a
-// per-run read error appends a named reason to degraded[] and drops only that
+// Each parked read beyond the run scan degrades independently. A nil store
+// or per-run read error adds a reason to degraded[] and drops only that
 // contribution. Only the run repository is required. Completeness is never
 // silent — both bounded scans (runs, campaigns) and the gate-view budget
-// report when they bite.
+// report when they bite. The inbox reports its own gaps separately.
 
 const (
 	// attentionRunScanLimit bounds the candidate non-terminal runs scanned per
@@ -66,12 +66,14 @@ const (
 	attentionKindPagedConcern          = "paged_concern"
 	attentionKindReviewGate            = "review_gate"
 	attentionKindAttendHumanLed        = "attend_human_led_campaign"
+	attentionKindCaptainRequest        = "captain_request"
+	attentionKindCrewEscalation        = "crew_escalation"
 )
 
-// attentionPriority is the fixed rank table (1 = most urgent). Items sort by
+// attentionPriority is the fixed rank table (1 = most urgent). Parked items sort by
 // (priority ASC, since ASC, id ASC), so the order is total and stable. The
 // kinds that hold up an agent mid-work come before the ones that hold up
-// finished work.
+// finished work. Both priority 11 kinds retain the combined Desk order.
 var attentionPriority = map[string]int{
 	attentionKindPlanGate:              1,
 	attentionKindClarification:         2,
@@ -83,6 +85,8 @@ var attentionPriority = map[string]int{
 	attentionKindPagedConcern:          8,
 	attentionKindReviewGate:            9,
 	attentionKindAttendHumanLed:        10,
+	attentionKindCaptainRequest:        11,
+	attentionKindCrewEscalation:        11,
 }
 
 // Degraded reasons — machine-readable names for a contribution the response
@@ -112,10 +116,11 @@ type attentionResponse struct {
 	Items    []attentionItem     `json:"items"`
 	Degraded []attentionDegraded `json:"degraded"`
 	// Truncated is true when the candidate-run scan hit attentionRunScanLimit
-	// or the item list was cut at ?limit. Campaign-scan truncation is reported
+	// or the parked list was cut at ?limit. Campaign-scan truncation is reported
 	// as a campaign_scan_truncated degraded entry instead.
-	Truncated   bool `json:"truncated"`
-	ScannedRuns int  `json:"scanned_runs"`
+	Truncated    bool            `json:"truncated"`
+	ScannedRuns  int             `json:"scanned_runs"`
+	CaptainInbox *attentionInbox `json:"captain_inbox,omitempty"`
 }
 
 // attentionDegraded names one contribution the response could not include.
@@ -126,11 +131,10 @@ type attentionDegraded struct {
 	Detail     string `json:"detail,omitempty"`
 }
 
-// attentionItem is one parked decision.
+// attentionItem is one parked decision, captain request or crew reference.
 type attentionItem struct {
-	// ID is the stable identity of the thing the decision is about (the stage,
-	// amendment, concern or campaign id) — the final sort tiebreak and a
-	// client key.
+	// ID is the parked subject's identity (the final parked tiebreak) or
+	// the inbox kind followed by a colon and its request ID or sequence.
 	ID          string           `json:"id"`
 	Kind        string           `json:"kind"`
 	Priority    int              `json:"priority"`
@@ -142,18 +146,20 @@ type attentionItem struct {
 	Repo        string           `json:"repo"`
 	Title       string           `json:"title"`
 	Context     attentionContext `json:"context"`
-	// DetailPath is the SPA-relative link target: /runs/{id},
+	// DetailPath is the parked decision's SPA-relative link target: /runs/{id},
 	// /runs/{id}/stages/{id} or /campaigns/{id}. Emitted server-side so the
 	// link rules live in one place.
-	DetailPath string `json:"detail_path"`
-	// Since is when the wait began (#6519). Nil, and absent on the wire, when
-	// that time was never recorded; no other time is ever put in its place.
+	DetailPath string `json:"detail_path,omitempty"`
+	// Since is when the wait began (#6519). Absent for crew references
+	// and waits with no recorded time.
 	Since *time.Time `json:"since,omitempty"`
 }
 
 // attentionContext is the one-screen decision context. Which fields are set
 // depends on the item kind (see the OpenAPI AttentionContext schema).
 type attentionContext struct {
+	CaptainRequest any                  `json:"captain_request,omitempty"`
+	CrewEscalation *escalationReference `json:"crew_escalation,omitempty"`
 	// plan_gate
 	PlanSummary    string                   `json:"plan_summary,omitempty"`
 	ReviewVerdicts []attentionReviewVerdict `json:"review_verdicts,omitempty"`
@@ -268,6 +274,14 @@ func (c *attentionCollector) add(it attentionItem) {
 // repo-visibility filter drops rows the caller cannot read — a filter fault
 // fails the WHOLE request CLOSED (503), never a partially-narrowed page.
 func (s *Server) handleListAttention(w http.ResponseWriter, r *http.Request) {
+	var list attentionListFunc
+	if desk := s.cfg.CaptainRequestDesk; desk != nil {
+		list = desk.List
+	}
+	s.listAttention(w, r, list)
+}
+
+func (s *Server) listAttention(w http.ResponseWriter, r *http.Request, list attentionListFunc) {
 	if !s.requireWriteScope(w, r, scopeGateViewRead) {
 		return
 	}
@@ -380,6 +394,11 @@ func (s *Server) handleListAttention(w http.ResponseWriter, r *http.Request) {
 	resp.Degraded = col.degraded
 	if resp.Degraded == nil {
 		resp.Degraded = []attentionDegraded{}
+	}
+	if list != nil && captainRequestRefusedActor(IdentityFrom(ctx).Subject) == "" {
+		if !s.appendAttentionInbox(w, r, filter, list, limit, &resp) {
+			return
+		}
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }

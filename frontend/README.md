@@ -40,8 +40,10 @@ changes don't pay the install/test cost.
 - `src/run-narrative/` — the evidence page's data layer
   (#1715): pure derivations (`narrative.ts`) and the composed loader
   (`use-run-narrative.ts`). See "Evidence data layer" below.
-- `src/decisions/` — one screen per decision at `/decisions/:itemId`, built to
+- `src/decisions/` — one screen per parked decision at `/decisions/:itemId`, built to
   the style guide. See "Decision screens" below.
+- `src/requests/` — a captain request, its answers and its receipt at
+  `/requests/<repository>/<ID>`.
 - `src/record/` — the record: sentences for entries (`sentences.ts`), filters,
   the merged feed and the tampering check. See "The record" below.
 - `src/now/` — what each row on Now says: the question for a decision, and the
@@ -159,10 +161,10 @@ segment, and never in a normal checkout.
 
 ## Now, the home page
 
-`/` renders `src/routes/now.tsx` from `GET /v0/attention` (decisions),
-`GET /v0/captain-requests` (captain requests and escalation references) and
-`GET /v0/work` (work in progress and shipped work). `useLive` checks these every
-30 seconds while the tab is visible.
+`/` renders `src/routes/now.tsx`. Needs You reads `GET /v0/attention?limit=500`
+for parked decisions followed by open captain requests and crew escalation
+references in Desk order. `GET /v0/work` supplies work in progress and shipped
+work. `useLive` checks both every 30 seconds while the tab is visible.
 
 - **Never a false all-clear.** "Nothing needs you" needs a complete, current
   answer. An incomplete one counts from below ("At least two things need you"),
@@ -171,10 +173,11 @@ segment, and never in a normal checkout.
   new".
 - **The server ranks and names.** Rows keep the server's order. Unknown work
   states are shown as unknown. See Captain requests for skipped list entries.
-- **Work with a waiting decision is listed once**, so the sections add up to the
-  total. The total is left out when either list is incomplete.
-- **Shared wire fixtures.** The backend pins `testdata/wire/attention_list.json`
-  and `testdata/wire/captain_request_list.json`. Now tests read both directly.
+- **Count each item once.** Inbox rows count toward Needs You. They add no work
+  to the total. A parked decision and its work count once toward the work total.
+  Hide the total while either check is incomplete.
+- **Shared wire fixtures.** Now tests read `attention_list.json`,
+  `attention_list_mixed.json` and `captain_request_list.json` in `testdata/wire/`.
 
 `/runs` and `/campaigns` are the two lists under "All work"
 (`src/routes/all-work.tsx`). Published GitHub comments link to `/runs/...` and
@@ -182,8 +185,8 @@ segment, and never in a normal checkout.
 
 ## Decision screens
 
-Every decision has its own screen at `/decisions/:itemId` (`src/decisions/`),
-built to the [style guide](STYLE_GUIDE.md). The queue holds no forms.
+Parked decisions use `/decisions/:itemId` (`src/decisions/`) or link to the work.
+Neither inbox kind offers controls on that route. The queue holds no forms.
 
 | Kind                             | Answers          | Endpoint                                                   |
 | -------------------------------- | ---------------- | ---------------------------------------------------------- |
@@ -216,26 +219,50 @@ built to the [style guide](STYLE_GUIDE.md). The queue holds no forms.
 ## Captain requests
 
 An agent can ask the captain a question or give the captain a task (ADR-159).
-Now lists the open ones after the decisions (`src/now/needs.ts`), and each has a
-screen at `/requests/<repository>/<number>` (`src/requests/`); the repository can have
-more than two parts.
+Now links a structured session request to `/requests/<repository>/<ID>`. The
+repository may have more than two parts. A part equal to `.` or `..` makes the
+row text only because browsers would change the path.
 
-- **Pagination.** Now follows `next_cursor` even past pages with no requests.
-  It reads up to 20 pages of 200 entries within one eight-second deadline.
-  A remaining cursor, `escalations_truncated`, a timeout or a failed page
-  keeps earlier requests visible with an incomplete check. Only an unconfigured
-  first response means the server has no requests.
-- **Interim display until #5940.** Now links only recognized session decisions
-  and actions, in server order. It skips escalation references and unfamiliar
-  or conflicting shapes without adding rows, links or controls. When both
-  reads finish and Now skips entries, it says it cannot show them yet.
-  A read failure keeps the loading warning. Either way, Now shows a lower
-  bound or an incomplete check and never an all-clear. The fixed escalation
-  notice alone does not affect completeness.
-- **All of it is the asker's text**, including the command, which Fishhawk never
-  runs, and the name an asker gives itself, which proves nothing.
-- **An answer is an instruction to the asker.** It approves no work and changes
-  no step, and the screen says so.
+- **Sources.** Use the attention inbox directly, including a complete empty
+  inbox. If the server omits both metadata and inbox rows, sets `page_cut` or
+  reports `unavailable` (including expiry of its 250 ms read), start
+  `GET /v0/captain-requests` at page one. Replace the inbox with the paged
+  result. Keep the known prefix if the read fails before any usable rows.
+  A complete refill clears the cut or unavailable warning.
+- **Pagination.** Follow `next_cursor` even across empty pages, up to 20 pages
+  of 200 entries in eight seconds or the remaining 20-second page deadline
+  less 250 ms, whichever is shorter. A request repeated on a later page makes
+  the check incomplete even when the cursor ends. The same holds for a
+  repeated crew sequence. Keep the first occurrence. A remaining cursor,
+  timeout, failed page or `escalations_truncated` also leaves a gap. Only a
+  legacy server's unconfigured first page establishes an absent Desk.
+- **Independent warnings.** Missing metadata on a new inbox row, unknown or
+  conflicting entries and bearer envelopes preclude an all-clear. Skip unreadable
+  entries. A read failure takes precedence over the skipped-entry warning.
+  Keep parked decisions visible. Only parked `truncated` and `degraded` affect
+  the decision check on work pages. The fixed escalation notice and closed
+  count appear even on empty success and alone indicate no gap.
+- **Crew references.** Show the sequence, sender role, anchor and age as text.
+  Give the read and decision instructions in the [style guide](STYLE_GUIDE.md).
+  The page never fetches messages or offers a ruling.
+- **Read before replying.** Fetch `GET /v0/captain-requests/{id}?repository=…`
+  again on the request route. Use the structured D6 fields and treat the
+  command as inert text. A reply approves no work and changes no step.
+- **Answers.** Send one key or Other with required text. A decision reason is
+  optional. An action accepts done with an optional reason or declined with
+  a required reason. Dismiss requires `moot`, `answered_elsewhere`, `duplicate`
+  or `misaddressed` and a note. Trim text and limit each field to 500 characters.
+  The qualified answer or dismiss POST uses session cookies, `X-CSRF-Token`
+  and `X-Fishhawk-Confirmation: web_ui`.
+- **Receipts.** Only success returns to Now. Keep the server's flags visible
+  through a failed refresh and on closed deep links. Neither open list can
+  recover earlier or external replies on a fresh load. That part of ADR-159 D3
+  remains open.
+
+Run `pnpm exec vitest run src/requests/request.test.tsx` here and
+`scripts/test single -run '^TestAttention_WebUISession$' ./backend/internal/server/`
+at the repository root. Both use the reply bodies in
+`testdata/wire/captain_request_inbox.json`.
 
 ## Work pages
 
