@@ -86,7 +86,7 @@ other backend entries and the other provider's file.
 ### Rollout and rollback
 
 Before merge, the operator records the dry-run summary from
-`fishhawkd token migrate --db "$FISHHAWKD_DATABASE_URL"` without `--apply`.
+the [token-migrate](../../../.agents/skills/token-migrate/SKILL.md) skill.
 Review active unbound OAuth tokens and literal reserved scopes separately.
 On 0140 every row is unbound. This read-only inventory can flag an ID in
 both groups.

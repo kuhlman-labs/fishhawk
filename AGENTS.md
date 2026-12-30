@@ -70,7 +70,7 @@ ADRs before choosing boundaries.
 | Drive runs, reviews or campaigns | [operating model](docs/OPERATING_MODEL.md), [grooming runbook](docs/GROOMING_RUNBOOK.md), Fishhawk MCP runbook |
 | Documentation, public site, generated reference | [documentation rules](docs/agents/documentation.md) |
 | Workflow/plan schema or REST API | `spec-change`; [change checklists](docs/agents/change-checklists.md), [workflow reference](docs/spec/workflow-v2.md), [API companion](docs/api/v0.md) |
-| Handler authorization or audit category | [change checklists](docs/agents/change-checklists.md): token-impact inventory, migration, category registry and comment surfaces |
+| Handler authorization or audit category | [change checklists](docs/agents/change-checklists.md): token-impact inventory (`token-migrate`), migration, category registry and comment surfaces |
 | New Go module | `new-go-module`; [change checklists](docs/agents/change-checklists.md) |
 | Tests, fixtures, security-control tests, check-then-use, cross-module wire types | [testing rules](docs/agents/testing.md) |
 | GitHub Actions, CI or publishing | [verification guide](docs/agents/verification.md) § Required GitHub Actions validation; [scripts contract](scripts/README.md) |

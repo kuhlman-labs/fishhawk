@@ -780,6 +780,37 @@ func TestRunVerifyFixLoop_AbsorbRefusedWhenRerunSkipped(t *testing.T) {
 	assertRefused(t, f, res, tree, log, 1, 1, absorbRefusedRerunNotExecuted)
 }
 
+func TestRunVerifyFixLoop_AbsorbPlumbingRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		prepare      func(*testing.T, string)
+	}{
+		{"stage", absorbRefusedRerunNotExecuted, func(t *testing.T, _ string) { failStageScoped(t) }},
+		{"commit", absorbRefusedRerunNotExecuted, func(t *testing.T, _ string) { failCommitWIPFrom(t, 1) }},
+		{"nothing_to_commit", absorbRefusedTreeChanged, func(t *testing.T, repo string) {
+			gitRunnerFor(t, repo)("restore", "--source=HEAD", "--staged", "--worktree", "--", "moda/a/a.go")
+		}},
+		{"rev_parse_then_reset", absorbRefusedRerunNotExecuted, func(t *testing.T, _ string) { failRevParseHEAD(t) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAbsorbFixture(t, 0,
+				absorbStep{pkgs: "moda/a", out: absorbPassOut},
+				absorbOutsideStep(goodAbsorbAttest()),
+			)
+			base := gitHead(t, f.repo)
+			t.Cleanup(func() { flakeAbsorbBeforeRerunFn = nil })
+			flakeAbsorbBeforeRerunFn = func() { tc.prepare(t, f.repo) }
+
+			res, tree, log := f.run(t, cappedInvoker(t, 1, nil))
+			f.assertCalls(t)
+			assertRefused(t, f, res, tree, log, 1, 1, tc.reason)
+			if got := gitHead(t, f.repo); got != base {
+				t.Errorf("HEAD = %s, want original commit %s", got, base)
+			}
+		})
+	}
+}
+
 func TestRunVerifyFixLoop_AbsorbRefusedOnTreeChange(t *testing.T) {
 	f := newAbsorbFixture(t, 0,
 		absorbStep{pkgs: "moda/a", out: absorbPassOut},
