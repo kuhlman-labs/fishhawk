@@ -172,7 +172,11 @@ SELECT EXISTS (SELECT FROM public.runs WHERE idempotency_key IS NOT NULL) AS key
        count(*) FILTER (WHERE public.fishhawk_start_key_occupied(repo, idempotency_key)) AS start_hits,
        count(*) FILTER (WHERE public.fishhawk_legacy_key_occupied(repo, idempotency_key)) AS legacy_hits
 FROM (SELECT repo, idempotency_key FROM public.runs
-      WHERE repo <> '' AND idempotency_key ~ '^[[:graph:]]+$' LIMIT 20) s;
+      WHERE repo <> ''
+        AND idempotency_key ~ '^[[:graph:]]([[:graph:] ]*[[:graph:]])?$'
+        -- The functions' whitespace list. [[:graph:]] can match U+00A0.
+        AND idempotency_key = btrim(idempotency_key, E' \t\n\u000B\f\r\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000')
+      LIMIT 20) s;
 SELECT EXISTS (SELECT FROM public.runs
                WHERE repo = 'no/such-repository' AND idempotency_key = 'no-such-key') AS pair_in_runs,
        EXISTS (SELECT FROM public.operator_action_receipts a
@@ -185,7 +189,8 @@ ROLLBACK;
 
 | Result | Meaning |
 | --- | --- |
-| `keyed_runs` true | Require three equal nonzero counts. Anything else is a stop. |
+| `keyed_runs` true, `sampled` above zero | Require three equal counts. Anything else is a stop. |
+| `keyed_runs` true, `sampled` zero | No stored key fits the sample filter. That is neither positive evidence nor a stop. Replace the `~` condition with `idempotency_key <> ''` and repeat, still without printing a key. The filter then finds every stored key the functions accept. If `sampled` is still zero, continue as for `keyed_runs` false. |
 | `keyed_runs` false | A new installation can have no keyed run. Three zero counts are then expected and do not refuse the installation. They are no positive evidence. Repeat the check once keyed runs exist, before the first use. |
 | `pair_in_runs` or `pair_in_receipts` true | The pair is in use and proves nothing. Choose another pair in both statements and repeat. |
 | Both pair columns false | Require two false answers. |
