@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -430,14 +431,16 @@ func refusalDatabase(t *testing.T) {
 		}
 		checkRefusal(t, db, a, "preflight: "+wantRelease, sessionQuery)
 	})
-	for _, level := range []string{"read uncommitted", "repeatable read", "serializable"} {
-		t.Run("isolation/"+level, func(t *testing.T) {
-			db := newFixture(t)
-			a := newDriverTrial(t, db)
-			a.dsn = migrationURL(t, db) + "&default_transaction_isolation=" + strings.ReplaceAll(level, " ", "%20")
-			checkRefusal(t, db, a, "connect: cutover requires read committed", "startup")
-		})
-	}
+	t.Run("isolation", func(t *testing.T) {
+		db := newFixture(t)
+		for _, level := range []string{"read uncommitted", "repeatable read", "serializable"} {
+			t.Run(level, func(t *testing.T) {
+				a := newDriverTrial(t, db)
+				a.dsn = migrationURL(t, db) + "&default_transaction_isolation=" + strings.ReplaceAll(level, " ", "%20")
+				checkRefusal(t, db, a, "connect: cutover requires read committed", "startup")
+			})
+		}
+	})
 	for _, probe := range barrierProbes() {
 		t.Run("evidence/"+probe.table, func(t *testing.T) {
 			db := newFixture(t)
@@ -498,44 +501,52 @@ func commitDrift(t *testing.T, db *fixture, tc relationDrift) {
 }
 
 func refusalDrifts(t *testing.T) {
-	for _, group := range []struct {
-		projection catalogProjection
-		cases      []relationDrift
-	}{
-		{relations, relationDrifts(t, false)},
-		{keys, keyDrifts(false)},
-		{tracking, trackingDrifts(false)},
-	} {
-		for _, tc := range group.cases {
-			t.Run(group.projection.name+"/"+tc.name, func(t *testing.T) {
-				db := newFixture(t)
-				if tc.name == "filtered-owner" {
-					// SET LOCAL ROLE in the producer ends on COMMIT. Use a
-					// genuine filtered login for this independent session.
-					owner := restrictedOwner(t, db, false)
-					if !value[bool](t, owner.reader, tc.witness) {
-						t.Fatal("owner is not filtered")
-					}
-					checkRefusal(t, db, newDriverTrial(t, owner), "preflight: filtered cutover evidence", "row_security_active")
-					return
-				}
-				commitDrift(t, db, tc)
-				a := newDriverTrial(t, db)
-				if tc.want == "" {
-					publishAttempt(t, db, a, false)
-					return
-				}
-				switch tc.name {
-				case "missing":
-					checkRefusal(t, db, a, "acquire: cutover lock failed: "+clockLock, clockLock)
-				case "replaced", "unlogged":
-					checkRefusal(t, db, a, "preflight: "+wantLocked, lockedHeapsQuery)
-				default:
-					p, problem := firstMismatch(group.projection, tc)
-					checkRefusal(t, db, a, "preflight: cutover "+p.name+": "+problem, p.query)
-				}
-			})
+	var live driftCounter
+	var dispatched atomic.Int32
+	err := dispatchDrifts(refusalCases(t), func(job refusalDrift, serial bool) {
+		t.Run(job.name(), func(t *testing.T) {
+			// Count only children selected by -run.
+			dispatched.Add(1)
+			t.Cleanup(live.enter(serial))
+			runRefusalDrift(t, job)
+		})
+	})
+	if err != nil {
+		t.Error(err)
+	}
+	t.Logf("drift cases=%d active=%d peak=%d", live.seen, live.active, live.peak)
+	if err := live.check(int(dispatched.Load())); err != nil {
+		t.Error(err)
+	}
+}
+
+func runRefusalDrift(t *testing.T, job refusalDrift) {
+	tc := job.tc
+	db := newFixture(t)
+	if tc.name == "filtered-owner" {
+		// SET LOCAL ROLE in the producer ends on COMMIT. Use a
+		// genuine filtered login for this independent session.
+		owner := restrictedOwner(t, db, false)
+		if !value[bool](t, owner.reader, tc.witness) {
+			t.Fatal("owner is not filtered")
 		}
+		checkRefusal(t, db, newDriverTrial(t, owner), "preflight: filtered cutover evidence", "row_security_active")
+		return
+	}
+	commitDrift(t, db, tc)
+	a := newDriverTrial(t, db)
+	if tc.want == "" {
+		publishAttempt(t, db, a, false)
+		return
+	}
+	switch tc.name {
+	case "missing":
+		checkRefusal(t, db, a, "acquire: cutover lock failed: "+clockLock, clockLock)
+	case "replaced", "unlogged":
+		checkRefusal(t, db, a, "preflight: "+wantLocked, lockedHeapsQuery)
+	default:
+		p, problem := firstMismatch(job.projection, tc)
+		checkRefusal(t, db, a, "preflight: cutover "+p.name+": "+problem, p.query)
 	}
 }
 
