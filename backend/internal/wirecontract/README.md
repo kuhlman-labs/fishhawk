@@ -56,6 +56,21 @@ decodes it into `FetchedPrompt`). The `stage_read_api` pair carries an
 `acceptance_provision_entitlement` emitter-only allowance until the MCP
 dispatch preflight (#5991) adds the field to its `Stage` DTO.
 
+The inbox (#5939) adds seven pairs consumed by `cli/internal/httpclient/inbox.go`.
+`TestSeedManifest_Inbox` checks their modes, allowances and covered files.
+The shared `testdata/wire/captain_request_inbox.json` exercises the mixed
+page, expanded reads, receipts, reply bodies and confirmation header.
+
+| Pair | Backend emitter | CLI consumer | Mode |
+|---|---|---|---|
+| `captain_request_list` | `server.captainRequestListResponse` | `ListCaptainRequestsResult` | Exact |
+| `captain_request_response` | `server.captainRequestAgentResponse` | `CaptainRequestResponse` | Exact |
+| `escalation_reference` | `server.escalationReference` | `EscalationReference` | Exact |
+| `escalation_anchor` | `server.escalationAnchor` | `EscalationAnchor` | Exact |
+| `captain_request_view` | `captainrequest.AgentView` | `CaptainRequestView` | Exact |
+| `captain_request_rendered` | `captainrequest.Rendered` | `CaptainRequestRendered` | Subset. The CLI prints `text` and omits `markdown`. |
+| `captain_request_flags` | `captainrequest.Flags` | `CaptainRequestFlags` | Exact |
+
 A consumer name the emitter never emits is ALWAYS a violation in both modes —
 that is the #2558 failure shape (a backend rename leaving the runner decoding a
 key nobody sends).

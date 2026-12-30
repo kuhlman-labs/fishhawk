@@ -3760,7 +3760,13 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	//
 	// E119.6 (#5938) adds fishhawk_captain_request for operator requests
 	// (read:audit for reads, write:stages for raise and withdrawal). 94 -> 95.
-	const wantToolCount = 95
+	//
+	// ADR-180 (#5444) adds exactly ONE tool — fishhawk_publish_pull_request,
+	// the wrapper over POST /v0/runs/{run_id}/publish-pull-request. WHEN: a
+	// person's own branch must become the pull request of a human-led run.
+	// ELIGIBILITY: write:stages on a person's GitHub sign-in token; every
+	// agent, static and session credential is refused. 95 -> 96.
+	const wantToolCount = 96
 
 	if len(res.Tools) != wantToolCount {
 		t.Errorf("registered tool count = %d, want %d (a new tool must be added here with a when/eligibility-leading description)",
@@ -3786,6 +3792,9 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 			sawWaiveConcerns = true
 			break
 		}
+	}
+	if !slices.ContainsFunc(res.Tools, func(tool *mcp.Tool) bool { return tool.Name == "fishhawk_publish_pull_request" }) {
+		t.Error("fishhawk_publish_pull_request is not in the registered tool list")
 	}
 	if !sawWaiveConcerns {
 		t.Error("fishhawk_waive_concerns is not in the registered tool list — the bulk waive verb is unreachable")

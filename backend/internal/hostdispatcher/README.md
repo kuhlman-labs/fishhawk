@@ -68,7 +68,7 @@ The profile is a strict subset of the operator default, so the subset rule in
 `fishhawkd token migrate` would promote a dispatcher token to the full operator
 set, `write:approvals` included. `MigrateScopes` checks for a dispatcher
 subject first. It counts the row as Skipped and prints
-`skip  subject=host-dispatcher/<host> id=<id> (host-dispatcher profile)`, so
+`skip  subject="host-dispatcher/<host>" id=<id> (host-dispatcher profile)`, so
 the dry-run inventory names it.
 
 ## Route allowlist: the profile's reach (ADR-104 Q4)

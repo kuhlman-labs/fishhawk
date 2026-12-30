@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -703,6 +704,7 @@ func TestMigrations_EmbeddedFiles(t *testing.T) {
 	t.Parallel()
 	checkClockPair(t)
 	checkCutoverPair(t)
+	keyFiles(t).pairs(t)
 	mfs := postgres.Migrations()
 	var entries []string
 	if err := fs.WalkDir(mfs, ".", func(path string, d fs.DirEntry, err error) error {
@@ -6236,15 +6238,25 @@ func fixtureJSON[T any](t *testing.T, raw string) T {
 	return v
 }
 
+func (f fixtureComparison) check(t *testing.T, tip fixtureRows) {
+	t.Helper()
+	differences, retained := f.differences(tip)
+	for _, difference := range differences {
+		t.Errorf("%s", difference)
+	}
+	for _, key := range retained {
+		t.Logf("%04d rewind retained dropped tip slot %s", f.version, key)
+	}
+}
+
 // PostgreSQL leaves pg_attribute tombstones on DROP COLUMN. They are inert
 // for the progress tests, which compare the same database before and after
 // 0136. Require a real tip slot beyond the up-built layout for each extra
 // tombstone. All shared slots (including old drops) still compare in full.
-func (f fixtureComparison) check(t *testing.T, tip fixtureRows) {
-	t.Helper()
+func (f fixtureComparison) differences(tip fixtureRows) (mismatches, retained []string) {
 	for key, expected := range f.up.values {
 		if actual := f.clone.values[key]; !reflect.DeepEqual(expected, actual) {
-			t.Errorf("%04d state differs after successful %s: %s expected %v, actual %v", f.version, f.direction, key, expected, actual)
+			mismatches = append(mismatches, fmt.Sprintf("%04d state differs after successful %s: %s expected %v, actual %v", f.version, f.direction, key, expected, actual))
 		}
 	}
 	for key, actual := range f.clone.values {
@@ -6256,11 +6268,152 @@ func (f fixtureComparison) check(t *testing.T, tip fixtureRows) {
 			top, exists := f.up.maxAttnum[col.relation]
 			pos, atTip := tip.columns[fmt.Sprintf("receiptCatalog pg_attribute %s attnum=%d", col.relation, col.number)]
 			if f.direction == "rewind" && col.dropped && len(actual) == 1 && exists && col.number > top && atTip && !pos.dropped {
-				t.Logf("%04d rewind retained dropped tip slot %s", f.version, key)
+				retained = append(retained, key)
 				continue
 			}
 		}
-		t.Errorf("%04d state differs after successful %s: %s expected absent, actual %v", f.version, f.direction, key, actual)
+		mismatches = append(mismatches, fmt.Sprintf("%04d state differs after successful %s: %s expected absent, actual %v", f.version, f.direction, key, actual))
+	}
+	return mismatches, retained
+}
+
+func TestFixtureComparisonDifferences(t *testing.T) {
+	const (
+		relation      = "public.t"
+		sharedKey     = "seed public.t"
+		slotKey       = "receiptCatalog pg_attribute public.t attnum=3"
+		objectKey     = "receiptCatalog pg_class public.u"
+		rewind        = "0135 state differs after successful rewind: "
+		changedShared = rewind + sharedKey + " expected [before], actual [after]"
+		refusedSlot   = rewind + slotKey + " expected absent, actual [extra]"
+	)
+	for _, tc := range []struct {
+		name, extraKey  string
+		change          func(*fixtureComparison, fixtureRows)
+		wantDifferences []string
+		wantRetained    []string
+	}{
+		{
+			name: "changed-shared",
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				f.clone.values[sharedKey] = []string{"after"}
+			},
+			wantDifferences: []string{changedShared},
+		},
+		{
+			name: "missing-shared",
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				delete(f.clone.values, sharedKey)
+			},
+			wantDifferences: []string{rewind + sharedKey + " expected [before], actual []"},
+		},
+		{
+			name: "live-column", extraKey: slotKey,
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				f.clone.columns[slotKey] = fixtureColumn{relation: relation, number: 3}
+			},
+			wantDifferences: []string{refusedSlot},
+		},
+		{
+			name: "at-maximum", extraKey: slotKey,
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				f.up.maxAttnum[relation] = 3
+			},
+			wantDifferences: []string{refusedSlot},
+		},
+		{
+			name: "below-maximum", extraKey: slotKey,
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				f.up.maxAttnum[relation] = 4
+			},
+			wantDifferences: []string{refusedSlot},
+		},
+		{
+			name: "missing-tip", extraKey: slotKey,
+			change: func(_ *fixtureComparison, tip fixtureRows) {
+				delete(tip.columns, slotKey)
+			},
+			wantDifferences: []string{refusedSlot},
+		},
+		{
+			name: "non-column", extraKey: objectKey,
+			wantDifferences: []string{rewind + objectKey + " expected absent, actual [extra]"},
+		},
+		{
+			name: "tip-clone", extraKey: slotKey,
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				f.direction = "tip clone"
+			},
+			wantDifferences: []string{"0135 state differs after successful tip clone: " + slotKey + " expected absent, actual [extra]"},
+		},
+		{
+			name: "dropped-tip", extraKey: slotKey,
+			change: func(_ *fixtureComparison, tip fixtureRows) {
+				tip.columns[slotKey] = fixtureColumn{relation: relation, number: 3, dropped: true}
+			},
+			wantDifferences: []string{refusedSlot},
+		},
+		{
+			name: "unknown-relation", extraKey: slotKey,
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				delete(f.up.maxAttnum, relation)
+			},
+			wantDifferences: []string{refusedSlot},
+		},
+		{
+			name: "duplicate-slot", extraKey: slotKey,
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				f.clone.values[slotKey] = []string{"extra", "extra"}
+			},
+			wantDifferences: []string{rewind + slotKey + " expected absent, actual [extra extra]"},
+		},
+		{
+			name: "allowed-rewind", extraKey: slotKey,
+			wantRetained: []string{slotKey},
+		},
+		{
+			name: "changed-shared-and-extra", extraKey: slotKey,
+			change: func(f *fixtureComparison, _ fixtureRows) {
+				f.clone.values[sharedKey] = []string{"after"}
+				f.clone.columns[slotKey] = fixtureColumn{relation: relation, number: 3}
+			},
+			wantDifferences: []string{refusedSlot, changedShared},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixtureComparison{
+				version:   135,
+				direction: "rewind",
+				up: fixtureRows{
+					values:    map[string][]string{sharedKey: {"before"}},
+					maxAttnum: map[string]int{relation: 2},
+				},
+				clone: fixtureRows{
+					values:  map[string][]string{sharedKey: {"before"}},
+					columns: make(map[string]fixtureColumn),
+				},
+			}
+			tip := fixtureRows{columns: map[string]fixtureColumn{
+				slotKey: {relation: relation, number: 3},
+			}}
+			if tc.extraKey != "" {
+				f.clone.values[tc.extraKey] = []string{"extra"}
+			}
+			if tc.extraKey == slotKey {
+				f.clone.columns[slotKey] = fixtureColumn{relation: relation, number: 3, dropped: true}
+			}
+			if tc.change != nil {
+				tc.change(&f, tip)
+			}
+			differences, retained := f.differences(tip)
+			sort.Strings(differences)
+			if !slices.Equal(differences, tc.wantDifferences) {
+				t.Errorf("differences = %q, want %q", differences, tc.wantDifferences)
+			}
+			if !slices.Equal(retained, tc.wantRetained) {
+				t.Errorf("retained keys = %q, want %q", retained, tc.wantRetained)
+			}
+		})
 	}
 }
 
@@ -6323,7 +6476,28 @@ SELECT jsonb_build_object(
 
 type fixtureCatalog struct {
 	Names, Definitions, Classes map[string]string
-	Edges                       []map[string]any
+	Edges                       json.RawMessage
+}
+
+func TestFixtureCatalogLargeOIDs(t *testing.T) {
+	var c fixtureCatalog
+	if err := json.Unmarshal([]byte(`{
+		"names":{"pg_class/1000000":"public.t","pg_type/4000000000":"public.u"},
+		"classes":{"1259":"pg_class","1247":"pg_type"},
+		"edges":[{"classid":1259,"objid":1000000,"objsubid":3,"refclassid":1247,"refobjid":4000000000,"refobjsubid":4,"deptype":"n"}]
+	}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	s := fixtureRows{values: make(map[string][]string)}
+	c.dependencies(t, s, "pg_depend", c.Edges)
+	want := map[string][]string{
+		"pg_depend pg_class public.t -> pg_type public.u": {
+			`{"classid":"pg_class","deptype":"n","objid":"public.t","objsubid":3,"refclassid":"pg_type","refobjid":"public.u","refobjsubid":4}`,
+		},
+	}
+	if !reflect.DeepEqual(s.values, want) {
+		t.Errorf("dependencies = %v, want %v", s.values, want)
+	}
 }
 
 func (c fixtureCatalog) name(t *testing.T, class string, id any) string {
@@ -6336,8 +6510,8 @@ func (c fixtureCatalog) name(t *testing.T, class string, id any) string {
 	return ""
 }
 
-func (c fixtureCatalog) dependencies(t *testing.T, s fixtureRows, section string, edges []map[string]any) {
-	for _, d := range edges {
+func (c fixtureCatalog) dependencies(t *testing.T, s fixtureRows, section string, raw json.RawMessage) {
+	for _, d := range fixtureJSON[[]map[string]any](t, string(raw)) {
 		for _, prefix := range []string{"", "ref"} {
 			class := c.Classes[fmt.Sprint(d[prefix+"classid"])]
 			d[prefix+"classid"] = class
@@ -6487,7 +6661,7 @@ func fixtureSnapshot(t *testing.T, db *pgx.Conn, version uint) fixtureRows {
 		s.add(t, fmt.Sprintf("planDefectLegacySnapshot[%d]", i), group)
 	}
 	if reversal.edges != "" {
-		c.dependencies(t, s, "reversalSnapshot.edges", fixtureJSON[[]map[string]any](t, reversal.edges))
+		c.dependencies(t, s, "reversalSnapshot.edges", json.RawMessage(reversal.edges))
 	}
 	if reversal.rows == "absent" {
 		s.add(t, "reversalSnapshot.rows", "absent")
@@ -6523,6 +6697,8 @@ func fixtureSnapshot(t *testing.T, db *pgx.Conn, version uint) fixtureRows {
 		s.add(t, fmt.Sprintf("readProgressState.pg_default_acl %s %s %s", d["defaclrole"], d["defaclnamespace"], d["defaclobjtype"]), d)
 	}
 	// Compare seed contents independently of tuple layout or insertion order.
+	// Seed rows must be identical across installations. Values generated by
+	// now() or gen_random_uuid() can differ between independently built fixtures.
 	for _, table := range repositoryValue[[]string](t, db, `SELECT array_agg(relname ORDER BY relname)
 			FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='r'`) {
 		name := pgx.Identifier{"public", table}.Sanitize()
@@ -13783,6 +13959,95 @@ func TestSession0142Compatibility_Postgres(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestMigrateDown_ReceiptKeyOccupancyReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	m := keyFiles(t)
+	url := pgtest.NewURL(t)
+	downThrough(t, url, m.prefix)
+	db := historicalOpen(t, timer, url, m.version-1)
+	populateProgressHistory(t, db)
+	db.boundRun(t)
+	keySeed(t, db.writer, "Owner/Repo", "occupied")
+	prior := func() opCatState {
+		read := clockRead(t, url)
+		defer read.Close(t.Context())
+		checkReceiptVersion(t, url, read, m.version-1, false)
+		for _, fn := range keyFunctions {
+			if got := keyBehavior(t, read, fn); got != keyAbsent {
+				t.Fatalf("%s before up: %s", fn, got)
+			}
+		}
+		state := opCatSnapshot(t, read)
+		state.journal = ""
+		return state
+	}
+	before := prior()
+	install := func() opCatState {
+		historicalPrefix(t, url, m.prefix)
+		read := clockRead(t, url)
+		defer read.Close(t.Context())
+		checkReceiptVersion(t, url, read, m.version, false)
+		keyInstalled(t, read)
+		for _, fn := range keyFunctions {
+			if got := keyBehavior(t, read, fn); got != keyLive {
+				t.Fatalf("%s after up: %s", fn, got)
+			}
+		}
+		after := opCatSnapshot(t, read)
+		keyPrevious(t, read, before, after)
+		return after
+	}
+	if first := install(); first != install() {
+		t.Fatal("repeated up changed OIDs, journal or earlier state")
+	}
+
+	// I9. Omit each target in turn. A clean marker alone cannot prove
+	// either signature disappeared. Preserve an unrelated overload even
+	// in the permissive trial and remove it before comparing prefixes.
+	const targets = keyStart + keyArgs + ",\n              " + keyLegacy + keyArgs
+	for i, fn := range keyFunctions {
+		other := keyFunctions[1-i]
+		keyCounterfactual(t, "I9 "+fn, "callable survivor", func(edited bool) string {
+			repositoryExec(t, db.writer, "CREATE FUNCTION "+fn+"(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1'")
+			sentinel := repositoryValue[uint32](t, db.writer, "SELECT $1::regprocedure::oid", fn+"(integer)")
+			var err error
+			if edited {
+				err = op137Step(url, migrationVariant(t, m.pairs(t), m.down, targets, other+keyArgs), false)
+			} else {
+				err = postgres.MigrateDown(url)
+			}
+			if err != nil {
+				t.Fatalf("down: %s", pg16ErrorCode(err))
+			}
+			read := clockRead(t, url)
+			defer read.Close(t.Context())
+			checkReceiptVersion(t, url, read, m.version-1, false)
+			if !repositoryValue[bool](t, read, "SELECT "+fn+"(42)=42 AND $1::regprocedure::oid=$2", fn+"(integer)", sentinel) {
+				t.Fatal("unrelated overload changed")
+			}
+			if got := keyBehavior(t, read, other); got != keyAbsent {
+				t.Fatalf("other signature survived: %s", got)
+			}
+			diff := ""
+			switch got := keyBehavior(t, read, fn); got {
+			case keyAbsent:
+			case keyLive:
+				diff = "callable survivor"
+				repositoryExec(t, db.writer, "DROP FUNCTION "+fn+keyArgs)
+			default:
+				t.Fatalf("unexpected survivor: %s", got)
+			}
+			repositoryExec(t, db.writer, "DROP FUNCTION "+fn+"(integer)")
+			if prior() != before {
+				t.Fatal("down changed earlier catalog, dependencies or rows")
+			}
+			install()
+			return diff
 		})
 	}
 }

@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# Hermetic test for .agents/skills/deploy-local/update.sh (#6681). Drives the
+# REAL script in a temp git repository with fake pgrep, curl, docker and go and
+# an invented .env. No stack, database, network or real build. Run by
+# `scripts/test verify` via _verify_gate_harnesses, and standalone.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+SRC=.agents/skills/deploy-local/update.sh
+PASS=0
+FAIL=0
+pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
+ok() { local n=$1; shift; if "$@"; then pass "$n"; else fail "$n"; fi; }
+
+unset DOCKER_HOST DOCKER_CONTEXT PGPORT GOFLAGS GOTOOLCHAIN FISHHAWK_DEV_HOST_DISPATCH FISHHAWK_RUN_AGENT FISHHAWK_RUN_ID FISHHAWKD_ADDR FISHHAWKD_DATABASE_URL
+for v in $(compgen -e GIT_); do unset "$v"; done
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
+made="$(mktemp -d)" && [ -n "$made" ] && [ -d "$made" ] || { echo "test-deploy-update: mktemp failed" >&2; exit 1; }
+trap 'rm -rf "$made"' EXIT
+tmp="$(cd "$made" && pwd -P)" && [ -n "$tmp" ] || exit 1
+export XDG_STATE_HOME="$tmp/state" TMPDIR="$tmp/scratch"
+repo="$tmp/repo"
+S="$repo/$SRC"
+M=backend/internal/postgres/migrations
+mkdir -p "$TMPDIR" "$repo/scripts" "$repo/$M" "$repo/backend/internal/server" "$(dirname "$S")" "$tmp/path"
+
+g() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c maintenance.auto=false -c gc.auto=0 "$@"; }
+git -C "$repo" init -q -b main
+[ "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)" = "$repo/.git" ] || { echo "test-deploy-update: no fixture repository" >&2; exit 1; }
+cp "$ROOT/$SRC" "$S"
+cp "$ROOT/scripts/is-run-agent" "$repo/scripts/"
+printf '#!/bin/sh\n[ ! -e "%s/no-stamp" ] || exit 1\necho "-X fake.GitSHA=$3"\n' "$tmp" >"$repo/scripts/release-ldflags"
+chmod +x "$repo/scripts/release-ldflags"
+printf '.env\n' >"$repo/.gitignore"
+: >"$repo/$M/0009_a.up.sql"
+echo one >"$repo/backend/internal/server/middleware.go"
+g add -A && g commit -qm old
+old="$(g rev-parse HEAD)"
+: >"$repo/$M/0010_b.up.sql"
+: >"$repo/$M/0010_b.down.sql"
+echo two >"$repo/backend/internal/server/middleware.go"
+g add -A && g commit -qm new
+new="$(g rev-parse HEAD)"
+g update-ref refs/remotes/origin/main "$new"
+g checkout -q -b side "$old" && g commit -q --allow-empty -m side
+side="$(g rev-parse HEAD)"
+g checkout -q main && g reset -q --hard "$old"
+
+fake() { cat >"$tmp/path/$1"; chmod +x "$tmp/path/$1"; }
+fake pgrep <<FAKE
+#!/bin/sh
+[ -e "$tmp/pgrep-broken" ] && exit 2
+[ "\$1" = -fl ] && grep -E -- "\$2" "$tmp/live"
+FAKE
+fake curl <<FAKE
+#!/bin/sh
+echo "\$*" >>"$tmp/calls"
+for u; do :; done
+case "\$u" in
+*/v0/restart-blockers) [ -e "$tmp/blockers" ] && cat "$tmp/blockers" ;;
+*/healthz) [ -e "$tmp/healthz" ] && cat "$tmp/healthz" ;;
+*) exit 22 ;;
+esac
+FAKE
+fake docker <<FAKE
+#!/bin/sh
+{ printf docker; printf ' <%s>' "\$@"; echo; } >>"$tmp/docker-calls"
+case "\$*" in "context inspect"*) ;; *) [ "\${DOCKER_HOST:-}\${DOCKER_CONTEXT:-}" = "\$(cat "$tmp/dockerhost")" ] || touch "$tmp/unpinned" ;; esac
+case "\$*" in
+*pg_dump*) [ -e "$tmp/dump-fails" ] && exit 1; echo dump ;;
+*pg_restore*) cat >/dev/null; [ -e "$tmp/list-fails" ] && exit 1; cat "$tmp/toc" ;;
+"context inspect"*) cat "$tmp/dockerhost" ;;
+"port fishhawk-postgres 5432/tcp") cat "$tmp/ports" ;;
+"exec fishhawk-postgres printenv POSTGRES_DB") echo fishhawk ;;
+*schema_migrations*) cat "$tmp/applied" ;;
+*) exit 1 ;;
+esac
+FAKE
+fake go <<FAKE
+#!/bin/sh
+echo "go [\${GOFLAGS:-}\${GOTOOLCHAIN:-}] \$* in \$(git rev-parse HEAD)" >>"$tmp/calls"
+[ -e "$tmp/build-fails" ] && exit 1
+exit 0
+FAKE
+real_git="$(command -v git)"
+fake git <<FAKE
+#!/bin/sh
+[ -e "$tmp/diff-fails" ] && [ "\$1" = diff ] && [ "\$6" = backend/cmd/fishhawkd/token.go ] && exit 128
+exec "$real_git" "\$@"
+FAKE
+export PATH="$tmp/path:$PATH"
+for x in pgrep curl docker go; do
+  [ "$(command -v "$x")" = "$tmp/path/$x" ] || { echo "test-deploy-update: $x is not the fake" >&2; exit 1; }
+done
+
+env_file() {
+  printf '%s\n' 'SECRET=env-secret-value' FISHHAWKD_ADDR=127.0.0.1:9191 \
+    "FISHHAWKD_DATABASE_URL='postgres://u:env-secret-value@${2:-localhost:5432}/$1?sslmode=disable'" >"$repo/.env"
+}
+docker_all=""
+reset() {
+  [ ! -e "$tmp/docker-calls" ] || docker_all="$docker_all$(cat "$tmp/docker-calls")"$'\n'
+  rm -f "$tmp"/pgrep-broken "$tmp"/dump-fails "$tmp"/list-fails "$tmp"/build-fails "$tmp/no-stamp" "$tmp/diff-fails" "$repo/junk"
+  echo unix:///var/run/docker.sock >"$tmp/dockerhost"
+  printf '0.0.0.0:5432\n[::]:5432\n' >"$tmp/ports"
+  : >"$tmp/docker-calls"
+  : >"$tmp/calls"
+  : >"$tmp/live"
+  echo '{"items":[],"scanned_runs":1,"truncated":false}' >"$tmp/blockers"
+  printf ';\n; head\n1; TABLE runs\n2; TABLE stages\n' >"$tmp/toc"
+  env_file fishhawk
+  echo "{\"git_sha\":\"${new:0:9}\"}" >"$tmp/healthz"
+  echo '10|f' >"$tmp/applied"
+  g checkout -q main
+}
+all=""
+t() { out="$(cd "$repo" && "$S" "$@" 2>&1)"; status=$?; all="$all$out"$'\n'; }
+want() { if [ "$status" -eq "$2" ] && [[ "$out" == *"$3"* ]]; then pass "$1"; else fail "$1 (status=$status out=$out)"; fi; }
+lacks() { if [[ "$out" != *"$2"* ]]; then pass "$1"; else fail "$1 (out=$out)"; fi; }
+
+# --- check ------------------------------------------------------------------
+reset; t check; want "c1 a quiet stack" 0 "CHECK OK"
+want "c2 names what it cannot see" 0 "an agent review that runs inside fishhawkd"
+want "c2b the dispatcher will start" 0 "host dispatcher: will start"
+ok "c3 asks the address from .env" grep -q 'http://localhost:9191/v0/restart-blockers' "$tmp/calls"
+reset; rm "$repo/.env"; t check; want "c4 no .env means the default" 0 "CHECK OK"
+ok "c5 the default address" grep -q 'http://localhost:8080/' "$tmp/calls"
+reset; echo 'echo env-secret-value; false' >>"$repo/.env"; t check; want "c6 a broken .env" 1 "STOP: .env could not be loaded"
+reset; { echo 'KEY=a env-secret-value'; cat "$repo/.env"; } >"$tmp/e" && mv "$tmp/e" "$repo/.env"; t check; want "c6b a failing line before good ones" 1 "STOP: .env could not be loaded"
+reset; export FISHHAWKD_ADDR=:7070; t check; unset FISHHAWKD_ADDR
+ok "c6c .env goes before the shell" grep -q 'http://localhost:9191/' "$tmp/calls"
+reset; rm "$repo/.env"; export FISHHAWKD_ADDR=:7070; t check; unset FISHHAWKD_ADDR
+ok "c5b the shell's address without .env" grep -q 'http://localhost:7070/' "$tmp/calls"
+reset; export FISHHAWK_DEV_HOST_DISPATCH=0; t check; want "c5c the dispatcher stays off" 0 "host dispatcher: stays off"
+echo FISHHAWK_DEV_HOST_DISPATCH=1 >>"$repo/.env"; t check; unset FISHHAWK_DEV_HOST_DISPATCH; want "c5d .env overrules the shell" 0 "host dispatcher: will start"
+reset; g checkout -q -B other; t check; want "c7 another branch" 1 "STOP: the checkout is not on main"
+reset; echo x >"$repo/junk"; t check; want "c8 a dirty tree" 1 "STOP: the checkout is not clean"
+reset; echo '1 fishhawk-runner --run-id x' >"$tmp/live"; t check; want "c9 a live runner" 1 "STOP: a runner or a verify is live"
+for l in '1 bash scripts/verify-change' '1 bash scripts/test verify' '1 zsh ./test verify --no-tests' '1 /x/fishhawk-runner' '1 /x/fishhawk-runner.exe --stage y'; do
+  reset; echo "$l" >"$tmp/live"; t check; want "c9b $l" 1 "STOP: a runner or a verify is live"
+done
+reset; mv "$repo/.git/index" "$tmp/index"; echo broken >"$repo/.git/index"; t check; mv "$tmp/index" "$repo/.git/index"; want "c8b git status fails" 1 "STOP: the checkout is not clean"
+reset; touch "$tmp/pgrep-broken"; t check; want "c10 no process list" 1 "STOP: the processes could not be listed"
+for r in undispatched_child review_in_flight merge_in_flight check_failed; do
+  reset; echo "{\"items\":[{\"reason\":\"$r\"}],\"truncated\":false}" >"$tmp/blockers"
+  t check; want "c11 $r stops" 1 "STOP: restart blockers: {'$r': 1}"
+done
+reset; echo '{"items":[],"truncated":true}' >"$tmp/blockers"; t check; want "c12 a cut list" 1 "(list incomplete)"
+reset; echo '{"items":[]}' >"$tmp/blockers"; t check; want "c13 no word about completeness" 1 "(list incomplete)"
+for b in 'not json' '{}' '' '{"items":{},"truncated":false}' '{"items":"","truncated":false}'; do
+  reset; printf '%s' "$b" >"$tmp/blockers"; t check; want "c14 unreadable answer '$b'" 1 "STOP: the restart blockers could not be read"
+done
+reset; rm "$tmp/blockers"; t check; want "c15 no answer" 1 "STOP: the restart blockers could not be read"
+
+# --- changes ----------------------------------------------------------------
+reset; echo "{\"git_sha\":\"${old:0:9}\"}" >"$tmp/healthz"; echo "9|f" >"$tmp/applied"; t changes "$new"
+want "h1 lists the new migration" 0 "$M/0010_b.up.sql"
+lacks "h2 not the old one" "0009_a"
+want "h3 lists a changed authorization file" 0 "backend/internal/server/middleware.go"
+want "h4 the second list is a hint" 0 "an empty list is not a no"
+reset; t changes "$new"; lacks "h10 nothing new for the database" "0010_b"
+reset; echo "{\"git_sha\":\"${old:0:9}\"}" >"$tmp/healthz"; echo "9|f" >"$tmp/applied"; g checkout -q -B main "$new"; t changes "$new"; g checkout -q -B main "$old"
+want "h11 the checkout is ahead of the server" 0 "$M/0010_b.up.sql"; want "h11b" 0 "backend/internal/server/middleware.go"
+reset; echo "11|f" >"$tmp/applied"; t changes "$new"; want "h15 the database is ahead of the commit" 1 "which this commit does not have"
+reset; echo "{\"git_sha\":\"${old:0:9}-dirty\"}" >"$tmp/healthz"; t changes "$new"; want "h16 a server with uncommitted changes" 1 "uncommitted changes"
+reset; echo "9|t" >"$tmp/applied"; t changes "$new"; want "h12 a dirty database" 1 "STOP: the database's migration state is not clean"
+reset; echo "{\"git_sha\":\"${side:0:9}\"}" >"$tmp/healthz"; t changes "$new"; want "h13 the server runs something else" 1 "is not an ancestor"
+reset; env_file other; t changes "$new"; want "h14 another database" 1 "STOP: the server does not use the database"
+reset; touch "$tmp/diff-fails"; t changes "$new"; want "h9 a failing diff is no empty list" 128 "authorization"
+reset; t changes "$side"; want "h5 a commit outside main" 1 "STOP: the commit is not on origin/main"
+for c in no-such origin/main "${new:0:12}" 0123456789012345678901234567890123456789; do t changes "$c"; want "h6 not a full known commit: $c" 1 "STOP: a full commit is needed"; done
+t changes; want "h7 no commit" 1 ""
+g checkout -q -B main "$new"; t changes "$old"; want "h8 an older commit" 1 "STOP: the commit is not ahead"
+g checkout -q -B main "$old"
+
+# --- prebuild ----------------------------------------------------------------
+reset; t prebuild "$new"; want "p1 builds" 0 "PREBUILD OK: $new"
+ok "p2 five binaries of that commit" [ "$(grep -c "^go \\[\\] build -trimpath .* in $new\$" "$tmp/calls")" -eq 5 ]
+for x in backend/cmd/fishhawkd backend/cmd/fishhawk-mcp backend/cmd/fishhawk-mcp-shim runner/cmd/fishhawk-runner cli/cmd/fishhawk; do
+  ok "p2b $x with its stamp" grep -qE -- "-ldflags -X fake.GitSHA=${new:0:7}[0-9a-f]* .* \./$x/ in " "$tmp/calls"
+done
+ok "p3 the scratch tree is gone" [ -z "$(ls -A "$TMPDIR")" ]
+ok "p4 no worktree is left" [ "$(g worktree list | wc -l)" -eq 1 ]
+reset; touch "$tmp/build-fails"; t prebuild "$new"; want "p5 a broken build" 1 "STOP: fishhawkd does not build"
+ok "p6 cleans up after it" [ -z "$(ls -A "$TMPDIR")" ]
+reset; echo "GOFLAGS=-mod=mod" >>"$repo/.env"; t prebuild "$new"; ok "p2c builds with the settings of the real build" grep -q "^go \\[-mod=mod\\] build -trimpath " "$tmp/calls"
+reset; export GOTOOLCHAIN=auto; echo "GOTOOLCHAIN=local" >>"$repo/.env"; t prebuild "$new"; unset GOTOOLCHAIN; ok "p2d and with its toolchain" grep -q "^go \\[local\\] build" "$tmp/calls"
+reset; echo "echo env-secret-value; false" >>"$repo/.env"; t prebuild "$new"; want "p2e a broken .env builds nothing" 1 "STOP: fishhawkd does not build"; ok "p2f" [ ! -s "$tmp/calls" ]
+reset; touch "$tmp/no-stamp"; t prebuild "$new"; want "p5b no version stamp" 1 "STOP: no version stamp for fishhawkd"
+reset; echo '1 scripts/test verify' >"$tmp/live"; t prebuild "$new"; want "p7 not beside a verify" 1 "STOP: a runner or a verify is live"
+
+# --- backup ------------------------------------------------------------------
+reset; t backup; want "b1 counts the entries" 0 ", 2 entries, 5 bytes, "
+want "b2b names the applied migration" 0 "database at migration 10"
+for a in '10|t' '' $'9|f\n10|f'; do
+  reset; echo "$a" >"$tmp/applied"; t backup; want "b2c saves an unclean database: '$a'" 0 "BACKUP OK"
+  want "b2d and says so" 0 "applied migration UNKNOWN"; lacks "b2e no number to trust" "database at migration"
+done
+reset; t backup
+want "b2 names the time" 0 "BACKUP OK: started $(date +%Y-%m-%d)"
+file="$(printf '%s\n' "$out" | sed -n 's/.* bytes, //p')"
+ok "b3 the dump is there and owner-only" [ "$(cat "$file")$(python3 -I -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$file")" = dump0o600 ]
+ok "b3b so is their directory" [ "$(python3 -I -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$XDG_STATE_HOME/fishhawk/backups")" = 0o700 ]
+no_read() { ok "$1" [ -z "$(grep -E 'pg_dump|psql|pg_restore' "$tmp/docker-calls")" ]; }
+for e in 'other' 'fishhawk localhost' 'fishhawk localhost:5433' 'fishhawk db.example:5432' 'fishhawk#x'; do
+  reset
+  # shellcheck disable=SC2086
+  env_file $e
+  t backup; want "b7 another database: $e" 1 "STOP: the server does not use the database"; no_read "b7b no dump: $e"
+  reset
+  # shellcheck disable=SC2086
+  env_file $e
+  t verify "$new"; want "b8 another database: $e" 1 "STOP: the server does not use the database"; no_read "b8b no query: $e"
+done
+# <url host> <published address>: a host's server could own the other one.
+for e in 'localhost 127.0.0.2' 'localhost 127.0.0.1' 'localhost [::1]' '127.0.0.1 [::1]' '127.0.0.1 [::]' '[::1] 127.0.0.1' '[::1] 0.0.0.0'; do
+  reset; env_file fishhawk "${e% *}:5432"; echo "${e#* }:5432" >"$tmp/ports"
+  t backup; want "b10 $e" 1 "STOP: the server does not use the database"; no_read "b10b no dump: $e"
+done
+for e in '127.0.0.1 127.0.0.1' '127.0.0.1 0.0.0.0' '[::1] [::1]' '[::1] [::]'; do
+  reset; env_file fishhawk "${e% *}:5432"; echo "${e#* }:5432" >"$tmp/ports"; t backup; want "b12 $e" 0 "BACKUP OK"
+done
+reset; export DOCKER_CONTEXT=local; t backup; unset DOCKER_CONTEXT; want "b13 a context from the shell" 0 "BACKUP OK"
+reset; echo tcp://host:2375 >"$tmp/dockerhost"; t backup; want "b11 a remote docker" 1 "STOP: docker does not use a local socket"; no_read "b11b no dump there"
+reset; rm "$repo/.env"; t backup; want "b9 no database URL" 1 "STOP: the server does not use the database"
+reset; touch "$tmp/dump-fails"; t backup; want "b4 a failed dump" 1 "STOP: the dump failed"
+reset; touch "$tmp/list-fails"; t backup; want "b5 an unreadable dump" 1 "STOP: the dump cannot be listed"
+reset; echo ';' >"$tmp/toc"; t backup; want "b6 an empty dump" 1 "STOP:"
+
+# --- verify ------------------------------------------------------------------
+reset; t verify "$new"; want "v1 the new version" 0 "VERIFY OK: ${new:0:9}, migration 10"
+for h in "{\"git_sha\":\"${old:0:9}\"}" "{\"git_sha\":\"${new:0:9}-dirty\"}"; do
+  reset; echo "$h" >"$tmp/healthz"; t verify "$new"; want "v2 refuses $h" 1 "STOP: the server runs"
+done
+reset; echo '{"git_sha":"x y"}' >"$tmp/healthz"; t verify "$new"; want "v2b no commit" 1 "STOP: the server's version is not a commit"
+reset; rm "$tmp/healthz"; t verify "$new"; want "v3 no answer" 1 "STOP: the server's version could not be read"
+for a in '9|f' '10|t' '11|f' ''; do
+  reset; echo "$a" >"$tmp/applied"; t verify "$new"; want "v4 refuses migration '$a'" 1 "the commit's newest is 10"
+done
+
+# --- the whole ----------------------------------------------------------------
+reset
+for m in check "changes $new" backup "prebuild $new" "verify $new"; do
+  # shellcheck disable=SC2086
+  out="$(cd "$repo" && FISHHAWK_RUN_AGENT=1 "$S" $m 2>&1)"; status=$?
+  want "g1 a run agent is stopped (${m%% *})" 1 "STOP: the guard did not print operator"
+done
+g worktree add -q "$tmp/wt" "$old"
+out="$(cd "$repo" && "$tmp/wt/$SRC" check 2>&1)"; status=$?; want "g2 a worktree's copy" 1 "STOP: run this from the main checkout"
+g worktree add -q "$repo/.git/fishhawk-worktrees/run-abc" "$old"
+out="$(cd "$repo/.git/fishhawk-worktrees/run-abc" && "$S" check 2>&1)"; status=$?; want "g3 called from a run's tree" 1 "STOP: the guard"
+t; want "g4 no mode" 1 "usage:"
+ok "g5 the checkout never moved" [ "$(g rev-parse HEAD)" = "$old" ]
+[[ "$all" != *env-secret-value* ]] && pass "g6 no .env value was printed" || fail "g6 an .env value was printed"
+ok "g7 it holds no restart and no git step that moves the checkout" [ -z "$(sed 's/#.*//' "$ROOT/$SRC" | grep -E 'scripts/dev|git (-C [^ ]+ )?(merge|pull|checkout|switch|reset|rebase|push|stash|clean) |migrate (up|down|force)')" ]
+reset
+odd="$(printf '%s' "$docker_all" | grep -vxF -e 'docker <port> <fishhawk-postgres> <5432/tcp>' -e 'docker <exec> <fishhawk-postgres> <printenv> <POSTGRES_DB>' \
+  -e 'docker <context> <inspect> <--format> <{{.Endpoints.docker.Host}}>' \
+  -e 'docker <exec> <fishhawk-postgres> <sh> <-c> <exec pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB">' \
+  -e 'docker <exec> <-i> <fishhawk-postgres> <pg_restore> <--list>' \
+  -e 'docker <exec> <fishhawk-postgres> <sh> <-c> <exec psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version, dirty FROM schema_migrations">')"
+ok "g7b every docker call stays on the checked socket" [ ! -e "$tmp/unpinned" ]
+ok "g8 docker calls were recorded" [ -n "$docker_all" ]
+ok "g9 and no other than the reads it needs: $odd" [ -z "$odd" ]
+printf '#!/bin/sh\necho unsure\n' >"$repo/scripts/is-run-agent"
+reset; t check; want "g11 a guard that says something else" 1 "STOP: the guard did not print operator"
+# A guard that says operator and fails is not a yes. Last, because it replaces it.
+printf '#!/bin/sh\necho operator\nexit 3\n' >"$repo/scripts/is-run-agent"
+reset; t check; want "g10 a failing guard" 1 "STOP: the guard did not print operator"
+
+echo "test-deploy-update: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

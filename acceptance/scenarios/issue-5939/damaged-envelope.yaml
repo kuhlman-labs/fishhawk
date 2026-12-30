@@ -1,0 +1,14 @@
+id: scenario:issue-5939/damaged-envelope
+statement: A missing or damaged request form exposes none of its text on either CLI stream. List prints the good entries, counts damaged entries separately on stderr and exits 1 even when redirected. A damaged preview prevents sending. A damaged receipt exits 1 without resending.
+verify_hint: Inspect CLI exit code, stdout, stderr and HTTP call counts in the repository-local TestInboxList/damaged, TestInboxPreviewRefusal and TestInboxReceipts transcripts. Compare the output with known good items before and after marked defects. Look for zero copies of each damaged marker, the exact count, no POST on preview failure and one on receipt failure.
+steps: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxList$/^(damaged)$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxPreviewRefusal$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxReceipts$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Require good list entries only, distinct damaged count and exit 1. Reject damaged previews before POST and damaged receipts after exactly one POST. No damaged text on either stream.
+assertions:
+    expected: Require good list entries only, distinct damaged count and exit 1. Reject damaged previews before POST and damaged receipts after exactly one POST. No damaged text on either stream.
+    observed_at_record: List retained good entries, reported 27 damaged separately from 1 unsupported and exited 1. Individual defects counted 1. Preview refusals stopped after GET. Bad receipts exited 1 with no exposed body, one POST and a possible-recording warning.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxList$/^(damaged)$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxPreviewRefusal$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxReceipts$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Require good list entries only, distinct damaged count and exit 1. Reject damaged previews before POST and damaged receipts after exactly one POST. No damaged text on either stream.
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

@@ -1,0 +1,14 @@
+id: scenario:issue-5939/terminal-confirmation
+statement: With both streams on terminals the CLI shows the matching server question or step, any command and warning, the selected label or reply, reason and effective note as applicable before prompting. Only affirmative input sends a confirmed reply. A mismatched repository or ID prevents the POST.
+verify_hint: Compare CLI stdout before the first read with the GET response in the repository-local TestInboxConfirmation and TestInboxPreviewRefusal transcripts. Inspect HTTP calls for zero POSTs on cancellation, EOF or mismatch and one POST carrying X-Fishhawk-Confirmation set to cli_terminal_prompt with confirmed true on consent.
+steps: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxConfirmation$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxPreviewRefusal$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxRealTerminal$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxTerminalMatrix$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Compare server question or step, command warning, selection, reason and effective note before prompt. Refuse cancellation, EOF and mismatches. Affirmative PTY input must send one confirmed POST.
+assertions:
+    expected: Compare server question or step, command warning, selection, reason and effective note before prompt. Refuse cancellation, EOF and mismatches. Affirmative PTY input must send one confirmed POST.
+    observed_at_record: Preview included Release the migration? or Check the release tag., command warning, selection and applicable reason or note before Send reply? Cancellation, EOF and mismatches prevented POST. PTY yes produced one GET and one cli_terminal_prompt POST, answered, exit 0.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxConfirmation$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxPreviewRefusal$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxRealTerminal$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxTerminalMatrix$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Compare server question or step, command warning, selection, reason and effective note before prompt. Refuse cancellation, EOF and mismatches. Affirmative PTY input must send one confirmed POST.
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

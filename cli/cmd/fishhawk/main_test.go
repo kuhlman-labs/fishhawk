@@ -2266,3 +2266,32 @@ func TestPlanRevise_WholeBase_NoNotice(t *testing.T) {
 		})
 	}
 }
+
+func TestRun_Help_ListsInbox(t *testing.T) {
+	var top strings.Builder
+	if run([]string{"help"}, &top, io.Discard) != exitOK {
+		t.Fatal("top-level help failed")
+	}
+	for _, tc := range []struct {
+		key   string
+		parts []string
+	}{
+		{"inbox", []string{"change between pages", "Repeat entries are shown once", "-state"}},
+		{"inbox answer", []string{"<ID> <choice>", "letter", "other --text", "done", "declined --reason", "-yes"}},
+		{"inbox dismiss", []string{"<ID>", "default note", "dismissal reason", "override", "-note", "-yes"}},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			if !strings.Contains(top.String(), "\n  "+tc.key+"  ") {
+				t.Errorf("missing %q from help", tc.key)
+			}
+			r := newInboxRun(t)
+			t.Setenv("FISHHAWK_TOKEN", "")
+			args := strings.Fields(tc.key)[1:]
+			r.check(t, 0, "open", "", append(args, "--help")...)
+			inboxContains(t, r.diag.String(), tc.parts...)
+			if r.loads != 0 || r.refreshes != 0 {
+				t.Error("help accessed credentials")
+			}
+		})
+	}
+}

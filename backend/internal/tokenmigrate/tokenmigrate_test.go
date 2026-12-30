@@ -3,6 +3,7 @@ package tokenmigrate
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -195,7 +196,7 @@ func TestMigrateScopes_SkipsHostDispatcherToken(t *testing.T) {
 		if summary.Scanned != 2 || summary.Migrated != 1 || summary.Skipped != 1 {
 			t.Errorf("dry=%v summary = %+v, want Scanned=2 Migrated=1 Skipped=1", dry, summary)
 		}
-		if !strings.Contains(buf.String(), "skip  subject=host-dispatcher/devbox id="+idD+" (host-dispatcher profile)") {
+		if !strings.Contains(buf.String(), `skip  subject="host-dispatcher/devbox" id=`+idD+" (host-dispatcher profile)") {
 			t.Errorf("dry=%v output does not name the dispatcher skip:\n%s", dry, buf.String())
 		}
 		if got := queryScopes(t, pool, idD); !equalStringSlices(got, profile) {
@@ -206,6 +207,33 @@ func TestMigrateScopes_SkipsHostDispatcherToken(t *testing.T) {
 	// dispatcher-only.
 	if got := queryScopes(t, pool, idB); !equalStringSlices(got, testDefaults) {
 		t.Errorf("operator subset token = %v, want promoted to %v", got, testDefaults)
+	}
+}
+
+// TestMigrateScopes_QuotesSubjects: a subject is free text. Each candidate stays
+// one line whatever it holds, so a reader of the inventory cannot be shown a
+// line that no token stands behind (#6679).
+func TestMigrateScopes_QuotesSubjects(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	forged := "a\nmigrate subject=\"b\" id=11111111-1111-1111-1111-111111111111 add=[read:runs]"
+	id := seedToken(t, pool, forged, []string{"read:runs"})
+	skipped := seedToken(t, pool, "c\nd", []string{"custom:scope"})
+
+	var buf bytes.Buffer
+	if _, err := MigrateScopes(context.Background(), pool, testDefaults, true, &buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if got := strings.Count(out, "\n"); got != 3 {
+		t.Errorf("%d lines, want the mode line and one per token:\n%s", got, out)
+	}
+	for _, want := range []string{
+		"\nmigrate subject=" + strconv.Quote(forged) + " id=" + id + " add=[",
+		"\nskip  subject=" + strconv.Quote("c\nd") + " id=" + skipped + " (has non-default scope)\n",
+	} {
+		if !strings.Contains("\n"+out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
 	}
 }
 
@@ -256,7 +284,7 @@ func TestMigrateScopes_SkipsWatchSeatToken(t *testing.T) {
 			t.Errorf("dry=%v summary = %+v, want Scanned=4 Migrated=1 Skipped=3", dry, summary)
 		}
 		for subj, w := range want {
-			if !strings.Contains(buf.String(), "skip  subject="+subj+" id="+w.id+" (watch seat profile)") {
+			if !strings.Contains(buf.String(), `skip  subject="`+subj+`" id=`+w.id+" (watch seat profile)") {
 				t.Errorf("dry=%v output does not name the %s subject skip:\n%s", dry, subj, buf.String())
 			}
 			if got := queryScopes(t, pool, w.id); !equalStringSlices(got, w.scopes) {

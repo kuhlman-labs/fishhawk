@@ -964,7 +964,7 @@ reads the same file.
 | | `<mod>:tests` | otherwise |
 | | `<mod>:unclassified` | no log (the nonce-mode log dir could not be created), or a failed NARROW-lane module with the module lanes on (#5819): its log is never classified, so flake absorption is OFF for the narrow modules (§ "Module lanes (#5819)") |
 | | `undecodable` | any failed module name the encoding cannot carry |
-| `changed_dirs` | `<dir>,...` | the repo-relative dirs of the changed NON-TEST packages, from `_patch_cov_changed_modules`: "outside" is decided from the DIFF, not the plan scope |
+| `changed_dirs` | `<dir>,...` | the repo-relative dirs of the packages with changed non-test `.go` files, from `_patch_cov_changed_modules`: the list comes from the DIFF alone; the runner also counts a package in the plan scope as inside. An edit of a non-Go input only, such as an embedded template, does not list the package that reads it, and neither does a change that only deletes `.go` files |
 | | `undecodable` | the whole-module `./...` fallback (an undecodable changed path), a pattern that is not `.` or `./<dir>`, a dir the encoding cannot carry, or an empty set |
 
 Module and dir names are normalised (no leading `./`, no trailing `/`).
@@ -1137,7 +1137,8 @@ Python/shell-only diff otherwise takes the no-changed-Go-packages SKIP
 path and exercises neither the gate nor its harnesses. A
 missing/non-executable harness prints a reason and is skipped;
 `test-dev` is ALSO skipped when zsh is absent from PATH (it is
-`#!/usr/bin/env zsh`, so the exec would otherwise fail 127); a failing
+`#!/usr/bin/env zsh`, so the exec would otherwise fail 127), and so is
+`test-deploy-update`, whose script loads `.env` through zsh; a failing
 harness fails verify. `test-patch-coverage` must stub
 `_verify_gate_harnesses` wherever it calls the real `cmd_verify`, or it
 re-executes itself without bound.
@@ -6303,12 +6304,13 @@ it cannot resolve the repo root or `site/` is absent.
 ## `is-run-agent`: the operator-only skill guard
 
 `scripts/is-run-agent [DIR]` prints `operator` (exit 0) or
-`run-agent: <reason>` (exit 10). The agent skills that stop services or
-delete state (`.agents/skills/{teardown-local,dev-clean,sync-main,deploy-local}`)
+`run-agent: <reason>` (exit 10). The agent skills that stop services,
+delete state or change operator tokens
+(`.agents/skills/{teardown-local,dev-clean,sync-main,deploy-local,token-migrate}`)
 run it first and stop on a non-zero exit, because their confirmation steps
 need a human and an unattended runner agent has none (#3938). It is the one
 shared definition of a run agent, so a new runner agent tree is a one-line
-change here, not four skill edits.
+change here, not an edit in every skill.
 
 - **Marker signal (primary).** A non-empty `FISHHAWK_RUN_AGENT`, which the
   runner stamps on every agent it spawns (#3945, `runner/README.md` §

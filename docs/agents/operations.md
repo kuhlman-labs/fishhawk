@@ -6,7 +6,8 @@ owns the rebuild/activation tables, guards, flags and their residuals.
 
 ## Stack lifecycle
 
-- `deploy-local` owns up/reload/k8s; `sync-main` owns post-merge pulls;
+- `deploy-local` owns up/reload/k8s and, in its
+  [UPDATE.md](../../.agents/skills/deploy-local/UPDATE.md), updates with a backup; `sync-main` owns post-merge pulls;
   `teardown-local` stops services; `dev-clean` lists and removes litter.
   Data-volume destruction (`make nuke`) requires an explicit request.
 - Reload/post-merge refuse live runners and restart-blocking reviews. Post-merge

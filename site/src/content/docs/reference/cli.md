@@ -14,6 +14,7 @@ groups today:
 | `run` | Open and drive runs. |
 | `plan` | Read a run's plan. |
 | `audit` | Query the audit log. |
+| `inbox` | List captain requests and escalation references, answer requests or dismiss them. |
 | `export` | Export an audit chain for offline verification. |
 | `token` | Mint and store a backend credential. |
 | `doctor` | Diagnose a local setup. |
@@ -61,6 +62,9 @@ Every command below is rendered from the `cli/internal/cmdinfo` inventory, which
 | `fishhawk campaign resume` | `<campaign-id>` | Resume a paused campaign (hand back to the auto-driver). |
 | `fishhawk audit list` | `<run-id>` | List audit entries for a run. |
 | `fishhawk audit tail` | `<run-id>` | Follow the audit log of a run in real time. |
+| `fishhawk inbox` | — | List captain requests and escalation references. |
+| `fishhawk inbox answer` | `<ID> <choice>` | Answer a decision or report an action done or declined. |
+| `fishhawk inbox dismiss` | `<ID>` | Dismiss a captain request with a reason and optional note. |
 | `fishhawk init` | — | Scaffold a repo for Fishhawk (spec, charter skeleton, governance config, agent docs, MCP registration, preflight). |
 | `fishhawk validate` | `[path]` | Validate a workflow spec file locally. |
 | `fishhawk migrate-spec` | `[path]` | Migrate a workflow-v1 spec to workflow-v2 with an approval-eligibility report. |
@@ -177,6 +181,18 @@ Flags: `--backend-url`, `--token`, `--timeout`, `--category`, `--stage`, `--limi
 #### `fishhawk audit tail`
 
 Flags: `--backend-url`, `--token`, `--timeout`, `--interval`, `--output`, `--o`, `--max-polls`
+
+#### `fishhawk inbox`
+
+Flags: `--backend-url`, `--token`, `--timeout`, `--repo`, `--state`
+
+#### `fishhawk inbox answer`
+
+Flags: `--backend-url`, `--token`, `--timeout`, `--repo`, `--text`, `--reason`, `--yes`
+
+#### `fishhawk inbox dismiss`
+
+Flags: `--backend-url`, `--token`, `--timeout`, `--repo`, `--reason`, `--note`, `--yes`
 
 #### `fishhawk init`
 

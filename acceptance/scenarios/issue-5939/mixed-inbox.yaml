@@ -1,0 +1,15 @@
+id: scenario:issue-5939/mixed-inbox
+statement: CLI list stdout shows visible open requests and display-only references in first-seen server order across pages and respects --repo and --state. Stderr reports completeness, history count, truncation when applicable and the number of unsupported or ambiguous entries skipped when nonzero, without their content.
+verify_hint: Compare CLI stdout with ordered GET /v0/captain-requests pages and filter/cursor queries in the repository-local TestInboxList transcript. Count skipped unknown and ambiguous entries independently. Check stderr for the total, absence of decoy text and the empty-page notice and count.
+steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxList)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Inspect mixed, pages, empty and variants for server order, filters, one-line references, notice, closed count, truncation and skipped count without rejected content.
+steps_carried_from: head 42f82be0dc0d49fce738b4860491eff80577f9e7 recorded_at 2026-12-30T05:38:30Z
+assertions:
+    expected: Verify filtered pages and first-seen order, one-line references in both modes, empty notice, closed count, truncation and unsupported count without invalid text.
+    observed_at_record: D7, escalation 42 (planner, acme/app#17, 90s), A3 appeared in order. Both pages retained a/b/c and requested state. Empty output retained notice and closed count 2. Truncated pages warned. Variants counted 47 unsupported rows without printing rejected values.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxList$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Verify filtered pages and first-seen order, one-line references in both modes, empty notice, closed count, truncation and unsupported count without invalid text.
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

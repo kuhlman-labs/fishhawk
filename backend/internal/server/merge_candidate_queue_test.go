@@ -142,6 +142,9 @@ type mcqGitHub struct {
 	perms      map[string]mcqPermission
 	permStatus map[string]int
 	permCalls  map[string]int
+
+	// pub serves the operator-publication routes (operator_publication_test.go).
+	pub ophForge
 }
 
 // mcqBaseTip is the deterministic default tip served for a branch ref.
@@ -319,8 +322,12 @@ func (g *mcqGitHub) client(t *testing.T) *githubclient.Client {
 			if pr.base != "" {
 				base = pr.base
 			}
-			body = fmt.Sprintf(`{"node_id":"PR_%d","state":%q,"merged":%t,"mergeable_state":%q,"head":{"sha":%q,"ref":%q,"repo":{"full_name":%q}},"base":{"ref":%q}}`,
-				n, pr.state, pr.merged, pr.mergeableState, pr.head, pr.branch, pr.headRepo, base)
+			autoMerge := "null"
+			if g.pub.auto[n] {
+				autoMerge = `{"merge_method":"squash"}`
+			}
+			body = fmt.Sprintf(`{"node_id":"PR_%d","state":%q,"merged":%t,"mergeable_state":%q,"head":{"sha":%q,"ref":%q,"repo":{"full_name":%q}},"base":{"ref":%q},"auto_merge":%s}`,
+				n, pr.state, pr.merged, pr.mergeableState, pr.head, pr.branch, pr.headRepo, base, autoMerge)
 		}
 		g.mu.Unlock()
 		if !ok {
@@ -537,6 +544,7 @@ func (g *mcqGitHub) client(t *testing.T) *githubclient.Client {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"permission":%q,"role_name":%q,"user":{"login":%q}}`, perm.Permission, perm.RoleName, login)
 	})
+	g.publicationRoutes(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{

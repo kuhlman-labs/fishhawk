@@ -56,6 +56,8 @@ If the file differs, show the diff and ask. Never discard local edits silently.
 
 ## 3. Pull and reload
 
+If the merge brings a migration or changes authorization, use the backup route in [deploy-local](../deploy-local/UPDATE.md) instead.
+
 Requires: on `main`, with a clean tree.
 
 ```sh

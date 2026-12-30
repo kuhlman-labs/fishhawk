@@ -44,17 +44,27 @@ validation, so this annotation is safe to add to any schema without breaking exi
 
 Before opening a PR that adds or tightens handler-side authorization (scope check, role check, audience check), the PR body must include:
 
-1. **Impact inventory.** Which active tokens would lose access if the change shipped as-is? Run
-   `fishhawkd token migrate --db $FISHHAWKD_DATABASE_URL` (dry-run, no `--apply`) to enumerate
-   affected tokens. Paste the summary line into `## Notes`.
+1. **Impact inventory.** Which active tokens would lose access if the change shipped as-is? An
+   operator runs the dry run of [token-migrate](../../.agents/skills/token-migrate/SKILL.md) with a
+   build that has the change's promotion rules. Paste only its done line into `## Notes`. The
+   command only compares stored scopes with that build's default set, so `migrated=0` does not
+   answer these. State each one that applies:
+   - The change requires a scope outside the default set, or decides by credential kind. Then
+     tokens that hold the full default set may lose access too.
+   - The change checks a role, account membership, an audience or anything else about the caller
+     that is not a stored scope. Assess that on its own; the command cannot see it.
+   - Tokens with a non-default scope, host-dispatcher tokens and watch seats, which it skips.
+   - Credentials it does not read: `mcp:` subjects, run-bound `mcp_tokens`, OAuth access tokens
+     and browser sessions.
 
 2. **Migration path.** State how affected tokens will be brought up to the new requirements. Options in order of preference:
-   - `fishhawkd token migrate --apply` — promotes tokens whose scope set is a strict subset of the operator default (see #529).
-   - Re-issue the token with `fishhawkd token issue --subject <s>`.
+   - `fishhawkd token migrate --apply`, through the same skill — promotes every token its dry run lists to the full operator default, including one limited on purpose (see #529).
+   - Re-issue the token the way it was issued. `fishhawkd token issue --subject <s>` creates a token without an account, so it does not replace one that is bound to an account.
    - Manual DB update (last resort; document the exact SQL).
 
 3. **Safe-to-ship determination.** The PR is safe to ship without operator-side action only when the
-   impact inventory is empty (step 1 produced `scanned=N migrated=0`). If the inventory is
+   impact inventory is empty: step 1 produced `scanned=N migrated=0` and none of the cases it
+   does not answer applies. If the inventory is
    non-empty, the migration path must be completed before or immediately after deploy, and this must
    be stated explicitly.
 

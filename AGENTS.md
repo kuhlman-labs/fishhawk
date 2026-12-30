@@ -67,10 +67,10 @@ ADRs before choosing boundaries.
 |---|---|
 | Scope and architecture | [MVP scope](docs/MVP_SPEC.md) (cite section numbers), [architecture](docs/ARCHITECTURE.md) §§2–9; §10 locates owning packages |
 | Decisions and autonomy | [ADR format/index](docs/adr/README.md), [methodology](docs/METHODOLOGY.md); an unrecorded ADR is read from the tracker |
-| Drive runs, reviews or campaigns | [operating model](docs/OPERATING_MODEL.md), [grooming runbook](docs/GROOMING_RUNBOOK.md), Fishhawk MCP runbook |
+| Drive runs, reviews or campaigns; a run that is not moving (`stuck-run`) | [operating model](docs/OPERATING_MODEL.md), [grooming runbook](docs/GROOMING_RUNBOOK.md), Fishhawk MCP runbook |
 | Documentation, public site, generated reference | [documentation rules](docs/agents/documentation.md) |
 | Workflow/plan schema or REST API | `spec-change`; [change checklists](docs/agents/change-checklists.md), [workflow reference](docs/spec/workflow-v2.md), [API companion](docs/api/v0.md) |
-| Handler authorization or audit category | [change checklists](docs/agents/change-checklists.md): token-impact inventory, migration, category registry and comment surfaces |
+| Handler authorization or audit category | [change checklists](docs/agents/change-checklists.md): token-impact inventory (`token-migrate`), migration, category registry and comment surfaces |
 | New Go module | `new-go-module`; [change checklists](docs/agents/change-checklists.md) |
 | Tests, fixtures, security-control tests, check-then-use, cross-module wire types | [testing rules](docs/agents/testing.md) |
 | GitHub Actions, CI or publishing | [verification guide](docs/agents/verification.md) § Required GitHub Actions validation; [scripts contract](scripts/README.md) |

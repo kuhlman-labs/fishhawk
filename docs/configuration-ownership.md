@@ -317,6 +317,12 @@ colocated runner host and apply only when the resolved deployment is `local`.
 
 The `--adr-ratify` flag has no environment variable and is outside the environment-name counts.
 
+The `fishhawk inbox` flags in `cli/cmd/fishhawk/inbox.go` are client
+configuration outside the environment-name counts. `--repo` qualifies a
+reply or filters the list, `--state` filters the list and `--text`, `--reason`,
+`--note` and `--yes` control the reply. All three commands reuse the common
+`--backend-url`, `--token` and `--timeout` flags.
+
 | Name | Reader | Owner | Controls |
 |---|---|---|---|
 | `FISHHAWK_API_TOKEN` | `backend/cmd/fishhawk-mcp/main.go:361`, `runner/cmd/fishhawk-runner/specialistjob.go:203` | Client configuration | bearer credential `fishhawk-mcp` presents, and a runner specialist job's fallback bearer |
