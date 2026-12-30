@@ -2,13 +2,14 @@ id: scenario:issue-6186/run-tokens-stay-fenced
 statement: For a run-bound caller GET /v0/all-stop and POST /v0/all-stop/engage and POST /v0/all-stop/release each return 403 run_token_forbidden.
 verify_hint: On localhost use the plan-defect-ready target-run fixture and the ordinary run-token read recipe in docs/acceptance-preview.md (sign an empty object for the run’s mcp-token endpoint). Check each HTTP status and error.code for the fixture repository, an engage with a reason and future expiry and a release with a valid stop ID shape and acknowledgment.
 steps: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} there. Use runs["target-run"] or the sole returned run, R=run_id. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. GET /v0/runs/R and use its repo as REPO. GET /v0/all-stop?repo=REPO, POST /v0/all-stop/engage with JSON {repo:REPO,reason:"Acceptance check",expires_at:UTC RFC3339 one hour ahead}, then POST /v0/all-stop/release with {repo:REPO,stop_id:"11111111-2222-4333-8444-555555555555",acknowledgment:"Acknowledged acceptance check"}. Inspect HTTP status and error.code on all three.
+steps_carried_from: head c198e9f9bbccf5176482226097cb8960a5f47b74 recorded_at 2026-12-30T02:47:40Z
 assertions:
     expected: All three return 403 run_token_forbidden.
-    observed_at_record: GET for preview/widget, engage and release each returned 403 run_token_forbidden.
-    repro_handle: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} there. Use runs["target-run"] or the sole returned run, R=run_id. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. GET /v0/runs/R and use its repo as REPO. GET /v0/all-stop?repo=REPO, POST /v0/all-stop/engage with JSON {repo:REPO,reason:"Acceptance check",expires_at:UTC RFC3339 one hour ahead}, then POST /v0/all-stop/release with {repo:REPO,stop_id:"11111111-2222-4333-8444-555555555555",acknowledgment:"Acknowledged acceptance check"}. Inspect HTTP status and error.code on all three.
+    observed_at_record: GET status, POST engage and POST release each returned 403 run_token_forbidden for preview/widget.
+    repro_handle: GET /v0/dev/fixtures. POST {"scenario":"plan-defect-ready"} there. Set R to runs["target-run"].run_id or the sole returned run ID. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. GET /v0/runs/R and set REPO to its repo. GET /v0/all-stop?repo=REPO. POST /v0/all-stop/engage with JSON {repo:REPO,reason:"Acceptance check",expires_at:UTC RFC3339 one hour ahead}. POST /v0/all-stop/release with {repo:REPO,stop_id:"11111111-2222-4333-8444-555555555555",acknowledgment:"Acknowledged acceptance check"}. Compare HTTP status and error.code.
 origin:
     issue: 6186
     pr: 6676
     run_id: 0c366672-71c8-49dd-a77b-6877a5513fbe
-    head_sha: c198e9f9bbccf5176482226097cb8960a5f47b74
-    recorded_at: 2026-12-30T02:47:40Z
+    head_sha: 9b4e138c580aec100ae128302911228be7199acf
+    recorded_at: 2026-12-30T05:10:06Z

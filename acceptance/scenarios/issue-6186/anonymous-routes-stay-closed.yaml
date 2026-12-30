@@ -2,13 +2,14 @@ id: scenario:issue-6186/anonymous-routes-stay-closed
 statement: Without credentials, GET /v0/all-stop?repo=sample/project, POST /v0/all-stop/engage and POST /v0/all-stop/release each return 401 authentication_required.
 verify_hint: Decide by localhost HTTP status and error.code using valid bodies without cookies or bearer.
 steps: Use REPO=sample/project without Authorization or cookies. GET /v0/all-stop?repo=REPO, POST /v0/all-stop/engage with JSON {repo:REPO,reason:"Acceptance check",expires_at:UTC RFC3339 one hour ahead}, then POST /v0/all-stop/release with {repo:REPO,stop_id:"11111111-2222-4333-8444-555555555555",acknowledgment:"Acknowledged acceptance check"}. Inspect HTTP status and error.code on all three.
+steps_carried_from: head c198e9f9bbccf5176482226097cb8960a5f47b74 recorded_at 2026-12-30T02:47:40Z
 assertions:
     expected: All three return 401 authentication_required.
-    observed_at_record: Status, engage and release each returned 401 authentication_required.
-    repro_handle: Use REPO=sample/project without Authorization or cookies. GET /v0/all-stop?repo=REPO, POST /v0/all-stop/engage with JSON {repo:REPO,reason:"Acceptance check",expires_at:UTC RFC3339 one hour ahead}, then POST /v0/all-stop/release with {repo:REPO,stop_id:"11111111-2222-4333-8444-555555555555",acknowledgment:"Acknowledged acceptance check"}. Inspect HTTP status and error.code on all three.
+    observed_at_record: GET status, POST engage and POST release each returned 401 authentication_required for sample/project.
+    repro_handle: Without credentials or cookies use REPO=sample/project. GET /v0/all-stop?repo=REPO. POST /v0/all-stop/engage with JSON {repo:REPO,reason:"Acceptance check",expires_at:UTC RFC3339 one hour ahead}. POST /v0/all-stop/release with {repo:REPO,stop_id:"11111111-2222-4333-8444-555555555555",acknowledgment:"Acknowledged acceptance check"}. Compare HTTP status and error.code.
 origin:
     issue: 6186
     pr: 6676
     run_id: 0c366672-71c8-49dd-a77b-6877a5513fbe
-    head_sha: c198e9f9bbccf5176482226097cb8960a5f47b74
-    recorded_at: 2026-12-30T02:47:40Z
+    head_sha: 9b4e138c580aec100ae128302911228be7199acf
+    recorded_at: 2026-12-30T05:10:06Z
