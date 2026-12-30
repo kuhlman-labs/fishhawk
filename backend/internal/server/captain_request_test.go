@@ -437,3 +437,17 @@ func TestCaptainRequestInboxWire(t *testing.T) {
 		}
 	})
 }
+
+func TestCaptainRequestList_EscalationAge(t *testing.T) {
+	for _, tc := range []struct {
+		sent time.Time
+		want int64
+	}{
+		{time.Time{}, int64(crInstant.Sub(time.Time{}) / time.Second)},
+		{crInstant, 0}, {crInstant.Add(time.Minute), 0}, {crInstant.Add(-1900 * time.Millisecond), 1},
+	} {
+		if got := listedEscalation(&captainrequest.Escalation{SentAt: tc.sent}, crInstant).AgeSeconds; got != tc.want {
+			t.Errorf("age since %v = %d, want %d", tc.sent, got, tc.want)
+		}
+	}
+}

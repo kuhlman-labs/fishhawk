@@ -439,7 +439,7 @@ The v0 REST API exposes **214 operations** across the paths below, generated fro
 | `GET` | `/v0/runs/{run_id}/status-comment` | Get rendered sticky-comment body and stored GitHub comment ID |
 | `POST` | `/v0/runs/{run_id}/status-comment` | Record the GitHub comment ID after posting the sticky comment |
 | `GET` | `/v0/audit` | Search the cross-chain audit log (watch all-stop page history requires read:audit and excludes run-bound callers and watch seats) |
-| `GET` | `/v0/attention` | Cross-run attention queue ("Needs You") |
+| `GET` | `/v0/attention` | List parked decisions, captain requests and crew escalations |
 | `GET` | `/v0/work` | Work in progress and recently shipped |
 | `GET` | `/v0/restart-blockers` | Work a daemon restart would orphan right now |
 | `GET` | `/v0/digest` | "Since you last looked" digest for one repository |
