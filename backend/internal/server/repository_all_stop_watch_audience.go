@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -29,15 +30,15 @@ import (
 // rolls back with nothing appended, and the handler answers 503
 // watch_notice_audience_unverifiable.
 //
-// TIME BOUND: watchAllStopAudienceTimeout bounds the SCAN TIME ONLY, from
-// the moment the audience starts under the record lock. It does not bound
-// the waits that precede it, which are unbounded residuals of the caller:
-// WithLiveSeat's FOR SHARE on the seat row and Apply's record lock (another
-// all-stop verb on the same partition and repository holding it). While a
-// scan runs, a Retire of the acting seat (FOR UPDATE on the seat row) and a
-// human engage or release on the same partition and repository (the record
-// lock) wait for it: each delay is bounded by this timeout plus the append
-// and COMMIT.
+// TIME BOUND: the watch act has 23s from handler entry, including prechecks,
+// seat waits and commit. Acquisition gets 15s. The 12s record hold includes
+// the 10s scan, outer commit or rollback and cleanup. Both savepoint rollbacks
+// share a 5s allowance beyond the act deadline, capped by the hold.
+//
+// Only watch release and lease publication take the repository ordering
+// key (shared for a tenant, exclusive for NULL) before the partition record
+// key. Watch writers retry the record without queuing. A human can wait for
+// its current holder and other humans in that partition.
 //
 // RESIDUAL (admission window): a run whose first admission read precedes
 // the engage COMMIT and whose row is created after the audience's
@@ -64,16 +65,14 @@ type watchAudience struct {
 // the handler and its tests drive the same code path. Tests that change
 // them must not run in parallel.
 var (
-	// watchAllStopAudienceTimeout bounds the scan (scan time only; see the
-	// TIME BOUND note above). Kept well under the seat transaction's other
-	// waits so a human verb or a Retire queued behind a scan is delayed by
-	// seconds, not by a stuck statement.
+	// Bound only the scan under the record lock. Earlier waits consume
+	// the same outer watch budget (see TIME BOUND above).
 	watchAllStopAudienceTimeout = 10 * time.Second
 	// watchAudienceCleanupTimeout bounds the always-run savepoint rollback.
 	// It runs on a context detached from the scan's cancellation (so a scan
 	// deadline still rolls the savepoint back) that still honours this
 	// short cleanup deadline.
-	watchAudienceCleanupTimeout = 5 * time.Second
+	watchAudienceCleanupTimeout = allstop.WatchCleanupLimit
 	// watchAudiencePageLimit is the page size of the NonTerminal scan; the
 	// scan pages until a short page, with no cap on the total.
 	watchAudiencePageLimit = 500
@@ -173,7 +172,7 @@ func watchAllStopAudienceTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID
 		return watchAudience{}, watchAudienceRefusal(ctx, "open the audience savepoint", err)
 	}
 	defer func() {
-		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), watchAudienceCleanupTimeout)
+		cleanup, done := allstop.WatchCleanup(ctx, watchAudienceCleanupTimeout)
 		defer done()
 		rbErr := sp.Rollback(cleanup)
 		if err != nil {

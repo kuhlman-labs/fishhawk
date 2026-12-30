@@ -3942,24 +3942,184 @@ func TestListGlobalAudit_RunBoundWithholdsWatchAllStopRows(t *testing.T) {
 	}
 }
 
-// TestWithholdScopeOverlap_WatchSeatDropsAllStopRows pins that a watch seat
-// subject is withheld both all-stop categories by
-// withholdScopeOverlapFromRunBound, called directly (GET /v0/audit is not on
-// the watch allow-list, the watch_seat_identity_test.go precedent), and that
-// a human subject keeps them.
+// Exercise the subject filter without the global route fence, scope check
+// or tenant filter. Only the run-bound reader needs the subsequent run-less
+// filter. Ordinary run-anchored crew and push rows must survive both.
 func TestWithholdScopeOverlap_WatchSeatDropsAllStopRows(t *testing.T) {
+	runID := uuid.New()
+	const page = "repository_all_stop_watch_page"
 	entries := []*audit.Entry{
 		{Sequence: 1, Category: allstop.CategoryEngaged},
 		{Sequence: 2, Category: allstop.CategoryReleased},
-		{Sequence: 3, Category: "stage_started"},
+		{Sequence: 3, Category: page, Payload: json.RawMessage(`{"phase":"claimed"}`)},
+		{Sequence: 4, Category: "crew_message_sent", RunID: &runID},
+		{Sequence: 5, Category: page, Payload: json.RawMessage(`{"malformed-page":`)},
+		{Sequence: 6, Category: "push_notification_sent", RunID: &runID},
+		{Sequence: 7, Category: page, RunID: &runID},
+		{Sequence: 8, Category: "stage_started", RunID: &runID},
 	}
-	out := withholdScopeOverlapFromRunBound(entries, untenantedAllStopWatchSubject)
-	if len(out) != 1 || out[0].Category != "stage_started" {
-		t.Fatalf("watch seat kept %d rows, want only stage_started", len(out))
+	original := slices.Clone(entries)
+	controls := []*audit.Entry{original[3], original[5], original[7]}
+	if got := withholdScopeOverlapFromRunBound(entries, untenantedAllStopWatchSubject); !slices.Equal(got, controls) {
+		t.Errorf("watch retained %d rows, want only crew, push and stage in order", len(got))
 	}
-	if kept := withholdScopeOverlapFromRunBound(entries, "github:octo"); len(kept) != len(entries) {
-		t.Fatalf("human subject kept %d rows, want %d (unchanged)", len(kept), len(entries))
+	if got := withholdScopeOverlapFromRunBound(entries, "github:octo"); !slices.Equal(got, original) {
+		t.Error("human lost audit rows")
 	}
+	subject := "mcp:run:" + runID.String()
+	got := withholdScopeOverlapFromRunBound(entries, subject)
+	if !slices.Equal(got, []*audit.Entry{original[2], original[3], original[4], original[5], original[7]}) {
+		t.Error("run-bound subject filter must drop both acts and the run-anchored page")
+	}
+	if !slices.Equal(watchClearanceWithholdRunlessCrewFromRunBound(got, subject), controls) {
+		t.Error("run-bound feed must also drop both run-less pages")
+	}
+	if !slices.Equal(entries, original) {
+		t.Fatal("filter changed the repository's backing slice")
+	}
+}
+
+func TestWatchPageAudit_Visibility(t *testing.T) {
+	checkWatchPageAudit(t, true)
+}
+
+func TestWatchPageAudit_AfterRevert(t *testing.T) {
+	const persisted = "repository_all_stop_watch_page"
+	if runlessWatchPageCategory != persisted || allstop.CategoryWatchPage != persisted {
+		t.Fatalf("retained read category %q and allstop category %q must match %q", runlessWatchPageCategory, allstop.CategoryWatchPage, persisted)
+	}
+	if !slices.Equal(allstop.Categories(), []string{"repository_all_stop_engaged", "repository_all_stop_released"}) || issuecomment.RendersActivity(persisted) {
+		t.Fatal("page evidence must stay outside stop state and issue activity")
+	}
+	checkWatchPageAudit(t, false)
+}
+
+// Seed the literal through the audit repository alone. No stop store, page
+// producer, grant, mailbox or sweep is required to read history on rollback.
+// The optional synthetic row tests a bad anchor independently of the writer.
+func checkWatchPageAudit(t *testing.T, includeBadAnchor bool) {
+	t.Helper()
+	const page = "repository_all_stop_watch_page"
+	ctx := t.Context()
+	pool := pgtest.NewPool(t)
+	a, b := seedPGAccount(t, pool), seedPGAccount(t, pool)
+	runs, log := run.NewPostgresRepository(pool), audit.NewPostgresRepository(pool)
+	r, err := runs.CreateRun(ctx, run.CreateRunParams{Repo: watchTestRepo, WorkflowID: "wf", WorkflowSHA: "sha", TriggerSource: run.TriggerCLI})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE runs SET account_id = $1 WHERE id = $2`, b, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	f := newWatchFixture(t)
+	f.s.cfg.RunRepo, f.s.cfg.AuditRepo = runs, log
+	kind := audit.ActorSystem
+	global := func(at int64, acct *uuid.UUID, category, payload string) uuid.UUID {
+		t.Helper()
+		e, err := log.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+			Timestamp: time.Unix(at, 0), AccountID: acct, ActorKind: &kind, Category: category, Payload: json.RawMessage(payload),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.ID
+	}
+	anchored := func(at int64, category string) uuid.UUID {
+		t.Helper()
+		e, err := log.AppendChained(ctx, audit.ChainAppendParams{
+			Timestamp: time.Unix(at, 0), RunID: r.ID, ActorKind: &kind, Category: category, Payload: json.RawMessage(`{"anchor":"same-run"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.ID
+	}
+	// Global reads sort newest first. Hidden rows must not consume the limit.
+	ordinary := anchored(1, "stage_started")
+	open := global(2, nil, "split_parent_closed", `{}`)
+	own := global(3, &b, page, `{"phase":"claimed","repo":"`+watchTestRepo+`"}`)
+	peer := global(4, &a, page, `{"phase":"sent"}`)
+	untenanted := global(5, nil, page, `{"phase":"failed"}`)
+	malformed := global(6, &b, page, `{"phase":["malformed-page"]}`)
+	all, local := []uuid.UUID{malformed, untenanted, peer, own}, []uuid.UUID{malformed, own}
+	var onRun []uuid.UUID
+	if includeBadAnchor {
+		ownAnchor := anchored(7, page)
+		// Seed a legacy run anchor with no account on its audit row. Restore
+		// the run to B so the workspace fence cannot hide a bad subject filter.
+		if _, err := pool.Exec(ctx, "UPDATE runs SET account_id=NULL WHERE id=$1", r.ID); err != nil {
+			t.Fatal(err)
+		}
+		nullAnchor := anchored(8, page)
+		if _, err := pool.Exec(ctx, "UPDATE runs SET account_id=$1 WHERE id=$2", b, r.ID); err != nil {
+			t.Fatal(err)
+		}
+		var missing bool
+		if err := pool.QueryRow(ctx, "SELECT account_id IS NULL FROM audit_entries WHERE id=$1 AND run_id=$2", nullAnchor, r.ID).Scan(&missing); err != nil || !missing {
+			t.Fatalf("expected an accountless run anchor: %v", err)
+		}
+		onRun = []uuid.UUID{ownAnchor, nullAnchor}
+		newest := []uuid.UUID{nullAnchor, ownAnchor}
+		all, local = slices.Concat(newest, all), slices.Concat(newest, local)
+	}
+
+	runToken, _ := f.mintWatch("mcp:run:"+r.ID.String(), b.String(), "read:runs", "read:audit")
+	tenant, _ := f.mintWatch("github:tenant", b.String(), "read:runs", "read:audit")
+	operator, _ := f.mintWatch("github:ops", "", "read:runs", "read:audit")
+	unscoped, _ := f.mintWatch("github:dev", "", "read:runs")
+	unscopedB, _ := f.mintWatch("github:dev-b", b.String(), "read:runs")
+	watch, seat := f.attach(b.String())
+	runPath := "/v0/runs/" + r.ID.String() + "/audit"
+	check := func(t *testing.T, path, bearer string, want ...uuid.UUID) {
+		t.Helper()
+		items := readAuditItems(t, f.do(http.MethodGet, path, bearer, ""))
+		var got []uuid.UUID
+		for _, e := range items {
+			got = append(got, e.ID)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("GET %s returned %v, want %v", path, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		name, bearer string
+		pages        []uuid.UUID
+	}{
+		{"anonymous", "", nil},
+		{"without audit scope", unscoped, nil},
+		{"run-bound with audit scope", runToken, nil},
+		{"tenant B", tenant, local},
+		{"unpartitioned", operator, all},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			visible := slices.Concat(tc.pages, []uuid.UUID{open, ordinary})
+			check(t, "/v0/audit", tc.bearer, visible...)
+			check(t, "/v0/audit?limit=2", tc.bearer, visible[:2]...)
+			check(t, "/v0/audit?category="+page, tc.bearer, tc.pages...)
+			check(t, "/v0/audit?category="+page+"&limit=2", tc.bearer, tc.pages[:min(2, len(tc.pages))]...)
+		})
+	}
+	// The workspace fence admits only account B to this run. Both query
+	// paths must exclude real global rows, even for B's authorized reader.
+	for _, bearer := range []string{runToken, unscopedB, watch} {
+		check(t, runPath, bearer, ordinary)
+		check(t, runPath+"?category="+page, bearer)
+	}
+	check(t, runPath, tenant, slices.Concat([]uuid.UUID{ordinary}, onRun)...)
+	check(t, runPath+"?category="+page, tenant, onRun...)
+	check(t, runPath+"?chain=true", tenant, slices.Concat([]uuid.UUID{ordinary}, onRun)...)
+	requireWatchStatus(t, f.do(http.MethodGet, runPath+"?chain=true", runToken, ""), http.StatusForbidden, "run_token_forbidden")
+
+	// Bypass only the route fence to prove the data filter independently.
+	id := Identity{Subject: seat.Subject(), AccountID: seat.AccountID, TokenID: seat.TokenID, Scopes: []string{"read:audit", "read:runs"}}
+	if body, items := readGlobalAuditAs(t, f.s, id, ""); len(items) != 2 || !auditItemsHaveID(items, ordinary) || !auditItemsHaveID(items, open) {
+		t.Errorf("direct watch read must keep only the two controls: %s", body)
+	}
+	if body, items := readGlobalAuditAs(t, f.s, id, "?category="+page); len(items) != 0 {
+		t.Errorf("direct watch read returned a named page: %s", body)
+	}
+	requireWatchStatus(t, f.do(http.MethodGet, "/v0/audit", watch, ""), http.StatusForbidden, "watch_route_forbidden")
+	requireWatchStatus(t, f.do(http.MethodGet, "/v0/audit?category="+page, watch, ""), http.StatusForbidden, "watch_route_forbidden")
 }
 
 func TestKnownCategories_PlanDefect(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 const allStopVerbRepo = "acme/frozen"
@@ -263,8 +265,8 @@ func requireAllStopUnconfirmed(t *testing.T, w *httptest.ResponseRecorder, act a
 	}
 	want := map[allStopAct][]string{
 		allStopActStatus:  {"it is unknown whether this repository is stopped", "Retry", "read the backend log", "do not rely on a stop"},
-		allStopActEngage:  {"could not be confirmed", "do not assume that this repository is stopped", "action=status", "engage again if none is listed with you as its owner and with your reason", "the stop is still unconfirmed"},
-		allStopActRelease: {"could not be confirmed", "do not assume that the all stop is released", "action=status", "release again", "the release is still unconfirmed"},
+		allStopActEngage:  {"could not be confirmed", "do not assume that this repository is stopped", "action=status", "may already be in force", "Read the status", "Engaging again is safe", "second stop", "Each needs its own release", "the stop is still unconfirmed"},
+		allStopActRelease: {"could not be confirmed", "do not assume that the all stop is released", "action=status", "may already be in force", "Read the status", "release again", "one stop_id never releases another stop", "the release is still unconfirmed"},
 	}[act]
 	for _, text := range want {
 		if !strings.Contains(w.Body.String(), text) {
@@ -1181,5 +1183,167 @@ func TestAllStop_EndToEnd_EngageMarkerRelease(t *testing.T) {
 	}
 	if got := f.stageState(t, st.ID); got != run.StageStateDispatched {
 		t.Fatalf("stage reads %s after both releases, want dispatched", got)
+	}
+}
+
+func TestAllStopVerbs_LeaseErrorMapping(t *testing.T) {
+	s, _ := newAllStopVerbServer(t)
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{errWatchAllStopCharterLease, http.StatusForbidden, "watch_all_stop_release_charter_lease"},
+		{errCharterLeaseUnverifiable, http.StatusServiceUnavailable, "charter_lease_unverifiable"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/v0/all-stop/release", nil)
+			w := httptest.NewRecorder()
+			private := fmt.Sprintf("private-account-%d lease-123 db-detail", tc.status)
+			s.writeAllStopVerbError(w, r, allStopVerbRepo, allStopActRelease, fmt.Errorf("%s: %w", private, tc.err), "", nil)
+			if w.Code != tc.status || allStopErrCode(t, w) != tc.code {
+				t.Fatalf("got %d %s, want %d %s", w.Code, w.Body, tc.status, tc.code)
+			}
+			for _, detail := range strings.Fields(private) {
+				if strings.Contains(w.Body.String(), detail) {
+					t.Errorf("lease detail %q in response: %s", detail, w.Body)
+				}
+			}
+		})
+	}
+}
+
+// Shorten only the real Apply call. The handler retains a live request
+// context for the error response, including its correlation reference.
+type humanWaitStore struct {
+	*allstop.Store
+	err     error
+	decided bool
+}
+
+func (s *humanWaitStore) Apply(ctx context.Context, p allstop.ApplyParams, decide func(allstop.State) (allstop.Event, error)) (*allstop.Applied, error) {
+	wait, cancel := context.WithTimeout(ctx, timescale.D(300*time.Millisecond))
+	defer cancel()
+	result, err := s.Store.Apply(wait, p, func(state allstop.State) (allstop.Event, error) {
+		s.decided = true
+		return decide(state)
+	})
+	s.err = err
+	return result, err
+}
+
+func TestAllStopVerbs_HumanLockWait503(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	store := allstop.NewStore(pool)
+	owner := allStopHuman("github:owner", "")
+	for _, act := range []allStopAct{allStopActEngage, allStopActRelease} {
+		t.Run(string(act), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), timescale.D(6*time.Second))
+			defer cancel()
+			body := engageBody(allStopVerbRepo, "maintenance")
+			if act == allStopActRelease {
+				stop := engageAllStopForTest(t, store, nil, allStopVerbRepo, owner.Subject, "release target")
+				body = releaseBody(allStopVerbRepo, stop.StopID)
+			}
+			wait := &humanWaitStore{Store: store}
+			queue := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) { return nil, nil }}
+			s := New(Config{Addr: "127.0.0.1:0", AllStopStore: wait, MergeQueue: queue})
+			handler := s.handleAllStopEngage
+			if act == allStopActRelease {
+				handler = s.handleAllStopRelease
+			}
+			post := func() *httptest.ResponseRecorder {
+				r := httptest.NewRequestWithContext(context.WithValue(ctx, ctxKeyIdentity, owner),
+					http.MethodPost, "/v0/all-stop/"+string(act), strings.NewReader(body))
+				w := httptest.NewRecorder()
+				requestID(http.HandlerFunc(handler)).ServeHTTP(w, r)
+				return w
+			}
+			holder, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holder.Rollback(context.Background()) }()
+			if err := allstop.LockRecord(ctx, holder, nil, allStopVerbRepo); err != nil {
+				t.Fatal(err)
+			}
+			count := func() int {
+				var n int
+				if err := pool.QueryRow(ctx, "SELECT count(*) FROM audit_entries WHERE category = ANY($1)", allstop.Categories()).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			before := count()
+			w := post()
+			requireAllStopUnconfirmed(t, w, act, "record lock")
+			if !errors.Is(wait.err, context.DeadlineExceeded) || !strings.Contains(wait.err.Error(), "record lock") || wait.decided {
+				t.Fatalf("expected a lock deadline before decide, got %v decided=%t", wait.err, wait.decided)
+			}
+			ref := w.Header().Get("X-Request-ID")
+			if ref == "" || !strings.Contains(w.Body.String(), `"error_ref":"`+ref+`"`) ||
+				strings.Contains(w.Body.String(), "deadline exceeded") || strings.Contains(w.Body.String(), "SQLSTATE") {
+				t.Fatalf("missing reference or leaked database cause: %s", w.Body)
+			}
+			if err := holder.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n := count(); n != before || queue.called("ActiveBases") != 0 {
+				t.Fatalf("lock timeout wrote %d acts and resumed %d times", n-before, queue.called("ActiveBases"))
+			}
+			w = post()
+			if w.Code != http.StatusOK || !wait.decided || count() != before+1 || (act == allStopActRelease && queue.called("ActiveBases") != 1) {
+				t.Fatalf("unblocked %s: %d %s", act, w.Code, w.Body)
+			}
+		})
+	}
+}
+
+func TestAllStopGet_ExpiredClock(t *testing.T) {
+	s, store := newAllStopVerbServer(t)
+	now := time.Date(2091, 4, 2, 3, 4, 5, 123000000, time.UTC)
+	s.nowFunc = func() time.Time { return now }
+	id := allStopHuman("github:owner", "")
+	post := func(act allStopAct, body string) allStopVerbResponse {
+		w := serveAllStop(t, s, http.MethodPost, "/v0/all-stop/"+string(act), body, id)
+		var out allStopVerbResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatalf("%s: %d %s", act, w.Code, w.Body)
+		}
+		return out
+	}
+	get := func(expired bool) {
+		w := serveAllStop(t, s, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", id)
+		var out allStopStatusResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || !out.Frozen || len(out.Stops) != 1 || out.Stops[0].Expired != expired {
+			t.Fatalf("GET at %v: %d %s, want frozen and expired=%t", now, w.Code, w.Body, expired)
+		}
+	}
+	// Longer than the watch bound. A human may also omit expiry entirely.
+	expiry := now.Add(48 * time.Hour)
+	first := post(allStopActEngage, fmt.Sprintf(`{"repo":%q,"reason":"pause","expires_at":%q}`, allStopVerbRepo, expiry.Format(time.RFC3339Nano)))
+	if !first.Stop.EngagedAt.Equal(now) || first.Stop.Expired || first.Stop.ExpiresAt == nil || !first.Stop.ExpiresAt.Equal(expiry) {
+		t.Fatalf("engage at %v: %+v", now, first.Stop)
+	}
+	get(false)
+	now = expiry
+	get(true)
+	second := post(allStopActEngage, engageBody(allStopVerbRepo, "second"))
+	if len(second.Stops) != 2 || !second.Stops[0].Expired || second.Stop.Expired || second.Stop.ExpiresAt != nil {
+		t.Fatalf("remaining stops at equality: %+v", second)
+	}
+	released := post(allStopActRelease, releaseBody(allStopVerbRepo, first.Stop.StopID))
+	if !released.Stop.Expired || !released.Frozen || len(released.Stops) != 1 || released.Stops[0].Expired {
+		t.Fatalf("release at equality: %+v", released)
+	}
+	state, err := store.Read(t.Context(), nil, allStopVerbRepo)
+	if err != nil || len(state.Released) != 1 || !state.Released[0].ReleasedAt.Equal(now) {
+		t.Fatalf("release stamp at %v: %+v, %v", now, state.Released, err)
+	}
+	w := httptest.NewRecorder()
+	s.writeAllStopVerbError(w, httptest.NewRequest(http.MethodPost, "/v0/all-stop/engage", nil), allStopVerbRepo, allStopActEngage, allstop.ErrWatchExpiryTooFar, "", nil)
+	code, details := decodeAllStopError(t, w)
+	if want := now.Add(s.watchAllStopMaxExpiry()).Format(time.RFC3339Nano); code != "watch_all_stop_expiry_too_far" || details["latest_expires_at"] != want {
+		t.Fatalf("expiry hint %s, want %s", w.Body, want)
 	}
 }

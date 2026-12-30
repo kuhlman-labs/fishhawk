@@ -438,7 +438,7 @@ The v0 REST API exposes **214 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/product-reports` | File a deduped, audited upstream product report for a run |
 | `GET` | `/v0/runs/{run_id}/status-comment` | Get rendered sticky-comment body and stored GitHub comment ID |
 | `POST` | `/v0/runs/{run_id}/status-comment` | Record the GitHub comment ID after posting the sticky comment |
-| `GET` | `/v0/audit` | Search the cross-chain audit log |
+| `GET` | `/v0/audit` | Search the cross-chain audit log (watch all-stop page history requires read:audit and excludes run-bound callers and watch seats) |
 | `GET` | `/v0/attention` | Cross-run attention queue ("Needs You") |
 | `GET` | `/v0/work` | Work in progress and recently shipped |
 | `GET` | `/v0/restart-blockers` | Work a daemon restart would orphan right now |
@@ -536,9 +536,9 @@ The v0 REST API exposes **214 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry or explain why it must wait |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
 | `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run |
-| `GET` | `/v0/all-stop` | Read the repository all stops binding runs the caller can see |
-| `POST` | `/v0/all-stop/engage` | Engage a repository all stop |
-| `POST` | `/v0/all-stop/release` | Release a repository all stop |
+| `GET` | `/v0/all-stop` | Read repository all stops and release rules, including watch stops |
+| `POST` | `/v0/all-stop/engage` | Engage a repository all stop with bounded expiry for watch seats |
+| `POST` | `/v0/all-stop/release` | Release a repository all stop with charter lease checks for watch owners |
 | `POST` | `/v0/runs/{run_id}/split-filing/resume` | Resume a stopped split-proposal child filing |
 | `POST` | `/v0/stages/{stage_id}/concurrency/promote` | Promote a queued waiter to the front of its concurrency group |
 | `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open concern with an audited reason and report affected fix-ups |

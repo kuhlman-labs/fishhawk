@@ -211,9 +211,9 @@ var wantRoutes = []Route{
 	{"POST", "/v0/runs/{run_id}/dispatch-hold", "hold_dispatch", StatusLive, BindingRunPath},
 	{"POST", "/v0/stages/{stage_id}/concurrency/promote", "promotion", StatusLive, BindingPayload},
 	{"POST", "/v0/runs/{run_id}/merge-queue/promote", "promotion", StatusLive, BindingRunPath},
-	{"GET", "/v0/all-stop", "all_stop", StatusPending, BindingPayload},
-	{"POST", "/v0/all-stop/engage", "all_stop", StatusPending, BindingPayload},
-	{"POST", "/v0/all-stop/release", "all_stop", StatusPending, BindingPayload},
+	{"GET", "/v0/all-stop", "all_stop", StatusLive, BindingPayload},
+	{"POST", "/v0/all-stop/engage", "all_stop", StatusLive, BindingPayload},
+	{"POST", "/v0/all-stop/release", "all_stop", StatusLive, BindingPayload},
 	{"POST", "/v0/specialist-jobs", "verification_jobs", StatusPending, BindingPayload},
 }
 
@@ -226,7 +226,7 @@ var wantTools = []Tool{
 	{"fishhawk_hold_dispatch", "hold_dispatch", StatusLive},
 	{"fishhawk_promote_queued_stage", "promotion", StatusLive},
 	{"fishhawk_promote_merge_queue_entry", "promotion", StatusLive},
-	{"fishhawk_all_stop", "all_stop", StatusPending},
+	{"fishhawk_all_stop", "all_stop", StatusLive},
 }
 
 func TestAllowLists_Pinned(t *testing.T) {
@@ -251,8 +251,8 @@ func TestAllowLists_Pinned(t *testing.T) {
 	}
 	// Every entry is internally consistent: a known grant (or none), a
 	// pending entry always names a grant, and the always-routes are live.
-	// The live grant routes are hold_dispatch's (E116.5 / #5714) and
-	// promotion's (#6019); verification_jobs stays pending.
+	// The live grant routes are hold_dispatch's (E116.5 / #5714),
+	// promotion's (#6019) and all_stop's (#6186); verification_jobs stays pending.
 	for _, rt := range Routes() {
 		if rt.Grant != "" && !Holds(GrantNames(), rt.Grant) {
 			t.Errorf("route %s names unknown grant %q", rt, rt.Grant)
@@ -260,8 +260,8 @@ func TestAllowLists_Pinned(t *testing.T) {
 		if rt.Status == StatusPending && rt.Grant == "" {
 			t.Errorf("route %s is pending with no grant; an always-route is live", rt)
 		}
-		if rt.Grant != "" && rt.Status == StatusLive && rt.Grant != GrantHoldDispatch && rt.Grant != GrantPromotion {
-			t.Errorf("route %s: grant %q is live; today only hold_dispatch's and promotion's routes are", rt, rt.Grant)
+		if rt.Grant != "" && rt.Status == StatusLive && rt.Grant != GrantHoldDispatch && rt.Grant != GrantPromotion && rt.Grant != GrantAllStop {
+			t.Errorf("route %s: grant %q is live; today only hold_dispatch, promotion and all_stop routes are", rt, rt.Grant)
 		}
 	}
 	if _, ok := MatchTool("fishhawk_request_specialist_job"); ok {
@@ -428,7 +428,7 @@ func TestMatchRoute_CrewMessageRoutesLive(t *testing.T) {
 // (#5714, ADR-151 D2(a)): POST /v0/runs/{run_id}/dispatch-hold and
 // fishhawk_hold_dispatch are live under the hold_dispatch grant and nothing
 // else, run-path bound; write:runs is in the profile; every other grant entry
-// but promotion's (#6019) stays pending, so the verification_jobs verb is
+// except promotion and all_stop stays pending, so the verification_jobs verb is
 // still refused watch_verb_unavailable.
 func TestMatchRoute_DispatchHoldLiveUnderGrantOnly(t *testing.T) {
 	m, ok := MatchRoute("POST", "/v0/runs/r1/dispatch-hold")
@@ -445,8 +445,8 @@ func TestMatchRoute_DispatchHoldLiveUnderGrantOnly(t *testing.T) {
 		t.Errorf("Scopes() = %v lacks %s; the dispatch-hold verb needs it", Scopes(), ScopeWriteRuns)
 	}
 	for _, rt := range Routes() {
-		if rt.Grant != "" && rt.Grant != GrantHoldDispatch && rt.Grant != GrantPromotion && rt.Status != StatusPending {
-			t.Errorf("route %s (grant %s) is %s; only hold_dispatch's and promotion's routes are live", rt, rt.Grant, rt.Status)
+		if rt.Grant != "" && rt.Grant != GrantHoldDispatch && rt.Grant != GrantPromotion && rt.Grant != GrantAllStop && rt.Status != StatusPending {
+			t.Errorf("route %s (grant %s) is %s; only hold_dispatch, promotion and all_stop routes are live", rt, rt.Grant, rt.Status)
 		}
 		if rt.Method != "GET" && rt.Status == StatusLive && rt.Grant == "" &&
 			rt.Pattern != "/mcp" && rt.Pattern != "/v0/crew-messages" {
@@ -454,8 +454,8 @@ func TestMatchRoute_DispatchHoldLiveUnderGrantOnly(t *testing.T) {
 		}
 	}
 	for _, tl := range Tools() {
-		if tl.Grant != "" && tl.Grant != GrantHoldDispatch && tl.Grant != GrantPromotion && tl.Status != StatusPending {
-			t.Errorf("tool %s (grant %s) is %s; only the hold_dispatch and promotion tools are live", tl.Name, tl.Grant, tl.Status)
+		if tl.Grant != "" && tl.Grant != GrantHoldDispatch && tl.Grant != GrantPromotion && tl.Grant != GrantAllStop && tl.Status != StatusPending {
+			t.Errorf("tool %s (grant %s) is %s; only the hold_dispatch, promotion and all_stop tools are live", tl.Name, tl.Grant, tl.Status)
 		}
 	}
 }
@@ -569,19 +569,14 @@ func TestMatchRoute_PromotionLiveUnderGrantOnly(t *testing.T) {
 	}
 }
 
-// TestMatchRoute_AllStopPendingUnderGrant pins the watch all-stop entries
-// (#6185, ADR-151 D2(b)/D5): the three routes and fishhawk_all_stop are
-// PENDING under all_stop and payload bound (the handlers' watch arm binds the
-// repo to the seat's repository), so a watch seat is refused
-// watch_verb_unavailable (watch_grant_not_held without the grant) until #6186
-// flips them live together. A neighbouring path never matches. Counterfactual:
-// flipping any of the four entries to StatusLive turns this RED.
-func TestMatchRoute_AllStopPendingUnderGrant(t *testing.T) {
+// All four entries must go live together under all_stop (#6186).
+func TestMatchRoute_AllStopLiveUnderGrant(t *testing.T) {
+	const docs = "update watchseat/README.md, mcpserver/README.md, server/docs/crew.md, docs/OPERATING_MODEL.md §§1 and 11 and scripts/README.md together"
 	for _, rq := range []string{"GET /v0/all-stop", "POST /v0/all-stop/engage", "POST /v0/all-stop/release"} {
 		method, path, _ := strings.Cut(rq, " ")
 		m, ok := MatchRoute(method, path)
-		if !ok || m.Route.Status != StatusPending || m.Route.Grant != GrantAllStop || m.Route.Binding != BindingPayload {
-			t.Errorf("MatchRoute(%s) = %+v, %v; want pending under all_stop, payload bound", rq, m.Route, ok)
+		if !ok || m.Route.Status != StatusLive || m.Route.Grant != GrantAllStop || m.Route.Binding != BindingPayload {
+			t.Errorf("MatchRoute(%s) = %+v, %v; want live under all_stop, payload bound (%s)", rq, m.Route, ok, docs)
 		}
 	}
 	for _, rq := range []string{"POST /v0/all-stop", "GET /v0/all-stop/engage", "GET /v0/all-stop/release", "POST /v0/all-stop/engage/", "DELETE /v0/all-stop"} {
@@ -590,8 +585,8 @@ func TestMatchRoute_AllStopPendingUnderGrant(t *testing.T) {
 			t.Errorf("MatchRoute(%s) matched %s; want refused watch_route_forbidden", rq, m.Route)
 		}
 	}
-	if tool, ok := MatchTool("fishhawk_all_stop"); !ok || tool.Status != StatusPending || tool.Grant != GrantAllStop {
-		t.Errorf("MatchTool(fishhawk_all_stop) = %+v, %v; want pending under all_stop", tool, ok)
+	if tool, ok := MatchTool("fishhawk_all_stop"); !ok || tool.Status != StatusLive || tool.Grant != GrantAllStop {
+		t.Errorf("MatchTool(fishhawk_all_stop) = %+v, %v; want live under all_stop (%s)", tool, ok, docs)
 	}
 }
 
@@ -621,7 +616,7 @@ func TestPresentPendingToolForTest(t *testing.T) {
 	for _, c := range []struct{ name, grant string }{
 		{"fishhawk_hold_dispatch", GrantHoldDispatch}, // already listed: would shadow a live entry
 		{"fishhawk_list_audit", GrantAllStop},
-		{"fishhawk_all_stop", GrantAllStop}, // already listed pending: never re-presented
+		{"fishhawk_all_stop", GrantAllStop}, // already listed live: never re-presented
 		{name, "no_such_grant"},
 		{name, ""},
 		{"", GrantAllStop},
