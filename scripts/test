@@ -2808,6 +2808,9 @@ _verify_patch_coverage() {
 # test-token-migrate (#6679) pins the token-migrate skill's script: what it
 # refuses and what it prints. Bash plus python3, temp-dir git fixtures, fake
 # fishhawkd, docker and lsof, no network.
+# test-deploy-update (#6681) pins deploy-local's update script: the checks,
+# backup, prebuild and version comparison. Bash plus python3, temp-dir git
+# fixtures, fake pgrep, curl, docker and go, no network.
 # test-check-gate-image (E51.17 / #3966) pins scripts/check-gate-image, the
 # gate-image pin drift check, against temp fixture roots and a fake docker;
 # test-in-gate-image pins `verify --no-tests` and `lint|verify --in-gate-image`
@@ -2862,16 +2865,17 @@ _verify_patch_coverage() {
 # still aborts the loop (a3).
 _verify_gate_harnesses() {
   local h
-  for h in test-verify-change test-check-coverage test-patch-coverage test-container-lease test-dev test-site-voice test-site-ia test-helm-render test-site-reference test-verify-scope test-adr test-is-run-agent test-check-gate-image test-in-gate-image test-review-prompt-eval test-release-ldflags test-check-pipefail-grep test-agent-context test-skill-facts test-lint-cache test-token-migrate; do
+  for h in test-verify-change test-check-coverage test-patch-coverage test-container-lease test-dev test-site-voice test-site-ia test-helm-render test-site-reference test-verify-scope test-adr test-is-run-agent test-check-gate-image test-in-gate-image test-review-prompt-eval test-release-ldflags test-check-pipefail-grep test-agent-context test-skill-facts test-lint-cache test-token-migrate test-deploy-update; do
     if [ ! -x "$ROOT/scripts/$h" ]; then
       echo "scripts/test: scripts/$h missing or not executable — skipping that harness" >&2
       continue
     fi
-    # test-dev is `#!/usr/bin/env zsh`; on a host without zsh the exec fails 127
-    # and would red-line verify rather than take the documented skip. The two
-    # coverage harnesses are POSIX-portable and need no such guard (#2455).
-    if [ "$h" = "test-dev" ] && ! command -v zsh >/dev/null 2>&1; then
-      echo "scripts/test: scripts/test-dev needs zsh, absent from PATH — skipping that harness" >&2
+    # test-dev is `#!/usr/bin/env zsh`, and test-deploy-update loads .env through
+    # zsh as scripts/dev does; on a host without zsh the exec fails 127 and would
+    # red-line verify rather than take the documented skip. The two coverage
+    # harnesses are POSIX-portable and need no such guard (#2455).
+    if { [ "$h" = "test-dev" ] || [ "$h" = "test-deploy-update" ]; } && ! command -v zsh >/dev/null 2>&1; then
+      echo "scripts/test: scripts/$h needs zsh, absent from PATH — skipping that harness" >&2
       continue
     fi
     printf '>>> scripts/%s\n' "$h"

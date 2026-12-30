@@ -19,6 +19,8 @@ Continue **only** if it prints `operator` and exits 0. On any other result, stop
 
 Pulling `main` after a merge is the `sync-main` skill, not this one.
 
+An update that brings a migration or changes authorization, or that needs a backup first: follow [UPDATE.md](UPDATE.md) instead of steps 1 to 3.
+
 ## 1. Pick the target
 
 | User intent | Command |

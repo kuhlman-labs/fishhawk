@@ -1137,7 +1137,8 @@ Python/shell-only diff otherwise takes the no-changed-Go-packages SKIP
 path and exercises neither the gate nor its harnesses. A
 missing/non-executable harness prints a reason and is skipped;
 `test-dev` is ALSO skipped when zsh is absent from PATH (it is
-`#!/usr/bin/env zsh`, so the exec would otherwise fail 127); a failing
+`#!/usr/bin/env zsh`, so the exec would otherwise fail 127), and so is
+`test-deploy-update`, whose script loads `.env` through zsh; a failing
 harness fails verify. `test-patch-coverage` must stub
 `_verify_gate_harnesses` wherever it calls the real `cmd_verify`, or it
 re-executes itself without bound.

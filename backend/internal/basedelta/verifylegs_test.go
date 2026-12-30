@@ -192,6 +192,7 @@ var realLegTable = legTable{
 		// and the gate-image Dockerfile into a fixture (#5151).
 		"test-lint-cache":    {inputs: []legInput{g("scripts/**"), g("deploy/gate-image/Dockerfile")}},
 		"test-token-migrate": {inputs: []legInput{g("scripts/**"), g(".agents/**")}},
+		"test-deploy-update": {inputs: []legInput{g("scripts/**"), g(".agents/**")}},
 		"test-release-ldflags": {inputs: append(append([]legInput{}, versionFiles...),
 			r("backend/cmd/fishhawkd/*.go"), r("backend/cmd/fishhawk-mcp/*.go"), r("backend/cmd/fishhawk-mcp-shim/*.go"),
 			r("runner/cmd/fishhawk-runner/*.go"), r("cli/cmd/fishhawk/*.go"), g("go.work"))},
@@ -232,8 +233,8 @@ var realLegTable = legTable{
 		`echo "scripts/test: scripts/$h missing or not executable — skipping that harness" >&2`,
 		`continue`,
 		`fi`,
-		`if [ "$h" = "test-dev" ] && ! command -v zsh >/dev/null 2>&1; then`,
-		`echo "scripts/test: scripts/test-dev needs zsh, absent from PATH — skipping that harness" >&2`,
+		`if { [ "$h" = "test-dev" ] || [ "$h" = "test-deploy-update" ]; } && ! command -v zsh >/dev/null 2>&1; then`,
+		`echo "scripts/test: scripts/$h needs zsh, absent from PATH — skipping that harness" >&2`,
 		`printf '>>> scripts/%s\n' "$h"`,
 		`( unset FISHHAWK_VERIFY_LOCK_PATH FISHHAWK_VERIFY_LOCK_OWNER FISHHAWK_LINT_CACHE_HERMETIC_ONLY; "$ROOT/scripts/$h" )`,
 		`done`,
