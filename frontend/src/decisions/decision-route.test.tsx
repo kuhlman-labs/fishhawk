@@ -8,6 +8,7 @@ import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '@/api/client';
 import type { AttentionItem, AttentionList } from '@/api/types';
 import { DECISION_VERBS, isDrivePlaneVerb } from '@/attention/decision-verbs';
 import { waitedFor } from '@/lib/words';
+import { WorkLink } from './parts';
 
 /*
  * Drives the real app from URL to request, on the backend's own wire fixture.
@@ -78,6 +79,34 @@ const allow = () => screen.findByRole('button', { name: 'Allow this file' });
 
 beforeEach(() => vi.unstubAllGlobals());
 afterEach(() => vi.unstubAllGlobals());
+
+describe('pathless inbox items', () => {
+  const mixed = JSON.parse(
+    readFileSync(resolve(__dirname, '../../../testdata/wire/attention_list_mixed.json'), 'utf8'),
+  ) as AttentionList;
+
+  it.each(['captain_request:D1', 'crew_escalation:2'])(
+    'does not offer a decision at %s',
+    async (itemId) => {
+      const { posts } = open(mixed, { itemId });
+      expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent(
+        "This can't be answered here",
+      );
+      expect(verbs()).toHaveLength(0);
+      expect(screen.queryByRole('button')).toBeNull();
+      expect(posts()).toHaveLength(0);
+    },
+  );
+
+  it('omits WorkLink without a path', () => {
+    const { container } = render(
+      <MemoryRouter>
+        <WorkLink item={mixed.items.at(-1)!} />
+      </MemoryRouter>,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
+});
 
 describe('file request decision', () => {
   it('asks one question and shows what decides it', async () => {
