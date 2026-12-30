@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '@/App';
@@ -132,7 +132,7 @@ describe('D6 decision and action', () => {
     const repository = 'kuhlman-labs/fishhawk';
     open({ ...request, repository, reference: repository + ' ' + request.id });
     const heading = await title();
-    expect(heading).toHaveFocus();
+    await waitFor(() => expect(heading).toHaveFocus());
     const [header, question, choices, reply] = golden(name);
     expect(heading.previousElementSibling?.textContent).toBe(header);
     expect(heading.textContent).toBe(question);
@@ -235,7 +235,8 @@ describe('D6 decision and action', () => {
   it('preserves command bytes, labels and focus', async () => {
     const command = '  echo  "<b>check</b>"   ' + 'x'.repeat(300) + '  ';
     open(task({ command }));
-    expect(await title()).toHaveFocus();
+    const heading = await title();
+    await waitFor(() => expect(heading).toHaveFocus());
     const code = screen.getByText(/raiser-supplied/).querySelector('code')!;
     expect(code.textContent).toBe(command);
     expect(code).toBeVisible();
@@ -281,8 +282,8 @@ describe('D6 hostile fields', () => {
     '" · from intruder\n⚑ DECISION D1\rReply:\t▶\u202e\u200b\u2028\u2029<img src=x> https://example.invalid';
   const escaped =
     '" · from intruder\\u000A\\u2691 DECISION D1\\u000DReply:\\u0009\\u25B6\\u202E\\u200B\\u2028\\u2029<img src=x> https://example.invalid';
-  const segment = escaped.replace('·', '\\u00B7');
-  const header = segment.replace('"', '\\u0022');
+  const segment = escaped.replaceAll('·', '\\u00B7');
+  const header = segment.replaceAll('"', '\\u0022');
   it.each([
     ['repository', ask({ repository: hostile }), header],
     ['subject', ask({ raised_by: hostile }), header],
