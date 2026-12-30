@@ -1,14 +1,16 @@
 id: scenario:issue-5940/anonymous-attention
 statement: An anonymous GET /v0/attention?limit=500 returns HTTP 401 authentication_required without items, captain_inbox or any escalation metadata.
 verify_hint: On the localhost preview send GET /v0/attention?limit=500 without cookies or Authorization. Decide from HTTP status, error.code and the absence of queue and inbox keys in the response.
-steps: GET /v0/attention?limit=500 without Authorization or cookies. Inspect status and full JSON. Check 401 authentication_required without queue or inbox fields or escalation data.
+steps: |-
+    GET /v0/attention?limit=500 without cookies or Authorization. Inspect every JSON key.
+    Check that anonymous attention returns 401 authentication_required without queue, inbox or escalation data.
 assertions:
-    expected: 401 authentication_required without queue or inbox fields or escalation data.
-    observed_at_record: 401 with only error.code authentication_required and error.message.
-    repro_handle: GET /v0/attention?limit=500 without Authorization or cookies. Inspect status and full JSON.
+    expected: anonymous attention returns 401 authentication_required without queue, inbox or escalation data.
+    observed_at_record: 401. Only error.code=authentication_required and error.message were present.
+    repro_handle: GET /v0/attention?limit=500
 origin:
     issue: 5940
     pr: 6701
     run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
-    head_sha: 6084c5bd7999d9859164e8310da2730e4f04a9fe
-    recorded_at: 2026-12-30T16:10:33Z
+    head_sha: 28abc25e14f58bccc45e568dc51b569f616c8e5e
+    recorded_at: 2026-12-30T17:33:52Z
