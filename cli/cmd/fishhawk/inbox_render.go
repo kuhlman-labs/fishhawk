@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/kuhlman-labs/fishhawk/cli/internal/httpclient"
 )
@@ -28,6 +29,11 @@ type inboxForm struct {
 // readInboxForm checks complete delimiter lines only. The writer can mention
 // either delimiter in its framing, and attribution inside the block is data.
 func readInboxForm(text string) (inboxForm, bool) {
+	for _, r := range text {
+		if r != '\n' && unicode.IsControl(r) {
+			return inboxForm{}, false
+		}
+	}
 	lines := strings.Split(text, "\n")
 	if len(lines) < 7 || lines[0] != inboxHeading || lines[len(lines)-1] != "" || lines[len(lines)-2] != inboxEnd {
 		return inboxForm{}, false
@@ -118,12 +124,16 @@ func (f inboxForm) preview(out io.Writer, view httpclient.CaptainRequestView, re
 	}
 	// Require the open block's reply line at its expected position so a
 	// deleted question or step cannot silently shift another line into it.
+	// Commands always use a code span. A step can start with the label,
+	// but backend/internal/captainrequest rejects backticks in steps
+	// (TestValidateText_RefusesEachClass/step/backtick).
+	const commandPrefix = inboxCommand + "`"
 	next := 2
-	if view.Kind == "decision" || strings.HasPrefix(lines[2], inboxCommand) {
+	if view.Kind == "decision" || strings.HasPrefix(lines[2], commandPrefix) {
 		next++
 	}
 	if len(lines) <= next || !strings.HasPrefix(lines[next], "Reply: `"+view.ID+" ") ||
-		(view.Kind == "action" && strings.HasPrefix(lines[1], inboxCommand)) {
+		(view.Kind == "action" && strings.HasPrefix(lines[1], commandPrefix)) {
 		return errors.New("incomplete preview question, step or reply block")
 	}
 	var summary string
@@ -145,7 +155,7 @@ func (f inboxForm) preview(out io.Writer, view httpclient.CaptainRequestView, re
 	if a.Reason != "" {
 		summary += fmt.Sprintf("\nReason: %q", a.Reason)
 	}
-	if err := writeInbox(out, f.block+summary+"\nSend reply? [y/N] "); err != nil {
+	if err := writeInbox(out, f.block+summary+"\n"); err != nil {
 		return errors.New("cannot write preview")
 	}
 	return nil

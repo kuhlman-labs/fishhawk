@@ -66,6 +66,29 @@ func TestInboxEnvelope(t *testing.T) {
 func testInboxDamaged(t *testing.T) {
 	f := loadInbox(t)
 	d, a := f.response("decision"), f.response("action")
+	for _, name := range []string{"attribution", "kind", "repository", "control"} {
+		t.Run(name, func(t *testing.T) {
+			b := d
+			v := &b.Request
+			v.Rendered.Text = strings.Replace(v.Rendered.Text, "Release the migration?", "DECOY", 1)
+			switch name {
+			case "attribution":
+				v.Rendered.Text = strings.Replace(v.Rendered.Text, v.Reference, "acme/app D8", 1)
+			case "kind":
+				v.Kind = "action"
+			case "repository":
+				v.Repository = "other/repo"
+			case "control":
+				v.Rendered.Text = strings.Replace(v.Rendered.Text, "DECOY", "DECOY\u009b", 1)
+			}
+			r := newInboxRun(t, inboxPage("", false, b))
+			r.check(t, 1, "open", "GET")
+			inboxContains(t, r.diag.String(), "omitted 1 damaged requests")
+			if r.out.Len() != 0 {
+				t.Error("printed damaged request")
+			}
+		})
+	}
 	var bad []any
 	for _, rendered := range []any{nil, 42, "DECOY", map[string]any{}, map[string]any{"text": nil}, map[string]any{"text": []string{"DECOY"}}, "missing"} {
 		req := map[string]any{"kind": "decision", "id": "D7", "repository": "acme/app", "reference": "acme/app D7"}
@@ -138,7 +161,7 @@ func TestInboxReceipts(t *testing.T) {
 			r.check(t, 0, state, "POST", args...)
 			inboxContains(t, r.diag.String(), "answered_by_raiser=unknown", "non_session_credential=unknown", "not_sitting_captain=unknown")
 		})
-		for _, mode := range []string{"empty", "damaged", "missing", "wrong-target", "wrong-kind", "wrong-state", "wrong-attribution", "short", "failed"} {
+		for _, mode := range []string{"empty", "damaged", "control", "missing", "wrong-target", "wrong-kind", "wrong-state", "wrong-attribution", "short", "failed"} {
 			t.Run(verb+"/"+mode, func(t *testing.T) {
 				res := f.response(state)
 				switch mode {
@@ -146,6 +169,8 @@ func TestInboxReceipts(t *testing.T) {
 					res.Request.Rendered.Text = ""
 				case "damaged":
 					res.Request.Rendered.Text += "DECOY"
+				case "control":
+					res.Request.Rendered.Text = strings.Replace(res.Request.Rendered.Text, "Outcome:", "DECOY\rOutcome:", 1)
 				case "wrong-target":
 					res.Request.Repository = "bad/DECOY"
 					res.Request.Reference = "bad/DECOY " + res.Request.ID
@@ -184,8 +209,8 @@ func TestInboxConfirmation(t *testing.T) {
 		name, preview, state, input string
 		args, want                  []string
 	}{
-		{"recommended", "decision", "answered", "y\n", []string{"answer", "D7", "A"}, []string{"Selected: A (recommended) — Release"}},
-		{"second", "decision", "answered", "yes\n", []string{"answer", "D7", "B", "--reason=one\ntwo"}, []string{`Selected: B — Wait \u00B7 review — tomorrow`, `Reason: "one\ntwo"`}},
+		{"recommended", "decision", "answered", " Y  \n", []string{"answer", "D7", "A"}, []string{"Selected: A (recommended) — Release"}},
+		{"second", "decision", "answered", "  YeS \n", []string{"answer", "D7", "B", "--reason=one\ntwo"}, []string{`Selected: B — Wait \u00B7 review — tomorrow`, `Reason: "one\ntwo"`}},
 		{"other", "decision", "answered", "yes\n", []string{"answer", "D7", "other", "--text=x\n\ty", "--reason=a"}, []string{`Other: "x\n\ty"`, `Reason: "a"`}},
 		{"done", "action", "done", "yes\n", []string{"answer", "A3", "done", "--reason=checked"}, []string{"Answer: done", `Reason: "checked"`}},
 		{"declined", "action", "declined", "y\n", []string{"answer", "A3", "declined", "--reason=can't"}, []string{"Answer: declined", `Reason: "can't"`}},
@@ -220,8 +245,31 @@ func TestInboxConfirmation(t *testing.T) {
 		})
 	}
 	for _, verb := range []string{"answer", "dismiss"} {
+		for _, command := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/label-command-%t", verb, command), func(t *testing.T) {
+				res := f.response("action")
+				step := inboxCommand + "Check the release tag."
+				text := strings.Replace(res.Request.Rendered.Text, "Check the release tag.", step, 1)
+				if !command {
+					text = strings.Replace(text, inboxCommand+"`git tag --list`\n", "", 1)
+				}
+				res.Request.Rendered.Text = text
+				state, args := "dismissed", inboxArgs("dismiss")
+				if verb == "answer" {
+					state, args = "done", []string{"answer", "A3", "done"}
+				}
+				r := newInboxRun(t, inboxJSON(res), inboxJSON(inboxEcho(f, "A3", state, true)))
+				r.inTTY, r.outTTY = true, true
+				r.check(t, 0, state, "GET POST", append(args, "--repo=acme/app")...)
+				r.checkHeader(t, true)
+				inboxContains(t, r.atRead, step, "Send reply?")
+				if strings.Contains(r.atRead, "`git tag --list`") != command {
+					t.Error("wrong command preview")
+				}
+			})
+		}
 		for _, tc := range []struct{ name, input string }{
-			{"no", "no\n"}, {"blank", "\n"}, {"unrelated", "maybe\n"}, {"eof", ""}, {"partial", "yes"}, {"read-error", ""}, {"short", "yes\n"}, {"failed", "yes\n"},
+			{"no", "no\n"}, {"extra", "yes please\n"}, {"prefix", "ye\n"}, {"suffix", "y!\n"}, {"blank", "\n"}, {"unrelated", "maybe\n"}, {"eof", ""}, {"partial", "yes"}, {"read-error", ""}, {"short", "yes\n"}, {"failed", "yes\n"},
 		} {
 			t.Run(verb+"/"+tc.name, func(t *testing.T) {
 				r := newInboxRun(t, inboxPair(f, verb, true)...)
@@ -251,12 +299,12 @@ func TestInboxPreviewRefusal(t *testing.T) {
 		{"repository", "repository mismatch"}, {"id", "ID mismatch"}, {"kind", "kind mismatch"}, {"reference", "reference mismatch"},
 		{"state", "not open"}, {"attribution", "attribution"}, {"unresolved", "attribution"}, {"missing", "envelope"}, {"malformed", "envelope"},
 		{"header", "block does not match"}, {"blank-question", "question or step"}, {"blank-step", "question or step"},
-		{"missing-question", "incomplete preview"}, {"missing-step", "incomplete preview"},
+		{"missing-question", "incomplete preview"}, {"missing-step", "incomplete preview"}, {"stored-step", "incomplete preview"}, {"bare-command", "incomplete preview"}, {"control", "invalid preview envelope"},
 		{"options", "malformed preview options"}, {"no-key", "missing preview choice"}, {"duplicate", "ambiguous preview choice"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			preview, verb := "decision", "answer"
-			if strings.HasSuffix(tc.name, "step") {
+			if strings.HasSuffix(tc.name, "step") || tc.name == "bare-command" {
 				preview, verb = "action", "dismiss"
 			}
 			res := f.response(preview)
@@ -293,6 +341,12 @@ func TestInboxPreviewRefusal(t *testing.T) {
 				text = strings.Replace(text, "Release the migration?\n", "", 1)
 			case "missing-step":
 				text = strings.Replace(text, "Check the release tag.\n", "", 1)
+			case "bare-command":
+				text = strings.Replace(text, "`git tag --list`", "DECOY", 1)
+			case "stored-step":
+				text = strings.Replace(text, "Check the release tag.", inboxCommand+"`DECOY`", 1)
+			case "control":
+				text = strings.Replace(text, "Release the migration?", "DECOY\x1b[2J", 1)
 			case "options":
 				text = strings.Replace(text, "(recommended)", "(forged)", 1)
 			case "no-key":
@@ -312,21 +366,56 @@ func TestInboxPreviewRefusal(t *testing.T) {
 	}
 }
 
-// Fail only the metadata write after the prompt and receipt have succeeded.
-type inboxMetadataFault struct{ io.Writer }
+type inboxWriteFault struct {
+	io.Writer
+	match string
+}
 
-func (w inboxMetadataFault) Write(p []byte) (int, error) {
-	if bytes.Contains(p, []byte(" credential_kind=")) {
+func (w inboxWriteFault) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(w.match)) {
 		return 0, io.ErrClosedPipe
 	}
 	return w.Writer.Write(p)
+}
+
+func TestInboxPromptFailure(t *testing.T) {
+	f := loadInbox(t)
+	for _, mode := range []string{"flush", "write"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newInboxRun(t, inboxPair(f, "answer", true)...)
+			r.inTTY, r.outTTY = true, true
+			want := "cannot write prompt"
+			if mode == "flush" {
+				// A pipe posing as a terminal fails the discard ioctl. If the
+				// failure is ignored, the queued yes would submit a reply.
+				rd, wr, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rd.Close()
+				if _, err := wr.WriteString("yes\n"); err != nil {
+					t.Fatal(err)
+				}
+				wr.Close()
+				inboxStdin = rd
+				want = "cannot discard pending terminal input"
+			} else {
+				r.writer = inboxWriteFault{&r.out, "Send reply?"}
+			}
+			r.check(t, 1, "open", "GET", "answer", "D7", "A", "--repo=acme/app")
+			inboxContains(t, r.diag.String(), want)
+			if strings.Contains(r.out.String(), "Send reply?") || r.reads != 0 {
+				t.Error("prompted or read after failure")
+			}
+		})
+	}
 }
 
 func TestInboxReceiptMetadataFailure(t *testing.T) {
 	f := loadInbox(t)
 	r := newInboxRun(t, inboxPair(f, "answer", true)...)
 	r.inTTY, r.outTTY = true, true
-	r.writer = inboxMetadataFault{&r.out}
+	r.writer = inboxWriteFault{&r.out, " credential_kind="}
 	r.check(t, 1, "answered", "GET POST", "answer", "D7", "A", "--repo=acme/app")
 	inboxContains(t, r.diag.String(), "cannot write reply metadata", uncertain, "Inspect history")
 }

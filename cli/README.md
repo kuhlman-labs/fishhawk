@@ -218,11 +218,13 @@ and `done` accept an optional `--reason`. A dismissal requires `moot`,
 `duplicate`, `answered_elsewhere` or `misaddressed`. The reason code is the
 default note. A nonblank `--note` overrides it.
 
-With stdin and stdout on terminals, even `--yes` leaves the preview and
-prompt in place. Inspect the server's block and the proposed reply. The CLI
-never runs a displayed command. Enter `y` or `yes` and press Return to send
-one confirmed reply. The preview takes no lock. Confirmation grants no
-authority and satisfies no gate.
+Interactive replies require Linux or macOS. With stdin and stdout on
+terminals, even `--yes` leaves the preview and prompt in place. Inspect the
+server's block and the proposed reply. The CLI never runs a displayed command.
+It discards pending input just before asking `Send reply?`. Wait for the
+question, then enter `y` or `yes` and press Return to send one confirmed
+reply. The preview takes no lock. Confirmation grants no authority and
+satisfies no gate.
 
 If either stream is redirected, replies require `--yes` and send a single
 unconfirmed POST without a preview or prompt. Redirected stdout preserves
@@ -231,10 +233,12 @@ the recorded state, credential kind, confirmation and flags, goes to stderr
 when stdout is redirected. An unknown flag or confirmation differs from
 `false`. Relay the whole envelope or its qualified reference.
 
-In a host with a shell escape, the host consumes the leading `!`. Use
-`!fishhawk inbox` to read and `!fishhawk inbox answer D7 A --repo acme/app`
-to answer on a terminal. For a redirected reply use
+A host's shell escape, such as `!fishhawk inbox`, may provide no terminal.
+In that case the CLI asks for `--yes` to reply, as in
 `!fishhawk inbox answer D7 A --repo acme/app --yes > receipt.txt`.
+Only piped or redirected stdout carries the complete envelope. On a
+pseudo-terminal the CLI prints the inner text without the envelope.
+Hosts that pass output to an agent must use a pipe.
 
 Exit 0 means success, 2 means incorrect usage and 1 covers cancellation,
 service failures and damaged or unwritable output. Unsupported list rows

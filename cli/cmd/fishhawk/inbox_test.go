@@ -1,19 +1,24 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/iotest"
@@ -85,6 +90,7 @@ type inboxRecorder struct {
 	transportErr, bodyErr error
 	logPath               string
 	preview               string
+	onPreview             func()
 }
 
 func (r *inboxRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -96,6 +102,9 @@ func (r *inboxRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		call.Body = string(b)
+	}
+	if call.Method == "GET" && r.onPreview != nil {
+		r.onPreview()
 	}
 	status := http.StatusOK
 	response := string(r.Responses["list"])
@@ -721,7 +730,18 @@ func TestInboxProcessHelper(t *testing.T) {
 	verb := os.Getenv("INBOX_TEST_VERB")
 	terminal := os.Getenv("INBOX_TEST_PTY") == "true"
 	f := loadInbox(t)
-	http.DefaultTransport = &inboxRecorder{inboxFixture: f, logPath: logPath, state: "open", replies: inboxPair(f, verb, terminal)}
+	rec := &inboxRecorder{inboxFixture: f, logPath: logPath, state: "open", replies: inboxPair(f, verb, terminal)}
+	if os.Getenv("INBOX_TEST_EARLY") == "true" {
+		rec.onPreview = func() {
+			fmt.Println("GET pending")
+			release := os.NewFile(3, "release preview")
+			if _, err := release.Read(make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			release.Close()
+		}
+	}
+	http.DefaultTransport = rec
 	os.Args = append([]string{"fishhawk", "inbox"}, inboxArgs(verb)...)
 	os.Args = append(os.Args, "--repo=acme/app", "--token=dummy", "--backend-url=https://source.test")
 	if !terminal {
@@ -730,22 +750,31 @@ func TestInboxProcessHelper(t *testing.T) {
 	main()
 }
 
-func inboxProcess(t *testing.T, verb string, terminal bool) ([]inboxCall, string) {
+func inboxProcess(t *testing.T, verb string, terminal, early bool) ([]inboxCall, string) {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "calls.json")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInboxProcessHelper$")
-	cmd.Env = append(os.Environ(), "INBOX_TEST_LOG="+logPath, "INBOX_TEST_VERB="+verb, fmt.Sprintf("INBOX_TEST_PTY=%t", terminal))
+	cmd.Env = append(os.Environ(), "INBOX_TEST_LOG="+logPath, "INBOX_TEST_VERB="+verb, fmt.Sprintf("INBOX_TEST_PTY=%t", terminal), fmt.Sprintf("INBOX_TEST_EARLY=%t", early))
 	var diag bytes.Buffer
 	cmd.Stderr = &diag
-	var master *os.File
+	var master, slave, release *os.File
 	want := 1
 	if terminal {
-		m, slave := openInboxPTY(t)
-		master = m
+		master, slave = openInboxPTY(t)
 		cmd.Stdin, cmd.Stdout = slave, slave
 		want = 0
+		if early {
+			rd, wr, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rd.Close()
+			defer wr.Close()
+			cmd.ExtraFiles, release = []*os.File{rd}, wr
+			want = 1
+		}
 	} else {
 		rd, wr, err := os.Pipe()
 		if err != nil {
@@ -761,13 +790,37 @@ func inboxProcess(t *testing.T, verb string, terminal bool) ([]inboxCall, string
 		t.Fatal(err)
 	}
 	if terminal {
-		if _, err := master.WriteString("yes\n"); err != nil {
+		// Close our slave so a child exit also unblocks the master reader.
+		slave.Close()
+		reader := bufio.NewReader(master)
+		await := func(delim byte, suffix string) {
+			t.Helper()
+			got, err := reader.ReadString(delim)
+			if err != nil || !strings.HasSuffix(strings.TrimSpace(got), suffix) {
+				t.Errorf("waiting for %q: got %q, err=%v", suffix, got, err)
+				cancel()
+			}
+		}
+		input := "yes\n"
+		if early {
+			await('\n', "GET pending")
+			if _, err := master.WriteString(input); err != nil {
+				t.Error(err)
+			}
+			await('\n', "yes") // Echo proves the line reached the terminal before GET returned.
+			if _, err := release.WriteString("1"); err != nil {
+				t.Error(err)
+			}
+			input = "no\n"
+		}
+		await(']', "Send reply? [y/N]")
+		if _, err := master.WriteString(input); err != nil {
 			t.Error(err)
 		}
 	}
 	err := cmd.Wait()
 	if cmd.ProcessState.ExitCode() != want || !cmd.ProcessState.Exited() {
-		t.Fatalf("expected normal exit %d, got %v: %v stderr=%q", want, cmd.ProcessState, err, diag.String())
+		t.Errorf("expected normal exit %d, got %v: %v stderr=%q", want, cmd.ProcessState, err, diag.String())
 	}
 	b, err := os.ReadFile(logPath)
 	if err != nil {
@@ -783,7 +836,13 @@ func inboxProcess(t *testing.T, verb string, terminal bool) ([]inboxCall, string
 
 func TestInboxRealTerminal(t *testing.T) {
 	f := loadInbox(t)
-	calls, diag := inboxProcess(t, "answer", true)
+	t.Run("early", func(t *testing.T) {
+		calls, diag := inboxProcess(t, "answer", true, true)
+		if len(calls) != 1 || calls[0].Method != "GET" || calls[0].State != "open" || !strings.Contains(diag, "cancelled") {
+			t.Fatalf("early input must not send a reply: %+v stderr=%q", calls, diag)
+		}
+	})
+	calls, diag := inboxProcess(t, "answer", true, false)
 	if len(calls) != 2 || calls[0].Method != "GET" || calls[0].Confirmation != nil || calls[0].State != "open" ||
 		calls[1].Method != "POST" || calls[1].State != "answered" || calls[1].Body != f.Bodies["key"] ||
 		!reflect.DeepEqual(calls[1].Confirmation, []string{f.Header.Value}) || diag != "" {
@@ -794,12 +853,53 @@ func TestInboxRealTerminal(t *testing.T) {
 func TestInboxClosedPipe(t *testing.T) {
 	for _, verb := range []string{"answer", "dismiss"} {
 		t.Run(verb, func(t *testing.T) {
-			calls, diag := inboxProcess(t, verb, false)
+			calls, diag := inboxProcess(t, verb, false, false)
 			inboxContains(t, diag, uncertain, "Inspect history", "acme/app")
 			if len(calls) != 1 || calls[0].Method != "POST" || calls[0].State != verb+"ed" || calls[0].Confirmation != nil {
 				t.Fatalf("expected one recorded %s, got %+v", verb, calls)
 			}
 		})
+	}
+}
+
+// Exercise the HTTP client's own body reader and timeout, not injected errors.
+func testInboxHTTPFailure(t *testing.T, verb string, status int) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		if req.Method != "POST" || !strings.HasSuffix(req.URL.Path, "/"+verb) {
+			t.Errorf("unexpected %s %s", req.Method, req.URL.Path)
+		}
+		if status == 0 {
+			_, _ = io.Copy(io.Discard, req.Body)
+			select {
+			case <-req.Context().Done():
+			case <-time.After(5 * time.Second):
+				t.Error("client did not cancel the request")
+			}
+			return
+		}
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, "DECOY")
+	}))
+	defer srv.Close()
+	args := append(inboxArgs(verb), "--repo=acme/app", "--yes", "--token=dummy", "--backend-url="+srv.URL)
+	want := "response unreadable"
+	switch status {
+	case 0:
+		args = append(args, "--timeout=500ms")
+		want = "request timed out"
+	case 403:
+		want = "HTTP 403"
+	}
+	var out, diag bytes.Buffer
+	code := run(append([]string{"inbox"}, args...), &out, &diag)
+	inboxContains(t, diag.String(), want)
+	if code != 1 || calls.Load() != 1 || out.Len() != 0 || strings.Contains(diag.String(), "DECOY") ||
+		strings.Contains(diag.String(), uncertain) != (status != 403) {
+		t.Errorf("exit=%d calls=%d stdout=%q stderr=%q", code, calls.Load(), out.String(), diag.String())
 	}
 }
 
@@ -847,6 +947,12 @@ func TestInboxErrors(t *testing.T) {
 		r.check(t, 1, "open", "GET", "--state=bad")
 		inboxContains(t, r.diag.String(), "bad_state")
 	})
+	t.Run("truncated-list", func(t *testing.T) {
+		r := newInboxRun(t, "")
+		r.status, r.bodyErr = 403, io.ErrUnexpectedEOF
+		r.check(t, 1, "open", "GET")
+		inboxContains(t, r.diag.String(), "response unreadable")
+	})
 	t.Run("bad-json", func(t *testing.T) {
 		r := newInboxRun(t, "DECOY")
 		r.check(t, 1, "open", "GET")
@@ -864,6 +970,23 @@ func TestInboxErrors(t *testing.T) {
 		}
 	})
 	for _, verb := range []string{"answer", "dismiss"} {
+		for _, status := range []int{403, 200, 500} {
+			t.Run(fmt.Sprintf("%s/truncated-%d", verb, status), func(t *testing.T) {
+				testInboxHTTPFailure(t, verb, status)
+			})
+		}
+		t.Run(verb+"/client-timeout", func(t *testing.T) {
+			testInboxHTTPFailure(t, verb, 0)
+		})
+		t.Run(verb+"/redirected-agent", func(t *testing.T) {
+			r := newInboxRun(t, api("captain_request_requires_human"))
+			r.status = 403
+			r.check(t, 1, "open", "POST", append(inboxArgs(verb), "--repo=acme/app", "--yes")...)
+			r.checkHeader(t, false)
+			if r.out.Len() != 0 || r.diag.String() != "fishhawk: HTTP 403 (captain_request_requires_human): refused\n" {
+				t.Error("expected only the human-required refusal")
+			}
+		})
 		for _, tc := range []struct {
 			status int
 			code   string
@@ -883,7 +1006,7 @@ func TestInboxErrors(t *testing.T) {
 				}
 			})
 		}
-		for _, fault := range []string{"timeout", "reset", "read", "decode", "redirect", "damaged", "pipe"} {
+		for _, fault := range []string{"timeout", "certificate", "dial", "reset", "read", "decode", "redirect", "damaged", "pipe"} {
 			t.Run(verb+"/"+fault, func(t *testing.T) {
 				r := newInboxRun(t, inboxPair(f, verb, false)...)
 				state, want := verb+"ed", "response unreadable"
@@ -891,6 +1014,12 @@ func TestInboxErrors(t *testing.T) {
 				case "timeout":
 					r.transportErr = context.DeadlineExceeded
 					state, want = "open", "timed out"
+				case "certificate":
+					r.transportErr = &tls.CertificateVerificationError{Err: errors.New("DECOY")}
+					state, want = "open", "certificate not trusted"
+				case "dial":
+					r.transportErr = &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("DECOY")}
+					state, want = "open", "connection failed"
 				case "reset":
 					r.transportErr = syscall.ECONNRESET
 					state = "open"

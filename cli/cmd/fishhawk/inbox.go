@@ -3,11 +3,13 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"regexp"
 	"strconv"
@@ -392,6 +394,15 @@ func runInboxReply(verb string, args []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintln(stderr, "fishhawk inbox:", err)
 			return exitFailure
 		}
+		// Discard typeahead on the same terminal we are about to read.
+		if f, ok := stdin.(*os.File); ok && flushInboxInput(int(f.Fd())) != nil {
+			_, _ = fmt.Fprintln(stderr, "fishhawk inbox: cannot discard pending terminal input")
+			return exitFailure
+		}
+		if err := writeInbox(stdout, "Send reply? [y/N] "); err != nil {
+			_, _ = fmt.Fprintln(stderr, "fishhawk inbox: cannot write prompt")
+			return exitFailure
+		}
 		line, err := bufio.NewReader(stdin).ReadString('\n')
 		answer := strings.ToLower(strings.TrimSpace(line))
 		accepted := err == nil && (answer == "y" || answer == "yes")
@@ -426,6 +437,8 @@ func runInboxReply(verb string, args []string, stdout, stderr io.Writer) int {
 // it in diagnostics. API codes are the stable identifiers for refusals.
 func inboxError(stderr io.Writer, err error, repo string) {
 	var api *httpclient.APIError
+	var cert *tls.CertificateVerificationError
+	var op *net.OpError
 	switch {
 	case errors.As(err, &api):
 		_, _ = fmt.Fprintln(stderr, api)
@@ -434,6 +447,10 @@ func inboxError(stderr io.Writer, err error, repo string) {
 		}
 	case errors.Is(err, context.DeadlineExceeded):
 		_, _ = fmt.Fprintln(stderr, "fishhawk inbox: request timed out")
+	case errors.As(err, &cert):
+		_, _ = fmt.Fprintln(stderr, "fishhawk inbox: certificate not trusted")
+	case errors.As(err, &op) && op.Op == "dial":
+		_, _ = fmt.Fprintln(stderr, "fishhawk inbox: connection failed")
 	default:
 		_, _ = fmt.Fprintln(stderr, "fishhawk inbox: request failed or response unreadable")
 	}

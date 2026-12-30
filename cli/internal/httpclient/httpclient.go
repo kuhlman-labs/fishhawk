@@ -1275,6 +1275,10 @@ func (c *Client) doWithOptions(ctx context.Context, method, path string, body []
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
+		// A reply's 4xx status is a definite refusal even without its body.
+		if opts.refuseRedirect && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return &APIError{StatusCode: resp.StatusCode}
+		}
 		return fmt.Errorf("read body: %w", err)
 	}
 
