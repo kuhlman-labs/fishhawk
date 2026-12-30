@@ -914,18 +914,19 @@ _arm_container_lease() { :; }
 # (g3 static) a future loop line added to cmd_test / cmd_test_scoped /
 # cmd_coverage without -timeout must fail this harness rather than only prose.
 # Since #5819 cmd_test and cmd_test_with_patch_coverage build every argv in
-# _loop_argv (one line per branch: plain, instrumented, uninstrumented), so
-# that body must carry the flag three times and both loops must call it.
+# _loop_argv (one line per branch: plain, instrumented, uninstrumented, and the
+# runner split with and without a profile, #6573), so that body must carry the
+# flag five times and both loops must call it.
 g3_argv_body="$(declare -f _loop_argv)"
 g3_scoped_body="$(declare -f cmd_test_scoped)"
 g3_coverage_body="$(declare -f cmd_coverage)"
 g3_argv_n="$(printf '%s\n' "$g3_argv_body" | grep -c -- '-timeout "\$TEST_TIMEOUT"')"
-if [ "$g3_argv_n" -eq 3 ] \
+if [ "$g3_argv_n" -eq 5 ] \
    && declare -f cmd_test | grep_q '_module_loop plain' \
    && declare -f cmd_test_with_patch_coverage | grep_q '_module_loop cov' \
    && printf '%s' "$g3_scoped_body" | grep_q -- '-timeout "\$TEST_TIMEOUT"' \
    && printf '%s' "$g3_coverage_body" | grep_q -- '-timeout "\$TEST_TIMEOUT"'; then
-  pass "(g3 static) _loop_argv (3 branches) / cmd_test_scoped / cmd_coverage all carry -timeout \"\$TEST_TIMEOUT\""
+  pass "(g3 static) _loop_argv (5 branches) / cmd_test_scoped / cmd_coverage all carry -timeout \"\$TEST_TIMEOUT\""
 else
   fail "(g3 static) missing -timeout \"\$TEST_TIMEOUT\" (_loop_argv count=$g3_argv_n) or a loop not on _module_loop"
 fi

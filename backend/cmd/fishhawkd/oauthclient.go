@@ -191,7 +191,7 @@ func containsString(ss []string, want string) bool {
 func runOAuthClientRegister(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd oauth client register", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	clientID := fs.String("client-id", "", "the client's identifier (a CIMD document URL, or any stable id for a client that hosts none) — required")
 	var redirectURIs stringSlice
 	fs.Var(&redirectURIs, "redirect-uri", "an allowed redirect URI (repeatable; at least one required)")
@@ -299,7 +299,7 @@ const sourcePreRegistered = "pre-registered"
 func runOAuthClientList(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd oauth client list", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -340,7 +340,7 @@ func runOAuthClientList(args []string, logSink io.Writer) int {
 func runOAuthClientRemove(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd oauth client remove", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	clientID := fs.String("client-id", "", "client_id of the registration to remove — required")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage

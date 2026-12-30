@@ -41,7 +41,7 @@ func runServe(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawk-directory serve", flag.ContinueOnError)
 	fs.SetOutput(logSink)
 	addr := fs.String("addr", envOr(envAddr, defaultAddr), "listen address")
-	dbURL := fs.String("db", envOr(envDatabaseURL, ""), "postgres URL for the directory database")
+	dbURL := credentialFlag(fs, "db", envDatabaseURL, "postgres URL for the directory database")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -149,7 +149,7 @@ func runMigrate(args []string, logSink io.Writer) int {
 
 	fs := flag.NewFlagSet("fishhawk-directory migrate", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr(envDatabaseURL, ""), "postgres URL for the directory database")
+	dbURL := credentialFlag(fs, "db", envDatabaseURL, "postgres URL for the directory database")
 	if err := fs.Parse(rest); err != nil {
 		return exitUsage
 	}

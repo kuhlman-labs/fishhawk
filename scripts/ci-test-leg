@@ -65,10 +65,9 @@ unset FISHHAWK_TEST_LIB_ONLY
 # server 199, postgres 84, integration/mcp 59). Module-relative.
 HEAVY_BACKEND="./internal/mcpserver ./internal/server ./internal/postgres ./internal/integration/mcp"
 SERVER_PKG="./internal/server"
-RUNNER_MAIN="./cmd/fishhawk-runner"
 MCP_SHIM="./cmd/fishhawk-mcp-shim"
-# ^TestRun splits fishhawk-runner's test time ~52/48.
-RUNNER_SPLIT='^TestRun'
+# RUNNER_MAIN and RUNNER_SPLIT come from scripts/test, which splits the same
+# package in its full loops. ^TestRun splits its test time ~52/48.
 # SERVER_SPLIT splits internal/server ~47/53 by package time (486s / 541s in CI
 # run 51805361384, 2026-12-25; 857s unsplit). It must stay free of spaces and '|'.
 SERVER_SPLIT='^Test[A-LNO]'

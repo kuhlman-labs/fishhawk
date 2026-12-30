@@ -2557,9 +2557,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// the fix-up push. appliedFixup never changes inside the loop, so guarding
 	// the loop condition is equivalent to an early break on the first iteration.
 	for !appliedFixup {
-		// invokedAt bounds the legacy-plan fallback's freshness check (#4067):
-		// only a legacy file written during THIS invocation can be claimed.
-		invokedAt := time.Now()
+		// planBefore is the legacy-plan fallback's freshness check (#4067),
+		// taken anew for every attempt: a legacy file unchanged since then,
+		// also one that a failed attempt left, is not claimed.
+		planBefore := lookAtLegacyPlan(cfg)
 		// #4023: the agent phase starts here and its gate phase starts the
 		// moment the agent exits, so every gate this pass runs (the
 		// working-tree gate, the verify-fix loop's first verify, the committed
@@ -2595,7 +2596,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// before detectPlanSibling, keeping the precedence below intact. A
 			// no-op unless the fallback is armed and the prompt does not name the
 			// keyed path.
-			claimLegacyPlanArtifact(cfg, inv.Prompt, invokedAt, logSink)
+			claimLegacyPlanArtifact(cfg, inv.Prompt, planBefore, logSink)
 			// Adoption precedence (#1325, generalized by #2833):
 			// recognized-sibling(file) > structured_output > agent-written file,
 			// then the existing TryCoerce+validate gate.
