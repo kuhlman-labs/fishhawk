@@ -172,6 +172,13 @@ aborted attempt. Preserve the committed observation including its original
 version, uninterrupted tracking, privileges and the receipt barrier. Check
 later reversals on disposable clones only. Stop at the first refused down.
 
+A migration that adds, renames or removes a policy on `public.runs` or
+`public.operator_action_receipts`, or changes their owner or row security,
+**must replace both [0143 occupancy functions](../postgres/docs/0143-receipt-key-occupancy.md#changes-to-either-source-table)
+in the same change** and rerun the `TestReceiptKey` tests. Otherwise every
+keyed write fails with 503 once [#6467](https://github.com/kuhlman-labs/fishhawk/issues/6467)
+uses the checks. The three catalog references below do not cover those functions.
+
 Review the complete 0137–0139 objects against the [migration SQL](../postgres/migrations/).
 The embedded [relations](catalog/relations.json), [keys](catalog/keys.json)
 and [tracking](catalog/tracking.json) references cover ownership, types,
@@ -187,9 +194,12 @@ Restores may change their relative name order. On `public.runs` every RI
 trigger must still sort before `track_terminal` for changed-ID reopens.
 
 A restore without grants leaves PUBLIC able to execute the private routines.
-Cutover refuses until both migration REVOKEs are restored on
+Cutover refuses until the 0138 and 0139 REVOKEs are restored on
 `public.fishhawk_track_run_terminal_clock()` and
 `public.fishhawk_reject_cutover_observation_change()`.
+Also restore both 0143 REVOKEs and [verify them](../postgres/docs/0143-receipt-key-occupancy.md#after-a-restore)
+separately. Cutover does not check them, so its success proves nothing
+about the occupancy functions.
 
 A new FK **to** `public.runs` adds parent triggers. Update the tracking
 reference, independent inventory, counts and order tests in the same
@@ -230,7 +240,7 @@ including route, `server_version_num=160016` and actual flags. Treat a missing
 service, wrong profile, `external` route or skipped case as a failed check.
 Never include connection strings in evidence. Require passing postgres,
 daemon and cutover tests including the catalog, installer, boundary,
-outcome and observer cases, with no incomplete fixtures. Check the live
+outcome, occupancy and observer cases, with no incomplete fixtures. Check the live
 peer PID and start in `TestObserverSession/profile`, the top XID in
 `TestObserverLocks` and the row in `TestObserverReadback`. Hidden values
 fail the profile even without superuser or `pg_read_all_stats`.
@@ -238,7 +248,7 @@ fail the profile even without superuser or `pg_read_all_stats`.
 ```sh
 git rev-parse HEAD
 export FISHHAWK_TEST_TIME_SCALE=1
-scripts/test single -count=1 -v -timeout 20m -run '^Test(PG16|Migrations_EmbeddedFiles|HistoricalClient|OperatorReceipt|RunTerminalClock|ReceiptCutover|ReceiptProgress|PlanDefect|MigrateUp_(PartialMigration|FailingMigration)|MigrateDown_(ReceiptExpiryProgress|OperatorActionReceipts|RunTerminalClocks|ReceiptCutoverObservation|PlanDefects)Reversal)' ./backend/internal/postgres/
+scripts/test single -count=1 -v -timeout 20m -run '^Test(PG16|Migrations_EmbeddedFiles|HistoricalClient|OperatorReceipt|RunTerminalClock|ReceiptCutover|ReceiptKey|ReceiptProgress|PlanDefect|MigrateUp_(PartialMigration|FailingMigration)|MigrateDown_(ReceiptExpiryProgress|OperatorActionReceipts|RunTerminalClocks|ReceiptCutoverObservation|ReceiptKeyOccupancy|PlanDefects)Reversal)' ./backend/internal/postgres/
 scripts/test single -count=1 -v -timeout 20m -run '^TestServe_ReceiptCutoverInert$' ./backend/cmd/fishhawkd/
 scripts/test single -count=1 -v -timeout 20m -covermode=atomic -cover ./backend/internal/receiptcutover/
 scripts/ci-test-leg --plan backend-rest
@@ -274,8 +284,14 @@ verbose evidence checks on the integrated tree.
 ```sh
 FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -timeout 20m -covermode=atomic -cover ./backend/internal/receiptcutover/
 FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^TestServe_ReceiptCutoverInert$' ./backend/cmd/fishhawkd/
-FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^Test(ObserverSession|ObserverTime|CutoverAtomic|CutoverLateCommit|CutoverTotalTimeout)$' ./backend/internal/receiptcutover/
+FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^Test(ObserverSession|ObserverTime|CutoverAtomic|CutoverLateCommit|CutoverTotalTimeout|CutoverReceiptKeyOccupancy)$' ./backend/internal/receiptcutover/
+FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^Test(PG16PrincipalProfile|ReceiptKey.*|MigrateDown_ReceiptKeyOccupancyReversal)$' ./backend/internal/postgres/
 ```
+
+`TestCutoverReceiptKeyOccupancy` covers the real 0143 pair on inert, aborted
+and installed databases. Its attempts run at the predecessor version, so
+the preserved observation is older than the journal. Empty up and down
+files prove that a clean journal alone is not accepted.
 
 At scales 1 and 5 the tests assume 1 ms per endpoint and a maximum
 charged gap of 4 and 20 s respectively. The observer has 12 or 60 s
