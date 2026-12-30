@@ -2570,6 +2570,11 @@ func (s *Server) advanceAfterFailure(r *http.Request, runID, stageID uuid.UUID) 
 	// here — this chokepoint carries a cat-A/B/C stage failure — so the stage's
 	// own recorded failure category and reason are passed through instead,
 	// which is what the stage_conflict_resolution_failed entry records.
+	//
+	// An overtaken plan upload failed nothing: the stage is in another attempt.
+	if planUploadOvertaken(r.Context(), stageID) {
+		return
+	}
 	if s.maybeRecoverConflictResolutionFailure(r.Context(), runID, stageID,
 		s.stageFailureReason(r.Context(), stageID)) {
 		return

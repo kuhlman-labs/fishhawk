@@ -37,6 +37,7 @@ type Artifact struct {
 	Content       []byte             `json:"content"`
 	ContentHash   string             `json:"content_hash"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	Execution     *int32             `json:"execution"`
 }
 
 type AuditEntry struct {

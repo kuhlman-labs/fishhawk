@@ -141,6 +141,7 @@ func TestReapStage_DefaultsCategoryAndReason(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r, _ := reapResolver(t, srv, runnerDead)
 	runID, stageID := uuid.New(), uuid.New()
+	seedStrandedStage(fb, runID, stageID.String(), "running")
 
 	if _, _, err := r.reapStage(context.Background(), nil, ReapStageInput{
 		RunID: runID.String(), StageID: stageID.String(),
@@ -184,6 +185,7 @@ func TestReapStage_CategoryBAcceptedWithItsOwnNextStep(t *testing.T) {
 		fb, srv := newFakeBackend(t)
 		r, _ := reapResolver(t, srv, runnerDead)
 		runID, stageID := uuid.New(), uuid.New()
+		seedStrandedStage(fb, runID, stageID.String(), "running")
 
 		_, out, err := r.reapStage(context.Background(), nil, ReapStageInput{
 			RunID: runID.String(), StageID: stageID.String(), Category: category,
@@ -270,6 +272,7 @@ func TestReapStage_LivenessGatedOnRunnerKind(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fb, srv := newFakeBackend(t)
 			runID, stageID := uuid.New(), uuid.New()
+			seedStrandedStage(fb, runID, stageID.String(), "running")
 			fb.mu.Lock()
 			fb.getRunByID[runID] = Run{ID: runID.String(), Repo: "x/y", RunnerKind: kind}
 			fb.mu.Unlock()
@@ -318,6 +321,7 @@ func TestReapStage_LivenessGatedOnRunnerKind(t *testing.T) {
 	t.Run("local_control", func(t *testing.T) {
 		fb, srv := newFakeBackend(t)
 		runID, stageID := uuid.New(), uuid.New()
+		seedStrandedStage(fb, runID, stageID.String(), "running")
 		seedLocalRun(fb, runID)
 		r, probeCalls := reapResolver(t, srv, runnerDead)
 
@@ -347,6 +351,7 @@ func TestReapStage_LivenessGatedOnRunnerKind(t *testing.T) {
 func TestReapStage_GetRunErrorClassifiesUnknown(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	runID, stageID := uuid.New(), uuid.New()
+	seedStrandedStage(fb, runID, stageID.String(), "running")
 	fb.mu.Lock()
 	fb.getStatusByID[runID] = http.StatusInternalServerError
 	fb.mu.Unlock()
@@ -384,6 +389,7 @@ func TestReapStage_GetRunErrorClassifiesUnknown(t *testing.T) {
 func TestReapStage_ProbeUnknownWarns(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	runID, stageID := uuid.New(), uuid.New()
+	seedStrandedStage(fb, runID, stageID.String(), "running")
 	seedLocalRun(fb, runID)
 	r, probeCalls := reapResolver(t, srv, runnerUnknown)
 
@@ -454,7 +460,7 @@ func TestReapStage_RaceStageAdvancedUnderProbeRefused(t *testing.T) {
 	}
 	// COMMITTED STATE, not just the error identity: the stage the concurrent
 	// dispatcher advanced is still 'running', never failed by this call.
-	if state, ok := r.observeStageState(context.Background(), runID, stageID.String()); !ok || state != "running" {
+	if state, ok := r.observeStageState(context.Background(), runID, stageID.String()); !ok || state.state != "running" {
 		t.Errorf("stage state = %q (observed=%v), want the untouched running", state, ok)
 	}
 }
@@ -497,7 +503,7 @@ func TestReapStage_RaceRunnerAppearedBeforePostRefused(t *testing.T) {
 	if got := reapHops(fb); got != 0 {
 		t.Errorf("reap-failure POSTs = %d, want 0 (a live runner must never reach the backend)", got)
 	}
-	if state, ok := r.observeStageState(context.Background(), runID, stageID.String()); !ok || state != "running" {
+	if state, ok := r.observeStageState(context.Background(), runID, stageID.String()); !ok || state.state != "running" {
 		t.Errorf("stage state = %q (observed=%v), want the untouched running", state, ok)
 	}
 }
@@ -556,30 +562,6 @@ func TestReapStage_ReconfirmNeverProbesANonLocalRun(t *testing.T) {
 	}
 	if got := reapHops(fb); got != 1 {
 		t.Errorf("reap-failure POSTs = %d, want 1", got)
-	}
-}
-
-// (B) TestReapStage_UnobservableStageFailsOpen: an unreadable stage list leaves
-// the state comparison UNARMED and the reap proceeds — the documented fail-open
-// posture, since refusing a recovery verb on a transient read error would
-// re-strand the stage it exists to clear.
-func TestReapStage_UnobservableStageFailsOpen(t *testing.T) {
-	fb, srv := newFakeBackend(t)
-	runID, stageID := uuid.New(), uuid.New()
-	seedLocalRun(fb, runID)
-	fb.mu.Lock()
-	fb.stagesStatusByRun[runID] = http.StatusInternalServerError
-	fb.mu.Unlock()
-	r, _ := reapResolver(t, srv, runnerDead)
-
-	_, out, err := r.reapStage(context.Background(), nil, ReapStageInput{
-		RunID: runID.String(), StageID: stageID.String(),
-	})
-	if err != nil {
-		t.Fatalf("an unreadable stage list must not refuse the reap: %v", err)
-	}
-	if !out.Transitioned || out.StageState != "failed" {
-		t.Errorf("transitioned=%v stage_state=%q, want true/failed", out.Transitioned, out.StageState)
 	}
 }
 
@@ -656,32 +638,6 @@ func TestReapStage_DispatchedAndRunningStillReaped(t *testing.T) {
 	}
 }
 
-// (C) TestReapStage_UnreadableStageDoesNotTriggerPendingRefusal pins the pending
-// guard's FAIL-OPEN posture distinctly from the pre-existing
-// TestReapStage_UnobservableStageFailsOpen (which pins the same posture for the
-// race detectors — cross-referenced here rather than duplicated): an unreadable
-// stage list leaves the observation unarmed (beforeKnown false), so the pending
-// guard cannot fire and the reap still lands.
-func TestReapStage_UnreadableStageDoesNotTriggerPendingRefusal(t *testing.T) {
-	fb, srv := newFakeBackend(t)
-	runID, stageID := uuid.New(), uuid.New()
-	seedLocalRun(fb, runID)
-	fb.mu.Lock()
-	fb.stagesStatusByRun[runID] = http.StatusInternalServerError
-	fb.mu.Unlock()
-	r, _ := reapResolver(t, srv, runnerDead)
-
-	_, out, err := r.reapStage(context.Background(), nil, ReapStageInput{
-		RunID: runID.String(), StageID: stageID.String(),
-	})
-	if err != nil {
-		t.Fatalf("an unreadable stage list must not refuse the reap: %v", err)
-	}
-	if !out.Transitioned || out.StageState != "failed" {
-		t.Errorf("transitioned=%v stage_state=%q, want true/failed", out.Transitioned, out.StageState)
-	}
-}
-
 // (D) TestReapStage_DescriptionStatesTrueReapAuthority is the done-means pin on a
 // prose-correctness change compilation cannot enforce: the extracted
 // reapStageDescription const must NAME 'pending' and the local refusal, and must
@@ -740,6 +696,7 @@ func TestReapStage_BackendRefusalSurfaces(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fb, srv := newFakeBackend(t)
 			runID, stageID := uuid.New(), uuid.New()
+			seedStrandedStage(fb, runID, stageID.String(), "running")
 			fb.mu.Lock()
 			fb.reapFailureStatus = tc.status
 			fb.reapFailureErrBody = tc.body
@@ -912,13 +869,10 @@ func TestReapStage_SendsObservedStateAsPrecondition(t *testing.T) {
 	}
 }
 
-// (F) TestReapStage_UnreadableStageSendsNoPrecondition is the FAIL-OPEN control,
-// and it is the paired opposite of the test above: when the stage row cannot be
-// read at all, the verb sends NO precondition and still reaps. Refusing a
-// recovery verb on a transient read error would re-strand the very stage it
-// exists to clear, so the pin is best-effort by construction, not a hard
-// requirement of the verb.
-func TestReapStage_UnreadableStageSendsNoPrecondition(t *testing.T) {
+// (F) TestReapStage_UnreadableStageIsNotReported: without a reading of the stage
+// the verb cannot say which state and attempt its report is about, so it sends
+// none and asks for another try.
+func TestReapStage_UnreadableStageIsNotReported(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	runID, stageID := uuid.New(), uuid.New()
 	seedLocalRun(fb, runID)
@@ -927,17 +881,14 @@ func TestReapStage_UnreadableStageSendsNoPrecondition(t *testing.T) {
 	fb.mu.Unlock()
 	r, _ := reapResolver(t, srv, runnerDead)
 
-	_, out, err := r.reapStage(context.Background(), nil, ReapStageInput{
+	_, _, err := r.reapStage(context.Background(), nil, ReapStageInput{
 		RunID: runID.String(), StageID: stageID.String(),
 	})
-	if err != nil {
-		t.Fatalf("an unreadable stage list must not refuse the reap: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "could not be read") || !strings.Contains(err.Error(), "try again") {
+		t.Fatalf("err = %v, want a refusal that asks for another try", err)
 	}
-	if !out.Transitioned || out.StageState != "failed" {
-		t.Errorf("transitioned=%v stage_state=%q, want true/failed", out.Transitioned, out.StageState)
-	}
-	if got, pinned := recordedReapExpectedState(fb, stageID); pinned {
-		t.Errorf("expected_state = %q on an UNOBSERVABLE stage: the verb must not invent a pin", got)
+	if got := reapHops(fb); got != 0 {
+		t.Errorf("reap-failure POSTs = %d, want 0", got)
 	}
 }
 
@@ -1288,6 +1239,7 @@ func reapWithBackendBody(t *testing.T, respBody, category string) ReapStageOutpu
 	fb.mu.Unlock()
 	r, _ := reapResolver(t, srv, runnerDead)
 	runID, stageID := uuid.New(), uuid.New()
+	seedStrandedStage(fb, runID, stageID.String(), "running")
 	_, out, err := r.reapStage(context.Background(), nil, ReapStageInput{
 		RunID: runID.String(), StageID: stageID.String(), Category: category,
 	})

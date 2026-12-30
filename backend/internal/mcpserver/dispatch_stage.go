@@ -582,9 +582,8 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		}
 	}
 
-	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
-		_, rerr := r.api.ReportStageFailure(ctx, runUUID, stageUUID, category, reason, detail, exitCode)
-		return rerr
+	report := func(admit *HostDispatchResult) detachedFailureReporter {
+		return r.api.failureReporter(runUUID, stageUUID, admit)
 	}
 
 	// (5a) Record this manual host-spawn as run_auto_driven ATTRIBUTION under the
@@ -671,7 +670,7 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	if markerWarning != "" {
 		warnings = append(warnings, markerWarning)
 	}
-	logPath, err := dispatchSpawnDetached(spawnPlan.binary, spawnPlan.argv, spawnPlan.env, runUUID.String(), resolvedStageID, report, probe)
+	logPath, err := dispatchSpawnDetached(spawnPlan.binary, spawnPlan.argv, withStageExecution(spawnPlan.env, hdRes), runUUID.String(), resolvedStageID, report(hdRes), probe)
 	if err != nil {
 		if admittedSlot == nil {
 			return nil, DispatchStageOutput{}, fmt.Errorf("run %s stage %s detached start failed: %w. %s", runUUID, stageUUID, err, hostDispatchInspection)
@@ -679,7 +678,7 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		// Only this grouped admission warrants a conditional failure report.
 		// Submission cannot establish that the stage failed or the slot cleared.
 		relCtx := context.WithoutCancel(ctx)
-		if rerr := releaseSlotAfterSpawnFailure(relCtx, r.api, runUUID, stageUUID, "fishhawk_dispatch_stage", err); rerr != nil {
+		if rerr := releaseSlotAfterSpawnFailure(relCtx, r.api, runUUID, stageUUID, hdRes.execution(), "fishhawk_dispatch_stage", err); rerr != nil {
 			return nil, DispatchStageOutput{}, fmt.Errorf(
 				"run %s stage %s group %q detached start failed: %w. Conditional category C report failed: %v. %s", runUUID, stageUUID, admittedSlot.Group, err, rerr, hostDispatchInspection)
 		}

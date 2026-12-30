@@ -26,6 +26,11 @@ type Artifact struct {
 	Content       json.RawMessage
 	ContentHash   string
 	CreatedAt     time.Time
+
+	// Execution is the attempt of the stage that stored the artifact
+	// (run.Stage.Execution). Nil for kinds that do not record it and for rows
+	// from before migration 0144.
+	Execution *int
 }
 
 // Kind enumerates the artifact kinds. Closed set per the schema's

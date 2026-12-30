@@ -209,14 +209,14 @@ func (s *Server) recordCommsScanGathered(ctx context.Context, runID, stageID uui
 		}
 	}
 	systemKind := audit.ActorKind("system")
-	entry, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+	entry, err := s.cfg.AuditRepo.AppendChained(ctx, forCurrentAttempt(ctx, audit.ChainAppendParams{
 		RunID:     runID,
 		StageID:   &stageID,
 		Timestamp: time.Now().UTC(),
 		Category:  CategoryCommsScanGathered,
 		ActorKind: &systemKind,
 		Payload:   body,
-	})
+	}))
 	if err != nil {
 		return nil, false, fmt.Errorf("record comms scan: append: %w", err)
 	}

@@ -196,7 +196,7 @@ func (s *Server) writeReviewRoundInterrupted(w http.ResponseWriter, r *http.Requ
 // process dispatched is still its own to finish; a prior process's round, or any
 // round once this process is closing, goes on to count its terminals. The boot
 // sweep's named closure is not a verdict, so it never counts as settling.
-func (s *Server) gatingRoundLostByRestart(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, stageID uuid.UUID, headSHA string) (bool, error) {
+func (s *Server) gatingRoundLostByRestart(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, stageID uuid.UUID, headSHA, planID string) (bool, error) {
 	latest, payload, ok, err := s.latestReviewStarted(ctx, runID, stage)
 	if err != nil {
 		return false, err
@@ -205,6 +205,15 @@ func (s *Server) gatingRoundLostByRestart(ctx context.Context, runID uuid.UUID, 
 		return false, nil
 	}
 	if stage.isImplement && payload.HeadSHA != headSHA {
+		return false, nil
+	}
+	// about is false for an entry that names another plan than planID. Entries
+	// from before rounds named their plan count for every plan.
+	about := func(raw json.RawMessage) bool {
+		named := planreview.PlanArtifactID(raw)
+		return planID == "" || named == "" || named == planID
+	}
+	if !about(latest.Payload) {
 		return false, nil
 	}
 	if !latest.Timestamp.Before(s.processStart) && !s.reviewers.isClosed() {
@@ -217,7 +226,7 @@ func (s *Server) gatingRoundLostByRestart(ctx context.Context, runID uuid.UUID, 
 			return false, lerr
 		}
 		for _, entry := range entries {
-			if entry.Sequence <= latest.Sequence || entry.StageID == nil || *entry.StageID != stageID {
+			if entry.Sequence <= latest.Sequence || entry.StageID == nil || *entry.StageID != stageID || !about(entry.Payload) {
 				continue
 			}
 			if category == stage.failed {
@@ -238,17 +247,18 @@ func (s *Server) gatingRoundLostByRestart(ctx context.Context, runID uuid.UUID, 
 // sameHeadGatingRoundLost is gatingRoundLostByRestart for an implement round at
 // headSHA. A read error fails closed: the retried upload is refused, not advanced.
 func (s *Server) sameHeadGatingRoundLost(ctx context.Context, runID, stageID uuid.UUID, headSHA string) bool {
-	return s.roundLostFailClosed(ctx, runID, implementReviewKind(), stageID, headSHA)
+	return s.roundLostFailClosed(ctx, runID, implementReviewKind(), stageID, headSHA, "")
 }
 
-// planRoundLost is gatingRoundLostByRestart for a plan round, failing closed.
-func (s *Server) planRoundLost(ctx context.Context, runID, stageID uuid.UUID) bool {
-	return s.roundLostFailClosed(ctx, runID, orphanedReviewStages[0], stageID, "")
+// planRoundLost is gatingRoundLostByRestart for a round about planID, failing
+// closed. A lost round of an earlier plan says nothing about this one.
+func (s *Server) planRoundLost(ctx context.Context, runID, stageID, planID uuid.UUID) bool {
+	return s.roundLostFailClosed(ctx, runID, orphanedReviewStages[0], stageID, "", planID.String())
 }
 
 // roundLostFailClosed WARNs on a read error and reports the round lost.
-func (s *Server) roundLostFailClosed(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, stageID uuid.UUID, headSHA string) bool {
-	lost, err := s.gatingRoundLostByRestart(ctx, runID, stage, stageID, headSHA)
+func (s *Server) roundLostFailClosed(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, stageID uuid.UUID, headSHA, planID string) bool {
+	lost, err := s.gatingRoundLostByRestart(ctx, runID, stage, stageID, headSHA, planID)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "review round lost check: read failed; treating the round as lost",
 			slog.String("run_id", runID.String()),

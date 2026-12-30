@@ -16,6 +16,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 )
 
 // CategoryDispatchReaperFailed is the audit-log category for the chained entry
@@ -173,6 +174,27 @@ type reapFailureRequest struct {
 	ExitCode        int             `json:"exit_code,omitempty"`
 	ExpectedState   json.RawMessage `json:"expected_state,omitempty"`
 	ExpectedAttempt json.RawMessage `json:"expected_attempt,omitempty"`
+}
+
+// reapFailureReport is the request with the field only a host sends. The
+// runner's own report is reapFailureRequest, field for field (wirecontract).
+type reapFailureReport struct {
+	reapFailureRequest
+	// ExpectedExecution is the number of the attempt the report is about
+	// (stage_execution of the host-dispatch answer). Unlike ExpectedAttempt it
+	// needs no expected_state: it is compared in every step of the walk, while
+	// changes of the state inside the attempt are followed as without it. A
+	// present value that is not a positive integer is a 400.
+	ExpectedExecution json.RawMessage `json:"expected_execution,omitempty"`
+}
+
+// validateReapExpectedExecution resolves the raw expected_execution bytes; n is
+// 0 when the field is absent.
+func validateReapExpectedExecution(raw json.RawMessage) (n int, ok bool) {
+	if raw == nil {
+		return 0, true
+	}
+	return parseStageExecution(string(bytes.TrimSpace(raw)))
 }
 
 // validateReapExpectedAttempt resolves the raw expected_attempt bytes (#3598)
@@ -352,7 +374,7 @@ func (s *Server) handleReapStageFailure(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var req reapFailureRequest
+	var req reapFailureReport
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
@@ -441,6 +463,14 @@ func (s *Server) handleReapStageFailure(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	execution, ok := validateReapExpectedExecution(req.ExpectedExecution)
+	if !ok {
+		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
+			"expected_execution must be an attempt number",
+			map[string]any{"field": "expected_execution", "got": string(req.ExpectedExecution)})
+		return
+	}
+
 	// Load the stage and validate the (run_id, stage_id) handle: a stage whose
 	// run_id differs from the path does not exist AT THIS PATH → 404.
 	stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID)
@@ -454,6 +484,28 @@ func (s *Server) handleReapStageFailure(w http.ResponseWriter, r *http.Request) 
 			"stage does not belong to the supplied run",
 			map[string]any{"stage_id": stageID.String(), "run_id": runID.String()})
 		return
+	}
+
+	// The attempt the report is about, ahead of everything that reads the stage's
+	// state. A report about a plan stage that names neither attempt nor state
+	// comes from an older host. It cannot say whose end it reports, so it is
+	// accepted only for the first attempt; later it could fail an attempt that has
+	// nothing to do with it.
+	if execution == 0 && !conditional && stage.Type == run.StageTypePlan {
+		if stage.Attempt() > 1 {
+			s.writeError(w, r, http.StatusConflict, stageAttemptRequiredCode, reapRequiredMessage,
+				map[string]any{"stage_id": stageID.String(), "current_execution": stage.Attempt()})
+			return
+		}
+		execution = 1
+	}
+	reapCtx := r.Context()
+	if execution > 0 {
+		if actual := stage.Attempt(); actual != execution {
+			s.writeStageExecutionSuperseded(w, r, stagepin.SupersededError{StageID: stageID, Expected: execution, Actual: actual})
+			return
+		}
+		reapCtx = stagepin.With(reapCtx, stageID, execution)
 	}
 
 	// LOAD-TIME PRECONDITION (E67.51 / #2699) — checked AHEAD of the terminal
@@ -511,7 +563,7 @@ func (s *Server) handleReapStageFailure(w http.ResponseWriter, r *http.Request) 
 		// the byte-identical no-op. FAIL-CLOSED on the audit reads: a read
 		// error 500s so the reaper's bounded retry re-attempts rather than
 		// silently degrading to the pre-#3447 no-op.
-		recorded, rerr := s.recordAcceptanceVerdictUnshipped(r.Context(), runID, stage, req, cat)
+		recorded, rerr := s.recordAcceptanceVerdictUnshipped(r.Context(), runID, stage, req.reapFailureRequest, cat)
 		if rerr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, "acceptance_verdict_unshipped_record_failed",
 				"could not decide or record the acceptance_verdict_unshipped marker",
@@ -564,7 +616,7 @@ func (s *Server) handleReapStageFailure(w http.ResponseWriter, r *http.Request) 
 	// dispatched → running → failed), so the spawn-phase 'dispatched' case is
 	// handled — but, UNLIKE run.FailStage, it refuses to re-anchor into any
 	// protected park that lands mid-transition (GUARD 2, #2630).
-	failed, err := failStageForReap(r.Context(), s.cfg.RunRepo, stageID, stage.State, cat, req.Reason, conditional, expectedAttempt)
+	failed, err := failStageForReap(reapCtx, s.cfg.RunRepo, stageID, stage.State, cat, req.Reason, conditional, expectedAttempt)
 	if err != nil {
 		// (d) WIRING FAULT — the run repository does not implement
 		// run.StageCASTransitioner (#2672). This is classified FIRST, ahead of
@@ -608,6 +660,11 @@ func (s *Server) handleReapStageFailure(w http.ResponseWriter, r *http.Request) 
 		// re-dispatched between this handler's load and its write. This is THE
 		// control; the load-time pre-check above is only its fast path, and both
 		// answer the identical 409 body. No audit entry, no advance.
+		var superseded stagepin.SupersededError
+		if errors.As(err, &superseded) {
+			s.writeStageExecutionSuperseded(w, r, superseded)
+			return
+		}
 		var ace run.StageAttemptChangedError
 		if errors.As(err, &ace) {
 			s.writeStageAttemptSuperseded(w, r, stageID, expectedAttempt, ace.Actual)
@@ -698,7 +755,7 @@ func (s *Server) handleReapStageFailure(w http.ResponseWriter, r *http.Request) 
 
 	stageIDCopy := stageID
 	systemKind := audit.ActorSystem
-	payload := reapFailureAuditPayload(runID, stageID, cat, req)
+	payload := reapFailureAuditPayload(runID, stageID, cat, req.reapFailureRequest)
 	// expected_state is added ONLY for a conditional call, so an unconditional
 	// call never carries an "expected_state":"" key. The OPERATOR payload's key
 	// set is the shared builder's keys plus the two #4816 episode keys below — a
@@ -779,9 +836,10 @@ func (s *Server) handleReapStageFailure(w http.ResponseWriter, r *http.Request) 
 
 	// Walk the run's state machine so a run whose only dispatched stage is now
 	// failed doesn't sit in pending/running forever. Best-effort, like the
-	// watchdog.
+	// watchdog. It carries the reported attempt: a stage reopened since then is
+	// not dispatched on behalf of this report.
 	if s.cfg.Orchestrator != nil {
-		if _, err := s.cfg.Orchestrator.Advance(r.Context(), runID); err != nil {
+		if _, err := s.cfg.Orchestrator.Advance(reapCtx, runID); err != nil {
 			s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
 				"reap-failure: orchestrator advance failed",
 				slog.String("run_id", runID.String()),
@@ -841,6 +899,15 @@ func (s *Server) writeStageAttemptSuperseded(w http.ResponseWriter, r *http.Requ
 			"expected_attempt": expected,
 			"actual_attempt":   actual,
 		})
+}
+
+// writeStageExecutionSuperseded answers a report whose expected_execution is no
+// longer the stage's attempt. Same code as writeStageAttemptSuperseded: callers
+// stop retrying on it.
+func (s *Server) writeStageExecutionSuperseded(w http.ResponseWriter, r *http.Request, by stagepin.SupersededError) {
+	s.writeError(w, r, http.StatusConflict, stageAttemptSupersededCode,
+		"the report is about an earlier attempt of the stage",
+		map[string]any{"stage_id": by.StageID.String(), "expected_execution": by.Expected, "actual_execution": by.Actual})
 }
 
 // recordAcceptanceVerdictUnshipped is the already-terminal branch's

@@ -1530,6 +1530,13 @@ non-conflicted path) and `internal/upload/upload_pullrequest_test.go`
 
 ## Local invocation
 
+With `--fetch-prompt`, `FISHHAWK_STAGE_EXECUTION` says which attempt of the stage the runner was started for: the
+`stage_execution` of the host-dispatch answer, which the MCP server and the host dispatcher set, or `manual` when a
+person starts it for whatever attempt is current. `fishhawk runner start` sets `manual`; set it yourself when you start
+`fishhawk-runner` directly. The runner sends the value with its prompt request (`unknown` when it is unset), and the
+number the prompt answers with goes along with its plan upload, both in `X-Fishhawk-Stage-Execution`. A 409
+`stage_attempt_superseded` or `stage_attempt_required` ends the runner after one request.
+
 The same binary the action runs can be invoked locally for development:
 
     # Dispatch-path probe (no agent invocation)

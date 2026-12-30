@@ -50,7 +50,11 @@ type stageResponse struct {
 	// it is a pure row projection — populated by toStageResponse on EVERY read
 	// path (both observability reads and every action endpoint), costing no
 	// lookup.
-	DispatchedAt    *time.Time `json:"dispatched_at"`
+	DispatchedAt *time.Time `json:"dispatched_at"`
+	// StageExecution is the number of the attempt the stage is in, starting at 1.
+	// It rises on every transition into pending. A reap that names it applies to
+	// this attempt only.
+	StageExecution  int        `json:"stage_execution"`
 	EndedAt         *time.Time `json:"ended_at"`
 	FailureCategory *string    `json:"failure_category"`
 	FailureReason   *string    `json:"failure_reason"`
@@ -216,6 +220,7 @@ func toStageResponse(s *run.Stage) stageResponse {
 		State:           string(s.State),
 		StartedAt:       s.StartedAt,
 		DispatchedAt:    s.DispatchedAt,
+		StageExecution:  s.Attempt(),
 		EndedAt:         s.EndedAt,
 		FailureCategory: failureCategory,
 		FailureReason:   s.FailureReason,

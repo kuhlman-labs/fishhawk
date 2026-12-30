@@ -775,7 +775,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 		issuedKey = key
 		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptAcceptanceProvisioner, promptSupportsAmendmentPark, promptSupportsPatchCoverage, promptVerifyScopedPrepass, childPrompt, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
-		stageAttempt = promptStageAttempt
+		stageAttempt = promptStageAttempt.token
 		// Arm the retirement-drop reporter IMMEDIATELY (E72.4 / #3328, binding
 		// condition 1) — and BEFORE the fetchErr check (#3396): the guarantee
 		// starts the moment the WIRE delivered the retirements, not the moment
@@ -891,7 +891,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// the reports bind to. Held on cfg so every arming site reads one answer.
 		cfg.heldReviewObligation = promptHeldCommitReviewObligation
 		cfg.backendSupportsReviewObligation = promptSupportsReviewObligationResume
-		cfg.stageAttempt = promptStageAttempt
+		cfg.stageAttempt = promptStageAttempt.token
+		cfg.stageExecution = promptStageAttempt.execution
 		cfg.childPrompt = childPrompt
 		exemptPRTitle = heldCommitPRTitle
 		exemptPRBody = heldCommitPRBody
@@ -2772,6 +2773,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// not exhausted, call POST /v0/stages/{id}/retry and re-invoke.
 		// issuedKey != nil guarantees client is non-nil (key comes from
 		// the fetch-prompt path which always constructs the client first).
+		//
+		// The retry route wants a token and a failed stage, neither of which holds
+		// here, so today it always refuses. Whoever repairs it: a retry starts a new
+		// attempt of the stage, and cfg.stageExecution must take over its number.
 		if !res.OK &&
 			(res.FailureCategory == "A" || res.FailureCategory == "C") &&
 			cfg.agentSelfRetry && issuedKey != nil && selfRetryCount < selfRetryBudget {
@@ -4009,7 +4014,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				if planPath, ok := retainPlanArtifact(cfg, logSink); ok {
 					detail += "; plan artifact retained at " + planPath
 				}
-				reportTerminalRunnerFailure(ctx, cfg, client, mcpBearerToken, stageAttempt, logSink, "plan_upload", detail, 1)
+				// A plan refused for its attempt is no failure of the current one.
+				if !errors.Is(err, upload.ErrStageAttemptSuperseded) {
+					reportTerminalRunnerFailure(ctx, cfg, client, mcpBearerToken, stageAttempt, logSink, "plan_upload", detail, 1)
+				}
 				logCompletion(logSink, res, invokeErr)
 				return exitFailure
 			}
@@ -4608,6 +4616,8 @@ func uploadPlan(ctx context.Context, cfg config, logSink io.Writer, client uploa
 		PrivateKey:   issued.PrivateKey,
 		Reachability: analyzePlanReachability(cfg, planBytes, logSink),
 		SeedSHA:      cfg.planSeedSHA,
+
+		StageExecution: cfg.stageExecution,
 	})
 	if err != nil {
 		return fmt.Errorf("ship plan: %w", err)
@@ -4797,13 +4807,14 @@ type reasoningEffort struct {
 // The temp file is 0o600 — bundle-style defense in depth, since prompts
 // may include issue bodies that the customer would prefer not to leave on
 // the runner's filesystem world-readable.
-func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, supportsAmendmentPark bool, supportsPatchCoverageOutcome bool, verifyScopedPrepass string, childPrompt childPRPrompt, err error) {
+func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt stageAttemptIdentity, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, supportsAmendmentPark bool, supportsPatchCoverageOutcome bool, verifyScopedPrepass string, childPrompt childPRPrompt, err error) {
 	got, fetchErr := client.FetchPrompt(ctx, upload.FetchPromptArgs{
-		StageID:    cfg.stageID,
-		PrivateKey: key.PrivateKey,
+		StageID:        cfg.stageID,
+		PrivateKey:     key.PrivateKey,
+		StageExecution: startedForExecution(os.Getenv),
 	})
 	if fetchErr != nil {
-		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fetchErr
+		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", stageAttemptIdentity{}, reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fetchErr
 	}
 	_, _ = fmt.Fprintf(logSink,
 		`{"event":"prompt_fetched","stage_id":%q,"stage_type":%q,"prompt_hash":%q,"prompt_bytes":%d}`+"\n",
@@ -4818,20 +4829,43 @@ func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key
 	acceptanceReplay = acceptanceReplayInputsFromPrompt(got)
 	tmp, tmpErr := os.CreateTemp("", "fishhawk-prompt-*.txt")
 	if tmpErr != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("create prompt temp file: %w", tmpErr)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", stageAttemptIdentity{}, reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("create prompt temp file: %w", tmpErr)
 	}
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("chmod prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", stageAttemptIdentity{}, reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("chmod prompt temp file: %w", err)
 	}
 	if _, err := tmp.WriteString(got.Prompt); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("write prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", stageAttemptIdentity{}, reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("write prompt temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("close prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", stageAttemptIdentity{}, reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("close prompt temp file: %w", err)
 	}
-	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, got.SupportsAmendmentPark, got.SupportsPatchCoverageOutcome, got.VerifyScopedPrepass, childPRPrompt{supported: got.SupportsChildPRBodyStatus, status: got.HeldCommitPRBodyStatus, rawBytes: got.HeldCommitPRBodyRawBytes}, nil
+	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, stageAttemptIdentity{token: got.StageAttempt, execution: got.StageExecution}, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, got.SupportsAmendmentPark, got.SupportsPatchCoverageOutcome, got.VerifyScopedPrepass, childPRPrompt{supported: got.SupportsChildPRBodyStatus, status: got.HeldCommitPRBodyStatus, rawBytes: got.HeldCommitPRBodyRawBytes}, nil
+}
+
+// stageAttemptIdentity is what the prompt response says about the attempt: the
+// dispatch token of the failure reports and the number the plan upload sends.
+type stageAttemptIdentity struct {
+	token     string
+	execution int
+}
+
+// stageExecutionEnv is set by whoever starts the runner: the attempt number of
+// the admission it was started from, or "manual" when a person starts it for
+// whatever attempt is current. The hosts (backend/internal/mcpserver) and
+// `fishhawk runner start` set it. Whoever runs fishhawk-runner directly sets it
+// to "manual".
+const stageExecutionEnv = "FISHHAWK_STAGE_EXECUTION"
+
+// startedForExecution is the attempt the prompt request names.
+func startedForExecution(getenv func(string) string) string {
+	v := strings.TrimSpace(getenv(stageExecutionEnv))
+	if n, err := strconv.Atoi(v); v == upload.StageExecutionManual || (err == nil && n > 0) {
+		return v
+	}
+	return upload.StageExecutionUnknown
 }
 
 func logStartup(w io.Writer, cfg config) {

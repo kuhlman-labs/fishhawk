@@ -373,6 +373,7 @@ type Stage struct {
 	Progress              []byte             `json:"progress"`
 	DispatchedAt          pgtype.Timestamptz `json:"dispatched_at"`
 	StateEnteredAt        pgtype.Timestamptz `json:"state_entered_at"`
+	Execution             int32              `json:"execution"`
 }
 
 type StageCheck struct {

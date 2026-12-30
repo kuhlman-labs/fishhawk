@@ -16,6 +16,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 )
 
 // Plan-stage issue-context refresh (#5219).
@@ -375,7 +376,7 @@ func (s *Server) recordPlanPromptRefresh(ctx context.Context, runRow *run.Run, s
 		return
 	}
 	s.appendIssueContextRendered(ctx, runRow, stageID, issueNumber, res)
-	if !res.drift.any() {
+	if !res.drift.any() || stagepin.Superseded(ctx, stageID) != nil {
 		return
 	}
 	s.appendIssueContextRefreshed(ctx, runRow, stageID, issueNumber, res, refreshSurfacePlanPrompt, "")
@@ -412,14 +413,14 @@ func (s *Server) appendIssueContextRendered(ctx context.Context, runRow *run.Run
 		"hint":            "the prompt-visible issue snapshot this signed plan-stage prompt fetch rendered; the plan review compares its own snapshot against the newest row",
 	})
 	systemKind := audit.ActorKind("system")
-	if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+	if _, err := s.cfg.AuditRepo.AppendChained(ctx, forCurrentAttempt(ctx, audit.ChainAppendParams{
 		RunID:     runRow.ID,
 		StageID:   &stageID,
 		Timestamp: time.Now().UTC(),
 		Category:  issueContextRenderedCategory,
 		ActorKind: &systemKind,
 		Payload:   payload,
-	}); err != nil {
+	})); err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "prompt: append issue_context_rendered failed",
 			slog.String("run_id", runRow.ID.String()),
 			slog.String("error", err.Error()),

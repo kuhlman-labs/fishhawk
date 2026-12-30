@@ -12320,7 +12320,11 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 AND (tgrelid<>'public.stages'::regclass
 		      OR tgname<>'stages_stamp_state_entered_at'
 		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_stamp_stage_state_entered_at()')
-		      OR tgtype<>23 OR tgenabled<>'O' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)),
+		      OR tgtype<>23 OR tgenabled<>'O' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)
+		 AND (tgrelid<>'public.stages'::regclass
+		      OR tgname<>'stages_count_execution'
+		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_count_stage_execution()')
+		      OR tgtype<>19 OR tgenabled<>'O' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)),
 		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
 		 WHERE connamespace='public'::regnamespace AND conrelid<>coalesce(to_regclass('plan_defects'),0)
 		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
@@ -12378,7 +12382,7 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 FROM pg_class WHERE relname IN ('repositories','repository_names')),
 		(SELECT count(*) FROM pg_policies WHERE tablename IN ('repositories','repository_names')),
 		(SELECT to_jsonb(r) FROM repositories r), (SELECT to_jsonb(n) FROM repository_names n),
-		(SELECT to_jsonb(r) FROM runs r), (SELECT to_jsonb(s)-'state_entered_at' FROM stages s),
+		(SELECT to_jsonb(r) FROM runs r), (SELECT to_jsonb(s)-'state_entered_at'-'execution' FROM stages s),
 		(SELECT jsonb_agg(a ORDER BY sequence) FROM audit_entries a),
 		(SELECT jsonb_agg((to_jsonb(m)-'stage_id'-'stage_attempt'-'base_sha') ||
 		 CASE WHEN $1 THEN jsonb_build_object('scopes',to_jsonb(scopes)-'write:plan-defects')
@@ -14050,4 +14054,67 @@ func TestMigrateDown_ReceiptKeyOccupancyReversal(t *testing.T) {
 			return diff
 		})
 	}
+}
+
+// 0144 counts a stage's attempts. A stage from before it gets 2, "not known to
+// be the first", without a row update, because approval deadlines count from
+// updated_at. A new stage starts at 1, and only a change INTO pending counts.
+func TestMigrate_StageExecution(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db := migrationConn(t, url)
+	downThrough(t, url, "0144")
+	runID, before, after := uuid.New(), uuid.New(), uuid.New()
+	insert := func(id uuid.UUID, sequence int) {
+		t.Helper()
+		repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+			VALUES ($1,$2,$3,'plan','agent','claude-code')`, id, runID, sequence)
+	}
+	repositoryExec(t, db, insertRepositoryRun, runID)
+	insert(before, 0)
+	row := func() string {
+		t.Helper()
+		return repositoryValue[string](t, db, "SELECT xmin::text||' '||updated_at::text FROM stages WHERE sequence=0")
+	}
+	untouched := row()
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatal(err)
+	}
+	if got := row(); got != untouched {
+		t.Errorf("up rewrote the stage: %s, was %s", got, untouched)
+	}
+	insert(after, 1)
+	check := func(step string, sequence, want int) {
+		t.Helper()
+		if got := repositoryValue[int](t, db, "SELECT execution FROM stages WHERE sequence="+strconv.Itoa(sequence)); got != want {
+			t.Errorf("%s: execution = %d, want %d", step, got, want)
+		}
+	}
+	check("stage from before", 0, 2)
+	check("new stage", 1, 1)
+	for _, step := range []struct {
+		state string
+		want  int
+	}{
+		{"pending", 1}, {"dispatched", 1}, {"running", 1}, {"failed", 1}, {"awaiting_approval", 1},
+		{"pending", 2}, {"pending", 2}, {"dispatched", 2}, {"awaiting_input", 2}, {"pending", 3},
+	} {
+		repositoryExec(t, db, "UPDATE stages SET state=$1 WHERE id=$2", step.state, after)
+		check(step.state, 1, step.want)
+	}
+	repositoryExec(t, db, "UPDATE stages SET progress='{}' WHERE id=$1", after)
+	check("an update of another column", 1, 3)
+	if repositoryValue[string](t, db, `SELECT is_nullable||data_type FROM information_schema.columns
+		WHERE table_schema='public' AND table_name='artifacts' AND column_name='execution'`) != "YESinteger" {
+		t.Error("artifacts.execution is not a nullable integer")
+	}
+
+	downThrough(t, url, "0144")
+	if repositoryValue[int](t, db, `SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema='public'
+		AND table_name IN ('stages','artifacts') AND column_name='execution')
+		+ (SELECT count(*) FROM pg_trigger WHERE tgname='stages_count_execution')
+		+ (SELECT count(*) FROM pg_proc WHERE proname='fishhawk_count_stage_execution')`) != 0 {
+		t.Error("0144 survived its downgrade")
+	}
+	repositoryExec(t, db, "UPDATE stages SET state='dispatched' WHERE id=$1", after)
 }

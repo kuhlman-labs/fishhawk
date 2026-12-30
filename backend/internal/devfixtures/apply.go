@@ -250,6 +250,9 @@ func (a Artifact) params(id uuid.UUID) artifact.CreateParams {
 	if a.SchemaVersion != "" {
 		p.SchemaVersion = &a.SchemaVersion
 	}
+	if p.Kind == artifact.KindPlan {
+		p.Execution = new(1) // a seeded stage is never reopened, so it is in its first attempt
+	}
 	return p
 }
 
