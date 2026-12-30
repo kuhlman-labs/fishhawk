@@ -6305,8 +6305,8 @@ it cannot resolve the repo root or `site/` is absent.
 
 `scripts/is-run-agent [DIR]` prints `operator` (exit 0) or
 `run-agent: <reason>` (exit 10). The agent skills that stop services,
-delete state or change operator tokens
-(`.agents/skills/{teardown-local,dev-clean,sync-main,deploy-local,token-migrate}`)
+delete state, change operator tokens or publish under a person's name
+(`.agents/skills/{teardown-local,dev-clean,sync-main,deploy-local,token-migrate,human-led-pr}`)
 run it first and stop on a non-zero exit, because their confirmation steps
 need a human and an unattended runner agent has none (#3938). It is the one
 shared definition of a run agent, so a new runner agent tree is a one-line
