@@ -6120,9 +6120,10 @@ func TestDownThrough_ReachesNamedTarget(t *testing.T) {
 func TestMigrationFixtureParity(t *testing.T) {
 	ref := startContainer(t)
 	tip := highestEmbeddedMigration(t)
+	_, beforeGrants := grantBoundary(t)
 	var live string
 	var comparisons []fixtureComparison
-	for _, version := range []uint{135, 136, tip} {
+	for _, version := range []uint{135, 136, beforeGrants, tip} {
 		t.Logf("%04d reference installation (up)", version)
 		var clone string
 		direction := "rewind"
@@ -6170,10 +6171,13 @@ func TestMigrationFixtureParity(t *testing.T) {
 				to_regprocedure('public.fishhawk_track_run_terminal_clock()') IS NOT NULL AND
 				to_regprocedure('public.fishhawk_reject_cutover_observation_change()') IS NOT NULL AND
 				to_regprocedure('public.fishhawk_stamp_stage_state_entered_at()') IS NOT NULL AND
-				(SELECT count(*)=6 FROM pg_attribute WHERE NOT attisdropped AND (
+				(SELECT count(*)=12 FROM pg_attribute WHERE NOT attisdropped AND (
 					(attrelid='public.stages'::regclass AND attname='state_entered_at') OR
 					(attrelid='public.api_tokens'::regclass AND attname IN ('forge_host','forge_user_id')) OR
-					(attrelid='public.sessions'::regclass AND attname IN ('forge_subject','forge_host','forge_user_id'))))`) {
+					(attrelid='public.account_members'::regclass AND attname IN
+						('forge_host','forge_user_id','revoked_at','retired_member_ref','grant_revision')) OR
+					(attrelid='public.sessions'::regclass AND attname IN
+						('forge_subject','forge_host','forge_user_id','admitted_grant_id'))))`) {
 				t.Errorf("%04d missing later objects", version)
 			}
 		}
@@ -12293,6 +12297,10 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 	return repositoryValue[string](t, read, `SELECT jsonb_build_array(
 		(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes
 		 WHERE schemaname='public' AND tablename NOT IN ('plan_defects','child_pr_evidence')
+		 AND NOT (tablename='account_members' AND indexname='account_members_forge_identity_key'
+		     AND EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.account_members'::regclass
+		         AND contype='u' AND conname='account_members_forge_identity_key'
+		         AND conindid=to_regclass('public.account_members_forge_identity_key')))
 		 AND NOT (tablename='receipt_expiry_progress' AND indexname='receipt_expiry_progress_pkey'
 		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
 		         AND indrelid=to_regclass('public.receipt_expiry_progress')
@@ -12324,6 +12332,9 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
 		 WHERE connamespace='public'::regnamespace AND conrelid<>coalesce(to_regclass('plan_defects'),0)
 		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
+		 AND NOT (conrelid='public.account_members'::regclass AND (contype,conname) IN (
+		          ('c','account_members_forge_identity_check'),('c','account_members_grant_state_check'),
+		          ('u','account_members_forge_identity_key')))
 		 AND NOT (conrelid='public.api_tokens'::regclass AND contype='c'
 		          AND conname='api_tokens_forge_identity_check')
 		 AND NOT (conrelid='public.sessions'::regclass AND contype='c'
@@ -14049,5 +14060,331 @@ func TestMigrateDown_ReceiptKeyOccupancyReversal(t *testing.T) {
 			install()
 			return diff
 		})
+	}
+}
+
+// Find both sides of this boundary in the ordered embedded inventory.
+func grantBoundary(t *testing.T) (target, previous uint) {
+	t.Helper()
+	files := postgres.Migrations()
+	names, err := fs.Glob(files, "*.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last uint
+	for _, name := range names {
+		prefix, _, _ := strings.Cut(name, "_")
+		n := migrationVersion(t, prefix)
+		if strings.HasSuffix(name, "_account_member_forge_identity.up.sql") {
+			if target != 0 || last == 0 {
+				t.Fatalf("ambiguous grant migration or missing predecessor at %s", name)
+			}
+			target, previous = n, last
+		}
+		last = n
+	}
+	if target == 0 {
+		t.Fatal("missing account_member_forge_identity migration")
+	}
+	return target, previous
+}
+
+func TestAccountMemberGrantConstraints(t *testing.T) {
+	url := pgtest.NewURL(t)
+	write, read := migrationConn(t, url), migrationConn(t, url)
+	repositoryExec(t, write, `INSERT INTO accounts(id,provider,account_key) VALUES
+		('00000000-0000-0000-0000-000000000001','github','home'),
+		('00000000-0000-0000-0000-000000000002','github','away'),
+		('00000000-0000-0000-0000-000000000003','gitlab','home')`)
+	const insert = `INSERT INTO account_members
+		(id,account_id,provider,member_ref,forge_host,forge_user_id,revoked_at,retired_member_ref,grant_revision)
+		SELECT $1,id,provider,$4,$5,$6,$7,$8,$9 FROM accounts WHERE provider=$2 AND account_key=$3`
+	const host = "forge.example:443"
+	const revoked = "2026-01-02 UTC"
+	// Each invalid insert would otherwise commit. Check from a second connection
+	// and isolate the next arm even when a permissive mutation lets one through.
+	reject := func(t *testing.T, code, constraint string, fields ...any) {
+		t.Helper()
+		id := uuid.New()
+		_, err := write.Exec(t.Context(), insert, append([]any{id, "github", "home"}, fields...)...)
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != code || pg.ConstraintName != constraint {
+			t.Errorf("want %s %s, got %v", code, constraint, err)
+		}
+		if repositoryValue[bool](t, read, "SELECT EXISTS (SELECT FROM account_members WHERE id=$1)", id) {
+			t.Error("invalid grant committed")
+			repositoryExec(t, write, "DELETE FROM account_members WHERE id=$1", id)
+		}
+	}
+	t.Run("pair", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			host, id any
+		}{
+			{"host-only", host, nil}, {"id-only", nil, 71},
+			{"empty", "", 71}, {"blank", " \t\n", 71}, {"unicode", "\u00a0\u2003", 71},
+			{"zero", host, 0}, {"negative", host, -1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reject(t, "23514", "account_members_forge_identity_check", "alice", tc.host, tc.id, nil, nil, 1)
+			})
+		}
+	})
+	t.Run("retirement", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                                      string
+			ref, host, id, revoked, retired, revision any
+		}{
+			{"both", "alice", host, 71, revoked, "alice", 1},
+			{"neither", nil, host, 71, revoked, nil, 1},
+			{"active", nil, host, 71, nil, "alice", 1},
+			{"unbound", nil, nil, nil, revoked, "alice", 1},
+			{"zero", "alice", nil, nil, nil, nil, 0},
+			{"negative", "alice", nil, nil, nil, nil, -1},
+			{"retired-zero", nil, host, 71, revoked, "alice", 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reject(t, "23514", "account_members_grant_state_check", tc.ref, tc.host, tc.id, tc.revoked, tc.retired, tc.revision)
+			})
+		}
+		reject(t, "23502", "", "alice", nil, nil, nil, nil, nil)
+	})
+	t.Run("reservation", func(t *testing.T) {
+		id := uuid.New()
+		repositoryExec(t, write, insert, id, "github", "home", "alice", host, 71, nil, nil, 1)
+		conflict := func() {
+			t.Helper()
+			reject(t, "23505", "account_members_forge_identity_key", "alias", host, 71, nil, nil, 1)
+		}
+		conflict()
+		repositoryExec(t, write, "UPDATE account_members SET revoked_at=$2 WHERE id=$1", id, revoked)
+		conflict()
+		reject(t, "23505", "account_members_account_id_provider_member_ref_key", "alice", host, 72, nil, nil, 1)
+		repositoryExec(t, write, "UPDATE account_members SET member_ref=NULL, retired_member_ref=member_ref WHERE id=$1", id)
+		conflict()
+		repositoryExec(t, write, insert, uuid.New(), "github", "home", "alice", host, 72, nil, nil, 1)
+		repositoryExec(t, write, insert, uuid.New(), "github", "home", "port", "forge.example:8443", 71, nil, nil, 1)
+		repositoryExec(t, write, insert, uuid.New(), "github", "home", "other", "other.example:443", 71, nil, nil, 1)
+		repositoryExec(t, write, insert, uuid.New(), "github", "away", "alice", host, 71, nil, nil, 1)
+		repositoryExec(t, write, insert, uuid.New(), "gitlab", "home", "alice", host, 71, nil, nil, 1)
+		if repositoryValue[int](t, read, "SELECT count(*) FROM account_members") != 6 {
+			t.Fatal("expected retained predecessor, replacement and four independent reservations")
+		}
+	})
+}
+
+// A real, matching 0142 observation and token binding must not cause an
+// enrollment or identify an admitting grant. Include odd old TEXT values.
+func seedGrantPredecessor(t *testing.T, write *pgx.Conn) {
+	t.Helper()
+	account, user := sessionMember(t, write)
+	repositoryExec(t, write, `INSERT INTO account_members
+		(id,account_id,member_ref,origin,role,created_at,updated_at) VALUES
+		('00000000-0000-0000-0000-000000000011',$1,'bob','auto_join','admin','2022-01-01','2023-01-01'),
+		('00000000-0000-0000-0000-000000000012',$1,'  ','invited',NULL,'2022-02-02','2023-02-02'),
+		('00000000-0000-0000-0000-000000000013',$1,'','auto_join','custom','2022-03-03','2023-03-03')`, account)
+	_, observed := insertOldSession(t, write, account, user)
+	insertOldSession(t, write, account, user)
+	repositoryExec(t, write, `UPDATE sessions SET forge_subject='github:alice',
+		forge_host='forge.example:443', forge_user_id=71 WHERE id=$1`, observed.ID)
+	repositoryExec(t, write, `INSERT INTO api_tokens
+		(id,account_id,subject,token_hash,forge_host,forge_user_id) VALUES
+		('00000000-0000-0000-0000-000000000021',$1,'github:alice','bound','forge.example:443',71),
+		('00000000-0000-0000-0000-000000000022',NULL,'github:bob','legacy',NULL,NULL)`, account)
+}
+
+func grantRows(t *testing.T, db *pgx.Conn, legacy bool) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `SELECT jsonb_build_array(
+		(SELECT jsonb_agg(a ORDER BY id) FROM accounts a),
+		(SELECT jsonb_agg(u ORDER BY id) FROM users u),
+		(SELECT jsonb_agg(t ORDER BY id) FROM api_tokens t),
+		(SELECT jsonb_agg(CASE WHEN $1 THEN to_jsonb(m)-'forge_host'-'forge_user_id'
+			-'revoked_at'-'retired_member_ref'-'grant_revision' ELSE to_jsonb(m) END ORDER BY id)
+			FROM account_members m),
+		(SELECT jsonb_agg(CASE WHEN $1 THEN to_jsonb(s)-'admitted_grant_id' ELSE to_jsonb(s) END ORDER BY id)
+			FROM sessions s))::text`, legacy)
+}
+
+func grantUpgrade(t *testing.T, db historicalDB, target, previous uint) string {
+	t.Helper()
+	downThrough(t, db.url, fmt.Sprintf("%04d", target))
+	checkReceiptVersion(t, db.url, db.reader, previous, false)
+	seedGrantPredecessor(t, db.writer)
+	before := grantRows(t, db.reader, false)
+	checkGrantUp(t, db, target, before)
+	return before
+}
+
+func checkGrantUp(t *testing.T, db historicalDB, target uint, before string) {
+	t.Helper()
+	historicalPrefix(t, db.url, fmt.Sprintf("%04d", target))
+	checkReceiptVersion(t, db.url, db.reader, target, false)
+	if grantRows(t, db.reader, true) != before || !repositoryValue[bool](t, db.reader, `SELECT
+		(SELECT count(*)=4 AND bool_and(forge_host IS NULL AND forge_user_id IS NULL AND
+			revoked_at IS NULL AND retired_member_ref IS NULL AND grant_revision IS NOT DISTINCT FROM 1)
+			FROM account_members)
+		AND (SELECT count(*)=2 AND count(admitted_grant_id)=0 FROM sessions)`) {
+		t.Fatal("upgrade changed legacy rows or inferred grant evidence")
+	}
+}
+
+const grantLink = `UPDATE sessions SET admitted_grant_id=(SELECT id FROM account_members WHERE member_ref='alice')
+	WHERE forge_subject='github:alice'`
+
+func checkGrantRefusal(t *testing.T, db historicalDB, previous uint, catalog, rows, code, reason string, err error) {
+	t.Helper()
+	var body database.Error
+	var pg *pgconn.PgError
+	if !errors.As(err, &body) || !errors.As(body.OrigErr, &pg) || pg.Code != code || pg.Message != reason {
+		t.Errorf("want %s %q, got %v", code, reason, err)
+	}
+	if grantRows(t, db.reader, false) != rows || receiptCatalog(t, db.reader, false) != catalog {
+		t.Error("down changed grant data or schema")
+	}
+	checkReceiptVersion(t, db.url, db.reader, previous, true)
+}
+
+func TestMigrateDown_AccountMemberForgeIdentityReversal(t *testing.T) {
+	target, previous := grantBoundary(t)
+	clone := func(t *testing.T) (historicalDB, string) {
+		t.Helper()
+		url := pgtest.NewURL(t)
+		db := historicalDB{url, migrationConn(t, url), migrationConn(t, url)}
+		return db, grantUpgrade(t, db, target, previous)
+	}
+	for _, name := range []string{"legacy", "clean", "round-trip"} {
+		t.Run(name, func(t *testing.T) {
+			db, before := clone(t)
+			if name == "legacy" {
+				return
+			}
+			if err := postgres.MigrateDown(db.url); err != nil {
+				t.Fatal(err)
+			}
+			checkReceiptVersion(t, db.url, db.reader, previous, false)
+			if grantRows(t, db.reader, false) != before || !repositoryValue[bool](t, db.reader, `SELECT attnotnull
+				FROM pg_attribute WHERE attrelid='account_members'::regclass AND attname='member_ref'`) {
+				t.Fatal("clean down did not restore legacy rows and required member_ref")
+			}
+			if name == "round-trip" {
+				checkGrantUp(t, db, target, before)
+			}
+		})
+	}
+	const linkReason = "0144 down: session admission links exist"
+	for _, tc := range []struct{ name, seed, reason string }{
+		{"bind-only", `UPDATE account_members SET forge_host='forge.example:443',forge_user_id=71 WHERE member_ref='alice'`,
+			"0144 down: bound account members exist"},
+		{"revoke-only", `UPDATE account_members SET revoked_at='2026-01-01' WHERE member_ref='bob'`,
+			"0144 down: revoked account members exist"},
+		{"retired", `UPDATE account_members SET member_ref=NULL,retired_member_ref=member_ref,
+			forge_host='forge.example:443',forge_user_id=71,revoked_at='2026-01-01' WHERE member_ref='alice'`,
+			"0144 down: retired account members exist"},
+		{"link-only", `UPDATE sessions SET revoked_at='2026-01-01',
+			admitted_grant_id='00000000-0000-0000-0000-000000000099' WHERE forge_subject IS NULL`, linkReason},
+		{"expired", grantLink + `; UPDATE sessions SET sliding_expires_at='2023-01-01',
+			absolute_expires_at='2023-01-02' WHERE admitted_grant_id IS NOT NULL`, linkReason},
+		{"orphan", grantLink + `; DELETE FROM account_members WHERE member_ref='alice'`, linkReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := clone(t)
+			repositoryExec(t, db.writer, tc.seed)
+			before, rows := receiptCatalog(t, db.reader, false), grantRows(t, db.reader, false)
+			checkGrantRefusal(t, db, previous, before, rows, "P0001", tc.reason, postgres.MigrateDown(db.url))
+		})
+	}
+	t.Run("hidden", func(t *testing.T) {
+		opPrivRoles(t, func(_ context.Context, f *pg16Roles, _ func() *pgx.Conn) {
+			db := historicalDB{f.admin.Config().ConnString(), f.admin, f.observer}
+			grantUpgrade(t, db, target, previous)
+			repositoryExec(t, f.admin, grantLink)
+			role := keyRole(t, f, f.owner, true)
+			repositoryExec(t, f.admin, "ALTER TABLE account_members OWNER TO "+role+
+				"; ALTER TABLE sessions OWNER TO "+role+"; GRANT SELECT, INSERT, TRUNCATE ON schema_migrations TO "+role)
+			if !repositoryValue[bool](t, f.owner, `SELECT row_security_active('sessions') AND
+				NULLIF(current_setting('app.account_id',true),'') IS NULL AND NOT EXISTS (SELECT FROM sessions)`) ||
+				repositoryValue[int](t, f.observer, "SELECT count(admitted_grant_id) FROM sessions") != 1 {
+				t.Fatal("expected a single linked session hidden from the restricted owner")
+			}
+			before, rows := receiptCatalog(t, db.reader, false), grantRows(t, db.reader, false)
+			err := postgres.MigrateDown(progressCreatorURL(t, f.owner.Config()))
+			checkGrantRefusal(t, db, previous, before, rows, "42501",
+				`query would be affected by row-level security policy for table "sessions"`, err)
+		})
+	})
+	t.Run("blocked-writer", func(t *testing.T) {
+		db, _ := clone(t)
+		before := receiptCatalog(t, db.reader, false)
+		repositoryExec(t, db.writer, `BEGIN; UPDATE sessions SET admitted_grant_id='00000000-0000-0000-0000-000000000011'
+			WHERE forge_subject IS NULL`)
+		// Release the snapshot's read lock on account_members. Only the
+		// pending sessions write should stand in the way of down.
+		repositoryExec(t, db.writer, "SAVEPOINT snapshot")
+		rows := grantRows(t, db.writer, false)
+		repositoryExec(t, db.writer, "ROLLBACK TO snapshot")
+		err := grantDownBehindWriter(t, db, previous)
+		checkGrantRefusal(t, db, previous, before, rows, "P0001", linkReason, err)
+	})
+}
+
+// Commit a link while down is waiting for the second table. The first
+// lock must already exclude a second writer, with neither table scanned.
+// Without the locks ALTER would still wait, but after a stale empty scan.
+func grantDownBehindWriter(t *testing.T, db historicalDB, previous uint) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- postgres.MigrateDown(db.url) }()
+	defer func() {
+		if db.writer.PgConn().TxStatus() != 'I' {
+			pg16Drop(t, db.writer, "ROLLBACK")
+			cleanup, stop := pg16Context()
+			defer stop()
+			select {
+			case <-done:
+			case <-cleanup.Done():
+				t.Error("down did not exit after releasing writer")
+			}
+		}
+	}()
+	for {
+		var held, scanned bool
+		err := db.reader.QueryRow(ctx, `SELECT
+			EXISTS (SELECT FROM pg_locks l WHERE l.pid=w.pid AND l.granted AND
+				l.relation='account_members'::regclass AND l.mode='AccessExclusiveLock'),
+			EXISTS (SELECT FROM pg_locks l WHERE l.pid=w.pid AND l.granted AND
+				l.relation IN ('account_members'::regclass,'sessions'::regclass) AND l.mode='AccessShareLock')
+			FROM pg_locks w WHERE NOT w.granted AND w.mode='AccessExclusiveLock'
+			AND w.relation='sessions'::regclass AND $1=ANY(pg_blocking_pids(w.pid))`,
+			db.writer.PgConn().PID()).Scan(&held, &scanned)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("observe down waiting for sessions: %v", err)
+		}
+		if !held || scanned {
+			t.Errorf("before sessions lock: account_members exclusive=%t, premature scan=%t", held, scanned)
+		}
+		break
+	}
+	if got := receiptJournal(t, db.reader); got != fmt.Sprintf("%d/true", previous) {
+		t.Errorf("unexpected waiting journal %q", got)
+	}
+	repositoryExec(t, db.reader, "BEGIN")
+	_, lockErr := db.reader.Exec(ctx, "LOCK TABLE account_members IN ROW EXCLUSIVE MODE NOWAIT")
+	if pg16ErrorCode(lockErr) != "SQLSTATE 55P03" {
+		t.Errorf("expected blocked grant writer, got %v", lockErr)
+	}
+	repositoryExec(t, db.reader, "ROLLBACK")
+	repositoryExec(t, db.writer, "COMMIT")
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		t.Fatal("down did not exit after writer commit")
+		return nil
 	}
 }
