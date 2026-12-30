@@ -148,82 +148,59 @@ SELECT i.id, i.account_id, i.provider, i.installation_ref, i.forge_base_url, i.o
  ORDER BY i.provider ASC, i.installation_ref ASC;
 
 -- name: UpsertAccountMember :one
--- Idempotent create-or-update keyed on (account_id, provider, member_ref).
+-- Compatibility writers may only change an active, unbound slot.
 INSERT INTO account_members (id, account_id, provider, member_ref, role)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (account_id, provider, member_ref) DO UPDATE
-   SET role = EXCLUDED.role
-RETURNING *;
+   SET role = EXCLUDED.role,
+       grant_revision = account_members.grant_revision + 1
+ WHERE account_members.revoked_at IS NULL AND account_members.forge_user_id IS NULL
+RETURNING id, account_id, provider, member_ref, role, created_at, updated_at;
 
 -- name: UpsertInvitedAccountMember :one
--- The operator invite write behind `fishhawkd member invite` (E44.34 / #2924).
--- Idempotent create-or-update keyed on (account_id, provider, member_ref), the
--- unnamed UNIQUE constraint on account_members (migration 0055) — inferred here
--- by its column list.
---
--- Distinct from UpsertAccountMember (no origin, pre-0056 shape) and from
--- UpsertAccountMemberWithOrigin (:exec, no RETURNING, owned by the login gate's
--- auto_join write): the CLI must PRINT the row it wrote (hence :one + explicit
--- RETURNING) AND must pin origin to the literal 'invited' rather than accept it
--- as a parameter — an operator verb that could mint an auto_join grant would
--- fabricate a forge-derived provenance no forge ever asserted, and the login
--- gate re-verifies auto_join grants against the live forge, silently revoking
--- such a row later.
---
--- The origin in the DO UPDATE is DELIBERATE: an explicit operator invite
--- OVERWRITES a prior auto_join grant, upgrading that member to DB-only,
--- forge-independent admission.
+-- Compatibility invitation. Only active unbound automatic grants can be
+-- converted by this login-only writer. New callers use InsertInvitedGrant
+-- or the revision-checked UpdateMemberGrant.
 INSERT INTO account_members (id, account_id, provider, member_ref, role, origin)
 VALUES ($1, $2, $3, $4, $5, 'invited')
 ON CONFLICT (account_id, provider, member_ref) DO UPDATE
    SET role   = EXCLUDED.role,
-       origin = EXCLUDED.origin
+       origin = EXCLUDED.origin,
+       grant_revision = account_members.grant_revision + 1
+ WHERE account_members.revoked_at IS NULL AND account_members.forge_user_id IS NULL
 RETURNING id, account_id, provider, member_ref, role, origin, created_at, updated_at;
 
 -- name: GetAccountMemberRole :one
--- The handler-authz role lookup (E44.5 / #1829): the caller's role in an
--- account, keyed on the forge-neutral (account_id, provider, member_ref).
--- role is nullable — a grant with no explicit role scans as NULL, which the
--- Go layer interprets as member-tier (least privilege). No row (no membership)
--- surfaces as pgx.ErrNoRows, also member-tier at the caller.
+-- Login-only callers cannot establish a bound identity.
 SELECT role FROM account_members
  WHERE account_id = $1
    AND provider = $2
-   AND member_ref = $3;
+   AND member_ref = $3
+   AND revoked_at IS NULL AND forge_user_id IS NULL;
 
 -- name: ListAccountMembers :many
 -- Insertion order (created_at ASC + id tiebreak) so a membership roster renders
 -- stably.
-SELECT * FROM account_members
- WHERE account_id = $1
+SELECT id, account_id, provider, member_ref, role, created_at, updated_at FROM account_members
+ WHERE account_id = $1 AND revoked_at IS NULL
  ORDER BY created_at ASC, id ASC;
 
 -- name: ListAccountMembersWithAccountKey :many
--- The operator inventory read behind `fishhawkd member list` (E44.34 / #2924):
--- every membership grant JOINed with its owning account's account_key, so the
--- operator's real question — who is admitted to which account, and via which
--- origin — is answered in one row. EXPLICIT column list (not m.*) so the joined
--- account_key is carried and the scan order is pinned; origin is surfaced so an
--- invited grant (admits DB-only) is distinguishable from a login-minted
--- auto_join one. No filter — the CLI filters by --provider / --account-key in Go
--- so one query serves the unfiltered and scoped forms, exactly as
--- `installation list` does.
+-- Compatibility roster of active grants with non-NULL current refs.
 SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin, m.created_at, a.account_key
   FROM account_members m
   JOIN accounts a ON a.id = m.account_id
+ WHERE m.revoked_at IS NULL
  ORDER BY a.provider ASC, a.account_key ASC, m.created_at ASC, m.id ASC;
 
 -- name: ListMemberGrantsByRef :many
--- The login-gate admission read (E44.3 / ADR-057 Amendment A2): every grant for
--- a forge member joined with its account's admission fields, so the resolver
--- can admit invited rows DB-only and re-verify auto_join rows against their
--- policy predicate. Explicit columns (a per-query Row struct) — the resolver
--- needs only the admission slice, not the whole roster row.
+-- Legacy admission by login alone sees only active unbound grants.
 SELECT m.account_id, m.origin, a.account_key, a.granularity, a.auto_join_role
   FROM account_members m
   JOIN accounts a ON a.id = m.account_id
  WHERE m.provider = $1
    AND m.member_ref = $2
+   AND m.revoked_at IS NULL AND m.forge_user_id IS NULL
  ORDER BY m.created_at ASC, m.id ASC;
 
 -- name: ListAutoJoinAccountsByKeys :many
@@ -262,11 +239,153 @@ SELECT a.id, a.account_key, a.granularity, a.auto_join_role
  ORDER BY a.account_key ASC, a.granularity ASC;
 
 -- name: UpsertAccountMemberWithOrigin :exec
--- Mint (or refresh) a grant with an explicit origin — the auto-join bootstrap's
--- audited origin='auto_join' write. UpsertAccountMember above keeps its
--- pre-0056 shape (origin defaults to 'invited').
+-- Legacy no-result writer. A protected conflict leaves the row unchanged.
 INSERT INTO account_members (id, account_id, provider, member_ref, role, origin)
 VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (account_id, provider, member_ref) DO UPDATE
    SET role   = EXCLUDED.role,
-       origin = EXCLUDED.origin;
+       origin = EXCLUDED.origin,
+       grant_revision = account_members.grant_revision + 1
+ WHERE account_members.revoked_at IS NULL AND account_members.forge_user_id IS NULL;
+
+-- name: ListGrantInventory :many
+-- Includes revoked slots and displaced holders. A retired ref is history,
+-- never a current slot.
+SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin,
+       m.forge_host, m.forge_user_id, m.revoked_at, m.retired_member_ref,
+       m.grant_revision, m.created_at, m.updated_at,
+       a.account_key, a.granularity, a.auto_join_role
+  FROM account_members m JOIN accounts a ON a.id = m.account_id
+ ORDER BY m.provider, a.account_key, m.created_at, m.id;
+
+-- name: ListGrantConflicts :many
+-- All states across workspaces for one provider. A NULL host widens the
+-- reservation search to any host for that ID (exclusion only).
+SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin,
+       m.forge_host, m.forge_user_id, m.revoked_at, m.retired_member_ref,
+       m.grant_revision, m.created_at, m.updated_at,
+       a.account_key, a.granularity, a.auto_join_role
+  FROM account_members m JOIN accounts a ON a.id = m.account_id
+ WHERE m.provider = $1
+   AND (m.member_ref = $2 OR
+        (m.forge_user_id = $3 AND ($4::text IS NULL OR m.forge_host = $4)))
+ ORDER BY m.account_id, m.id;
+
+-- name: LockGrantAccount :one
+-- Take this lock before selecting or locking grants in the workspace.
+SELECT id, provider, account_key, granularity, auto_join_role
+  FROM accounts WHERE id = $1 FOR UPDATE;
+
+-- name: LockMemberGrant :one
+SELECT id, account_id, provider, member_ref, role, origin,
+       forge_host, forge_user_id, revoked_at, retired_member_ref,
+       grant_revision, created_at, updated_at
+  FROM account_members WHERE account_id = $1 AND id = $2 FOR UPDATE;
+
+-- name: InsertInvitedGrant :one
+INSERT INTO account_members (id, account_id, provider, member_ref, role, origin, forge_host, forge_user_id)
+VALUES ($1, $2, $3, $4, $5, 'invited', $6, $7)
+ON CONFLICT DO NOTHING
+RETURNING id, account_id, provider, member_ref, role, origin,
+          forge_host, forge_user_id, revoked_at, retired_member_ref,
+          grant_revision, created_at, updated_at;
+
+-- name: InsertAutoJoinGrant :one
+INSERT INTO account_members (id, account_id, provider, member_ref, role, origin, forge_host, forge_user_id)
+SELECT $1, a.id, a.provider, $4, a.auto_join_role, 'auto_join', $5, $6
+  FROM accounts a
+ WHERE a.id = $2 AND a.provider = $3 AND a.account_key = $7
+   AND a.granularity = $8 AND a.auto_join_role = $9
+ON CONFLICT DO NOTHING
+RETURNING id, account_id, provider, member_ref, role, origin,
+          forge_host, forge_user_id, revoked_at, retired_member_ref,
+          grant_revision, created_at, updated_at;
+
+-- name: UpdateMemberGrant :one
+-- Compare the locked current row, including nullable prior state. Call only
+-- on material changes. Retirement moves the current ref into history.
+UPDATE account_members
+   SET member_ref = $11, role = $12, origin = $13,
+       forge_host = $14, forge_user_id = $15,
+       revoked_at = CASE WHEN $16::boolean THEN COALESCE(revoked_at, now()) END,
+       retired_member_ref = CASE WHEN $11::text IS NULL THEN member_ref END,
+       grant_revision = grant_revision + 1
+ WHERE id = $1 AND account_id = $2 AND provider = $3
+   AND member_ref = $4 AND grant_revision = $5
+   AND role IS NOT DISTINCT FROM $6 AND origin = $7
+   AND forge_host IS NOT DISTINCT FROM $8
+   AND forge_user_id IS NOT DISTINCT FROM $9
+   AND revoked_at IS NOT DISTINCT FROM $10
+RETURNING id, account_id, provider, member_ref, role, origin,
+          forge_host, forge_user_id, revoked_at, retired_member_ref,
+          grant_revision, created_at, updated_at;
+
+-- name: CurrentGrantTenant :one
+SELECT current_setting('app.account_id', true)::text;
+
+-- name: LinkSessionGrant :execrows
+UPDATE sessions SET admitted_grant_id = $4
+ WHERE id = $1 AND user_id = $2 AND account_id = $3 AND admitted_grant_id IS NULL;
+
+-- name: GetSessionAdmission :one
+-- Compare the issued token hash in the database, never return it.
+SELECT id, user_id, account_id, admitted_grant_id, issued_at, token_hash = $3 AS token_matches,
+       forge_subject, forge_host, forge_user_id
+  FROM sessions WHERE id = $1 AND account_id = $2;
+
+-- name: GetSessionGrantRole :one
+-- The caller verifies the returned observation and binding against the
+-- authenticated cookie. A login alone must never select a different grant.
+SELECT m.id, m.role, m.origin, m.forge_host, m.forge_user_id,
+       s.forge_subject, s.forge_host AS session_host, s.forge_user_id AS session_forge_user_id,
+       a.account_key, a.granularity, a.auto_join_role
+  FROM sessions s
+  JOIN users u ON u.id = s.user_id
+  JOIN account_members m ON m.id = s.admitted_grant_id AND m.account_id = s.account_id
+  JOIN accounts a ON a.id = m.account_id
+ WHERE s.id = $1 AND s.user_id = $2 AND s.account_id = $3
+   AND u.provider = $4 AND m.provider = u.provider
+   AND m.member_ref = u.github_login AND u.provider || ':' || u.github_login = $5
+   AND s.revoked_at IS NULL AND s.sliding_expires_at > now() AND s.absolute_expires_at > now()
+   AND m.revoked_at IS NULL AND s.issued_at >= m.updated_at
+   AND (m.origin = 'invited' OR a.auto_join_role = m.role);
+
+-- name: LatestGrantSessionIssue :one
+SELECT max(issued_at)::timestamptz FROM sessions
+ WHERE account_id = $1 AND admitted_grant_id = $2 AND revoked_at IS NULL
+   AND sliding_expires_at > now() AND absolute_expires_at > now();
+
+-- name: LockGrantSessions :many
+-- Enrollment ($7) closes only conflicting linked sessions. Removal closes
+-- every exact link plus matching unlinked cookies, including idle ones.
+-- Migration 0142 guarantees all three observation fields or none.
+SELECT s.id
+  FROM sessions s JOIN users u ON u.id = s.user_id
+ WHERE s.account_id = $1 AND s.revoked_at IS NULL
+   AND (
+       (s.admitted_grant_id = $2 AND (
+           NOT $7::boolean OR u.provider <> $3 OR
+           CASE WHEN s.forge_subject IS NULL THEN u.github_user_id <> $6
+                ELSE NOT starts_with(s.forge_subject, $3 || ':')
+                     OR s.forge_host <> $5 OR s.forge_user_id <> $6 END
+       ))
+       OR (NOT $7 AND s.admitted_grant_id IS NULL AND u.provider = $3 AND
+           CASE WHEN $6::bigint IS NULL THEN
+                    CASE WHEN s.forge_subject IS NULL THEN u.github_login = $4
+                         ELSE s.forge_subject = $3 || ':' || $4 END
+                WHEN s.forge_subject IS NULL THEN u.github_user_id = $6
+                ELSE starts_with(s.forge_subject, $3 || ':')
+                     AND s.forge_host = $5 AND s.forge_user_id = $6 END
+       )
+   )
+ ORDER BY s.id FOR UPDATE OF s;
+
+-- name: RevokeGrantSessions :many
+UPDATE sessions SET revoked_at = now()
+ WHERE account_id = $1 AND id = ANY($2::uuid[]) AND revoked_at IS NULL
+RETURNING id;
+
+-- name: ReadGrantSessions :many
+SELECT id, revoked_at FROM sessions
+ WHERE account_id = $1 AND id = ANY($2::uuid[])
+ ORDER BY id;
