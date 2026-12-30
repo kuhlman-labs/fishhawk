@@ -49,3 +49,18 @@ retired:
       run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
       pr: 6670
       retired_at: "2026-12-29T16:34:40Z"
+    - id: scenario:issue-1713/attention-items-carry-detail-link
+      reason: 'ADR-159 D5 adds two item kinds without a detail path. #5940 keeps the guarantee for every parked kind in parked-attention-detail-links.'
+      run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
+      pr: 6701
+      retired_at: "2026-12-30T09:22:18Z"
+    - id: scenario:issue-1713/attention-endpoint-returns-prioritized-items
+      reason: 'The scenario names a closed set of six kinds. The route has more parked kinds since, and #5940 adds two inbox kinds. parked-attention-detail-links covers the current set and its order.'
+      run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
+      pr: 6701
+      retired_at: "2026-12-30T09:22:18Z"
+    - id: scenario:issue-1713/attention-items-carry-one-screen-context
+      reason: The scenario requires decision prose on every item. A crew escalation is a reference without prose under ADR-159 D5. parked-attention-detail-links keeps the requirement for the parked kinds.
+      run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
+      pr: 6701
+      retired_at: "2026-12-30T09:22:18Z"

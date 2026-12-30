@@ -25,7 +25,7 @@ Skills are operator-authored under `.agents/skills/<name>/SKILL.md`. Each has a
 `.claude/skills/<name>` symlink to `../../.agents/skills/<name>`. Keep name and
 single-line description frontmatter, and preserve invocation policies. The
 stop/delete skills retain `disable-model-invocation: true`; their bodies,
-deploy-local and token-migrate still run `scripts/is-run-agent` before acting. Continue only on
+deploy-local, token-migrate and human-led-pr still run `scripts/is-run-agent` before acting. Continue only on
 `operator` + exit 0, including failing closed if the guard is absent. A new run
 agent path belongs in that shared detector and its harness, never a skill-local
 copy. Keep `.claude/settings.json` permissions-only; hooks/env would reach runner

@@ -13,6 +13,8 @@ const ALL_KINDS: AttentionItemKind[] = [
   'split_verdict',
   'paged_concern',
   'attend_human_led_campaign',
+  'captain_request',
+  'crew_escalation',
 ];
 
 describe('DECISION_VERBS', () => {
@@ -22,6 +24,16 @@ describe('DECISION_VERBS', () => {
 
   it('maps attend_human_led_campaign to an empty verb list (no decision endpoint)', () => {
     expect(DECISION_VERBS.attend_human_led_campaign).toEqual([]);
+  });
+
+  it('reserves the four request answers for the captain and none for references', () => {
+    expect(DECISION_VERBS.captain_request).toEqual([
+      'Send answer',
+      'I did this',
+      'Decline',
+      'Dismiss',
+    ]);
+    expect(DECISION_VERBS.crew_escalation).toEqual([]);
   });
 
   it('offers NO drive-plane verb in any kind (the no-drive-plane-verbs criterion)', () => {

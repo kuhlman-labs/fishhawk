@@ -18,15 +18,6 @@ function Message({ title, children }: { title: string; children: string }) {
   );
 }
 
-const CLOSED: Record<string, string> = {
-  answered: 'It has been answered.',
-  done: 'It was marked as done.',
-  declined: 'It was declined.',
-  withdrawn: 'The asker took it back.',
-  dismissed: 'Someone dismissed it.',
-  retired: 'It no longer applies, so Fishhawk closed it.',
-};
-
 /** One question or task for the captain, read by its repository and number. */
 export function RequestRoute() {
   const { repository, id } = parseRequestPath(useParams()['*'] ?? '');
@@ -52,12 +43,5 @@ export function RequestRoute() {
     );
   }
   const request = state.data;
-  if (request.state !== 'open') {
-    return (
-      <Message title="This isn't waiting for an answer">
-        {CLOSED[request.state] ?? 'It is closed.'}
-      </Message>
-    );
-  }
   return <RequestScreen key={request.reference} request={request} />;
 }

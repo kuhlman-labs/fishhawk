@@ -45,6 +45,7 @@ universal DCO, branch and verification rules.
    For partial delivery, end with `Refs #<issue>` and keep closing keywords
    for that issue out of both the PR description and commit message.
    Use `verify-gate` before push/open; add `frontend-check` for frontend changes.
+   On a human-led run, `human-led-pr` covers publication, approval and merge.
 7. After merge, inspect parent sub-issue links and tracker Status (not a body
    checklist), update siblings if scope shifted, and record/close resolved ADRs.
    Use `sync-main` for local post-merge work; it guards live runs/decompositions.

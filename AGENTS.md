@@ -76,6 +76,7 @@ ADRs before choosing boundaries.
 | GitHub Actions, CI or publishing | [verification guide](docs/agents/verification.md) § Required GitHub Actions validation; [scripts contract](scripts/README.md) |
 | Verify / unexplained red | `verify-gate` / `diagnose-red`; [verification guide](docs/agents/verification.md) |
 | Deploy, sync, stop, clean | `deploy-local`, `sync-main`, `teardown-local`, `dev-clean`; [operations](docs/agents/operations.md) |
+| Publish your own change on a human-led run | `human-led-pr` |
 | Ratified ADR | `record-adr`; update record, README table, index and supersession/amendment links |
 | Review prompt, persona, repodoc or eval change | [change checklists](docs/agents/change-checklists.md): catch-rate evidence and injection/quality evaluation obligations |
 | Instructions, skills or prompt-loading upkeep | [context maintenance](docs/agents/README.md) |

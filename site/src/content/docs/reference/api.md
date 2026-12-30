@@ -279,6 +279,11 @@ its first execution, leaves the run `running` so the failed stage can be
 retried; retry or cancel the failed stage before dispatching anything after
 it. A failed deploy stage ahead answers `deploy_not_succeeded` instead.
 
+A `plan` stage holds the stages after it as well. While it has not succeeded,
+its approval included, the marker refuses them with 409
+`dispatch_not_admissible`, `details.reason` `plan_not_succeeded` and the plan
+stage's id and state. Finish the plan stage and its approval first.
+
 The same marker can also hold new dispatches while the host is short of
 memory, which the table does not spell out either. The hold is off by
 default and interim (the planned adaptive concurrency controller replaces
@@ -439,7 +444,7 @@ The v0 REST API exposes **214 operations** across the paths below, generated fro
 | `GET` | `/v0/runs/{run_id}/status-comment` | Get rendered sticky-comment body and stored GitHub comment ID |
 | `POST` | `/v0/runs/{run_id}/status-comment` | Record the GitHub comment ID after posting the sticky comment |
 | `GET` | `/v0/audit` | Search the cross-chain audit log (watch all-stop page history requires read:audit and excludes run-bound callers and watch seats) |
-| `GET` | `/v0/attention` | Cross-run attention queue ("Needs You") |
+| `GET` | `/v0/attention` | List parked decisions, captain requests and crew escalations |
 | `GET` | `/v0/work` | Work in progress and recently shipped |
 | `GET` | `/v0/restart-blockers` | Work a daemon restart would orphan right now |
 | `GET` | `/v0/digest` | "Since you last looked" digest for one repository |

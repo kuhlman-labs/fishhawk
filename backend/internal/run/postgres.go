@@ -1371,6 +1371,9 @@ func transitionStageTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, to StageSta
 	if from == to {
 		return rowToStage(current), nil
 	}
+	if from == StageStateSucceeded && to == StageStatePending && StageType(current.StageType) == StageTypePlan {
+		return nil, fmt.Errorf("%w: stage %s", ErrPlanStageSettled, id)
+	}
 	// The fix-up re-open (awaiting_approval → pending, #762) is an
 	// explicit override off the normal machine: admit it here in
 	// addition to the ordinary transitions so run.FixupStage can
@@ -1404,6 +1407,10 @@ func transitionStageTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, to StageSta
 		return nil, InvalidTransitionError{Kind: "stage", From: string(from), To: string(to)}
 	}
 
+	if err := refuseStartBehindPlan(ctx, tx, id, from, to); err != nil {
+		return nil, err
+	}
+
 	params := rundb.UpdateStageStateParams{
 		ID:    id,
 		State: string(to),
@@ -1431,6 +1438,36 @@ func transitionStageTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, to StageSta
 		return nil, fmt.Errorf("update stage state: %w", err)
 	}
 	return rowToStage(updated), nil
+}
+
+// planStageAhead is the first plan stage before stage $1 that has not succeeded.
+const planStageAhead = `
+SELECT p.id, p.state FROM stages p
+  JOIN stages s ON s.run_id = p.run_id AND p.sequence < s.sequence
+ WHERE s.id = $1 AND p.stage_type = 'plan' AND p.state <> 'succeeded'
+ ORDER BY p.sequence
+ LIMIT 1`
+
+// refuseStartBehindPlan is the one check of the plan hold. Every write that can
+// start a stage calls it in its transaction (TestPlanHold_EveryStageWriter).
+//
+// It reads the plan stage without a lock, so it adds nothing to the lock order
+// stage, then run. That is enough because succeeded is
+// final for a plan stage (ErrPlanStageSettled): a plan read as succeeded is
+// still succeeded at the commit. Without that rule it would need the lock.
+func refuseStartBehindPlan(ctx context.Context, tx pgx.Tx, id uuid.UUID, from, to StageState) error {
+	if !startsStage(from, to) {
+		return nil
+	}
+	held := PlanNotSucceededError{StageID: id}
+	err := tx.QueryRow(ctx, planStageAhead, id).Scan(&held.PlanStageID, &held.PlanState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the plan stage ahead: %w", err)
+	}
+	return held
 }
 
 // ResumeAwaitingInputAndAppend atomically re-opens a parked plan stage
@@ -1581,6 +1618,45 @@ func (r *postgresRepo) ParkScopeCompletenessAndAppend(ctx context.Context, stage
 	return result, won, nil
 }
 
+var _ PlanReviser = (*postgresRepo)(nil)
+
+// RevisePlanStageAndAppend implements PlanReviser. It locks the stage FOR NO KEY
+// UPDATE and then the run before it moves the stage, for the reason given at
+// TransitionStageFromAttemptGuarded: an audit append holds the run and then
+// needs KEY SHARE on the stage.
+func (r *postgresRepo) RevisePlanStageAndAppend(ctx context.Context, stageID uuid.UUID, expectedAttempt string, p audit.ChainAppendParams) (*Stage, error) {
+	var result *Stage
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		var runID uuid.UUID
+		var dispatchedAt *time.Time
+		err := tx.QueryRow(ctx, lockStageForGuardedEdge, stageID).Scan(&runID, &dispatchedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock stage: %w", err)
+		}
+		if _, err := rundb.New(tx).LockRunForUpdate(ctx, runID); err != nil {
+			return fmt.Errorf("lock run: %w", err)
+		}
+		if actual := StageAttemptToken(dispatchedAt); expectedAttempt == "" && actual != "" {
+			return StageAttemptChangedError{StageID: stageID, Expected: expectedAttempt, Actual: actual}
+		}
+		gate := StageStateAwaitingApproval
+		if result, err = transitionStageTx(ctx, tx, stageID, StageStatePending, nil, &gate, expectedAttempt); err != nil {
+			return err
+		}
+		if _, err := audit.AppendChainedTx(ctx, tx, p); err != nil {
+			return fmt.Errorf("%w: %w", ErrReviseNotRecorded, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 // Compile-time assertion that the concrete postgres repo carries the
 // ScopeParkDecider capability (#2559): the scope-completeness decision handler
 // hard-requires it, so removing a verb fails the BUILD rather than refusing every
@@ -1675,7 +1751,7 @@ func (r *postgresRepo) RetryStage(ctx context.Context, id uuid.UUID, to StageSta
 		if err != nil {
 			return fmt.Errorf("lock stage: %w", err)
 		}
-		result, err = retryLockedStage(ctx, q, current.ID, StageState(current.State), to)
+		result, err = retryLockedStage(ctx, tx, current.ID, StageState(current.State), to)
 		return err
 	})
 	if err != nil {
@@ -1684,15 +1760,18 @@ func (r *postgresRepo) RetryStage(ctx context.Context, id uuid.UUID, to StageSta
 	return result, nil
 }
 
-// retryLockedStage requires the row lock and state read on q's transaction.
-func retryLockedStage(ctx context.Context, q *rundb.Queries, id uuid.UUID, from, to StageState) (*Stage, error) {
+// retryLockedStage requires the row lock and state read on tx.
+func retryLockedStage(ctx context.Context, tx pgx.Tx, id uuid.UUID, from, to StageState) (*Stage, error) {
 	if !ValidStageRetryTransition(from, to) {
 		return nil, InvalidTransitionError{Kind: "stage", From: string(from), To: string(to)}
+	}
+	if err := refuseStartBehindPlan(ctx, tx, id, from, to); err != nil {
+		return nil, err
 	}
 
 	// RetryStageState atomically clears failure_category,
 	// failure_reason, ended_at and increments self_retry_count.
-	updated, err := q.RetryStageState(ctx, rundb.RetryStageStateParams{
+	updated, err := rundb.New(tx).RetryStageState(ctx, rundb.RetryStageStateParams{
 		ID:    id,
 		State: string(to),
 	})

@@ -68,6 +68,7 @@ function open(
     artifacts = [planArtifact()] as unknown[],
     gate = undefined as Promise<void> | undefined,
     degraded = [] as unknown[],
+    captain_inbox = undefined as AttentionList['captain_inbox'],
   } = {},
 ) {
   const send = (r: Reply) => {
@@ -89,7 +90,7 @@ function open(
     if (url.startsWith('/v0/stages/')) return send(stageReply);
     return send({
       status: 200,
-      body: { items: [item], truncated: false, degraded, scanned_runs: 1 },
+      body: { items: [item], truncated: false, degraded, scanned_runs: 1, captain_inbox },
     });
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -481,12 +482,30 @@ describe('plan', () => {
     expect(screen.getByText(/opus \(architect\) rejected it/)).toBeInTheDocument();
   });
 
+  it('keeps the plan actionable beside an inbox-only gap', async () => {
+    const { sent } = open(cleanPlan(), {
+      captain_inbox: { unavailable: true, page_cut: false, escalations_truncated: false },
+      reply: { status: 200, body: { ...stage, state: 'succeeded' } },
+    });
+    expect(await screen.findByText('No review is recorded.')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(button(approve)).toBeEnabled();
+    press(approve);
+    await onQueue();
+    expect(sent()).toEqual({ decision: 'approve', plan_artifact_id: planArtifact().id });
+  });
+
   it('says that reviews may be missing when their read failed', async () => {
     const item = itemOf('plan_gate');
     item.context.review_verdicts = [];
     open(item, { degraded: [{ reason: 'plan_reviews_unavailable', run_id: item.run_id }] });
     expect(await screen.findByText(/Unknown whether there are more/)).toBeInTheDocument();
     expect(screen.queryByText('No review is recorded.')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      "couldn't read everything about this decision",
+    );
+    expect(button('Reject plan')).toBeDisabled();
+    expect(button(approve)).toBeEnabled();
   });
 
   it('says on the button that the text becomes a condition', async () => {

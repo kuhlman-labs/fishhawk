@@ -211,6 +211,7 @@ func driveRWCShape(t *testing.T, ctx context.Context, fx *e2eFixture,
 	if err != nil {
 		t.Fatalf("CreateStage(plan): %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	planContent := rwcPlanJSON()
 	sv := "standard_v1"
 	sum := sha256.Sum256(planContent)
