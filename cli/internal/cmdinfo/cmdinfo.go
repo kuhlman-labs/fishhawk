@@ -101,9 +101,9 @@ func Commands() []Command {
 
 		// plan
 		{Key: "plan approve", Synopsis: "Approve the plan stage on a run.", Args: "<run-id>",
-			Flags: withCommon("reason", "output", "o")},
+			Flags: withCommon("plan-artifact-id", "reason", "output", "o")},
 		{Key: "plan reject", Synopsis: "Reject the plan stage on a run (category-D failure).", Args: "<run-id>",
-			Flags: withCommon("reason", "output", "o")},
+			Flags: withCommon("plan-artifact-id", "reason", "output", "o")},
 		{Key: "plan revise", Synopsis: "Force a constrained replan pass.", Args: "<run-id>",
 			Flags: withCommon("constraint", "force", "output", "o")},
 

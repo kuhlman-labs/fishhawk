@@ -23,11 +23,29 @@ Plan-stage approvals are additionally gated on a budget check: when the plan's r
 
 ## Plan-approval completion gate (ADR-036 / #875)
 
-`checkPlanReviewSettled` refuses a plan-stage approve (`409 agent_review_pending`) while a configured agent plan review is in-flight (`reviewers.agent>0` + a `plan_review_started` entry + fewer than the configured count of TERMINAL `plan_reviewed`/`plan_review_failed`/`plan_review_skipped` verdicts landed); placed before `Submit` so a poll-then-retry is idempotent.
+`checkPlanReviewSettled` refuses a plan-stage approve (`409 agent_review_pending`) while the newest plan's own agent review round is open (the stage declares agent reviewers and fewer than the configured count of TERMINAL `plan_reviewed`/`plan_review_failed`/`plan_review_skipped` rows). It runs before `Submit`, so a poll-then-retry is idempotent.
 
-A hard backstop (`ReviewBudget.Cap × agentCount` from the earliest `plan_review_started`) allows the approval once elapsed even with no terminal verdict, recording a `plan_review_backstop_elapsed` audit entry.
+A round without a `plan_review_started` row is waited for when a reviewer is wired: the row may be about to come, or it was lost and the number of reviewers at work is unknown. A `plan_review_failed` row with `no_round` ends that wait, because it was recorded before any reviewer was started. Without a wired reviewer no row will come, so the gate does not wait.
 
-No-agent-reviewer and not-dispatched stages are unchanged; all reads fail open. See `docs/ARCHITECTURE.md` §4.2.
+Every wait ends at a hard backstop (`ReviewBudget.Cap × agentCount` from the round's latest `plan_review_started`, or from the time the plan was stored when that row is missing), recording a `plan_review_backstop_elapsed` audit entry. Auto-drive is stricter: it approves only when the round is complete.
+
+Each review row names its plan in `plan_artifact_id`, so a review that ends after its plan was replaced does not count for the replacement. A row without that key comes from an older server and counts when it follows the plan's `plan_generated` row.
+
+Stages without an agent reviewer are unchanged; for the operator's approval all reads fail open, while auto-drive and a delegated approval refuse on a failed read and need a complete round of the newest plan. See `docs/ARCHITECTURE.md` §4.2.
+
+## A plan decision names its plan
+
+`SubmitParams.Observed` is the plan stage as the decision found it: its state, its attempt (`dispatched_at`) and the plan that was read. `Submit` locks the stage row, compares all three and inserts, in one transaction. If the stage moved it returns `StageMovedError`, if the plan is no longer the newest `standard_v1` plan `PlanChangedError`. Neither records anything, so the same person can decide again.
+
+- **Another plan arrives at the gate.** The decision is answered `409 plan_changed` with the newest plan's id. Read that plan and its reviews, then decide on it.
+- **Uploads.** The plan insert takes the same lock (`artifact.CreateParams.RefuseStageStates`) and is refused `409 stage_terminal` once the stage has finished. So the plan that opened the gate stays the newest one, which implement works from.
+- **Lock order.** Both transactions lock only the stage row, first, and take no run lock: `approvals` and `artifacts` reference `stages` only. Audit rows, which lock the run, are appended after the commit.
+- **Without an id** (`server/plan_binding.go`, `bindPlanDecision`). An approve is accepted when the current planning attempt stored exactly one plan, which the server then binds. Otherwise it answers `409 plan_artifact_id_required`. A reject without an id names no plan, but at an open gate it is bound to the attempt as well.
+- **Clients never look the id up only to send it.** They send the id of the plan they showed.
+- **Other states.** On a `succeeded` stage an approve repeats only the steps that follow an approval. A `running` stage takes one for a plan stored since its last dispatch, which recovers a failed move to the gate. In every other state an approve is refused. A reject without an id may stop the stage in any state.
+- **A recorded reject stops the stage** (`run.FailStage`) in whatever state it is by then, unless it has already finished. A plan or a revision that arrives between the vote and the stop is stopped with it; no plan is approved that way.
+- **The advance of an approve** is a second transaction (`run.StagePlanCASTransitioner`). It takes the same lock and is pinned to the same attempt and plan. If something came between the two, the vote stays on record and the stage does not move. An approver has one vote per stage (`approvals_unique_approver`), so neither a revision nor a retry gives that vote back: another approver decides, or the run is cancelled and started again.
+- **The nil id** means the stage holds no plan. `Submit` refuses it when there is one.
 
 ## Deploy pre-execution gate (ADR-038 / #1384)
 

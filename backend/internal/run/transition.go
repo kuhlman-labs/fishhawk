@@ -786,6 +786,13 @@ func (e StageAttemptChangedError) Error() string {
 	return fmt.Sprintf("stage %s attempt changed: expected %q, got %q", e.StageID, e.Expected, e.Actual)
 }
 
+// StagePlanChangedError is TransitionStageFromPlan's refusal.
+type StagePlanChangedError struct{ StageID, Expected, Newest uuid.UUID }
+
+func (e StagePlanChangedError) Error() string {
+	return fmt.Sprintf("stage %s plan changed: expected %s, newest is %s", e.StageID, e.Expected, e.Newest)
+}
+
 // SettleAwaitingChildrenStage is the ONE settle edge every decomposed-parent
 // fan-in settler uses (#4610): the event-driven
 // orchestrator.maybeAdvanceDecomposedParent, the childcompletion sweeper's

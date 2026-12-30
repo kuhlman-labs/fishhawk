@@ -5235,6 +5235,9 @@ func TestGetPlan_RetryChain_WalksParentRunID(t *testing.T) {
 	if out.Status != "available" {
 		t.Errorf("Status = %q, want available", out.Status)
 	}
+	if out.PlanArtifactID != "" {
+		t.Errorf("PlanArtifactID = %q, want none for a parent's plan", out.PlanArtifactID)
+	}
 	if out.ResolvedVia != "parent:"+parentID.String() {
 		t.Errorf("ResolvedVia = %q, want parent:%s", out.ResolvedVia, parentID)
 	}

@@ -32,7 +32,8 @@ One issue → one run → one PR.
    mistake). The call returns the run id every later verb takes.
 2. **`fishhawk_run_stage` (plan)** — the agent writes a `standard_v1` plan.
    The call blocks until the plan stage settles.
-3. **Read the plan and its reviews** with `fishhawk_get_plan`, then
+3. **Read the plan and its reviews** with `fishhawk_get_plan`, then, with the
+   `plan_artifact_id` it returned,
    **`fishhawk_approve_plan`** (approval notes are delivered to the implement
    agent as binding conditions) or **`fishhawk_reject_plan`** with a reason —
    rejection feedback propagates to a fresh planning run. See *Plan gate:

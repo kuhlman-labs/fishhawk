@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -25,7 +26,51 @@ func NewPostgresRepository(pool *pgxpool.Pool) Repository {
 }
 
 func (r *postgresRepo) Create(ctx context.Context, p CreateParams) (*Artifact, error) {
-	q := artifactdb.New(r.pool)
+	if len(p.RefuseStageStates) == 0 {
+		return createArtifact(ctx, artifactdb.New(r.pool), p)
+	}
+	var out *Artifact
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		// The stage row is the only explicit lock here. The insert's foreign
+		// key re-locks that same row, and no run row is touched, so this
+		// transaction cannot close a cycle with the stage -> run order.
+		var state string
+		if err := tx.QueryRow(ctx, lockStageState, p.StageID).Scan(&state); err != nil {
+			return fmt.Errorf("lock stage: %w", err)
+		}
+		if slices.Contains(p.RefuseStageStates, state) {
+			return &StageSettledError{State: state}
+		}
+		var err error
+		out, err = createArtifact(ctx, artifactdb.New(tx), p)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// NewestPlanTx returns the id of the stage's newest standard_v1 plan, the one a
+// decision is about, or uuid.Nil when there is none. The caller holds the stage
+// row lock, so no plan can be stored while it uses the answer.
+func NewestPlanTx(ctx context.Context, tx pgx.Tx, stageID uuid.UUID) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM artifacts
+		WHERE stage_id = $1 AND kind = 'plan' AND schema_version = 'standard_v1'
+		ORDER BY created_at DESC, id LIMIT 1`, stageID).Scan(&id)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, fmt.Errorf("artifact: read newest plan: %w", err)
+	}
+	return id, nil
+}
+
+// lockStageState conflicts with run.LockStageForUpdate and with every state
+// change, but not with the KEY SHARE lock a concurrent insert takes through its
+// foreign key. It is spelled here because run imports this package.
+const lockStageState = `SELECT state FROM stages WHERE id = $1 FOR NO KEY UPDATE`
+
+func createArtifact(ctx context.Context, q *artifactdb.Queries, p CreateParams) (*Artifact, error) {
 	row, err := q.CreateArtifact(ctx, artifactdb.CreateArtifactParams{
 		ID:            uuid.New(),
 		StageID:       p.StageID,

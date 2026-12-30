@@ -1416,6 +1416,11 @@ type ReviewFailedPayload struct {
 	// standard reviewer and for a reconcile/redispatch-synthesized or pre-round
 	// failure; omitempty keeps every one of those payloads byte-identical.
 	Persona string `json:"persona,omitempty"`
+
+	// NoRound marks a failure recorded before any reviewer was started. No
+	// *_review_started row follows it, so the plan-approval gate does not wait
+	// for one.
+	NoRound bool `json:"no_round,omitempty"`
 }
 
 // PlanReviewedPayload is the JSON payload stored in an audit entry
