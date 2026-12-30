@@ -1,0 +1,14 @@
+id: scenario:issue-5939/agent-refusal
+statement: The CLI exits 1 and reports captain_request_requires_human on stderr when the server refuses an agent's answer or dismissal, even with --yes.
+verify_hint: Check CLI stderr, exit code and the single 403 POST exchange in the repository-local TestInboxErrors in-process harness. No success receipt may follow the refusal.
+steps: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxErrors$/^(answer|dismiss)$/^(captain_request_requires_human)$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxErrors$/^(answer|dismiss)$/^redirected-agent$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Both --yes replies must exit 1 on a single HTTP 403 captain_request_requires_human without receipt or possible-recording warning.
+assertions:
+    expected: Both --yes replies must exit 1 on a single HTTP 403 captain_request_requires_human without receipt or possible-recording warning.
+    observed_at_record: Both redirected-agent cases showed one POST, no reads, empty stdout, open state, exit 1 and HTTP 403 captain_request_requires_human on stderr. No ambiguity warning.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxErrors$/^(answer|dismiss)$/^(captain_request_requires_human)$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxErrors$/^(answer|dismiss)$/^redirected-agent$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Both --yes replies must exit 1 on a single HTTP 403 captain_request_requires_human without receipt or possible-recording warning.
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

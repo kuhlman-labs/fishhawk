@@ -1,0 +1,14 @@
+id: scenario:issue-5939/redirected-consent
+statement: When either stdin or stdout is redirected, answer and dismiss without --yes exit 2 with a --yes diagnostic and leave the request open. Supplying --yes sends one direct unconfirmed reply without reading stdin.
+verify_hint: Observe CLI stderr and exit code on valid redirected invocations. In the repository-local TestInboxTerminalMatrix transcript check each mixed stream pair, the absence of a POST on refusal, and a single POST without X-Fishhawk-Confirmation followed by an HTTP response with confirmed false on opt-in.
+steps: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxTerminalMatrix$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxDescriptors$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Test all stdin/stdout combinations with both verbs. Any redirected stream requires --yes, then one unconfirmed POST without reading stdin.
+assertions:
+    expected: Test all stdin/stdout combinations with both verbs. Any redirected stream requires --yes, then one unconfirmed POST without reading stdin.
+    observed_at_record: All 16 combinations and descriptor checks passed. Redirected refusals left requests open with status 2 and --yes guidance. Opt-in recorded one direct POST, empty confirmation header, zero reads and unconfirmed result.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxTerminalMatrix$' ./cmd/fishhawk) && (cd cli && go test -count=1 -v -run '^TestInboxDescriptors$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Test all stdin/stdout combinations with both verbs. Any redirected stream requires --yes, then one unconfirmed POST without reading stdin.
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z
