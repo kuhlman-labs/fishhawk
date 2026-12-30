@@ -513,7 +513,10 @@ func (m keyMigration) aclTrial(t *testing.T, fn, other string, loss, edited bool
 	return diff
 }
 
+// Role fixtures have a private clone and schema, with UUID logins. Default
+// privilege edits stay in the clone and cleanup targets only the attempted logins.
 func TestReceiptKeyDefaults(t *testing.T) {
+	t.Parallel()
 	m := keyFiles(t)
 	for _, name := range []string{"ordinary", "private", "execute-global", "execute-schema", "owner-execute"} {
 		t.Run(name, func(t *testing.T) {
@@ -683,7 +686,9 @@ func (tc keyRefusal) probe(t *testing.T, m keyMigration, fn, other string, edite
 	return "dropped remaining signature"
 }
 
+// Each probe owns the clone, dirty journal and migration variant it uses.
 func TestReceiptKeyMigrationRefusals(t *testing.T) {
+	t.Parallel()
 	m := keyFiles(t)
 	for i, fn := range keyFunctions {
 		for _, tc := range []keyRefusal{
