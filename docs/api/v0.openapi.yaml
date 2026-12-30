@@ -37047,8 +37047,14 @@ paths:
         The new 15 s record-lock limit covers all keys together for humans
         and watch seats. A confirmed lock timeout precedes any write. The
         watch deadline is 23 s from handler entry through commit, including
-        prechecks and seat waits. The lock wait and 10 s audience scan end
-        earlier if less time remains. Cleanup has a separate 5 s limit.
+        prechecks and seat waits. Watch writers retry without queuing on
+        the record. A human can wait for its current holder and earlier
+        human acts in the same partition. The 12 s watch and page record
+        hold includes outer commit or rollback and cleanup. The lock wait
+        and 10 s audience scan end earlier if needed. Both rollbacks share
+        5 s beyond the act deadline within the hold. Refusal append,
+        post-commit queue resume and status read each get 1 s. A failed
+        status read returns 503.
         A timeout during commit can hide success. After a timeout or lost
         connection read all-stop status first, then decide whether to repeat.
       tags: [runs]
@@ -37142,18 +37148,18 @@ paths:
         For this repository an applicable active charter lease blocks watch
         release only. An account stop checks its own account and NULL.
         An untenanted stop checks every partition. Until ADR-101 storage
-        ships, no check runs without a configured reader. With one, a fast
-        check follows ownership verification. The deciding read needs a
+        ships, no check runs without a configured reader. The sole lease
+        check follows both locks. The deciding read needs a
         fresh, complete READ COMMITTED view on the seat transaction after
         locking and before the audience scan. Either lease refusal leaves
         the stop engaged and starts no queue pump or notices.
 
         Watch release takes no captain lock. It takes the shared seat gate
-        and row FOR SHARE, then the common record key shared and the stop's
-        account key exclusively. For NULL it takes just the common record
-        key exclusively. The audit chain lock comes last. A queued exclusive
-        common request can delay another account's watch release and thus
-        retirement of its seat. Locks last through outer commit or rollback.
+        and row FOR SHARE, then the exact repository ordering key shared
+        for an account or exclusive for NULL, then the exclusive record
+        key of the target partition. Only watch release and charter lease
+        writers take the ordering key. The audit chain lock comes last.
+        Locks last through outer commit or rollback.
 
         Each watch act uses the live seat transaction (`401 watch_seat_retired`
         or `401 watch_seat_invalid` for a retired seat or invalid owner).
@@ -37167,8 +37173,14 @@ paths:
         The new 15 s record-lock limit covers all keys together for humans
         and watch seats. A confirmed lock timeout precedes any write. The
         watch deadline is 23 s from handler entry through commit, including
-        prechecks and seat waits. The lock wait and 10 s audience scan end
-        earlier if less time remains. Cleanup has a separate 5 s limit.
+        prechecks and seat waits. Watch writers retry without queuing on
+        the record. A human can wait for its current holder and earlier
+        human acts in the same partition. The 12 s watch and page record
+        hold includes outer commit or rollback and cleanup. The lock wait
+        and 10 s audience scan end earlier if needed. Both rollbacks share
+        5 s beyond the act deadline within the hold. Refusal append,
+        post-commit queue resume and status read each get 1 s. A failed
+        status read returns 503.
         A timeout during commit can hide success. After a timeout or lost
         connection read all-stop status first, then decide whether to repeat.
       tags: [runs]

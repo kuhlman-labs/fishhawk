@@ -450,7 +450,7 @@ authoritative reader on all replicas, failing closed if absent. Activation
 and reactivation must acquire `allstop.LockRecord` for the lease partition
 before publication. On the exact repository an account stop checks its own
 account and NULL. An untenanted stop checks every partition. A configured
-reader checks after ownership and again after locking, using a fresh
+reader checks only after both locks, using a fresh
 statement with a complete READ COMMITTED view on the deciding transaction.
 For `403 watch_all_stop_release_charter_lease` ask an authorized captain-tier
 human. For `503 charter_lease_unverifiable` check lease status and the
@@ -461,18 +461,18 @@ transaction's isolation and visibility before retrying.
 When required, take the captain store advisory transaction lock for the
 account and repository first. Watch release skips it. Next take any watch
 seat gate and row (shared and `FOR SHARE` to act, exclusive and `FOR UPDATE`
-to retire), then the record locks, then the global audit chain partition
-lock. Skip unused levels and hold through outer commit or rollback.
+to retire), then the repository ordering key if needed, the exclusive
+record key of the target partition and the global audit chain partition
+lock. Hold through outer commit or rollback.
 
-- Human acts, watch engagement and page claims and outcomes take only the
-  target partition's exclusive key. This includes cross-partition human
-  release. These acts in different accounts do not contend on record locks.
-- Watch release and future lease publication take the common key shared
-  before the account key exclusively. For NULL take only the common key
-  exclusively, once. An untenanted act waiting for that key can delay a
-  later watch release in another account and thus retirement of that seat
-  until the outer watch limit, with separate cleanup. Same-partition work
-  can queue longer than a single scan.
+- Only watch release and future lease activation or reactivation take the
+  ordering key for this exact repository. They take it shared for an
+  account and exclusive for NULL. Human acts, watch engage and pages skip
+  it. No tenanted act takes the NULL record key.
+- Watch acts, page writes and future lease writers retry the record without
+  queuing. A human can wait for the current holder and earlier human acts
+  of the same partition. A waiting NULL human does not delay another
+  account's watch release or retirement of that seat.
 
 The **new 15 s limit** covers record-lock acquisition for both human and
 watch acts, including both keys together. Prechecks, pool checkout, work
@@ -483,9 +483,13 @@ every other human 503 the outcome is unconfirmed (#6631). The response
 code alone cannot distinguish those cases.
 
 A watch POST has **23 s** from handler entry through commit, including
-prechecks and seat waits. The 15 s lock wait and 10 s audience scan end
-earlier when less time remains. Earlier caller deadlines apply. Separate
-5 s cleanup keeps the budget below the tool HTTP client's 30 s timeout.
+prechecks and seat waits. Watch acts, pages and future lease writers hold
+the record for at most **12 s**, including outer commit or rollback and
+cleanup. The 15 s lock wait and 10 s audience scan end sooner if needed.
+Earlier caller deadlines apply. Both savepoint rollbacks share at most
+5 s beyond the act deadline within the hold. A refusal append gets 1 s.
+After commit, queue resume and status read each get 1 s. A failed status
+read returns 503. These budgets fit the tool HTTP client's 30 s timeout.
 These are interim limits, with no guarantee on total response time.
 
 A timeout during commit or a lost connection can hide a committed act.

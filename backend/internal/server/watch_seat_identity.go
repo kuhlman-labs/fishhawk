@@ -367,7 +367,13 @@ func (s *Server) appendWatchRefusal(r *http.Request, subject string, seat *watch
 	}
 	payload, _ := json.Marshal(body)
 	actor := audit.ActorAgent
-	if _, err := s.cfg.AuditRepo.AppendGlobalChained(context.WithoutCancel(r.Context()), audit.GlobalChainAppendParams{
+	ctx := context.WithoutCancel(r.Context())
+	if watchAllStopMutation(r) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, watchAllStopRefusalTimeout)
+		defer cancel()
+	}
+	if _, err := s.cfg.AuditRepo.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
 		Timestamp: time.Now().UTC(), Category: auditWatchActionRefused,
 		ActorKind: &actor, ActorSubject: &subject, Payload: payload,
 		AccountID: parseAccountUUID(accountID),

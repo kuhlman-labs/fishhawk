@@ -374,22 +374,20 @@ type allStopVerbResponse struct {
 	QueueResumeStarted *bool                `json:"queue_resume_started,omitempty"`
 }
 
-// allStopVerbBody renders the act's stop and the stops still binding the
-// caller's admission scope after the act. A failed re-read falls back to the
-// applied partition's fold filtered by Binds (the response is informational;
-// every admission point re-reads fail closed).
-func (s *Server) allStopVerbBody(ctx context.Context, id Identity, partition *uuid.UUID, repo string, stop allstop.Stop, applied *allstop.Applied) allStopVerbResponse {
+// A partition fold cannot prove that no other stop binds. If the status
+// read fails after commit, return the existing unconfirmed response.
+func (s *Server) allStopVerbBody(w http.ResponseWriter, r *http.Request, id Identity, act allStopAct, repo string, stop allstop.Stop, applied *allstop.Applied) (allStopVerbResponse, bool) {
+	ctx := r.Context()
+	if watchseat.IsSubject(id.Subject) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), watchAllStopPostCommitTimeout)
+		defer cancel()
+	}
 	now := s.nowFunc().UTC()
 	remaining, err := s.repositoryAllStop(ctx, id.AccountID, repo)
 	if err != nil {
-		s.cfg.Logger.Warn("repository all stop re-read after a verb failed; rendering the applied partition",
-			"repo", repo, "error", err.Error())
-		remaining = nil
-		for _, st := range applied.State.Engaged {
-			if allstop.Binds(st.Partition, partition) {
-				remaining = append(remaining, st)
-			}
-		}
+		s.writeAllStopUnconfirmed(w, r, repo, act, err)
+		return allStopVerbResponse{}, false
 	}
 	one := renderAllStopBlock(id, repo, []allstop.Stop{stop}, now)
 	rest := renderAllStopBlock(id, repo, remaining, now)
@@ -399,7 +397,13 @@ func (s *Server) allStopVerbBody(ctx context.Context, id Identity, partition *uu
 	if applied.Entry != nil {
 		out.AuditSequence = applied.Entry.Sequence
 	}
-	return out
+	return out, true
+}
+
+func (s *Server) writeAllStopEngaged(w http.ResponseWriter, r *http.Request, id Identity, repo string, stop allstop.Stop, applied *allstop.Applied) {
+	if out, ok := s.allStopVerbBody(w, r, id, allStopActEngage, repo, stop, applied); ok {
+		s.writeJSON(w, r, http.StatusOK, out)
+	}
 }
 
 // --- POST /v0/all-stop/engage -----------------------------------------------
@@ -470,7 +474,7 @@ func (s *Server) handleAllStopEngage(w http.ResponseWriter, r *http.Request) {
 			stop = st
 		}
 	}
-	s.writeJSON(w, r, http.StatusOK, s.allStopVerbBody(r.Context(), id, partition, req.Repo, stop, applied))
+	s.writeAllStopEngaged(w, r, id, req.Repo, stop, applied)
 }
 
 // --- POST /v0/all-stop/release ----------------------------------------------
@@ -717,13 +721,16 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resumed := s.resumeMergeQueueAfterAllStopRelease(ctx, req.Repo)
-	s.writeAllStopReleased(w, r, id, partition, req.Repo, *target, applied, resumed)
+	s.writeAllStopReleased(w, r, id, req.Repo, *target, applied, resumed)
 }
 
 // writeAllStopReleased writes a release's 200 body (the human and the watch
 // release share it).
-func (s *Server) writeAllStopReleased(w http.ResponseWriter, r *http.Request, id Identity, partition *uuid.UUID, repo string, target allstop.Stop, applied *allstop.Applied, resumed bool) {
-	out := s.allStopVerbBody(r.Context(), id, partition, repo, target, applied)
+func (s *Server) writeAllStopReleased(w http.ResponseWriter, r *http.Request, id Identity, repo string, target allstop.Stop, applied *allstop.Applied, resumed bool) {
+	out, ok := s.allStopVerbBody(w, r, id, allStopActRelease, repo, target, applied)
+	if !ok {
+		return
+	}
 	ev := applied.Event
 	verified, cross := ev.IdentityVerified, ev.CrossPartition
 	// The releaser acknowledged this stop as its owner (including the

@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -1207,30 +1209,33 @@ type stopTimeoutAudit struct {
 	audit.Repository
 	audit.GuardedChainAppender
 	attempts int
+	bounded  bool
 }
 
 func (a *stopTimeoutAudit) AppendGlobalChained(ctx context.Context, p audit.GlobalChainAppendParams) (*audit.Entry, error) {
 	if p.Category == auditWatchActionRefused {
 		a.attempts++
+		end, ok := ctx.Deadline()
+		a.bounded = ok && ctx.Err() == nil && time.Until(end) <= watchAllStopRefusalTimeout
 	}
 	return a.Repository.AppendGlobalChained(ctx, p)
 }
 
 func TestWatchAllStopPG_WaitAndRetire(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		act            allStopAct
-		tenant, common bool
+		name             string
+		act              allStopAct
+		tenant, ordering bool
 	}{
 		{"A-engage", allStopActEngage, true, false},
 		{"A-release", allStopActRelease, true, false},
-		{"A-release-common", allStopActRelease, true, true},
-		{"NULL-engage", allStopActEngage, false, true},
-		{"NULL-release", allStopActRelease, false, true},
+		{"A-release-ordering", allStopActRelease, true, true},
+		{"NULL-engage", allStopActEngage, false, false},
+		{"NULL-release", allStopActRelease, false, false},
 	} {
 		for _, limit := range []string{"outer", "caller", "apply", "retire", "post-lock"} {
-			if limit == "post-lock" && tc.common {
-				continue // stall after acquiring A, once per verb
+			if limit == "post-lock" && tc.ordering {
+				continue // stall after acquiring the record, once per verb
 			}
 			t.Run(tc.name+"/"+limit, func(t *testing.T) {
 				f := newWatchLeasePG(t)
@@ -1238,11 +1243,11 @@ func TestWatchAllStopPG_WaitAndRetire(t *testing.T) {
 				if tc.tenant {
 					part = &f.a
 				}
-				keyPart := part
-				if tc.common {
-					keyPart = nil
+				key := leaseLockKey("allstop", part, allStopVerbRepo)
+				if tc.ordering {
+					key = leaseOrderKey(allStopVerbRepo)
 				}
-				f.testSeatTimeout(part, leaseLockKey("allstop", keyPart, allStopVerbRepo), tc.act, limit)
+				f.testSeatTimeout(part, key, tc.act, limit)
 			})
 		}
 	}
@@ -1256,6 +1261,8 @@ func (f *watchLeasePG) testSeatTimeout(part *uuid.UUID, key int64, act allStopAc
 		stop = f.seed(seat)
 		body = releaseBody(seat.Repository, stop)
 	}
+	var logs bytes.Buffer
+	f.s.cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	b := f.pauseSeat(seat)
 	rec := &stopTimeoutAudit{Repository: f.s.cfg.AuditRepo, GuardedChainAppender: f.s.cfg.AuditRepo.(audit.GuardedChainAppender)}
 	f.s.cfg.AuditRepo = rec
@@ -1333,8 +1340,24 @@ func (f *watchLeasePG) testSeatTimeout(part *uuid.UUID, key int64, act allStopAc
 		t.Fatalf("missed %s deadline: late unblock returned %d %s", limit, w.Code, w.Body)
 	}
 	f.check(seat, stop, w, 503, code)
-	if rec.attempts != 1 {
-		t.Errorf("got %d watch refusal attempts, want one", rec.attempts)
+	if rec.attempts != 1 || !rec.bounded {
+		t.Errorf("got %d watch refusal attempts, bounded=%t", rec.attempts, rec.bounded)
+	}
+	if holder != nil && act == allStopActEngage {
+		found := false
+		for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+			var event struct {
+				Path, Code, Cause string
+				Details           struct{ Repo string }
+			}
+			if json.Unmarshal([]byte(line), &event) == nil && event.Code == allStopUnavailableCode &&
+				event.Path == "/v0/all-stop/engage" && event.Details.Repo == seat.Repository && strings.Contains(event.Cause, "record lock") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing engage lock failure for %s in %s", seat.Repository, logs.String())
+		}
 	}
 	if limit != "apply" && !errors.Is(b.seatErr, context.DeadlineExceeded) {
 		t.Errorf("expected seat deadline, got %v", b.seatErr)
@@ -1412,11 +1435,11 @@ func (b *stopSeatBarrier) holdSingle(gate bool) func() {
 }
 
 // B either holds both ordered locks, waits for its account while sharing
-// common, or waits for common behind an exclusive NULL holder. Test the
+// ordering, or waits for ordering behind an exclusive NULL holder. Test the
 // actual release handler and the future activation path in the same states.
 func TestWatchAllStopPG_AccountIndependence(t *testing.T) {
 	for _, peer := range []string{"release", "activation"} {
-		for _, position := range []string{"holding", "waiting-B", "waiting-common"} {
+		for _, position := range []string{"holding", "waiting-B", "waiting-ordering"} {
 			t.Run(peer+"/"+position, func(t *testing.T) {
 				f := newWatchLeasePG(t)
 				f.testAccountIndependence(peer, position)
@@ -1439,7 +1462,7 @@ func (f *watchLeasePG) humanAct(ctx context.Context, account, repo string, act a
 
 // Compare the HTTP result with a committed row on the observer connection
 // and the repository fold. A success response alone cannot prove progress.
-func (f *watchLeasePG) checkAccountAct(w *httptest.ResponseRecorder, actor, target string) {
+func (f *watchLeasePG) checkAccountAct(part *uuid.UUID, w *httptest.ResponseRecorder, actor, target string) {
 	f.t.Helper()
 	category := allstop.CategoryEngaged
 	if target != "" {
@@ -1452,16 +1475,16 @@ func (f *watchLeasePG) checkAccountAct(w *httptest.ResponseRecorder, actor, targ
 	var seq int64
 	var id string
 	readErr := f.observer.QueryRow(f.ctx, `SELECT count(*),coalesce(max(sequence),0),coalesce(max(payload->>'stop_id'),'')
-		FROM audit_entries WHERE category=$1 AND account_id=$2 AND actor_subject=$3 AND payload->>'repo'=$4
+		FROM audit_entries WHERE category=$1 AND account_id IS NOT DISTINCT FROM $2 AND actor_subject=$3 AND payload->>'repo'=$4
 		AND (($5::text='' AND payload->>'reason' IN ('emergency','watch hold')) OR payload->>'stop_id'=$5)`,
-		category, f.a, actor, allStopVerbRepo, target).Scan(&rows, &seq, &id)
+		category, part, actor, allStopVerbRepo, target).Scan(&rows, &seq, &id)
 	if readErr != nil {
 		f.t.Fatal(readErr)
 	}
 	if err != nil || w.Code != 200 || rows != 1 || seq != out.AuditSequence || id != out.Stop.StopID {
 		f.t.Fatalf("A %s by %s while B outstanding: HTTP %d committed rows=%d %s", category, actor, w.Code, rows, w.Body)
 	}
-	st, err := f.store.Read(f.ctx, &f.a, allStopVerbRepo)
+	st, err := f.store.Read(f.ctx, part, allStopVerbRepo)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -1485,13 +1508,14 @@ func (f *watchLeasePG) testAccountIndependence(peer, position string) {
 	t := f.t
 	const repo = allStopVerbRepo
 	a, b := f.attach(&f.a, repo), f.attach(&f.b, repo)
+	unscoped := engageAllStopForTest(t, f.store, nil, repo, allStopTestOwner, "seeded emergency")
 	human := engageAllStopForTest(t, f.store, &f.a, repo, allStopTestOwner, "seeded emergency")
 	bStop := f.seed(b)
 	barrier := f.pauseSeat(a)
-	common, own := leaseLockKey("allstop", nil, repo), leaseLockKey("allstop", &f.b, repo)
+	ordering, own := leaseOrderKey(repo), leaseLockKey("allstop", &f.b, repo)
 	waitKey := own
-	if position == "waiting-common" {
-		waitKey = common
+	if position == "waiting-ordering" {
+		waitKey = ordering
 	}
 	var blocker pgx.Tx
 	if position != "holding" {
@@ -1570,15 +1594,17 @@ func (f *watchLeasePG) testAccountIndependence(peer, position string) {
 		if blocker != nil {
 			f.waitBlocked(pid, blocker.Conn().PgConn().PID(), waitKey)
 		}
-		if f.lockMode(pid, common, "ShareLock") != (position != "waiting-common") || f.lockMode(pid, own, "ExclusiveLock") != (position == "holding") {
+		if f.lockMode(pid, ordering, "ShareLock") != (position != "waiting-ordering") || f.lockMode(pid, own, "ExclusiveLock") != (position == "holding") {
 			t.Fatalf("PID %d lost expected B locks while %s", pid, position)
 		}
 	}
 	checkB()
 	short, finish := context.WithTimeout(long, timescale.D(3*time.Second))
 	defer finish()
-	f.checkAccountAct(f.humanAct(short, a.AccountID, repo, allStopActEngage, ""), allStopTestOwner, "")
-	f.checkAccountAct(f.humanAct(short, a.AccountID, repo, allStopActRelease, human.StopID), allStopTestOwner, human.StopID)
+	f.checkAccountAct(&f.a, f.humanAct(short, a.AccountID, repo, allStopActEngage, ""), allStopTestOwner, "")
+	f.checkAccountAct(&f.a, f.humanAct(short, a.AccountID, repo, allStopActRelease, human.StopID), allStopTestOwner, human.StopID)
+	f.checkAccountAct(nil, f.humanAct(short, "", repo, allStopActEngage, ""), allStopTestOwner, "")
+	f.checkAccountAct(nil, f.humanAct(short, "", repo, allStopActRelease, unscoped.StopID), allStopTestOwner, unscoped.StopID)
 	if w := f.humanAct(short, a.AccountID, "acme/other", allStopActEngage, ""); w.Code != 200 {
 		t.Fatalf("other repo: %d %s", w.Code, w.Body)
 	}
@@ -1589,25 +1615,16 @@ func (f *watchLeasePG) testAccountIndependence(peer, position string) {
 	barrier.await(short, engaged)
 	retired := barrier.queueRetire(short, &wg)
 	close(barrier.resume)
-	f.checkAccountAct(<-engaged, a.Subject(), "")
+	f.checkAccountAct(&f.a, <-engaged, a.Subject(), "")
 	retired()
 	barrier.probe(true, true)
 	checkB()
 
-	// The common share admits a peer ordered release, but excludes a
-	// human act on the NULL partition. Use a separate live seat for the
-	// positive release after the retirement above.
-	if position != "waiting-common" {
+	// The shared ordering key also admits a release from another account.
+	if position != "waiting-ordering" {
 		next := f.attach(&f.a, repo)
 		aStop := f.seed(next)
-		f.checkAccountAct(f.serve(short, next, allStopActRelease, releaseBody(repo, aStop)), next.Subject(), aStop)
-		checkB()
-	}
-	var nullDone chan *httptest.ResponseRecorder
-	if position == "holding" {
-		nullDone = make(chan *httptest.ResponseRecorder, 1)
-		wg.Go(func() { nullDone <- f.humanAct(long, "", repo, allStopActEngage, "") })
-		f.exclusiveWaiter(pid, common)
+		f.checkAccountAct(&f.a, f.serve(short, next, allStopActRelease, releaseBody(repo, aStop)), next.Subject(), aStop)
 		checkB()
 	}
 	close(resume)
@@ -1619,9 +1636,128 @@ func (f *watchLeasePG) testAccountIndependence(peer, position string) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if nullDone != nil {
-		if w := <-nullDone; w.Code != 200 || f.count("SELECT count(*) FROM audit_entries WHERE category=$1 AND account_id IS NULL", allstop.CategoryEngaged) != 1 {
-			t.Fatalf("NULL human act after B: %d %s", w.Code, w.Body)
-		}
+}
+
+// Queue both human verbs behind a holder after several watches have
+// started. Release one target in the holder to make the pre-read stale.
+func TestWatchAllStopPG_HumanPriority(t *testing.T) {
+	for _, tenant := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tenant=%t", tenant), func(t *testing.T) {
+			f := newWatchLeasePG(t)
+			var part *uuid.UUID
+			if tenant {
+				part = &f.a
+			}
+			seat := f.attach(part, allStopVerbRepo)
+			human := engageAllStopForTest(t, f.store, part, seat.Repository, allStopTestOwner, "seeded emergency")
+			targets := []string{f.seed(seat), f.seed(seat), f.seed(seat)}
+			key := leaseLockKey("allstop", part, seat.Repository)
+			holder := f.holdRecord(key)
+			pid := holder.Conn().PgConn().PID()
+			if err := postgres.SetTenant(f.ctx, holder, seat.AccountID); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(f.ctx, timescale.D(8*time.Second))
+			var wg sync.WaitGroup
+			defer func() { cancel(); wg.Wait() }()
+			started := make(chan uint32, len(targets))
+			f.s.cfg.AllStopStore = leaseApplyStore{f.store, func(_ context.Context, p *allstop.ApplyParams) {
+				if p.OrderWithCharter {
+					started <- p.Tx.Conn().PgConn().PID()
+				}
+			}}
+			results := make([]*httptest.ResponseRecorder, len(targets))
+			var first uint32
+			for i, id := range targets {
+				wg.Go(func() { results[i] = f.requestAct(ctx, seat, allStopActRelease, releaseBody(seat.Repository, id)) })
+				select {
+				case watch := <-started:
+					if i == 0 {
+						first = watch
+					}
+					if !tenant && i > 0 {
+						f.waitBlocked(watch, first, leaseOrderKey(seat.Repository))
+					} else {
+						f.waitBlocked(watch, pid, key)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			var engage, release *httptest.ResponseRecorder
+			wg.Go(func() { engage = f.humanAct(ctx, seat.AccountID, seat.Repository, allStopActEngage, "") })
+			f.exclusiveWaiter(pid, key)
+			wg.Go(func() { release = f.humanAct(ctx, seat.AccountID, seat.Repository, allStopActRelease, human.StopID) })
+			for f.count("SELECT count(*) FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND locktype='advisory' AND objsubid=1 AND NOT granted AND ((classid::bigint << 32) | objid::bigint)=$1", key) != 2 {
+				select {
+				case <-ctx.Done():
+					t.Fatal("expected only two human waiters")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			_, err := f.store.Apply(ctx, allstop.ApplyParams{Tx: holder, Partition: part, Repo: seat.Repository, Actor: "github:cap", ActorKind: audit.ActorUser, Timestamp: time.Now()}, func(st allstop.State) (allstop.Event, error) {
+				return allstop.Release(st, allstop.ReleaseInput{Repo: seat.Repository, StopID: targets[0], Partition: part, Actor: "github:cap", ActorKind: "user", Authority: allstop.AuthoritySittingCaptain, Acknowledgment: "cleared"})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wg.Wait()
+			drainWatchAllStop(f.s)
+			f.checkAccountAct(part, engage, allStopTestOwner, "")
+			f.checkAccountAct(part, release, allStopTestOwner, human.StopID)
+			if results[0].Code != 409 || allStopErrCode(t, results[0]) != "all_stop_already_released" ||
+				f.count("SELECT count(*) FROM audit_entries WHERE category=$1 AND payload->>'stop_id'=$2", allstop.CategoryReleased, targets[0]) != 1 {
+				t.Fatalf("stale target: %d %s", results[0].Code, results[0].Body)
+			}
+			for i := 1; i < len(targets); i++ {
+				f.checkAccountAct(part, results[i], seat.Subject(), targets[i])
+			}
+			if f.count(`SELECT count(*) FROM audit_entries WHERE category=$1 AND actor_subject=$2
+				AND sequence > (SELECT max(sequence) FROM audit_entries WHERE actor_subject=$3 AND category=ANY($4))`,
+				allstop.CategoryReleased, seat.Subject(), allStopTestOwner, allstop.Categories()) != 2 {
+				t.Fatal("watch release overtook a queued human")
+			}
+		})
+	}
+}
+
+func TestWatchAllStopPG_WaitingHumanDoesNotBlockRetirement(t *testing.T) {
+	for _, tenant := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tenant=%t", tenant), func(t *testing.T) {
+			f := newWatchLeasePG(t)
+			var part *uuid.UUID
+			account := ""
+			if tenant {
+				part = &f.a
+				account = part.String()
+			}
+			seat := f.attach(&f.b, allStopVerbRepo)
+			id := f.seed(seat)
+			b := f.pauseSeat(seat)
+			key := leaseLockKey("allstop", part, seat.Repository)
+			holder := f.holdRecord(key)
+			ctx, cancel := context.WithTimeout(f.ctx, timescale.D(5*time.Second))
+			var wg sync.WaitGroup
+			defer func() { cancel(); wg.Wait() }()
+			human, watch := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+			wg.Go(func() { human <- f.humanAct(ctx, account, seat.Repository, allStopActEngage, "") })
+			waiter := f.exclusiveWaiter(holder.Conn().PgConn().PID(), key)
+			wg.Go(func() { watch <- f.serve(ctx, seat, allStopActRelease, releaseBody(seat.Repository, id)) })
+			b.await(ctx, watch)
+			retired := b.queueRetire(ctx, &wg)
+			close(b.resume)
+			f.checkAccountAct(&f.b, <-watch, seat.Subject(), id)
+			retired()
+			if f.count("SELECT count(*)"+leaseLocksSQL+" AND NOT granted", waiter, key) != 1 {
+				t.Fatal("human no longer waiting")
+			}
+			if err := holder.Rollback(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.checkAccountAct(part, <-human, allStopTestOwner, "")
+		})
 	}
 }

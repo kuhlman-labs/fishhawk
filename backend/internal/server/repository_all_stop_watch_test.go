@@ -1080,6 +1080,13 @@ func (f *watchLeasePG) seed(seat watchseat.Seat) string {
 }
 
 func (f *watchLeasePG) serve(ctx context.Context, seat watchseat.Seat, act allStopAct, body string) *httptest.ResponseRecorder {
+	w := f.requestAct(ctx, seat, act, body)
+	drainWatchAllStop(f.s)
+	return w
+}
+
+// Concurrent requests must join before draining background delivery.
+func (f *watchLeasePG) requestAct(ctx context.Context, seat watchseat.Seat, act allStopAct, body string) *httptest.ResponseRecorder {
 	method, path := http.MethodPost, "/v0/all-stop/"+string(act)
 	if act == allStopActStatus {
 		method, path = http.MethodGet, "/v0/all-stop?repo="+seat.Repository
@@ -1088,7 +1095,6 @@ func (f *watchLeasePG) serve(ctx context.Context, seat watchseat.Seat, act allSt
 	ctx = withWatchSeat(context.WithValue(ctx, ctxKeyIdentity, id), &seat)
 	w := httptest.NewRecorder()
 	f.handler.ServeHTTP(w, httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body)))
-	drainWatchAllStop(f.s)
 	return w
 }
 
@@ -1167,17 +1173,15 @@ const (
 
 func TestWatchAllStopPG_CharterLease(t *testing.T) {
 	for _, tc := range []struct {
-		name, fast, locked string
-		status             int
-		code               string
+		name, locked string
+		status       int
+		code         string
 	}{
-		{"fast active", "active", "", 403, leaseForbidden},
-		{"fast error", "error", "", 503, leaseUnavailable},
-		{"locked active", "", "active", 403, leaseForbidden},
-		{"locked error", "", "error", 503, leaseUnavailable},
-		{"both clear", "", "", 200, ""},
-		{"nil reader", "", "", 200, ""},
-		{"not owner", "", "", 403, "watch_all_stop_not_owned"},
+		{"locked active", "active", 403, leaseForbidden},
+		{"locked error", "error", 503, leaseUnavailable},
+		{"clear", "", 200, ""},
+		{"nil reader", "", 200, ""},
+		{"not owner", "", 403, "watch_all_stop_not_owned"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWatchLeasePG(t)
@@ -1192,10 +1196,9 @@ func TestWatchAllStopPG_CharterLease(t *testing.T) {
 				f.s.cfg.CharterLeases = nil
 			} else {
 				f.s.cfg.CharterLeases = leaseReadFunc(func(_ context.Context, tx pgx.Tx, _ *uuid.UUID, _ string) (bool, error) {
-					answer := tc.fast
+					answer := tc.locked
 					if tx != nil {
 						calls = append(calls, "locked")
-						answer = tc.locked
 					} else {
 						calls = append(calls, "fast")
 					}
@@ -1210,16 +1213,14 @@ func TestWatchAllStopPG_CharterLease(t *testing.T) {
 				return watchAllStopAudienceTx(ctx, tx, part, repo)
 			})
 			f.check(seat, stop, f.release(seat, stop), tc.status, tc.code)
-			want := "fast locked audience"
+			want := "locked audience"
 			switch {
 			case tc.name == "not owner":
 				want = ""
 			case tc.name == "nil reader":
 				want = "audience"
-			case tc.fast != "":
-				want = "fast"
 			case tc.locked != "":
-				want = "fast locked"
+				want = "locked"
 			}
 			if strings.Join(calls, " ") != want {
 				t.Fatalf("read order %v, want %s", calls, want)
@@ -1228,8 +1229,6 @@ func TestWatchAllStopPG_CharterLease(t *testing.T) {
 	}
 }
 
-// Each read gets the whole matrix independently. A forced clear on the
-// other read makes a skipped or mis-scoped query observable at commit.
 func TestWatchAllStopPG_LeaseScope(t *testing.T) {
 	public := map[int]string{}
 	for _, tc := range []struct {
@@ -1249,59 +1248,52 @@ func TestWatchAllStopPG_LeaseScope(t *testing.T) {
 		{"A", "NULL", false, false, true, 503},
 		{"NULL", "A", false, false, true, 503},
 	} {
-		for _, locked := range []bool{false, true} {
-			name := fmt.Sprintf("stop=%s/lease=%s/inactive=%t/other=%t/hidden=%t/locked=%t", tc.stop, tc.lease, tc.inactive, tc.other, tc.hidden, locked)
-			t.Run(name, func(t *testing.T) {
-				f := newWatchLeasePG(t)
-				parts := map[string]*uuid.UUID{"A": &f.a, "B": &f.b, "NULL": nil}
-				part := parts[tc.stop]
-				seat := f.attach(part, allStopVerbRepo)
-				stop := f.seed(seat)
-				repo := seat.Repository
-				if tc.other {
-					repo = strings.ToUpper(repo)
+
+		name := fmt.Sprintf("stop=%s/lease=%s/inactive=%t/other=%t/hidden=%t", tc.stop, tc.lease, tc.inactive, tc.other, tc.hidden)
+		t.Run(name, func(t *testing.T) {
+			f := newWatchLeasePG(t)
+			parts := map[string]*uuid.UUID{"A": &f.a, "B": &f.b, "NULL": nil}
+			part := parts[tc.stop]
+			seat := f.attach(part, allStopVerbRepo)
+			stop := f.seed(seat)
+			repo := seat.Repository
+			if tc.other {
+				repo = strings.ToUpper(repo)
+			}
+			if tc.lease != "none" {
+				if _, err := f.pool.Exec(f.ctx, "INSERT INTO test_leases VALUES ($1,$2,$3)", parts[tc.lease], repo, !tc.inactive); err != nil {
+					t.Fatal(err)
 				}
-				if tc.lease != "none" {
-					if _, err := f.pool.Exec(f.ctx, "INSERT INTO test_leases VALUES ($1,$2,$3)", parts[tc.lease], repo, !tc.inactive); err != nil {
-						t.Fatal(err)
-					}
+			}
+			var fast, deciding int
+			f.s.cfg.CharterLeases = leaseReadFunc(func(ctx context.Context, tx pgx.Tx, p *uuid.UUID, r string) (bool, error) {
+				if tx == nil {
+					fast++
+				} else {
+					deciding++
 				}
-				var fast, deciding int
-				f.s.cfg.CharterLeases = leaseReadFunc(func(ctx context.Context, tx pgx.Tx, p *uuid.UUID, r string) (bool, error) {
-					if tx == nil {
-						fast++
-					} else {
-						deciding++
-					}
-					if r != seat.Repository || (part == nil) != (p == nil) || (part != nil && p != nil && *p != *part) {
-						t.Errorf("lease query on %v %q, want %v %q", p, r, part, seat.Repository)
-					}
-					if locked != (tx != nil) {
-						return false, nil
-					}
-					if tc.hidden {
-						return false, fmt.Errorf("hidden-source %v lease-secret", parts[tc.lease])
-					}
-					return f.active(ctx, tx, p, r)
-				})
-				w := f.release(seat, stop)
-				f.check(seat, stop, w, tc.want, map[int]string{403: leaseForbidden, 503: leaseUnavailable}[tc.want])
-				wantLocked := 1
-				if !locked && tc.want != 200 {
-					wantLocked = 0
+				if r != seat.Repository || (part == nil) != (p == nil) || (part != nil && p != nil && *p != *part) {
+					t.Errorf("lease query on %v %q, want %v %q", p, r, part, seat.Repository)
 				}
-				if fast != 1 || deciding != wantLocked {
-					t.Errorf("fast=%d deciding=%d, want 1 and %d", fast, deciding, wantLocked)
+
+				if tc.hidden {
+					return false, fmt.Errorf("hidden-source %v lease-secret", parts[tc.lease])
 				}
-				if tc.want != 200 {
-					// No request ID middleware here: compare the whole public answer.
-					if prev := public[tc.want]; prev != "" && prev != w.Body.String() {
-						t.Errorf("source-dependent refusal: %s vs %s", prev, w.Body)
-					}
-					public[tc.want] = w.Body.String()
-				}
+				return f.active(ctx, tx, p, r)
 			})
-		}
+			w := f.release(seat, stop)
+			f.check(seat, stop, w, tc.want, map[int]string{403: leaseForbidden, 503: leaseUnavailable}[tc.want])
+			if fast != 0 || deciding != 1 {
+				t.Errorf("fast=%d deciding=%d, want 0 and 1", fast, deciding)
+			}
+			if tc.want != 200 {
+				// No request ID middleware here: compare the whole public answer.
+				if prev := public[tc.want]; prev != "" && prev != w.Body.String() {
+					t.Errorf("source-dependent refusal: %s vs %s", prev, w.Body)
+				}
+				public[tc.want] = w.Body.String()
+			}
+		})
 	}
 
 	t.Run("captain and non-release bypass", func(t *testing.T) {
@@ -1387,10 +1379,10 @@ func TestAllStopWatch_LeaseMissingTx(t *testing.T) {
 			if missing == "seat" {
 				want = 0
 			}
-			if applies != want || reads != 1 {
-				t.Fatalf("Apply=%d reads=%d, want %d and 1", applies, reads, want)
+			if applies != want || reads != 0 {
+				t.Fatalf("Apply=%d reads=%d, want %d and 0", applies, reads, want)
 			}
-			if err := checkLockedCharterLease(f.ctx, f.s.cfg.CharterLeases, nil, &f.a, seat.Repository); !errors.Is(err, errCharterLeaseUnverifiable) || reads != 1 {
+			if err := checkLockedCharterLease(f.ctx, f.s.cfg.CharterLeases, nil, &f.a, seat.Repository); !errors.Is(err, errCharterLeaseUnverifiable) || reads != 0 {
 				t.Fatalf("nil deciding tx: %v reads=%d", err, reads)
 			}
 		})
@@ -1431,6 +1423,14 @@ func (f *watchLeasePG) seatPool(level pgx.TxIsoLevel, tracer pgx.QueryTracer) {
 }
 
 func TestWatchAllStopPG_LeaseIsolation(t *testing.T) {
+	t.Run("stale stop snapshot without lease reader", func(t *testing.T) {
+		f := newWatchLeasePG(t)
+		seat := f.attach(&f.a, allStopVerbRepo)
+		stop := f.seed(seat)
+		f.seatPool(pgx.RepeatableRead, nil)
+		f.s.cfg.CharterLeases = nil
+		f.check(seat, stop, f.release(seat, stop), 503, leaseUnavailable)
+	})
 	t.Run("pinned snapshot before NULL publication", func(t *testing.T) {
 		f := newWatchLeasePG(t)
 		f.seatPool(pgx.RepeatableRead, nil)
@@ -1470,8 +1470,8 @@ func TestWatchAllStopPG_LeaseIsolation(t *testing.T) {
 			} else {
 				f.check(seat, stop, w, 503, leaseUnavailable)
 			}
-			if fast != 1 || locked != want {
-				t.Errorf("reads fast=%d locked=%d, want 1 and %d", fast, locked, want)
+			if fast != 0 || locked != want {
+				t.Errorf("reads fast=%d locked=%d, want 0 and %d", fast, locked, want)
 			}
 		})
 	}
@@ -1539,6 +1539,11 @@ func TestCharterLeaseReader_Tripwire(t *testing.T) {
 
 // Reproduce captainLockKey and allStopLockKey independently. The high and
 // low halves of these bigint keys identify the exact wait in pg_locks.
+func leaseOrderKey(repo string) int64 {
+	sum := sha256.Sum256([]byte("fishhawk:allstop-order:" + repo))
+	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // signed advisory key
+}
+
 func leaseLockKey(namespace string, part *uuid.UUID, repo string) int64 {
 	h := sha256.New()
 	h.Write([]byte("fishhawk:" + namespace + ":"))
@@ -1566,6 +1571,20 @@ func (f *watchLeasePG) waitBlocked(waiter, holder uint32, key int64) {
 	defer cancel()
 	for {
 		var waiting bool
+		if key != leaseOrderKey(allStopVerbRepo) {
+			// Only the ordering key may queue. Observe the actual record
+			// attempt on this backend and its absence from pg_locks.
+			err := f.observer.QueryRow(ctx, "SELECT NOT EXISTS(SELECT 1"+leaseLocksSQL+
+				") AND EXISTS(SELECT FROM pg_stat_activity WHERE pid=$1 AND state='idle in transaction' AND query LIKE 'SELECT 1 WHERE pg_try_advisory_xact_lock%')", waiter, key).Scan(&waiting)
+			if err != nil {
+				f.t.Fatalf("no nonqueued record retry from PID %d on %d: %v", waiter, key, err)
+			}
+			if waiting && f.lockMode(holder, key, "ExclusiveLock") {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
 		err := f.observer.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+leaseLocksSQL+
 			" AND NOT granted AND $3::int=ANY(pg_blocking_pids(pid)))", waiter, key, holder).Scan(&waiting)
 		if waiting {
@@ -1636,7 +1655,7 @@ func TestWatchAllStopPG_LeaseActivationWins(t *testing.T) {
 		})
 		f.check(seat, stop, f.release(seat, stop), 403, leaseForbidden)
 		if !called {
-			t.Fatal("missing publication between fast read and BEGIN")
+			t.Fatal("missing publication between ownership check and BEGIN")
 		}
 	})
 	t.Run("nil reader still ordered", func(t *testing.T) {
@@ -1652,9 +1671,9 @@ func TestWatchAllStopPG_LeaseActivationWins(t *testing.T) {
 			next := p.InLock
 			p.InLock = func(ctx context.Context, sp pgx.Tx) error {
 				pid := sp.Conn().PgConn().PID()
-				if !f.lockMode(pid, leaseLockKey("allstop", nil, seat.Repository), "ShareLock") ||
+				if !f.lockMode(pid, leaseOrderKey(seat.Repository), "ShareLock") ||
 					!f.lockMode(pid, leaseLockKey("allstop", &f.a, seat.Repository), "ExclusiveLock") {
-					t.Error("missing shared common or exclusive tenant lock")
+					t.Error("missing shared ordering or exclusive tenant lock")
 				}
 				checked = true
 				return next(ctx, sp)
@@ -1747,16 +1766,15 @@ func (f *watchLeasePG) interleave(lease, part *uuid.UUID, repo string, first, in
 		}
 	}
 	await(paused)
-	if fast != 1 {
+	if fast != 0 {
 		t.Fatalf("fast reads before publication=%d", fast)
 	}
 	writer := f.beginActivation(lease, repo)
 	writerPID := writer.Conn().PgConn().PID()
-	contended := part
-	if lease == nil {
-		contended = nil
+	key := leaseLockKey("allstop", part, seat.Repository)
+	if lease == nil || part == nil {
+		key = leaseOrderKey(seat.Repository)
 	}
-	key := leaseLockKey("allstop", contended, seat.Repository)
 	published := make(chan error, 1)
 	if first {
 		if err := publishLease(ctx, writer, lease, repo); err != nil {
@@ -1924,7 +1942,7 @@ func (tr *leaseDeadlineTrace) SetReadDeadline(d time.Time) error { tr.read = d; 
 func (tr *leaseDeadlineTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	deadline, _ := ctx.Deadline()
 	stmt := leaseStatement{sql: strings.ToLower(d.SQL), deadline: deadline}
-	if len(d.Args) == 1 && strings.Contains(stmt.sql, "pg_advisory_xact_lock") {
+	if len(d.Args) == 1 && strings.Contains(stmt.sql, "advisory_xact_lock") {
 		stmt.key = d.Args[0]
 	}
 	tr.queries = append(tr.queries, stmt)
@@ -1939,7 +1957,9 @@ func TestWatchAllStop_ActDeadline(t *testing.T) {
 	}
 	if !regexp.MustCompile(`\bhttp:\s*&http\.Client\{Timeout: 30 \* time.Second\}`).Match(client) ||
 		watchAllStopActTimeout != 23*time.Second || watchAllStopAudienceTimeout != 10*time.Second ||
-		watchAudienceCleanupTimeout != 5*time.Second || watchAllStopActTimeout+watchAudienceCleanupTimeout >= 30*time.Second {
+		watchAudienceCleanupTimeout != 5*time.Second || watchAllStopHold != 12*time.Second ||
+		watchAllStopActTimeout+watchAudienceCleanupTimeout+watchAllStopRefusalTimeout >= 30*time.Second ||
+		watchAllStopActTimeout+2*watchAllStopPostCommitTimeout+watchAllStopRefusalTimeout >= 30*time.Second {
 		t.Fatal("reconcile watch act, scan, cleanup and MCP HTTP limits in server, allstop and fishhawkd READMEs, API and self-hosted docs")
 	}
 	t.Run("only watch mutations", func(t *testing.T) {
@@ -1991,7 +2011,7 @@ func TestWatchAllStop_ActDeadline(t *testing.T) {
 				start := time.Now()
 				f.handler.ServeHTTP(tr, req)
 				drainWatchAllStop(f.s)
-				if tr.Code != 200 || (act == allStopActRelease && reads != 2) || (act == allStopActEngage && reads != 0) {
+				if tr.Code != 200 || (act == allStopActRelease && reads != 1) || (act == allStopActEngage && reads != 0) {
 					t.Fatalf("reads=%d: %d %s", reads, tr.Code, tr.Body)
 				}
 				if outer, _ := ctx.Deadline(); early {
@@ -2016,9 +2036,9 @@ func TestWatchAllStop_ActDeadline(t *testing.T) {
 						if d != tr.read {
 							t.Errorf("seat deadline %v, want %v", d, tr.read)
 						}
-					case stmt.key == leaseLockKey("allstop", &f.a, seat.Repository), stmt.key == leaseLockKey("allstop", nil, seat.Repository):
-						if stmt.key == leaseLockKey("allstop", nil, seat.Repository) {
-							seen["common"] = true
+					case stmt.key == leaseLockKey("allstop", &f.a, seat.Repository), stmt.key == leaseOrderKey(seat.Repository):
+						if stmt.key == leaseOrderKey(seat.Repository) {
+							seen["ordering"] = true
 						} else {
 							seen["record"] = true
 						}
@@ -2036,7 +2056,7 @@ func TestWatchAllStop_ActDeadline(t *testing.T) {
 						}
 					}
 				}
-				if !seen["begin"] || !seen["seat"] || !seen["commit"] || seen["common"] != (act == allStopActRelease) || !seen["record"] || !seen["scan"] || seen["show transaction_isolation"] != (act == allStopActRelease) {
+				if !seen["begin"] || !seen["seat"] || !seen["commit"] || seen["ordering"] != (act == allStopActRelease) || !seen["record"] || !seen["scan"] || seen["show transaction_isolation"] != (act == allStopActRelease) {
 					t.Fatalf("missing statement: %v", seen)
 				}
 			})
@@ -2048,16 +2068,13 @@ func TestWatchAllStop_ActDeadline(t *testing.T) {
 		seat := f.attach(&f.a, allStopVerbRepo)
 		stop := f.seed(seat)
 		setVar(t, &watchAllStopActTimeout, timescale.D(400*time.Millisecond))
-		setVar(t, &watchAllStopBeforeCommit, func(context.Context, watchseat.Seat) { t.Error("entered seat after failed precheck") })
-		f.s.cfg.CharterLeases = leaseReadFunc(func(c context.Context, _ pgx.Tx, _ *uuid.UUID, _ string) (bool, error) {
+		setVar(t, &watchAllStopBeforeCommit, func(ctx context.Context, _ watchseat.Seat) {
 			select {
-			case <-c.Done():
-				return false, c.Err()
+			case <-ctx.Done():
 			case <-time.After(timescale.D(2 * time.Second)):
-				return false, nil
 			}
 		})
-		f.check(seat, stop, f.release(seat, stop), 503, leaseUnavailable)
+		f.check(seat, stop, f.release(seat, stop), 503, allStopUnavailableCode)
 	})
 }
 
@@ -2079,12 +2096,12 @@ func testWatchActLockCleanup(t *testing.T, act allStopAct) {
 	var pid uint32
 	var gate int64
 	record := leaseLockKey("allstop", &f.a, seat.Repository)
-	common := leaseLockKey("allstop", nil, seat.Repository)
+	ordering := leaseOrderKey(seat.Repository)
 	probe := func(free bool) {
 		t.Helper()
 		keys := []int64{gate, record}
 		if act == allStopActRelease {
-			keys = append(keys, common)
+			keys = append(keys, ordering)
 		}
 		for _, key := range keys {
 			var got bool
@@ -2149,5 +2166,139 @@ func testWatchActLockCleanup(t *testing.T, act allStopAct) {
 	probe(true)
 	if live, err := f.seats.GetLive(f.ctx, seat.AccountID, seat.Repository); err != nil || live.ID != seat.ID {
 		t.Fatalf("seat lost after timeout: %v %v", live, err)
+	}
+}
+
+// Stall the actual outer COMMIT, after Apply has returned and released its
+// savepoint. A timer stopped at Apply's return would let the write through.
+type watchCommitPause struct {
+	entered chan uint32
+}
+
+func (p watchCommitPause) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if d.SQL == "commit" {
+		p.entered <- conn.PgConn().PID()
+		select {
+		case <-ctx.Done():
+		case <-time.After(timescale.D(3 * time.Second)):
+		}
+	}
+	return ctx
+}
+
+func (watchCommitPause) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestWatchAllStopPG_HoldThroughCommit(t *testing.T) {
+	for _, tenant := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tenant=%t", tenant), func(t *testing.T) {
+			f := newWatchLeasePG(t)
+			var part *uuid.UUID
+			if tenant {
+				part = &f.a
+			}
+			seat := f.attach(part, allStopVerbRepo)
+			stop := f.seed(seat)
+			pause := watchCommitPause{make(chan uint32, 1)}
+			f.seatPool(pgx.ReadCommitted, pause)
+			setVar(t, &watchAllStopHold, timescale.D(800*time.Millisecond))
+			ctx, cancel := context.WithTimeout(f.ctx, timescale.D(5*time.Second))
+			var wg sync.WaitGroup
+			defer func() { cancel(); wg.Wait() }()
+			done := make(chan *httptest.ResponseRecorder, 1)
+			wg.Go(func() { done <- f.requestAct(ctx, seat, allStopActRelease, releaseBody(seat.Repository, stop)) })
+			var w *httptest.ResponseRecorder
+			select {
+			case pid := <-pause.entered:
+				key := leaseLockKey("allstop", part, seat.Repository)
+				if !f.lockMode(pid, key, "ExclusiveLock") {
+					t.Fatal("missing record at outer commit")
+				}
+				wg.Go(func() { w = f.humanAct(ctx, seat.AccountID, seat.Repository, allStopActEngage, "") })
+				f.exclusiveWaiter(pid, key)
+				wg.Wait()
+				f.checkAccountAct(part, w, allStopTestOwner, "")
+			case <-ctx.Done():
+				t.Fatal("missed outer commit")
+			}
+			if w := <-done; w.Code != 503 || allStopErrCode(t, w) != allStopUnavailableCode ||
+				f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryReleased) != 0 {
+				t.Fatalf("hold limit did not interrupt outer commit: %d %s", w.Code, w.Body)
+			}
+			var engaged allStopVerbResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &engaged); err != nil {
+				t.Fatal(err)
+			}
+			f.checkAccountAct(part, f.humanAct(ctx, seat.AccountID, seat.Repository, allStopActRelease, engaged.Stop.StopID), allStopTestOwner, engaged.Stop.StopID)
+		})
+	}
+}
+
+type watchAfterCommit struct {
+	watchseat.Repository
+	expire func()
+}
+
+func (r watchAfterCommit) WithLiveSeat(ctx context.Context, acct, id string, fn func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+	err := r.Repository.WithLiveSeat(ctx, acct, id, fn)
+	r.expire()
+	return err
+}
+
+type watchStatusRead struct {
+	AllStopStore
+	caller  context.Context
+	account uuid.UUID
+	fail    bool
+	bounded bool
+}
+
+func (s *watchStatusRead) ReadAdmission(ctx context.Context, scope allstop.AdmissionScope) (allstop.State, error) {
+	if s.caller.Err() != nil && allstop.SamePartition(scope.AccountID, &s.account) {
+		end, ok := ctx.Deadline()
+		s.bounded = ok && ctx.Err() == nil && time.Until(end) <= watchAllStopPostCommitTimeout
+		if s.fail {
+			return allstop.State{}, errors.New("status unavailable")
+		}
+	}
+	return s.AllStopStore.ReadAdmission(ctx, scope)
+}
+
+func TestWatchAllStopPG_AfterCommit(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readFailure=%t", fail), func(t *testing.T) {
+			f := newWatchLeasePG(t)
+			seat := f.attach(&f.a, allStopVerbRepo)
+			stop := f.seed(seat)
+			if fail {
+				engageAllStopForTest(t, f.store, nil, seat.Repository, allStopTestOwner, "still frozen")
+			}
+			ctx, cancel := context.WithTimeout(f.ctx, timescale.D(400*time.Millisecond))
+			defer cancel()
+			f.s.cfg.WatchSeatRepo = watchAfterCommit{f.seats, func() { <-ctx.Done() }}
+			// The detached pump also reads admission. Keep its scope distinct.
+			f.queue.activeBases = func() ([]mergequeue.Base, error) {
+				return []mergequeue.Base{{Repo: seat.Repository, BaseRef: "main", AccountID: f.b.String()}}, nil
+			}
+			read := &watchStatusRead{AllStopStore: f.store, caller: ctx, account: f.a, fail: fail}
+			f.s.cfg.AllStopStore = read
+			w := f.serve(ctx, seat, allStopActRelease, releaseBody(seat.Repository, stop))
+			call := f.queue.onlyCall(t, "ActiveBases", uuid.Nil)
+			if !call.hasDeadline || !call.deadline.After(call.at) || call.deadline.Sub(call.at) > watchAllStopPostCommitTimeout {
+				t.Errorf("queue resume did not get its own short deadline: %+v", call)
+			}
+			if !read.bounded {
+				t.Error("status read did not get its own short deadline")
+			}
+			if f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryReleased) != 1 {
+				t.Fatalf("missing committed release: %s", w.Body)
+			}
+			if fail {
+				if w.Code != 503 || strings.Contains(w.Body.String(), `"frozen":false`) {
+					t.Fatalf("unconfirmed status: %d %s", w.Code, w.Body)
+				}
+			} else if w.Code != 200 || f.queue.called("AdmitNext") != 1 {
+				t.Fatalf("post-commit response %d %s", w.Code, w.Body)
+			}
+		})
 	}
 }

@@ -140,7 +140,7 @@ append attempt. Check logs when the audit store cannot persist it.
   finds it), and it wins over a failing savepoint rollback (a connection pgx
   closed at a deadline). On the `Tx` path that rollback runs on a context
   detached from the caller's cancellation with its own short deadline
-  (`applyCleanupTimeout`, 5 s). Rolling back a nested audience savepoint
+  (`applyCleanupTimeout`, up to 5 s within the shared cleanup budget). Rolling back a nested audience savepoint
   retains the record locks acquired before it.
 - `Read(partition, repo)`: one partition, lock-free.
 - `ReadAdmission(AdmissionScope)`: backs every admission point. A tenanted scope
@@ -181,43 +181,44 @@ hold through outer commit or rollback.
 2. When using the watch seat, take its advisory gate and then its row.
    Watch acts take shared and `FOR SHARE`, retirement exclusive and
    `FOR UPDATE`.
-3. Human engage and release, watch engage and page claims and outcomes take
-   only the target partition's exclusive `allStopLockKey` via `lockPartition`.
-   This includes a human release across partitions. Watch release sets
-   `ApplyParams.OrderWithCharter` even without a reader. Its `LockRecord`
-   order also applies to future lease activation and reactivation before
-   publication. Take `allStopLockKey(nil, repo)` shared, then
-   `allStopLockKey(partition, repo)` exclusively for an account. For NULL,
-   take only `allStopLockKey(nil, repo)` exclusively, once.
-4. Take the global audit chain partition lock in `AppendGlobalChainedTx`.
+3. Only watch release and charter lease activation or reactivation take
+   the repository ordering key (`fishhawk:allstop-order:` plus exact repo).
+   Take it shared for an account and exclusive for NULL. Watch release
+   uses `LockRecord` even without a lease reader.
+4. Take only the target partition's exclusive `allStopLockKey`, including
+   for cross-partition human release. A tenanted target never needs the NULL record key.
+5. Take the global audit chain partition lock in `AppendGlobalChainedTx`.
 
-Different accounts' human acts and watch engagements do not wait for each
-other's record locks. Account watch releases can share the common key.
-An act on a stop without an account needs that key exclusively. If it is
-waiting, a later watch release in another account queues behind it. The
-release holds its seat gate and row, so retirement of that seat can wait
-too, up to the outer watch limit plus separate cleanup. Same-partition work
-can queue. One audience scan does not bound a queue.
+A human waits for the current record holder and earlier human acts in the
+same partition. Watch acts, page claims and outcomes retry the record with
+`pg_try_advisory_xact_lock` and a short pause, outside that queue. A waiting
+NULL human cannot delay another account's watch release or seat retirement.
+An exclusive **ordering** request can still delay another ordered operation
+and retirement of a seat it holds.
 
-The interim **15 s** `Apply` acquisition budget covers all required record
-keys together. It excludes prechecks, pool checkout, subsequent work and
-rollback. A watch POST has **23 s** from handler entry through commit,
-including prechecks and seat waits. The record wait and **10 s** audience
-scan each end sooner when less remains. Earlier caller deadlines win.
-With separate **5 s** cleanup this fits under the MCP HTTP client's **30 s**
-timeout. None of these limits guarantees end-to-end response time.
+The **15 s** acquisition limit covers both keys together when both apply.
+It excludes prechecks and pool checkout. A watch POST has **23 s** from
+handler entry through commit, including prechecks and seat waits. The
+**12 s** record hold for watch acts and pages includes outer commit or
+rollback and cleanup. Future lease activation and reactivation must use
+the same nonqueuing record acquisition and **12 s** outer hold. The
+**10 s** audience scan ends earlier if either deadline requires it.
+Earlier caller deadlines apply. Both savepoint rollbacks share at most
+**5 s** beyond the act deadline, within the hold. A refusal append gets
+1 s. After commit, queue resume and status read each get a fresh 1 s.
+A failed status read returns 503. These budgets fit the MCP client's
+**30 s** timeout but cannot guarantee end-to-end response time.
 
 ### Charter leases
 
-Until ADR-101 storage ships, a nil `Config.CharterLeases` disables both
-checks and startup warns that watch release proceeds without them. Before
-lease publication require an authoritative reader on every replica, fail
-closed if absent and retire incompatible replicas. After fast ownership
-verification, check for an active lease on this repository in the stop's
-account or NULL. For a NULL stop check **every** partition. Repeat before
-the audience scan as a fresh statement after `LockRecord` on the same
-READ COMMITTED seat transaction and savepoint. A prior publication must
-be visible, a later one must wait through commit. Never use a partial view.
+Until ADR-101 storage ships, a nil `Config.CharterLeases` disables the
+lease check and startup warns. Before publication require an authoritative
+reader on every replica, fail closed if absent and retire incompatible
+replicas. After both keys, re-read the stop ID and owner and check for an
+active lease on this repository in the stop's account or NULL. For a NULL
+stop check **every** partition. Use fresh statements on the same READ
+COMMITTED seat savepoint before scanning the audience. A prior publication
+must be visible, a later one must wait through commit. Never use a partial view.
 An active lease gives `403 watch_all_stop_release_charter_lease`. Missing
 transactions, unreadable isolation, any other isolation level or an
 incomplete or failed read give `503 charter_lease_unverifiable`. Neither
@@ -228,6 +229,8 @@ refusal changes the stop, resumes the queue or dispatches notifications.
 `Categories()` contains only the state changes. `AppendWatchPage` writes
 run-less `repository_all_stop_watch_page` rows on the stop's global chain
 in a fresh READ COMMITTED system transaction with `row_security = off`.
+Reject empty repository or stop ID and a nil decision before BEGIN. Reject a
+payload naming a different repository or stop before appending.
 After locking the partition, read acts and page history separately in
 sequence order for this account, exact repository and stop ID. Decide
 against the fold and append atomically. Send outside the transaction only

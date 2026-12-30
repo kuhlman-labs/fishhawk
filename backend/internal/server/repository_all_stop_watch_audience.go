@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -30,17 +31,14 @@ import (
 // watch_notice_audience_unverifiable.
 //
 // TIME BOUND: the watch act has 23s from handler entry, including prechecks,
-// seat waits and commit. Record acquisition gets up to 15s in total and
-// the audience scan up to 10s, each capped by the remaining caller budget.
-// Cleanup has its own 5s bound. One scan does not bound a queue.
+// seat waits and commit. Acquisition gets 15s. The 12s record hold includes
+// the 10s scan, outer commit or rollback and cleanup. Both savepoint rollbacks
+// share a 5s allowance beyond the act deadline, capped by the hold.
 //
-// For an exact repo, human acts and watch engagement take only the stop's
-// partition key. They can queue on that partition, independently of other
-// accounts. Tenanted watch releases and lease writers also share the common
-// key compatibly. A NULL act takes it exclusively and can block or wait for
-// those users. Even a queued NULL writer can delay a later watch release in
-// another account. A watch act holds its seat gate and row while waiting,
-// so retirement of that seat can wait too, up to the outer limit plus cleanup.
+// Only watch release and lease publication take the repository ordering
+// key (shared for a tenant, exclusive for NULL) before the partition record
+// key. Watch writers retry the record without queuing. A human can wait for
+// its current holder and other humans in that partition.
 //
 // RESIDUAL (admission window): a run whose first admission read precedes
 // the engage COMMIT and whose row is created after the audience's
@@ -74,7 +72,7 @@ var (
 	// It runs on a context detached from the scan's cancellation (so a scan
 	// deadline still rolls the savepoint back) that still honours this
 	// short cleanup deadline.
-	watchAudienceCleanupTimeout = 5 * time.Second
+	watchAudienceCleanupTimeout = allstop.WatchCleanupLimit
 	// watchAudiencePageLimit is the page size of the NonTerminal scan; the
 	// scan pages until a short page, with no cap on the total.
 	watchAudiencePageLimit = 500
@@ -174,7 +172,7 @@ func watchAllStopAudienceTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID
 		return watchAudience{}, watchAudienceRefusal(ctx, "open the audience savepoint", err)
 	}
 	defer func() {
-		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), watchAudienceCleanupTimeout)
+		cleanup, done := allstop.WatchCleanup(ctx, watchAudienceCleanupTimeout)
 		defer done()
 		rbErr := sp.Rollback(cleanup)
 		if err != nil {

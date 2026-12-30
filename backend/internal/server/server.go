@@ -976,7 +976,7 @@ type Config struct {
 	AllStopStore AllStopStore
 
 	// CharterLeases gates watch release only. Until ADR-101 lease storage
-	// ships, nil skips both reads. Before enabling publication, require an
+	// ships, nil skips the locked lease read. Before enabling publication, require an
 	// authoritative reader on every replica and fail closed if absent.
 	CharterLeases CharterLeaseReader
 
