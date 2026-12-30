@@ -196,7 +196,8 @@ reset; t backup; want "b1 counts the entries" 0 ", 2 entries, 5 bytes, "
 want "b2b names the applied migration" 0 "database at migration 10"
 for a in '10|t' '' $'9|f\n10|f'; do
   reset; echo "$a" >"$tmp/applied"; t backup; want "b2c saves an unclean database: '$a'" 0 "BACKUP OK"
-  want "b2d and says so" 0 "applied migration UNKNOWN"; lacks "b2e no number to trust" "database at migration"
+  want "b2d and says so" 0 "applied migration UNKNOWN: a migration failed or the state cannot be read"
+  want "b2f and what to do" 0 "; do not update, ask the user"; lacks "b2e no number to trust" "database at migration"
 done
 reset; t backup
 want "b2 names the time" 0 "BACKUP OK: started $(date +%Y-%m-%d)"

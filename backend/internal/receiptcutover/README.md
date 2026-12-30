@@ -224,6 +224,53 @@ files. Normal tests compare without rewriting. Require `TestCutoverRelations`,
 `TestCutoverKeys` and `TestCutoverTracking` to reproduce the same references
 on both profiles.
 
+## Refusal fixture isolation
+
+`TestCutoverRefusals` keeps input, proof and session cases on one seeded
+clone. The three serial `database/isolation` startup refusals share a
+pristine clone. Each changes only its own connection options and has a
+fresh trial, owner, ledger and before/after snapshots.
+
+Only `drift` uses the [three workers](refusal_parallel_test.go). Run the
+serial cases through cleanup first. Each drift needs its own clone and
+committed defect so the separate ADR-179 owner session sees what the
+writer witnessed. Review SQL, witness, indirect reads and cleanup before
+admitting a new name. Unknown cases stay serial.
+
+| Cases | Writes and reads | Schedule |
+| --- | --- | --- |
+| `relations/{owner,runs-owner}` | Both use one cluster role `Cutover.owner-<uuid>` per generator call. Grant membership to CURRENT_USER, grant schema CREATE and change table owner. Witness with `pg_get_userbyid`. | Serial |
+| `tracking/{repo,guard,setter,tracker}-routine/owner` and `tracking/{guard,tracker}-routine/named-execute` | All six use one `Tracking.owner-<uuid>`. Change membership and routine owner or grant named EXECUTE. Check owner or exploded ACL. For both role families `commitDrift` cleanup grants SET membership, runs REASSIGN OWNED and DROP OWNED, then DROP ROLE. | Serial |
+| `relations/filtered-owner`, `database/visibility/{filtered,no-select}`, `TestCutoverPreflight/visibility/{filtered,no-select}` | `restrictedOwner` creates a fresh cluster login `cutover-<uuid>`, grants membership to CURRENT_USER, changes ownership and grants in the clone, checks RLS or SELECT, then reassigns, drops owned objects and drops the role. | Serial |
+| `relations/{owner-loss,table-leak,column-leak,order,generated}` | Clone ACLs, including the private routine REVOKE when the last two replay 0139. | Serial |
+| All four `tracking/*-routine/{lost-execute,public-execute}` pairs, `{guard,tracker}-routine/{result,language}` and `restore-without-grants` | Clone EXECUTE grants, revocations and rebuilds with explicit REVOKE. | Serial |
+| All three `unrelated-runs-column` and both `ri-recreated` cases | Successful installation and publication in the clone. | Serial |
+| Remaining reviewed `relations` (31), `keys` (142), `tracking` (114) | Table, column, inheritance, dependency, policy and rule defects, checks, primary and foreign keys, indexes, RI triggers, trigger bindings, uses and routine variants. DDL and direct catalog witnesses stay in the clone. | One pool |
+| `TestCutover{Relations,Keys,Tracking}` inert and installed probes | Same generators, including transactional role and ACL changes behind savepoints and rollback. Each suite reads the current user's role flags. | Serial |
+| `TestCutoverAtomic/protections/restricted`, `TestCutoverSnapshot/privilege`, `TestObserverSession/profile` | Create and drop an `observer-<uuid>` login and check denied access, revoke clone TRUNCATE, or read role flags and `pg_has_role` for all-stats access. | Serial |
+
+All three pooled families share these isolation checks.
+
+- `newFixture` calls `pgtest.NewURL`. Bootstrap serializes migration of
+  the shared digest-named template under an advisory lock. Each clone
+  creates and drops its own `fh_<uuid>` database. Writer, reader, driver
+  owner and fresh snapshot sessions are private. Each trial locks its own
+  temporary ledger. Count the case until after session and clone cleanup.
+- The driver derives the migration advisory key from the clone URL path.
+  `sessionQuery` reads its own PID and settings. `testOwner.VerifyService`
+  matches activity by PID, start, database and login. `requireSessionExit`
+  polls that PID. `lockedHeapsQuery` and `requireLocks` filter locks by
+  PID and current database.
+- Preflight checks table privileges and active RLS on clone heaps.
+  Relations, keys and tracking resolve only `current_user` in `pg_roles`.
+  Objects, ACLs, dependencies and sequence visibility in projections and
+  snapshots belong to the connected database. No pooled case changes
+  roles or membership.
+
+All other suites stay outside this pool, including `waitForLock` and
+observer PID probes, timed waits, migration latches, `TestCutoverOneConnection`
+environment changes and the `TestCutoverBoundary` directory change.
+
 ## Integrated verification
 
 At the same integrated SHA run the following from the repository root
@@ -275,8 +322,9 @@ The deliberate overlap is capped at `min(timescale.D(5s), 8s)`.
 The test's 12-second migrator settings and the later 15-second migration
 timer stay fixed. Recheck the key and both waits on golang-migrate upgrades.
 
-At CI scale the operator runs the package command on the same-host
-pre-observer base (`71db0057`) then immediately at the integrated SHA.
+At CI scale run the package command on the base and candidate in sequence
+on the same host. For the observer cost comparison use the pre-observer
+base (`71db0057`).
 Keep the profile, toolchain, embedded tip, warm cache and load comparable.
 Record both times, coverage and delta as observations. Run the daemon and
 verbose evidence checks on the integrated tree.
@@ -308,15 +356,25 @@ The stalled INSERT case must return unknown without publication.
 
 Check both packages appear in `backend-rest` and report actual job headroom
 against 30 minutes. The package target is four minutes within the 20-minute
-timeout. These uncached Docker bootstrap measurements from 2026-12-28
-include race detection and atomic coverage for the package.
+timeout. These uncached package measurements include race detection and
+atomic coverage.
 
-| Revision | Scale | Whole package | Daemon case |
-| --- | --- | --- | --- |
-| `e5d031ef` | 1 | 192.793 s | 0.46 s |
-| `225e5452` | 5 | 269.595 s | 0.38 s |
+| Date and profile | Revision or base → candidate | Embedded tip | Scale | Whole package | Coverage | Delta | Daemon case |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-28 Docker bootstrap | `e5d031ef` | — | 1 | 192.793 s | — | — | 0.46 s |
+| 2026-12-28 Docker bootstrap | `225e5452` | — | 5 | 269.595 s | — | — | 0.38 s |
+| 2026-12-30 bootstrap, one observation on a host with Docker | `eb298927` → same base + Go digest `d5f98aafc89d` | 143 | 5 | 315.627 → 263.524 s | 99.8% → 99.8% | −52.103 s | Unmeasured on both |
 
-That scale-5 run exceeded the target by 29.595 s. The same day's
+In the December 30 pair, separate scale-5 JSON runs measured
+`TestCutoverRefusals/drift` at **97.21 → 34.16 s** (−63.05 s) and
+`TestCutoverRefusals` at 124.37 → 59.78 s. All 529 passing leaf names
+and multiplicities matched. The candidate peaked at three live drift
+cases. Both trees used PostgreSQL 16.16, Go 1.27.4 and `GOFLAGS=-trimpath`
+on the same host with Docker. Load varied, with a higher initial load on
+the candidate. The package still exceeded 240 s by **23.524 s**. Reversal
+tests were unchanged ([#6656](https://github.com/kuhlman-labs/fishhawk/issues/6656)).
+
+The December 28 scale-5 run exceeded the target by 29.595 s. The same day's
 269.595 s versus 352.609 s difference is unexplained. Even unchanged
 `71db0057` took both 352.609 s and 265.774 s. Track the four-minute
 target in [#6578](https://github.com/kuhlman-labs/fishhawk/issues/6578)
