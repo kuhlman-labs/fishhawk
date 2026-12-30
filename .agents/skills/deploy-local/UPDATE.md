@@ -15,7 +15,7 @@ Run everything from the main checkout. `U` is `.agents/skills/deploy-local/updat
 First settle the environment that the new server will start with, and use one shell for all steps. If your tool starts a new shell for each command, repeat the exports and unsets every time, and set `target` to the full commit printed in step 1. Never compute `target` again. If the environment changes later, start again here.
 
 - Settings that someone gave on the command line at the last start are lost in a restart. Ask the user for them and export them now. Lasting ones belong in `.env`.
-- Started from an agent session, the server inherits that session's environment. Unset its agent and CI variables in this shell, but never `FISHHAWK_RUN_AGENT` or `FISHHAWK_RUN_ID`: if one of them is set, stop ([#6682](https://github.com/kuhlman-labs/fishhawk/issues/6682)).
+- The server does not get everything from this shell. `scripts/dev` prints the names it leaves out and adds them to `logs/fishhawkd-env.log`. Something that fishhawkd needs belongs in `.env`, except the two consents that `scripts/README.md` names. Model and AWS credentials, their config directories, the PostgreSQL connection variables, `FISHHAWKD_*` and `OTEL_*` still come from this shell, so unset any that belong only to this session. If `FISHHAWK_RUN_AGENT` or `FISHHAWK_RUN_ID` is set, stop; never unset it.
 - If something on this machine restarts the stack by itself, pause it now and start it again after the update.
 
 Then ask the user four things:
@@ -52,13 +52,11 @@ $U prebuild "$target" && $U check && $U backup
 Run this in the same shell as steps 1 and 2.
 
 ```sh
-git fetch -q origin main &&
-  [ "$(git rev-parse origin/main)" = "$target" ] &&
-  scripts/dev post-merge --start-deps
-$U verify "$target"
+scripts/dev post-merge --expect "$target" --start-deps &&
+  $U verify "$target"
 ```
 
-`post-merge` first pauses the host dispatcher, so that no runner starts in between. Then it runs its own guards, pulls `origin/main`, deletes local branches that are already merged, rebuilds, applies the migrations and restarts. If a guard refuses, stop and report it. If `origin/main` has moved since step 1, start again with the new commit. A merge in the seconds between the comparison and the pull still gets through ([#6683](https://github.com/kuhlman-labs/fishhawk/issues/6683)); `verify` reports it, so nobody should merge during the update.
+`post-merge` first compares `origin/main` with the target. If they differ, it refuses and changes neither the checkout nor the stack; start again with the new commit. Then it pauses the host dispatcher, so that no runner starts in between, runs its own guards, moves `main` to exactly the target, deletes local branches that are already merged, rebuilds, applies the migrations and restarts. If a guard refuses, stop and report it.
 
 `verify` compares the running server with the commit, and the applied migration with the newest one in the commit. Then follow steps 3 and 4 of [SKILL.md](SKILL.md): the runner has the new version, and the MCP banner is passed on word for word. Report the backup's path and time too.
 

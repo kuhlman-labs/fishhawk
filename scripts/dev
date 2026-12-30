@@ -13,6 +13,15 @@ if [[ "${parameters[_HD_CODEX_CHATGPT]:-}" != *readonly* ]]; then
     typeset -gr _HD_CODEX_CHATGPT=0
   fi
 fi
+# ADR-161 D4: the same for the consent to run spec-declared provisioners. Its
+# presence and value are kept as launched; .env can neither give nor change it.
+if [[ "${parameters[_CHILD_ENV_PROVISIONERS]:-}" != *readonly* ]]; then
+  if [[ "${parameters[FISHHAWK_RUNNER_SPEC_PROVISIONERS]:-}" == *export* ]]; then
+    typeset -gr _CHILD_ENV_PROVISIONERS="=${FISHHAWK_RUNNER_SPEC_PROVISIONERS}"
+  else
+    typeset -gr _CHILD_ENV_PROVISIONERS=""
+  fi
+fi
 
 REPO_ROOT="${0:A:h:h}"
 PID_FILE="${REPO_ROOT}/.fishhawk/dev.pid"
@@ -2640,7 +2649,7 @@ _tls_up() {
   _tls_render_caddyfile "$tport" "$(_tls_cert_file)" "$(_tls_key_file)" "127.0.0.1:$(_healthz_port)" > "$(_tls_caddyfile)"
 
   mkdir -p "$LOG_DIR"
-  "$bin" run --config "$(_tls_caddyfile)" --adapter caddyfile >> "$TLS_LOG_FILE" 2>&1 &
+  ( _child_env_exec proxy "$bin" run --config "$(_tls_caddyfile)" --adapter caddyfile ) >> "$TLS_LOG_FILE" 2>&1 &
   local proxy_pid=$!
   disown
   print "$proxy_pid" > "$TLS_PID_FILE"
@@ -2864,7 +2873,7 @@ _relay_up() {
   local target
   target="$(_relay_target_url)"
   mkdir -p "$LOG_DIR"
-  "$bin" -u "$channel" -t "$target" >> "$RELAY_LOG_FILE" 2>&1 &
+  ( _child_env_exec proxy "$bin" -u "$channel" -t "$target" ) >> "$RELAY_LOG_FILE" 2>&1 &
   local relay_pid=$!
   # A zsh SUBSHELL keeps no job table, so when _relay_up runs inside a `$( )`
   # capture — as the harness's failure-mode cases do — bare `disown` fails with
@@ -3199,6 +3208,194 @@ _host_dispatch_exec_scrubbed() {
   for w in "${_HD_ENV[@]}"; do
     export -- "$w"
   done
+  exec -- "$@"
+}
+
+# ---------------------------------------------------------------------------
+# The environment of the long-lived children (#6682). fishhawkd, the TLS proxy
+# and the webhook relay outlive the shell that started them, so they get an
+# allowlist instead of that shell's environment: an agent session's or a CI
+# job's variables must not reach the server, or anything it starts. The host
+# dispatcher has its own list (_host_dispatch_env). scripts/dev itself, go build
+# and docker keep the full environment. See scripts/README.md § "The environment
+# of fishhawkd, the TLS proxy and the relay".
+#
+# fishhawkd receives an exported variable when
+#   - the shell that started scripts/dev did not have it, so .env or scripts/dev
+#     set it, or .env assigns it over the shell's value, whatever its name, or
+#   - its name is in _CHILD_ENV_BASICS, _CHILD_ENV_SERVER, _CHILD_ENV_POSTGRES,
+#     _HD_ENV_PASSTHROUGH
+#     (fishhawkd's MCP route can start runners) or TRACE_STORE_VARS, or
+#   - it belongs to a family in _child_env_listed, or
+#   - FISHHAWKD_REVIEWER_ENV_PASSTHROUGH names it.
+# _CHILD_ENV_NEVER and _CHILD_ENV_LAUNCH_ONLY win over all of these. The proxy
+# and the relay receive _CHILD_ENV_BASICS only.
+typeset -ga _CHILD_ENV_BASICS _CHILD_ENV_SERVER _CHILD_ENV_POSTGRES _CHILD_ENV_NEVER _CHILD_ENV_LAUNCH_ONLY _CHILD_ENV_NOISE
+_CHILD_ENV_BASICS=(PATH HOME USER LOGNAME SHELL TMPDIR TERM LANG LC_ALL LC_CTYPE TZ
+  XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
+  HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+  SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS)
+# The model credentials and config locators of the review adapters
+# (backend/internal/reviewsandbox/env.go) that _HD_ENV_PASSTHROUGH does not
+# name, the session half and the profile of an AWS credential, where the go command
+# that fishhawkd runs (backend/internal/basedelta) finds its files, what docker
+# and podman need to reach their daemon (also over ssh), and the settings without a secret that a runner
+# started through the MCP route reads and _HD_ENV_PASSTHROUGH does not name.
+# A forge or runner credential is not here: .env has to assign it.
+_CHILD_ENV_SERVER=(ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL OPENAI_BASE_URL
+  GEMINI_API_KEY AGY_PROJECT AGY_CLI_DISABLE_AUTO_UPDATE AWS_SESSION_TOKEN
+  GOROOT GOPATH GOCACHE GOMODCACHE GOTOOLCHAIN GOPROXY GOPRIVATE GOSUMDB
+  GONOPROXY GONOSUMDB GOINSECURE GOAUTH GOENV GOFLAGS GOMAXPROCS GOMEMLIMIT
+  AWS_PROFILE AWS_DEFAULT_PROFILE AWS_CA_BUNDLE AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE
+  DOCKER_CONFIG DOCKER_CERT_PATH DOCKER_TLS_VERIFY DOCKER_TLS DOCKER_API_VERSION
+  CONTAINER_HOST CONTAINER_CONNECTION CONTAINER_SSHKEY CONTAINERS_CONF
+  CONTAINERS_CONF_OVERRIDE PODMAN_CONNECTIONS_CONF SSH_AUTH_SOCK KUBERNETES_SERVICE_HOST
+  FISHHAWK_ANTIGRAVITY_BIN FISHHAWK_ORPHAN_SWEEP FISHHAWK_STAGE_PORT_POOL
+  FISHHAWK_PREVIEW_ADDR FISHHAWK_FIXUP_RESUME FISHHAWK_GATE_SCOPED_PREPASS
+  FISHHAWK_LINEAGE_SEED_FROM_HEAD)
+# What pgx takes from the environment when a database address leaves it open
+# (pgconn parseEnvSettings): without it a start could migrate another database.
+_CHILD_ENV_POSTGRES=(PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGPASSFILE PGAPPNAME
+  PGCONNECT_TIMEOUT PGSSLMODE PGSSLKEY PGSSLCERT PGSSLCERTMODE PGSSLSNI PGSSLROOTCERT
+  PGSSLPASSWORD PGSSLNEGOTIATION PGTARGETSESSIONATTRS PGSERVICE PGSERVICEFILE PGTZ
+  PGOPTIONS PGMINPROTOCOLVERSION PGMAXPROTOCOLVERSION PGCHANNELBINDING PGREQUIREAUTH)
+# Credentials of other parties that .env may hold. fishhawkd reads neither.
+_CHILD_ENV_NEVER=(FISHHAWK_HUMAN_TOKEN FISHHAWK_DEV_HOST_DISPATCH_TOKEN)
+# Consents that count only from the shell that started scripts/dev (ADR-172,
+# ADR-161 D4). _child_env_exec sets them from the snapshots at the top.
+_CHILD_ENV_LAUNCH_ONLY=(FISHHAWK_ACCEPTANCE_CODEX_CHATGPT FISHHAWK_RUNNER_SPEC_PROVISIONERS)
+# The shell's own bookkeeping: left out without a word.
+_CHILD_ENV_NOISE=(_ PWD OLDPWD SHLVL)
+# _CHILD_ENV_AMBIENT: the names that came from the launching shell alone.
+typeset -ga _CHILD_ENV_AMBIENT _CHILD_ENV_LEFT_OUT
+_CHILD_ENV_AMBIENT=() _CHILD_ENV_LEFT_OUT=()
+typeset -g _CHILD_ENV_SNAPPED=0 _CHILD_ENV_REPORTED=0
+
+# 0 when <profile server|proxy> passes the variable <name> on.
+_child_env_listed() {
+  local profile="$1" name="$2"
+  if (( ${_CHILD_ENV_BASICS[(Ie)$name]} )); then return 0; fi
+  if [[ "$profile" != server ]]; then return 1; fi
+  if (( ${_CHILD_ENV_NEVER[(Ie)$name]} )); then return 1; fi
+  if (( ${_CHILD_ENV_LAUNCH_ONLY[(Ie)$name]} )); then return 1; fi
+  if (( ! ${_CHILD_ENV_AMBIENT[(Ie)$name]} )); then return 0; fi
+  case "$name" in
+    FISHHAWKD_*|OTEL_*|FISHHAWK_AGENT_ENV_*|FISHHAWK_ACCEPTANCE_ENV_*|FISHHAWK_ACCEPTANCE_PROVISIONER_*) return 0 ;;
+  esac
+  if (( ${_CHILD_ENV_SERVER[(Ie)$name]} || ${_CHILD_ENV_POSTGRES[(Ie)$name]} || ${_HD_ENV_PASSTHROUGH[(Ie)$name]}
+        || ${TRACE_STORE_VARS[(Ie)$name]} )); then return 0; fi
+  # As serve.go's parseReviewerEnvPassthrough: only the space AROUND a name goes.
+  local entry MATCH MBEGIN MEND
+  for entry in "${(@s:,:)${FISHHAWKD_REVIEWER_ENV_PASSTHROUGH:-}}"; do
+    if [[ "$entry" =~ "^[[:space:]]*${name}[[:space:]]*\$" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# Record which exported names come from the launching shell alone. Call it BEFORE
+# the first .env load; later calls do nothing. A subshell un-exports every name,
+# keeps the values, and loads .env under `set -a`: what is exported afterwards is
+# what .env assigns, with each condition in .env seeing the values the real load
+# sees. Only a condition that asks another program for such a variable (printenv
+# CI), or that would turn out differently at a later load, sees a difference; the
+# _CHILD_ENV_BASICS stay exported. Only names leave the
+# subshell, never a value or an error text. The locals have a prefix, because a
+# local hides an exported variable of the same name.
+_child_env_snapshot() {
+  local _ce_n _ce_out=""
+  local -a _ce_launched _ce_assigned
+  if (( _CHILD_ENV_SNAPPED )); then return 0; fi
+  _CHILD_ENV_SNAPPED=1
+  _ce_launched=(${(ko)parameters[(R)*export*]}) _ce_assigned=()
+  if [[ -f "${REPO_ROOT}/.env" ]]; then
+    _ce_out="$(
+      for _ce_n in "${_ce_launched[@]:|_CHILD_ENV_BASICS}"; do typeset -g +x -- "$_ce_n" 2>/dev/null; done
+      { set -a; source "${REPO_ROOT}/.env"; set +a; } >/dev/null 2>&1 || true
+      for _ce_n in "${_ce_launched[@]}"; do
+        if [[ "${parameters[$_ce_n]:-}" == *export* ]]; then print -r -- "$_ce_n"; fi
+      done
+    )" || true
+    _ce_assigned=(${(f)_ce_out})
+  fi
+  _CHILD_ENV_AMBIENT=("${(@)_ce_launched:|_ce_assigned}")
+  return 0
+}
+
+# Work out which exported names fishhawkd will not get. Call it AFTER the .env
+# load. A launch-only consent that the snapshots do not grant counts as left out.
+_child_env_plan() {
+  local _ce_n
+  _child_env_snapshot
+  _CHILD_ENV_LEFT_OUT=()
+  for _ce_n in ${(ko)parameters[(R)*export*]}; do
+    if (( ${_CHILD_ENV_NOISE[(Ie)$_ce_n]} )) || _child_env_listed server "$_ce_n"; then continue; fi
+    if [[ "$_ce_n" == FISHHAWK_ACCEPTANCE_CODEX_CHATGPT && "$_HD_CODEX_CHATGPT" == 1 ]]; then continue; fi
+    if [[ "$_ce_n" == FISHHAWK_RUNNER_SPEC_PROVISIONERS && -n "$_CHILD_ENV_PROVISIONERS" ]]; then continue; fi
+    _CHILD_ENV_LEFT_OUT+=("$_ce_n")
+  done
+  return 0
+}
+
+# Say which names fishhawkd does not get: names only. A name that looks like a
+# setting gets a warning, except the ones scripts/dev reads itself. The
+# _CHILD_ENV_NEVER names appear in the log only: .env would not help them.
+_child_env_report() {
+  local n
+  local -a names suspect consent
+  names=("${(@)_CHILD_ENV_LEFT_OUT:|_CHILD_ENV_NEVER}") suspect=()
+  consent=("${(@)names:*_CHILD_ENV_LAUNCH_ONLY}") names=("${(@)names:|_CHILD_ENV_LAUNCH_ONLY}")
+  if (( ${#consent} )); then
+    print -u2 -r -- "warning: ${consent[*]} has no effect here — it counts only when it is set in the shell that starts scripts/dev, not in .env (and the Codex one not beside a CI variable)"
+  fi
+  if (( ${#names} == 0 )); then return 0; fi
+  print -r -- "fishhawkd environment: left out ${#names} variable(s) of this shell (names only): ${names[*]}"
+  print -r -- "  set one in .env if fishhawkd, a reviewer or a run needs it (#6682)"
+  for n in "${names[@]}"; do
+    case "$n" in
+      FISHHAWK_DEV_*|FISHHAWK_HOST_DISPATCH_*|FISHHAWK_GOCACHE_*|FISHHAWK_K8S_*|FISHHAWK_RELOAD_*|FISHHAWK_MCP_SHIM_REGISTERED) ;;
+      FISHHAWK_*|AWS_*) suspect+=("$n") ;;
+    esac
+  done
+  if (( ${#suspect} )); then
+    print -u2 -r -- "warning: fishhawkd does not get these settings from this shell: ${suspect[*]} — put them in .env if it needs them"
+  fi
+  return 0
+}
+
+# One line per start, so that a name that turns out to be needed can be found
+# later: the time and the names, never a value.
+_child_env_log() {
+  print -r -- "$(date '+%Y-%m-%dT%H:%M:%S%z') fishhawkd left out: ${_CHILD_ENV_LEFT_OUT[*]:-none}" >> "${LOG_DIR}/fishhawkd-env.log" || true
+}
+
+# The report before a teardown: it loads .env in a subshell, so nothing leaks
+# into the reload. Informative only, never a refusal.
+_child_env_preview() {
+  _child_env_snapshot
+  (
+    if [[ -f "${REPO_ROOT}/.env" ]]; then
+      { set -a; source "${REPO_ROOT}/.env"; set +a; } >/dev/null 2>&1 || true
+    fi
+    _child_env_plan
+    _child_env_report
+  )
+}
+
+# Exec <cmd...> with only the exported variables that <profile> passes on. Call
+# it only in a subshell: it un-exports the others there. The exec keeps the
+# subshell's pid, which the callers record.
+_child_env_exec() {
+  local _ce_profile="$1" _ce_n
+  shift
+  for _ce_n in ${(k)parameters[(R)*export*]}; do
+    if ! _child_env_listed "$_ce_profile" "$_ce_n"; then typeset -g +x -- "$_ce_n" 2>/dev/null; fi
+  done
+  if [[ "$_ce_profile" == server && "$_HD_CODEX_CHATGPT" == 1 ]]; then
+    export FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1
+  fi
+  if [[ "$_ce_profile" == server && -n "$_CHILD_ENV_PROVISIONERS" ]]; then
+    export FISHHAWK_RUNNER_SPEC_PROVISIONERS="${_CHILD_ENV_PROVISIONERS#=}"
+  fi
   exec -- "$@"
 }
 
@@ -3679,6 +3876,8 @@ _wire_web_ui() {
 }
 
 cmd_up() {
+  # Before anything loads .env (#6682).
+  _child_env_snapshot
   # Before the .env load below, which could otherwise set the carrier.
   local shim_precomputed="$_SHIM_REGISTERED_PRECOMPUTED"
   _SHIM_REGISTERED_PRECOMPUTED=""
@@ -3718,6 +3917,13 @@ cmd_up() {
   else
     print "warning: .env not found — using current shell environment"
   fi
+
+  # What fishhawkd will not get from this shell (#6682): names only. A reload
+  # has already printed it, before its teardown.
+  _child_env_plan
+  if (( ! _CHILD_ENV_REPORTED )); then _child_env_report; fi
+  _CHILD_ENV_REPORTED=0
+  _child_env_log
 
   # Go build-cache advisory (#3901): non-fatal, after the .env load so the
   # FISHHAWK_GOCACHE_* knobs apply. Sampled estimate, never a full du walk.
@@ -3894,10 +4100,11 @@ cmd_up() {
 
   # Migrate
   print "applying migrations..."
-  "$BIN" migrate up
+  # In fishhawkd's own environment, so that both see the same settings (#6682).
+  ( _child_env_exec server "$BIN" migrate up )
 
   # Spawn. The per-spawn start nonce (#1018) is handed to the child via
-  # FISHHAWKD_START_NONCE (env-prefix form scopes it to the child only) and
+  # FISHHAWKD_START_NONCE (exported in the child's subshell only) and
   # persisted to NONCE_FILE so cmd_down's port fallback can later prove a
   # stale listener is ours.
   mkdir -p "${REPO_ROOT}/.fishhawk"
@@ -4016,7 +4223,8 @@ cmd_up() {
   fi
   # The Web UI on fishhawkd's own port (#6531). scripts/test-dev pins WU1-WU6.
   _wire_web_ui
-  FISHHAWKD_START_NONCE="$start_nonce" "${BIN}" serve --enable-child-completion-sweeper "${ops_monitor_flags[@]}" "${scheduler_flags[@]}" "${auto_start_flags[@]}" "${merge_outcome_flags[@]}" "${campaign_driver_flags[@]}" "${stall_watch_flags[@]}" >> "$LOG_FILE" 2>&1 &
+  ( export FISHHAWKD_START_NONCE="$start_nonce"
+    _child_env_exec server "${BIN}" serve --enable-child-completion-sweeper "${ops_monitor_flags[@]}" "${scheduler_flags[@]}" "${auto_start_flags[@]}" "${merge_outcome_flags[@]}" "${campaign_driver_flags[@]}" "${stall_watch_flags[@]}" ) >> "$LOG_FILE" 2>&1 &
   local pid=$!
   disown
   print "$pid" > "$PID_FILE"
@@ -4672,6 +4880,8 @@ _reload_wait_until_quiet() {
 # refusing; it is mutually exclusive with --force.
 cmd_reload() {
   print "reload: starting"
+  # Before anything loads .env (#6682).
+  _child_env_snapshot
 
   # --force and --when-quiet are THIS command's flags and are STRIPPED from
   # what is forwarded: cmd_up scans for --all/--start-deps and has no meaning
@@ -4704,6 +4914,9 @@ cmd_reload() {
     local q_interval="${FISHHAWK_RELOAD_QUIET_INTERVAL:-15}"
     local q_timeout="${FISHHAWK_RELOAD_QUIET_TIMEOUT:-3600}"
     if ! _reload_quiet_knobs_valid "$q_interval" "$q_timeout"; then
+      # A dispatcher that post-merge has already stopped: .env may have set these
+      # since post-merge checked them.
+      _host_dispatch_restore
       exit 2
     fi
     # Keep the host dispatcher paused for the WHOLE wait (E88.3 / #4527), so
@@ -4716,6 +4929,8 @@ cmd_reload() {
     if ! _reload_wait_until_quiet "$q_interval" "$q_timeout"; then
       _host_dispatch_disarm_interrupt_trap
       _host_dispatch_resume
+      # A dispatcher that post-merge has already stopped.
+      _host_dispatch_restore
       exit 1
     fi
   fi
@@ -4727,6 +4942,10 @@ cmd_reload() {
   local shim_state=""
   if ! shim_state="$(_detect_shim_registered_with_env)"; then shim_state=""; fi
   _SHIM_REGISTERED_PRECOMPUTED="$(_normalize_shim_state "$shim_state")"
+  # What the new fishhawkd will not get (#6682), while the old one still runs.
+  # Before the guards for the same reason: it loads .env.
+  _child_env_preview || true
+  _CHILD_ENV_REPORTED=1
   if (( when_quiet )); then
     _host_dispatch_disarm_interrupt_trap
   fi
@@ -4751,6 +4970,13 @@ cmd_reload() {
   # restart would lose. The RELOAD context ignores undispatched_child (#4077):
   # that hazard is post-merge's git pull, which reload never performs.
   if ! _refuse_on_restart_blockers "$force" "" reload; then
+    _host_dispatch_restore
+    exit 1
+  fi
+
+  # post-merge --expect (#6683), once more right before the teardown: the steps
+  # since the merge take minutes, and another session may have moved the checkout.
+  if [[ -n "$_PM_EXPECT" ]] && ! _post_merge_expect_state "$_PM_EXPECT"; then
     _host_dispatch_restore
     exit 1
   fi
@@ -4943,27 +5169,142 @@ _frontend_deps_refresh() {
   return 0
 }
 
+# post-merge --expect (#6683). Fetch, then compare origin/main with the commit
+# the operator checked. Moves nothing but the remote-tracking ref, and runs
+# before the dispatcher is paused, so a refusal leaves the stack as it was.
+_post_merge_expect_check() {
+  local want="$1" tip="" top="" dirty=""
+  # The commit must be the one of the checkout that is built. git works on the
+  # current directory, the build on REPO_ROOT.
+  if ! top="$(git rev-parse --show-toplevel 2>/dev/null)"; then top=""; fi
+  if [[ -n "${GIT_DIR+x}${GIT_WORK_TREE+x}${GIT_INDEX_FILE+x}${GIT_COMMON_DIR+x}${GIT_OBJECT_DIRECTORY+x}" || -z "$top" || "${top:A}" != "${REPO_ROOT:A}" ]]; then
+    print -u2 -r -- "error: post-merge --expect: run it inside the checkout it updates, ${REPO_ROOT}, without GIT_DIR or another git variable that names a repository — nothing was changed"
+    return 1
+  fi
+  if ! dirty="$(git status --porcelain --untracked-files=all 2>/dev/null)" || [[ -n "$dirty" ]]; then
+    print -u2 -r -- "error: post-merge --expect: the checkout has local changes, which would be built with ${want} — nothing was changed; commit or move them first"
+    return 1
+  fi
+  if ! git fetch origin '+refs/heads/main:refs/remotes/origin/main'; then
+    print -u2 -r -- "error: post-merge --expect ${want}: origin/main could not be fetched — nothing was changed"
+    return 1
+  fi
+  if ! tip="$(git rev-parse --verify -q 'refs/remotes/origin/main^{commit}' 2>/dev/null)"; then tip=""; fi
+  if [[ "$tip" != "$want" ]]; then
+    print -u2 -r -- "error: post-merge: origin/main is ${tip:-unreadable}, not the expected ${want} — nothing was changed; check the new commit and pass it to --expect"
+    return 1
+  fi
+  if ! git merge-base --is-ancestor refs/heads/main "$want" 2>/dev/null; then
+    print -u2 -r -- "error: post-merge: local main cannot be fast-forwarded to the expected ${want} — nothing was changed"
+    return 1
+  fi
+  return 0
+}
+
+# The commit that a running post-merge --expect installs; cmd_reload reads it.
+typeset -g _PM_EXPECT=""
+
+# 0 when main is checked out at the expected commit without local changes. git
+# cannot lock the checkout, so a change during the build itself is not seen.
+_post_merge_expect_state() {
+  local want="$1" branch="" dirty=""
+  if ! _post_merge_expect_head "$want"; then return 1; fi
+  if ! branch="$(git symbolic-ref --short -q HEAD 2>/dev/null)"; then branch=""; fi
+  if [[ "$branch" != main ]]; then
+    print -u2 -r -- "error: post-merge: the checkout is on ${branch:-no branch}, not on main — stopping before the rebuild, the migrations and the restart"
+    return 1
+  fi
+  if ! dirty="$(git status --porcelain --untracked-files=all 2>/dev/null)" || [[ -n "$dirty" ]]; then
+    print -u2 -r -- "error: post-merge: the checkout got local changes, which would be built with ${want} — stopping before the rebuild, the migrations and the restart"
+    return 1
+  fi
+  return 0
+}
+
+# 0 when HEAD is the expected commit.
+_post_merge_expect_head() {
+  local want="$1" head=""
+  if ! head="$(git rev-parse --verify -q HEAD 2>/dev/null)"; then head=""; fi
+  if [[ "$head" == "$want" ]]; then return 0; fi
+  print -u2 -r -- "error: post-merge: the checkout is at ${head:-an unreadable commit}, not the expected ${want} — stopping before the rebuild, the migrations and the restart"
+  return 1
+}
+
 # One-step post-merge walk: collapse the per-PR post-merge ritual into a single
-# invocation. Fast-forward-pull main, prune the merged local branch via the
+# invocation. Fast-forward-pull main (with --expect <commit>: to exactly that
+# commit, or refuse, #6683), prune the merged local branch via the
 # existing scripts/cleanup-merged, trim the Go build cache past its threshold
 # (guarded, non-fatal, #3901), optionally confirm a given issue is closed,
 # then run reload LAST so its built-in /healthz readiness gate (#628 — non-zero
 # exit + log tail on failure) and MCP-reconnect verdict (#612) are inherited and
 # the verdict is the command's final printed line. reload is the down-then-up
 # stack primitive this composes. An optional leading numeric arg is the issue
-# number to confirm closed (warn-only, non-fatal); remaining flags (--start-deps,
-# a redundant --all) forward to cmd_reload unchanged. When the pull changes
-# scripts/dev, the walk re-execs the pulled copy (#5224, _post_merge_reexec),
-# and after the cache step it refreshes an existing frontend/ or site/ install
-# whose lockfile moved (_frontend_deps_refresh).
+# number to confirm closed (warn-only, non-fatal); --start-deps, --force,
+# --when-quiet and a redundant --all forward to cmd_reload unchanged, and any
+# other argument is refused, so that a misspelt --expect cannot pass unseen.
+# When the pull changes scripts/dev, the walk re-execs the pulled copy (#5224,
+# _post_merge_reexec), and after the cache step it refreshes an existing
+# frontend/ or site/ install whose lockfile moved (_frontend_deps_refresh).
 cmd_post_merge() {
   # The original argv, kept for a re-exec: the issue number is shifted below.
   local -a pm_orig_argv
   pm_orig_argv=("$@")
   print "post-merge: starting"
+  _child_env_snapshot
   # Validate and clear a re-exec hand-off BEFORE the quiesce (#5224), so a
   # carried dispatcher-restore flag is in place for every refusal below.
   _post_merge_adopt_handoff
+
+  # Arguments. After the hand-off, so that a refusal in a re-executed walk still
+  # restarts the dispatcher the old process stopped.
+  local pm_arg pm_force=0 pm_quiet=0 pm_expect="" pm_bad="" issue=""
+  local -a pm_fwd
+  pm_fwd=()
+  while (( $# )); do
+    pm_arg="$1"; shift
+    case "$pm_arg" in
+      --expect)
+        if [[ -n "$pm_expect" ]]; then pm_bad="--expect was given twice"; break; fi
+        pm_expect="${1:-}"
+        if [[ ! "$pm_expect" =~ '^[0-9a-f]{40}$' ]]; then pm_bad="--expect needs a full 40-digit commit"; break; fi
+        shift
+        ;;
+      --force) pm_force=1; pm_fwd+=("$pm_arg") ;;
+      --when-quiet) pm_quiet=1; pm_fwd+=("$pm_arg") ;;
+      --start-deps|--all) pm_fwd+=("$pm_arg") ;;
+      <->)
+        if [[ -n "$issue" ]]; then pm_bad="more than one issue number"; break; fi
+        issue="$pm_arg"
+        ;;
+      *) pm_bad="unknown argument '${pm_arg}'"; break ;;
+    esac
+  done
+  # What reload would refuse, before the dispatcher is stopped and main moves.
+  if [[ -z "$pm_bad" ]] && (( pm_quiet && pm_force )); then
+    pm_bad="--when-quiet and --force are mutually exclusive"
+  fi
+  if [[ -z "$pm_bad" ]] && (( pm_quiet )) \
+     && ! _reload_quiet_knobs_valid "${FISHHAWK_RELOAD_QUIET_INTERVAL:-15}" "${FISHHAWK_RELOAD_QUIET_TIMEOUT:-3600}"; then
+    _host_dispatch_restore
+    exit 2
+  fi
+  if [[ -n "$pm_bad" ]]; then
+    print -u2 -r -- "usage: scripts/dev post-merge [<issue>] [--expect <commit>] [--start-deps] [--force]: ${pm_bad}"
+    _host_dispatch_restore
+    exit 2
+  fi
+
+  # The expected commit (#6683), before anything is paused, stopped or moved.
+  if [[ -n "$pm_expect" ]]; then
+    if (( _PM_REEXECD )); then
+      if ! _post_merge_expect_head "$pm_expect"; then
+        _host_dispatch_restore
+        exit 1
+      fi
+    elif ! _post_merge_expect_check "$pm_expect"; then
+      exit 1
+    fi
+  fi
 
   # Live-run guard (#2897) at the top — after only the host dispatcher quiesce,
   # before git checkout/pull and cleanup-merged — so a refusal never leaves
@@ -4971,10 +5312,6 @@ cmd_post_merge() {
   # --force is NOT stripped here: it is forwarded to cmd_reload (which strips
   # it), whose own re-scan is a cheap idempotent second check that also catches
   # a runner started during the pull.
-  local pm_arg pm_force=0
-  for pm_arg in "$@"; do
-    if [[ "$pm_arg" == "--force" ]]; then pm_force=1; fi
-  done
   # Host dispatcher quiesce (E88.3 / #4527) before the scan, as in cmd_reload.
   # cmd_reload's own quiesce is then a no-op, and a refusal there restores the
   # dispatcher through the persisted _HD_RESTORE.
@@ -4995,12 +5332,6 @@ cmd_post_merge() {
     exit 1
   fi
 
-  local issue=''
-  if [[ "${1:-}" == <-> ]]; then
-    issue="$1"
-    shift
-  fi
-
   # Sync main. --ff-only refuses a non-fast-forward merge, so a diverged local
   # main exits non-zero (ZERR trap reports the site) rather than silently landing
   # a merge commit or proceeding onto a stale tree. git pull updates the reflog,
@@ -5013,10 +5344,26 @@ cmd_post_merge() {
     print "post-merge: re-executed after the pull; not repeating checkout and pull"
     pm_base="$_PM_RANGE_BASE"
   else
-    git checkout main
+    if [[ -n "$pm_expect" ]]; then
+      if ! git checkout main; then
+        _host_dispatch_restore
+        exit 1
+      fi
+    else
+      git checkout main
+    fi
     if ! pm_base="$(git rev-parse --verify -q HEAD 2>/dev/null)"; then pm_base=""; fi
     if ! pm_pre_blob="$(git rev-parse --verify -q HEAD:scripts/dev 2>/dev/null)"; then pm_pre_blob=""; fi
-    git pull --ff-only origin main
+    if [[ -n "$pm_expect" ]]; then
+      # Exactly the expected commit, with no second fetch: a merge that landed
+      # since the comparison cannot get in.
+      if ! git merge --ff-only "$pm_expect" || ! _post_merge_expect_head "$pm_expect"; then
+        _host_dispatch_restore
+        exit 1
+      fi
+    else
+      git pull --ff-only origin main
+    fi
     if ! pm_post_blob="$(git rev-parse --verify -q HEAD:scripts/dev 2>/dev/null)"; then pm_post_blob=""; fi
     pm_decision="$(_post_merge_reexec_decide "$pm_pre_blob" "$pm_post_blob" "$_PM_REEXECD" "${FISHHAWK_DEV_POST_MERGE_REEXEC-}")"
     case "$pm_decision" in
@@ -5032,7 +5379,14 @@ cmd_post_merge() {
   # Prune the merged branch. cleanup-merged self-fetches origin/main and deletes
   # only branches that are ancestors of origin/main, so it is safe to call
   # unconditionally and never deletes main. Reuse, do not reimplement.
-  "${REPO_ROOT}/scripts/cleanup-merged"
+  # With --expect there is no second fetch, and a failure only keeps branches.
+  if [[ -n "$pm_expect" ]]; then
+    if ! "${REPO_ROOT}/scripts/cleanup-merged" --no-fetch; then
+      print -u2 "warning: post-merge: cleanup-merged failed — merged branches may remain"
+    fi
+  else
+    "${REPO_ROOT}/scripts/cleanup-merged"
+  fi
 
   # Go build-cache bound (#3901): past the threshold, the GUARDED trim. It runs
   # only here — after the live-run refusal above, the pull and cleanup-merged —
@@ -5064,7 +5418,8 @@ cmd_post_merge() {
 
   # reload LAST: forces --all, gates the spawn on _await_healthz (log tail +
   # exit 1 on failure), and prints the MCP reconnect verdict as its final line.
-  cmd_reload "$@"
+  _PM_EXPECT="$pm_expect"
+  cmd_reload "${pm_fwd[@]}"
 }
 
 # Local Kubernetes bring-up against Docker Desktop's cluster. Detects the
@@ -6594,6 +6949,19 @@ _gocache_live_guard() {
   return 1
 }
 
+# 0 when this process may trim <dir>. A test that sources scripts/dev, or a
+# throwaway repository with a copy of it, must never reach the host's cache: it
+# may trim only one below the temp directory. A real checkout has a go.work.
+typeset -g _DEV_AS_LIB=0
+if [[ -n "${DEV_LIB_ONLY:-}" ]]; then _DEV_AS_LIB=1; fi
+_gocache_trim_allowed() {
+  local dir="$1" tmp="${TMPDIR:-/tmp}"
+  if (( ! _DEV_AS_LIB )) && [[ -f "${REPO_ROOT}/go.work" ]]; then return 0; fi
+  if [[ "${dir:A}" == "${tmp:A}"/* ]]; then return 0; fi
+  print -u2 "error: refusing to trim '${dir}': scripts/dev was sourced as a library, or ${REPO_ROOT} is not a Fishhawk checkout (no go.work), so only a cache below the temp directory may be trimmed"
+  return 1
+}
+
 # The trim primitive. Args: <dir> <floor hours> <dry_run 0|1>
 # Refuses (return 1) on an invalid floor (gocache_floor_invalid) or a directory
 # without Go's README marker. Otherwise deletes ONLY cache entries — depth-2
@@ -6605,6 +6973,7 @@ _gocache_live_guard() {
 # removed under dry_run).
 _gocache_trim() {
   local dir="$1" hours="$2" dry_run="${3:-0}"
+  if (( ! dry_run )) && ! _gocache_trim_allowed "$dir"; then return 1; fi
   if ! _gocache_floor_valid "$hours"; then
     print -u2 "error: gocache_floor_invalid: trim floor '${hours}' (FISHHAWK_GOCACHE_TRIM_HOURS) must be an integer number of hours >= ${_GOCACHE_MIN_TRIM_HOURS} — refusing to trim (an invalid floor never falls back to a default or to trimming everything)"
     return 1
@@ -7848,7 +8217,7 @@ cmd_watch() {
 }
 
 _usage() {
-  print -u2 "usage: scripts/dev <up [--all] [--start-deps]|reload [--all] [--start-deps] [--force|--when-quiet]|post-merge [<issue>] [--start-deps] [--force]|preview <sha-or-ref> [--seed <scenario>]|preview-down|sweep [--days N] [--yes] [--dry-run]|gocache [--trim] [--dry-run]|k8s|k8s-down|down|watch <start|status|stop> --repo <owner/name> ...>"
+  print -u2 "usage: scripts/dev <up [--all] [--start-deps]|reload [--all] [--start-deps] [--force|--when-quiet]|post-merge [<issue>] [--expect <commit>] [--start-deps] [--force]|preview <sha-or-ref> [--seed <scenario>]|preview-down|sweep [--days N] [--yes] [--dry-run]|gocache [--trim] [--dry-run]|k8s|k8s-down|down|watch <start|status|stop> --repo <owner/name> ...>"
   print -u2 ""
   print -u2 "  sweep removes merged-clean operator worktrees under .claude/worktrees"
   print -u2 "  (never a dirty one, never the current worktree) and prunes aged run/tmp"
@@ -7871,6 +8240,8 @@ _usage() {
   print -u2 "  + MCP reconnect verdict are inherited). When the pull changes"
   print -u2 "  scripts/dev itself, post-merge re-execs the pulled copy with the same"
   print -u2 "  arguments; FISHHAWK_DEV_POST_MERGE_REEXEC=0 keeps the loaded copy."
+  print -u2 "  --expect <commit> updates to exactly that commit: it refuses before it"
+  print -u2 "  moves anything when origin/main is another one (#6683)."
   print -u2 ""
   print -u2 "  reload is the down-then-up stack primitive post-merge composes; plain up"
   print -u2 "  no-ops when fishhawkd is already running and so never rebuilds."
