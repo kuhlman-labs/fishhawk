@@ -459,6 +459,27 @@ func DeployAheadNotSucceeded(stages []*run.Stage, target *run.Stage) *run.Stage 
 	return nil
 }
 
+// PlanAheadNotSucceeded returns the first plan stage sequenced BEFORE target
+// that has not succeeded, or nil. Stages behind a plan stage work from its
+// approved plan, so none of them starts before the plan stage has succeeded.
+//
+// Pure like DeployAheadNotSucceeded, and enforced by the same admission
+// surfaces: Advance, TryShortCircuitAcceptance and the host-dispatch marker.
+// They read the stages before they start one, and the answer still holds then:
+// the repository never moves a plan stage out of succeeded
+// (run.ErrPlanStageSettled).
+func PlanAheadNotSucceeded(stages []*run.Stage, target *run.Stage) *run.Stage {
+	if target == nil {
+		return nil
+	}
+	for _, s := range stages {
+		if s != nil && s.Type == run.StageTypePlan && s.Sequence < target.Sequence && s.State != run.StageStateSucceeded {
+			return s
+		}
+	}
+	return nil
+}
+
 // Outcome describes what Advance did. Useful for telemetry and
 // for callers (the approval handler) that want to react to
 // "run completed" vs "next stage dispatched."
@@ -689,14 +710,26 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, mode advanc
 	// so on this path the hold fires on an in-flight deploy. Placed BEFORE the
 	// deploy pre-execution park, so a SECOND deploy stage behind an in-flight
 	// first deploy also stays `pending` rather than parking at
-	// awaiting_deploy_approval. Deliberately deploy-scoped: no other
-	// predecessor type holds a later stage here.
+	// awaiting_deploy_approval. A plan stage holds later stages the same way
+	// (PlanAheadNotSucceeded below); no other predecessor type does.
 	if held := DeployAheadNotSucceeded(stages, next); held != nil {
 		o.logger().LogAttrs(ctx, slog.LevelInfo, "orchestrator advance no-op: stage held behind an unsucceeded deploy stage",
 			slog.String("run_id", r.ID.String()),
 			slog.String("stage_id", next.ID.String()),
 			slog.String("deploy_stage_id", held.ID.String()),
 			slog.String("deploy_state", string(held.State)),
+		)
+		return OutcomeNoOp, nil
+	}
+
+	// The walk also passes a plan stage that is dispatched, running or at its
+	// gate. The stages behind it wait until it has succeeded.
+	if held := PlanAheadNotSucceeded(stages, next); held != nil {
+		o.logger().LogAttrs(ctx, slog.LevelInfo, "orchestrator advance no-op: stage held until the plan stage has succeeded",
+			slog.String("run_id", r.ID.String()),
+			slog.String("stage_id", next.ID.String()),
+			slog.String("plan_stage_id", held.ID.String()),
+			slog.String("plan_state", string(held.State)),
 		)
 		return OutcomeNoOp, nil
 	}
@@ -2241,6 +2274,10 @@ func (o *Orchestrator) TryShortCircuitAcceptance(ctx context.Context, runID, sta
 	r, stages, target, err := o.readAcceptance(ctx, runID, stageID)
 	if err != nil || target == nil {
 		return nil, false, err
+	}
+	// The host-dispatch marker, called next, refuses the same stage and says why.
+	if PlanAheadNotSucceeded(stages, target) != nil {
+		return nil, false, nil
 	}
 
 	hold, err := o.AcceptanceFanInHold(ctx, r, stages, target)

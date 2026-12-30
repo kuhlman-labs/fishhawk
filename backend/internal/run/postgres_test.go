@@ -4661,10 +4661,9 @@ func TestTransitionStage_RefusesSupersedeForUnadmittedPair(t *testing.T) {
 		},
 	}
 
-	r := makeRun(t, repo)
-	for i, tc := range cases {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := makeTypedStage(t, repo, r.ID, i, tc.stageType)
+			s := makeTypedStage(t, repo, makeRun(t, repo).ID, 0, tc.stageType)
 			for _, to := range tc.park {
 				if _, err := repo.TransitionStage(ctx, s.ID, to, nil); err != nil {
 					t.Fatalf("park → %s: %v", to, err)
@@ -5456,7 +5455,7 @@ func TestPostgres_StageTerminalObserver_FiresOnTerminalOnly(t *testing.T) {
 
 	// Clearing the observer stops the calls.
 	repo.(run.StageTerminalObservable).SetStageTerminalObserver(nil)
-	s2 := makeStage(t, repo, r.ID, 1)
+	s2 := makeStage(t, repo, makeRun(t, repo).ID, 0)
 	for _, to := range []run.StageState{run.StageStateDispatched, run.StageStateRunning, run.StageStateSucceeded} {
 		if _, err := repo.TransitionStage(ctx, s2.ID, to, nil); err != nil {
 			t.Fatalf("→%s: %v", to, err)

@@ -262,8 +262,9 @@ func (s *Server) handleRevisePlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Record the plan_revised audit entry (carrying the binding constraint
-	// the plan prompt renderer reads back) via the OnAdmit hook, which fires
-	// after the gate + budget decision but BEFORE the stage is re-opened.
+	// the plan prompt renderer reads back) after the gate + budget decision, in
+	// the transaction that re-opens the stage (Entry). A repository without
+	// run.PlanReviser records it BEFORE the re-opening, via OnAdmit.
 	// This is the #1099 fix-up ordering: the prompt path loads the constraint
 	// EXCLUSIVELY from this entry, so were the transition to land first and
 	// the append to fail best-effort, the orchestrator would re-dispatch a
@@ -275,8 +276,12 @@ func (s *Server) handleRevisePlan(w http.ResponseWriter, r *http.Request) {
 		MaxPasses:           defaultMaxRevisePasses,
 		ForceAdditionalPass: reqBody.ForceAdditionalPass,
 		HardCeiling:         defaultReviseCeiling,
+		Read:                stage,
 		OnAdmit: func(d *run.ReviseDecision) error {
 			return s.writeReviseAudit(r, d, constraint, priorPasses, assessment)
+		},
+		Entry: func(d *run.ReviseDecision) audit.ChainAppendParams {
+			return reviseAuditEntry(r, d, constraint, priorPasses, assessment)
 		},
 	})
 	if err != nil {
@@ -297,12 +302,19 @@ func (s *Server) handleRevisePlan(w http.ResponseWriter, r *http.Request) {
 				reviseBudgetExhaustedMessage(err), map[string]any{"max_passes": defaultMaxRevisePasses, "used": priorPasses})
 			return
 		case errors.Is(err, run.ErrReviseNotApplicable):
+			// The stage may have left its gate since the read above.
+			var moved run.StageStateChangedError
+			if errors.As(err, &moved) {
+				stage.State = moved.Actual
+			} else if cur, gerr := s.cfg.RunRepo.GetStage(r.Context(), stageID); gerr == nil {
+				stage = cur
+			}
 			s.writeError(w, r, http.StatusConflict, "revise_not_applicable",
 				err.Error(),
 				map[string]any{"stage_type": string(stage.Type), "stage_state": string(stage.State)})
 			return
-		case errors.Is(err, errReviseAuditAppendFailed):
-			// The pre-transition audit append failed, so the stage was NEVER
+		case errors.Is(err, errReviseAuditAppendFailed), errors.Is(err, run.ErrReviseNotRecorded):
+			// The audit append failed, so the stage was NEVER
 			// re-opened — the gate is intact and the operator can retry. Fail
 			// loud rather than re-dispatch a constraint-less plan (#1099).
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
@@ -578,7 +590,23 @@ var errReviseAuditAppendFailed = errors.New("append plan_revised audit entry fai
 // re-plan prompt's revision base was (or was not) elided, and by how much. A
 // nil assessment (no loadable plan artifact) leaves the key absent, so
 // existing payload readers and fixtures are unchanged.
+//
+// It is the path of repositories without run.PlanReviser. Postgres appends the
+// same entry in the transaction that re-opens the stage.
 func (s *Server) writeReviseAudit(r *http.Request, dec *run.ReviseDecision, constraint string, priorPasses int, assessment *prompt.RevisionBaseAssessment) error {
+	if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), reviseAuditEntry(r, dec, constraint, priorPasses, assessment)); err != nil {
+		s.cfg.Logger.Error("audit append failed for revise",
+			"run_id", dec.Stage.RunID,
+			"stage_id", dec.Stage.ID,
+			"error", err.Error(),
+		)
+		return fmt.Errorf("%w: %v", errReviseAuditAppendFailed, err)
+	}
+	return nil
+}
+
+// reviseAuditEntry builds the plan_revised entry.
+func reviseAuditEntry(r *http.Request, dec *run.ReviseDecision, constraint string, priorPasses int, assessment *prompt.RevisionBaseAssessment) audit.ChainAppendParams {
 	id := IdentityFrom(r.Context())
 	subject := id.Subject
 	if subject == "" {
@@ -603,7 +631,7 @@ func (s *Server) writeReviseAudit(r *http.Request, dec *run.ReviseDecision, cons
 	}
 	payload, _ := json.Marshal(fields)
 
-	if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+	return audit.ChainAppendParams{
 		RunID:        dec.Stage.RunID,
 		StageID:      &dec.Stage.ID,
 		Timestamp:    time.Now().UTC(),
@@ -611,13 +639,5 @@ func (s *Server) writeReviseAudit(r *http.Request, dec *run.ReviseDecision, cons
 		ActorKind:    &actorKind,
 		ActorSubject: &subject,
 		Payload:      payload,
-	}); err != nil {
-		s.cfg.Logger.Error("audit append failed for revise",
-			"run_id", dec.Stage.RunID,
-			"stage_id", dec.Stage.ID,
-			"error", err.Error(),
-		)
-		return fmt.Errorf("%w: %v", errReviseAuditAppendFailed, err)
 	}
-	return nil
 }

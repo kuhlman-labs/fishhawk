@@ -202,7 +202,7 @@ func RedriveChildTx(ctx context.Context, tx pgx.Tx, target RecoveryTarget) (*Red
 		return nil, fmt.Errorf("%w: first implement failure is not category B", ErrRedriveNotApplicable)
 	}
 	q := rundb.New(tx)
-	decision.Stage, err = retryLockedStage(ctx, q, stage.ID, stage.State, StageStatePending)
+	decision.Stage, err = retryLockedStage(ctx, tx, stage.ID, stage.State, StageStatePending)
 	if err != nil {
 		return nil, fmt.Errorf("RedriveChild: reset implement stage failed → pending: %w", err)
 	}

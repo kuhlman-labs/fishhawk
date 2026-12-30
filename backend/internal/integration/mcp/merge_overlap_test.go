@@ -236,6 +236,9 @@ func TestE2E_MergeRun_OverlapGuard(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("ship B's plan status = %d, want 201", resp.StatusCode)
 	}
+	if _, err := fx.runRepo.TransitionStage(ctx, bPlan.ID, runpkg.StageStateSucceeded, nil); err != nil {
+		t.Fatalf("B's plan → succeeded: %v", err)
+	}
 	bImpl := stage(b, 2, runpkg.StageTypeImplement)
 	walkToRunning(t, ctx, fx, bImpl.ID)
 	if _, err := auditRepo.AppendChained(ctx, audit.ChainAppendParams{

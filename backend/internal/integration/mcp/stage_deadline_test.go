@@ -95,13 +95,15 @@ func TestE2E_StageDeadline_RemainingBudgetOnWaitStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
-	if _, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
+	planStage, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
 		RunID: r.ID, Sequence: 1, Type: runpkg.StageTypePlan,
 		ExecutorKind: runpkg.ExecutorAgent, ExecutorRef: "fishhawk/runner@v1",
 		RequiresApproval: true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateStage(plan): %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	implStage, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
 		RunID: r.ID, Sequence: 2, Type: runpkg.StageTypeImplement,
 		ExecutorKind: runpkg.ExecutorAgent, ExecutorRef: "fishhawk/runner@v1",
@@ -203,12 +205,14 @@ func TestE2E_StageDeadline_RedispatchReportsPerAttemptBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
-	if _, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
+	planStage, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
 		RunID: r.ID, Sequence: 1, Type: runpkg.StageTypePlan,
 		ExecutorKind: runpkg.ExecutorAgent, ExecutorRef: "fishhawk/runner@v1", RequiresApproval: true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateStage(plan): %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	implStage, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
 		RunID: r.ID, Sequence: 2, Type: runpkg.StageTypeImplement,
 		ExecutorKind: runpkg.ExecutorAgent, ExecutorRef: "fishhawk/runner@v1",
@@ -317,12 +321,14 @@ func TestE2E_StageDeadline_GatePhaseReportsGateBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
-	if _, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
+	planStage, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
 		RunID: r.ID, Sequence: 1, Type: runpkg.StageTypePlan,
 		ExecutorKind: runpkg.ExecutorAgent, ExecutorRef: "fishhawk/runner@v1", RequiresApproval: true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateStage(plan): %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	implStage, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
 		RunID: r.ID, Sequence: 2, Type: runpkg.StageTypeImplement,
 		ExecutorKind: runpkg.ExecutorAgent, ExecutorRef: "fishhawk/runner@v1",
@@ -467,4 +473,14 @@ func implementDeadlineStatus(t *testing.T, ctx context.Context, session *mcp.Cli
 	}
 	decodeStructured(t, result, &out)
 	return out.ImplementStageWaitStatus
+}
+
+// finishPlan walks a plan stage to succeeded: a later stage starts only then.
+func finishPlan(t *testing.T, ctx context.Context, repo runpkg.Repository, id uuid.UUID) {
+	t.Helper()
+	for _, to := range []runpkg.StageState{runpkg.StageStateDispatched, runpkg.StageStateRunning, runpkg.StageStateSucceeded} {
+		if _, err := repo.TransitionStage(ctx, id, to, nil); err != nil {
+			t.Fatalf("plan stage → %s: %v", to, err)
+		}
+	}
 }

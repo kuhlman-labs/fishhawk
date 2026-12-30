@@ -684,6 +684,8 @@ stages:
 
 The hold keys on the stage **behind** a deploy, not on the acceptance type, so it also applies to a **second deploy stage**: behind a not-yet-succeeded first deploy, the second stays `pending` — it is not parked at `awaiting_deploy_approval` until the first has succeeded. Post-deploy acceptance is **staging-only** in E35 (ADR-053 Decision fork 3).
 
+A `plan` stage holds the stages declared after it in the same way: none of them starts before the plan stage has `succeeded`, which includes its approval gate. The host-dispatch marker answers `409 dispatch_not_admissible` with reason `plan_not_succeeded`, or `earlier_stage_failed` if the plan stage failed.
+
 **Deployed-target identity (E35.2 / #1599).** Before the acceptance agent spawns, the runner's identity gate probes the first declared target host's `/healthz` and compares its `git_sha` against the stage's expected head. For a post-deploy acceptance stage that expectation is the **deployed build's commit SHA**, read from the consumed deploy stage's `deployment` artifacts — never a PR head:
 
 - **Source.** The artifact's `sha` (a full 40- or 64-hex commit SHA), else its `ref` when that is itself a full 40- or 64-hex SHA. The deploy reconciler fills `sha` from the polled delegate workflow run's `head_sha`, because its `ref` is the dispatch `git_ref` (e.g. `main`), a symbolic name the probe can never match. **Assumption:** the delegate pipeline deploys its own head commit. A pipeline that deploys a different build (an image tag passed as an input, say) makes the probe report **stale** — a fail-closed direction.

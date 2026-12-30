@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 )
 
 // ErrReviseNotApplicable is returned by RevisePlanStage when the stage's
@@ -93,6 +95,28 @@ type ReviseOptions struct {
 	// re-opening (and re-dispatching) it with no constraint on record
 	// (#1099). A nil hook preserves the plain transition-only behaviour.
 	OnAdmit func(*ReviseDecision) error
+
+	// Entry, when non-nil, builds the audit entry for the revise. On a
+	// repository with PlanReviser it replaces OnAdmit: the entry and the
+	// re-opening are one transaction, so a refused revise records nothing.
+	Entry func(*ReviseDecision) audit.ChainAppendParams
+
+	// Read is the stage row the counts above were taken for. A stage in a newer
+	// attempt is refused, so a revise never re-opens a plan it did not assess.
+	Read *Stage
+}
+
+// ErrReviseNotRecorded reports that the audit entry of a revise could not be
+// appended, and the stage is still at its gate.
+var ErrReviseNotRecorded = errors.New("revise not recorded")
+
+// PlanReviser is an OPTIONAL capability on the concrete postgres repo: it moves
+// a plan stage from awaiting_approval to pending and appends p in one
+// transaction. A stage that left the gate, or came back to it in a later
+// attempt than expectedAttempt, is a StageStateChangedError or a
+// StageAttemptChangedError and changes nothing.
+type PlanReviser interface {
+	RevisePlanStageAndAppend(ctx context.Context, stageID uuid.UUID, expectedAttempt string, p audit.ChainAppendParams) (*Stage, error)
 }
 
 // ReviseDecision summarizes what RevisePlanStage did, for the audit
@@ -162,10 +186,11 @@ type ReviseDecision struct {
 // The rendered operator constraint and the prior-plan base are the
 // handler's responsibility (they require the audit log + artifact store,
 // which run does not depend on); RevisePlanStage owns only the
-// state-machine and bound decisions. The handler hooks its durable
-// recording in via ReviseOptions.OnAdmit, which runs after the bound
-// decision but BEFORE the transition so the constraint is on record
-// before the stage is re-opened (#1099).
+// state-machine and bound decisions. The handler supplies the durable
+// record via ReviseOptions.Entry, which PlanReviser commits together with the
+// transition. A repository without it runs ReviseOptions.OnAdmit after the
+// bound decision but BEFORE the transition. Either way the stage is never
+// re-opened without the constraint on record (#1099).
 func RevisePlanStage(ctx context.Context, repo Repository, stageID uuid.UUID, opts ReviseOptions) (*ReviseDecision, error) {
 	stage, err := repo.GetStage(ctx, stageID)
 	if err != nil {
@@ -175,6 +200,10 @@ func RevisePlanStage(ctx context.Context, repo Repository, stageID uuid.UUID, op
 	if stage.Type != StageTypePlan {
 		return nil, fmt.Errorf("%w: stage is type %q (only a plan stage can be revised)",
 			ErrReviseNotApplicable, stage.Type)
+	}
+	attempt := StageAttemptToken(stage.DispatchedAt)
+	if opts.Read != nil && StageAttemptToken(opts.Read.DispatchedAt) != attempt {
+		return nil, fmt.Errorf("%w: the stage is in a newer attempt than the one this revise was decided on", ErrReviseNotApplicable)
 	}
 	if stage.State != StageStateAwaitingApproval {
 		return nil, fmt.Errorf("%w: stage is in state %q (only a plan stage parked at its approval gate can be revised)",
@@ -212,6 +241,20 @@ func RevisePlanStage(ctx context.Context, repo Repository, stageID uuid.UUID, op
 		Stage:           stage, // pre-transition; OnAdmit reads ID/RunID only
 		RemainingBudget: remaining,
 		Forced:          forced,
+	}
+
+	if reviser, ok := repo.(PlanReviser); ok && opts.Entry != nil {
+		updated, err := reviser.RevisePlanStageAndAppend(ctx, stageID, attempt, opts.Entry(dec))
+		var state StageStateChangedError
+		var newer StageAttemptChangedError
+		if errors.As(err, &state) || errors.As(err, &newer) {
+			return nil, fmt.Errorf("%w: the stage left its approval gate in the meantime (%w)", ErrReviseNotApplicable, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("RevisePlanStage: %s → pending: %w", priorState, err)
+		}
+		dec.Stage = updated
+		return dec, nil
 	}
 
 	// Durably record the revise BEFORE re-opening the stage (#1099): the plan
