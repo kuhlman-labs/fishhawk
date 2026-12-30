@@ -259,7 +259,7 @@ workflows:
 
 How the variable reaches fishhawkd — it is read from the **process environment of `fishhawkd` itself**, not the runner host and not the MCP host:
 
-- Shell / systemd: `export DEPLOY_TRIGGER_TOKEN=glptt-…` in the environment that spawns `fishhawkd` (or an `Environment=` line in the unit).
+- Shell / systemd: `export DEPLOY_TRIGGER_TOKEN=glptt-…` in the environment that spawns `fishhawkd` (or an `Environment=` line in the unit). With `scripts/dev`, put it in `.env`: fishhawkd does not get it from the shell.
 - Helm chart (`deploy/helm/fishhawk`): add the key to the Secret the workloads consume via `envFrom` — in the default `secrets.mode: existing` that is your `existingSecret` (`fishhawk-secrets`); `externalSecrets` mode adds a `data[]` entry; dev-only `chartManaged` reads `secrets.values`. The `envFrom` wiring puts every key of that Secret into fishhawkd's environment, so no template change is needed.
 
 The name is refused at run admission if it starts with `FISHHAWKD_` or `FISHHAWK_` (Fishhawk's own configuration namespace — a committed spec could otherwise exfiltrate fishhawkd's database URL or forge token), and `secret_field` is refused if it collides with a reserved trigger-body key (`fishhawk_run_id`, `fishhawk_stage_id`, `fishhawk_rollback`, `repo`, `workflow_id`, `variables`). Both refusals are server-side only (`POST /v0/runs`); `fishhawk validate` accepts such a spec. An unset or empty variable at dispatch fails the deploy stage category C with a `deployment_dispatch_failed` row naming the variable — no request leaves the process. For a target that authenticates by header instead, drop `secret_field`: the value rides `PRIVATE-TOKEN` by default, or the header you name in `secret_header`.
