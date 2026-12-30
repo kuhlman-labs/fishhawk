@@ -330,24 +330,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// exists for this stage; refuse every other upload with 409 stage_terminal
 	// before validation, coercion, ticket guard, or any side effect.
 	if stage.State.IsTerminal() {
-		contentHash := sha256Hex(body)
-		if existing, err := s.cfg.ArtifactRepo.GetByHash(r.Context(), stageID, contentHash); err == nil {
-			s.writeJSON(w, r, http.StatusOK, planResponse{
-				ID:            existing.ID,
-				StageID:       existing.StageID,
-				ContentHash:   existing.ContentHash,
-				SchemaVersion: deref(existing.SchemaVersion),
-				Idempotent:    true,
-			})
-			return
-		} else if !errors.Is(err, artifact.ErrNotFound) {
-			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-				"check existing plan failed", map[string]any{"error": err.Error()})
-			return
-		}
-		s.writeError(w, r, http.StatusConflict, "stage_terminal",
-			"plan stage is no longer accepting uploads",
-			map[string]any{"stage_id": stageID.String(), "state": string(stage.State)})
+		s.answerTerminalPlanUpload(w, r, stageID, sha256Hex(body), string(stage.State))
 		return
 	}
 
@@ -586,12 +569,21 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		SchemaVersion: &schemaVersion,
 		Content:       json.RawMessage(body),
 		ContentHash:   contentHash,
+
+		RefuseStageStates: terminalStageStates,
 	})
+	var settled *artifact.StageSettledError
+	if errors.As(err, &settled) {
+		s.answerTerminalPlanUpload(w, r, stageID, contentHash, settled.State)
+		return
+	}
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"create plan artifact failed", map[string]any{"error": err.Error()})
 		return
 	}
+	// From here on every review row names this plan.
+	r = r.WithContext(withReviewedPlan(r.Context(), created.ID.String()))
 
 	// Audit. The chained-append holds a row-lock on runs so two
 	// concurrent uploads can't fork the chain. Failure here leaves
@@ -1737,6 +1729,9 @@ func (s *Server) dispatchPlanReviews(ctx context.Context, runID, stageID uuid.UU
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()),
 		)
+		if !errors.Is(err, run.ErrNotFound) {
+			s.emitPreRoundReviewFailed(ctx, runID, stageID, "plan_review_failed", planreview.AuthorityAdvisory, "", "get run failed: "+err.Error(), false)
+		}
 		return reviewDispatchOutcome{}
 	}
 
@@ -1769,7 +1764,7 @@ func (s *Server) dispatchPlanReviews(ctx context.Context, runID, stageID uuid.UU
 				Timestamp: time.Now().UTC(),
 				Category:  "plan_review_skipped",
 				ActorKind: &systemKind,
-				Payload:   payload,
+				Payload:   stampReviewedPlan(ctx, "plan_review_skipped", payload),
 			}); aerr != nil {
 				s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "plan review: append plan_review_skipped audit entry failed",
 					slog.String("run_id", runID.String()),
@@ -1803,6 +1798,7 @@ func (s *Server) dispatchPlanReviews(ctx context.Context, runID, stageID uuid.UU
 			payload, _ := json.Marshal(planreview.ReviewFailedPayload{
 				Reason:    err.Error(),
 				Authority: authority,
+				NoRound:   true,
 			})
 			systemKind := audit.ActorKind("system")
 			if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
@@ -1811,7 +1807,7 @@ func (s *Server) dispatchPlanReviews(ctx context.Context, runID, stageID uuid.UU
 				Timestamp: time.Now().UTC(),
 				Category:  "plan_review_failed",
 				ActorKind: &systemKind,
-				Payload:   payload,
+				Payload:   stampReviewedPlan(ctx, "plan_review_failed", payload),
 			}); aerr != nil {
 				s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "plan review: append plan_review_failed audit entry failed",
 					slog.String("run_id", runID.String()),
@@ -1958,6 +1954,7 @@ func (s *Server) dispatchPlanReviews(ctx context.Context, runID, stageID uuid.UU
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()),
 		)
+		s.emitPreRoundReviewFailed(ctx, runID, stageID, "plan_review_failed", authority, "", "build prompt failed: "+err.Error(), false)
 		return reviewDispatchOutcome{}
 	}
 	s.recordCrewMessagesDelivered(ctx, runID, stageID, run.StageTypeReview, "plan_review", crewDeliveries.Sequences)
@@ -2353,7 +2350,7 @@ func (s *Server) emitReviewStarted(ctx context.Context, runID, stageID uuid.UUID
 		Timestamp: time.Now().UTC(),
 		Category:  category,
 		ActorKind: &systemKind,
-		Payload:   payload,
+		Payload:   stampReviewedPlan(ctx, category, payload),
 	})
 	if aerr != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "review: append "+category+" audit entry failed",
@@ -2422,8 +2419,10 @@ func (s *Server) emitPreRoundReviewFailed(ctx context.Context, runID, stageID uu
 	if s.cfg.AuditRepo == nil {
 		return
 	}
-	p := reviewFailedParams(runID, stageID, category, authority, model, reason, timeout)
+	p := reviewFailedParamsWith(runID, stageID, category, planreview.ReviewFailedPayload{
+		Reason: reason, ReviewerModel: model, Authority: authority, Timeout: timeout, NoRound: true})
 	p.Timestamp = time.Now().UTC()
+	p.Payload = stampReviewedPlan(ctx, category, p.Payload)
 	if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, p); aerr != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "review: append "+category+" audit entry failed",
 			slog.String("run_id", runID.String()),

@@ -388,6 +388,9 @@ const (
 type SubmitApprovalInput struct {
 	Decision ApprovalDecision `json:"decision"`
 	Comment  string           `json:"comment,omitempty"`
+	// PlanArtifactID names the plan that was read. Never look it up only to
+	// fill it in.
+	PlanArtifactID string `json:"plan_artifact_id,omitempty"`
 }
 
 // ApprovalResult is the decoded 200 body of POST /v0/stages/{id}/
@@ -1222,6 +1225,15 @@ func (c *Client) ResumeCampaign(ctx context.Context, id uuid.UUID) (*Campaign, e
 // do performs the request and decodes the JSON body into out (or
 // reads the error envelope on non-2xx and returns *APIError).
 func (c *Client) do(ctx context.Context, method, path string, body []byte, out any) error {
+	return c.doWithOptions(ctx, method, path, body, out, requestOptions{})
+}
+
+type requestOptions struct {
+	refuseRedirect bool
+	confirmed      bool
+}
+
+func (c *Client) doWithOptions(ctx context.Context, method, path string, body []byte, out any, opts requestOptions) error {
 	if c.BaseURL == "" {
 		return errors.New("httpclient: BaseURL not set")
 	}
@@ -1242,14 +1254,34 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
 
-	resp, err := c.HTTP.Do(req)
+	if opts.confirmed {
+		req.Header.Set("X-Fishhawk-Confirmation", "cli_terminal_prompt")
+	}
+
+	client := c.HTTP
+	if opts.refuseRedirect {
+		// Keep the caller's transport and timeout. Even a redirect to a GET
+		// could turn a sent reply into a misleading success receipt.
+		local := *client
+		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &local
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("http: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if opts.refuseRedirect && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return &APIError{StatusCode: resp.StatusCode}
+	}
+
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
+		// A reply's 4xx status is a definite refusal even without its body.
+		if opts.refuseRedirect && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return &APIError{StatusCode: resp.StatusCode}
+		}
 		return fmt.Errorf("read body: %w", err)
 	}
 

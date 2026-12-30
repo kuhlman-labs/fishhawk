@@ -1004,7 +1004,7 @@ func TestApproveAdvanceCAS_DeployLeg_DispatchesOnceThenRefusesRacedSecondAdvance
 	}
 
 	// (b) The RACED second advance, on the stale premise, is refused.
-	_, err = s.advanceForDecision(context.Background(), &observed, approval.DecisionApprove)
+	_, err = s.advanceForDecision(context.Background(), &observed, approval.DecisionApprove, nil)
 	// COMMITTED STATE first: the external pipeline must not have fired again.
 	// This is the assertion the counterfactual has to redden, so it is reported
 	// even when the error-shape assertions below also fail.
@@ -1121,7 +1121,7 @@ func (r *deployCASRunRepo) casCalls() []casTransitionCall {
 func TestApproveAdvanceCAS_RejectLegUnchanged(t *testing.T) {
 	h := newApproveCASHarness(t)
 
-	rejected, err := h.s.advanceStage(context.Background(), h.observedStage(), approval.DecisionReject)
+	rejected, err := h.s.advanceStage(context.Background(), h.observedStage(), approval.DecisionReject, nil)
 	if err != nil {
 		t.Fatalf("reject advance: %v", err)
 	}
@@ -1149,7 +1149,7 @@ func TestApproveAdvanceCAS_RejectLegUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload stage: %v", err)
 	}
-	if _, err := h2.s.advanceStage(context.Background(), succeeded, approval.DecisionReject); err == nil {
+	if _, err := h2.s.advanceStage(context.Background(), succeeded, approval.DecisionReject, nil); err == nil {
 		t.Fatal("reject of an already-succeeded stage returned nil error, want refusal")
 	}
 }

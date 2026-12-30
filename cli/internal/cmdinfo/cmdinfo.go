@@ -72,6 +72,7 @@ func Groups() []Group {
 		{Name: "release", Subcommands: []string{"preview", "prepare", "cut", "publish"}},
 		{Name: "campaign", Subcommands: []string{"start", "status", "list", "resume"}},
 		{Name: "audit", Subcommands: []string{"list", "tail"}},
+		{Name: "inbox", Subcommands: []string{"answer", "dismiss"}},
 		{Name: "runner", Subcommands: []string{"start"}},
 	}
 }
@@ -100,9 +101,9 @@ func Commands() []Command {
 
 		// plan
 		{Key: "plan approve", Synopsis: "Approve the plan stage on a run.", Args: "<run-id>",
-			Flags: withCommon("reason", "output", "o")},
+			Flags: withCommon("plan-artifact-id", "reason", "output", "o")},
 		{Key: "plan reject", Synopsis: "Reject the plan stage on a run (category-D failure).", Args: "<run-id>",
-			Flags: withCommon("reason", "output", "o")},
+			Flags: withCommon("plan-artifact-id", "reason", "output", "o")},
 		{Key: "plan revise", Synopsis: "Force a constrained replan pass.", Args: "<run-id>",
 			Flags: withCommon("constraint", "force", "output", "o")},
 
@@ -147,6 +148,14 @@ func Commands() []Command {
 			Flags: withCommon("category", "stage", "limit", "cursor", "output", "o")},
 		{Key: "audit tail", Synopsis: "Follow the audit log of a run in real time.", Args: "<run-id>",
 			Flags: withCommon("interval", "output", "o", "max-polls")},
+
+		// inbox is both the list command and a group for the reply verbs.
+		{Key: "inbox", Synopsis: "List captain requests and escalation references.",
+			Flags: withCommon("repo", "state")},
+		{Key: "inbox answer", Synopsis: "Answer a decision or report an action done or declined.", Args: "<ID> <choice>",
+			Flags: withCommon("repo", "text", "reason", "yes")},
+		{Key: "inbox dismiss", Synopsis: "Dismiss a captain request with a reason and optional note.", Args: "<ID>",
+			Flags: withCommon("repo", "reason", "note", "yes")},
 
 		// standalone
 		{Key: "init", Synopsis: "Scaffold a repo for Fishhawk (spec, charter skeleton, governance config, agent docs, MCP registration, preflight).", Args: "",

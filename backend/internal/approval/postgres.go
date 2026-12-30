@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	approvaldb "github.com/kuhlman-labs/fishhawk/backend/internal/approval/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 )
 
 // postgresRepo is the production Repository implementation.
@@ -40,7 +42,70 @@ func (r *postgresRepo) Submit(ctx context.Context, p SubmitParams) (*SubmitResul
 		return nil, fmt.Errorf("approval: StageID required")
 	}
 
-	q := approvaldb.New(r.pool)
+	if p.Observed == nil {
+		return submit(ctx, approvaldb.New(r.pool), p)
+	}
+	var out *SubmitResult
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		// The stage row is the only explicit lock here. The insert's foreign
+		// key re-locks that same row, and no run row is touched, so this
+		// transaction cannot close a cycle with the stage -> run order.
+		var state string
+		var dispatchedAt *time.Time
+		if err := tx.QueryRow(ctx, lockStage, p.StageID).Scan(&state, &dispatchedAt); err != nil {
+			return fmt.Errorf("approval: lock stage: %w", err)
+		}
+		q := approvaldb.New(tx)
+		existing, err := q.GetApprovalByApprover(ctx, approvaldb.GetApprovalByApproverParams{
+			StageID: p.StageID, ApproverSubject: p.ApproverSubject,
+		})
+		if err == nil {
+			out = &SubmitResult{Approval: rowToApproval(existing)}
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("approval: fetch existing: %w", err)
+		}
+		if state != p.Observed.State || !sameTime(dispatchedAt, p.Observed.DispatchedAt) {
+			return &StageMovedError{State: state}
+		}
+		planID := p.Observed.PlanArtifactID
+		if planID != nil {
+			newest, err := artifact.NewestPlanTx(ctx, tx, p.StageID)
+			if err != nil {
+				return err
+			}
+			if newest != *planID {
+				return &PlanChangedError{Expected: *planID, Newest: newest}
+			}
+		}
+		if out, err = submit(ctx, q, p); err != nil {
+			return err
+		}
+		if out.Inserted && planID != nil && *planID != uuid.Nil {
+			out.Approval.PlanArtifactID = planID
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func sameTime(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
+// NO KEY: an unbound insert takes KEY SHARE on the stage through its foreign key
+// while it holds the approver's unique-index entry. FOR UPDATE would wait for
+// that entry with the stage locked, which is a deadlock.
+const lockStage = `SELECT state, dispatched_at FROM stages WHERE id = $1 FOR NO KEY UPDATE`
+
+func submit(ctx context.Context, q *approvaldb.Queries, p SubmitParams) (*SubmitResult, error) {
 	row, err := q.CreateApproval(ctx, approvaldb.CreateApprovalParams{
 		ID:              uuid.New(),
 		StageID:         p.StageID,

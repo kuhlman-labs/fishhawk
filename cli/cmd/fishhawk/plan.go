@@ -143,6 +143,7 @@ func planDecision(name string, decision httpclient.ApprovalDecision, args []stri
 	fs.SetOutput(stderr)
 	cf := bindCommonFlags(fs)
 	reason := fs.String("reason", "", "optional comment recorded on the approval row")
+	planID := fs.String("plan-artifact-id", "", "id of the plan you read; refused if the plan was replaced since")
 	outputFmt := fs.String("output", "text", "output format: text | json")
 	fs.StringVar(outputFmt, "o", "text", "output format: text | json (shorthand)")
 	positionals, err := parseIntermixed(fs, args)
@@ -160,6 +161,10 @@ func planDecision(name string, decision httpclient.ApprovalDecision, args []stri
 	runID, err := uuid.Parse(positionals[0])
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %q is not a UUID: %v\n", name, positionals[0], err)
+		return exitUsage
+	}
+	if _, err := uuid.Parse(*planID); *planID != "" && err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: --plan-artifact-id %q is not a UUID: %v\n", name, *planID, err)
 		return exitUsage
 	}
 	if decision == httpclient.ApprovalReject && *reason == "" {
@@ -183,11 +188,16 @@ func planDecision(name string, decision httpclient.ApprovalDecision, args []stri
 	}
 
 	res, err := client.SubmitApproval(ctx, planStage.ID, httpclient.SubmitApprovalInput{
-		Decision: decision,
-		Comment:  *reason,
+		Decision:       decision,
+		Comment:        *reason,
+		PlanArtifactID: *planID,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", name, err)
+		var ae *httpclient.APIError
+		if *planID != "" && errors.As(err, &ae) && strings.Contains(fmt.Sprint(ae.Details["error"]), `unknown field "plan_artifact_id"`) {
+			_, _ = fmt.Fprintf(stderr, "%s: this fishhawkd is older than --plan-artifact-id; update it, then decide again\n", name)
+		}
 		return exitOnAPIError(err)
 	}
 

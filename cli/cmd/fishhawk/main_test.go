@@ -1327,6 +1327,46 @@ func TestPlanApprove_MissingArg(t *testing.T) {
 	}
 }
 
+func TestPlanDecision_NamesThePlan(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	withBackend(t, srv)
+	runID, planID := uuid.New(), uuid.NewString()
+	fb.stagesForRun[runID] = planApproveStages(runID, "awaiting_approval")
+	for _, verb := range []string{"approve", "reject"} {
+		if got := run([]string{"plan", verb, "--plan-artifact-id", planID, runID.String()}, io.Discard, io.Discard); got != exitOK {
+			t.Fatalf("%s: status = %d, want exitOK", verb, got)
+		}
+		if fb.approvalBody.PlanArtifactID != planID {
+			t.Errorf("%s: plan_artifact_id = %q, want %s", verb, fb.approvalBody.PlanArtifactID, planID)
+		}
+		// Without the flag the field stays empty: the CLI never looks it up.
+		if got := run([]string{"plan", verb, runID.String()}, io.Discard, io.Discard); got != exitOK || fb.approvalBody.PlanArtifactID != "" {
+			t.Errorf("%s without the flag: status %d, id %q", verb, got, fb.approvalBody.PlanArtifactID)
+		}
+	}
+	if got := run([]string{"plan", "approve", "--plan-artifact-id", "nope", runID.String()}, io.Discard, io.Discard); got != exitUsage {
+		t.Errorf("bad id: status = %d, want exitUsage", got)
+	}
+
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": planApproveStages(runID, "awaiting_approval")})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":"validation_failed","message":"bad","details":{"error":"json: unknown field \"plan_artifact_id\""}}}`)
+	}))
+	defer old.Close()
+	withBackend(t, old)
+	var stderr strings.Builder
+	if got := run([]string{"plan", "approve", "--plan-artifact-id", planID, runID.String()}, io.Discard, &stderr); got == exitOK {
+		t.Error("an older server accepted the id")
+	}
+	if !strings.Contains(stderr.String(), "older than --plan-artifact-id") {
+		t.Errorf("stderr = %s, want the older-server hint", stderr.String())
+	}
+}
+
 func TestPlanApprove_ServerRejection(t *testing.T) {
 	// Server returns 409 invalid_state_transition (e.g. someone else
 	// just approved). The CLI surfaces the API error and exits non-zero.
@@ -2262,6 +2302,35 @@ func TestPlanRevise_WholeBase_NoNotice(t *testing.T) {
 			}
 			if !strings.Contains(stdout.String(), stages[0].ID.String()) {
 				t.Errorf("stdout missing stage echo: %s", stdout.String())
+			}
+		})
+	}
+}
+
+func TestRun_Help_ListsInbox(t *testing.T) {
+	var top strings.Builder
+	if run([]string{"help"}, &top, io.Discard) != exitOK {
+		t.Fatal("top-level help failed")
+	}
+	for _, tc := range []struct {
+		key   string
+		parts []string
+	}{
+		{"inbox", []string{"change between pages", "Repeat entries are shown once", "-state"}},
+		{"inbox answer", []string{"<ID> <choice>", "letter", "other --text", "done", "declined --reason", "-yes"}},
+		{"inbox dismiss", []string{"<ID>", "default note", "dismissal reason", "override", "-note", "-yes"}},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			if !strings.Contains(top.String(), "\n  "+tc.key+"  ") {
+				t.Errorf("missing %q from help", tc.key)
+			}
+			r := newInboxRun(t)
+			t.Setenv("FISHHAWK_TOKEN", "")
+			args := strings.Fields(tc.key)[1:]
+			r.check(t, 0, "open", "", append(args, "--help")...)
+			inboxContains(t, r.diag.String(), tc.parts...)
+			if r.loads != 0 || r.refreshes != 0 {
+				t.Error("help accessed credentials")
 			}
 		})
 	}

@@ -16404,8 +16404,8 @@ func TestReviewedHead_DeltaReReview_ScopesDeltaFiles(t *testing.T) {
 }
 
 // TestReviewedHead_PlanRoundUnchanged: a REAL plan upload's plan_review_started
-// row never carries reviewed_head, so its payload is byte-identical to before
-// A1.7 apart from the #4436 seed_unresolved key: this upload sends no plan seed
+// row never carries reviewed_head. Its payload is the one from before A1.7 plus
+// the id of the reviewed plan and the #4436 seed_unresolved key: this upload sends no plan seed
 // header, so the round records seed_not_recorded.
 func TestReviewedHead_PlanRoundUnchanged(t *testing.T) {
 	rr := newOrchestratorRepo()
@@ -16430,8 +16430,8 @@ func TestReviewedHead_PlanRoundUnchanged(t *testing.T) {
 	if len(raws) != 1 {
 		t.Fatalf("plan_review_started = %d, want 1", len(raws))
 	}
-	if want := `{"configured_agents":2,"authority":"advisory","seed_unresolved":"seed_not_recorded"}`; raws[0] != want {
-		t.Errorf("plan_review_started payload = %s, want byte-identical %s (no reviewed_head)", raws[0], want)
+	if want := `{"authority":"advisory","configured_agents":2,"plan_artifact_id":"` + art.all[0].ID.String() + `","seed_unresolved":"seed_not_recorded"}`; raws[0] != want {
+		t.Errorf("plan_review_started payload = %s, want %s (no reviewed_head)", raws[0], want)
 	}
 }
 

@@ -335,6 +335,7 @@ type captainRequestResponse struct {
 // server-derived members beside it. On an answer or a dismissal the D3 echo
 // (credential kind, confirmation mark and flags) rides beside the View
 // (approval condition D3): server-derived metadata, not raiser or answer text.
+// CROSS-MODULE WIRE CONTRACT: httpclient.CaptainRequestResponse (#5939).
 type captainRequestAgentResponse struct {
 	Request        captainrequest.AgentView `json:"request"`
 	OpenBlocks     *int                     `json:"open_blocks,omitempty"`
@@ -407,6 +408,7 @@ func (s *Server) writeCaptainRequest(w http.ResponseWriter, r *http.Request, sta
 
 const escalationCompletenessNotice = "Escalations with decision_record_id, issue_ref outside owner/name#<n>, or run_id without a resolvable repository are omitted."
 
+// CROSS-MODULE WIRE CONTRACT: httpclient.ListCaptainRequestsResult (#5939).
 type captainRequestListResponse struct {
 	Items                        []any  `json:"items"`
 	NextCursor                   string `json:"next_cursor,omitempty"`
@@ -416,12 +418,14 @@ type captainRequestListResponse struct {
 }
 
 // Keep the response allowlist independent of mailbox and sort fields.
+// CROSS-MODULE WIRE CONTRACT: httpclient.EscalationAnchor (#5939).
 type escalationAnchor struct {
 	RunID      string `json:"run_id,omitempty"`
 	Repository string `json:"repository,omitempty"`
 	IssueRef   string `json:"issue_ref,omitempty"`
 }
 
+// CROSS-MODULE WIRE CONTRACT: httpclient.EscalationReference (#5939).
 type escalationReference struct {
 	SentSequence int64            `json:"sent_sequence"`
 	SenderRole   string           `json:"sender_role"`

@@ -938,6 +938,8 @@ export type ApprovalDecision = 'approve' | 'reject';
 export interface ApprovalRequest {
   decision: ApprovalDecision;
   comment?: string;
+  /** The plan that was shown. The server refuses the answer if it was replaced. */
+  plan_artifact_id?: string;
 }
 
 /**

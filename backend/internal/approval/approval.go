@@ -2,10 +2,12 @@
 // run lifecycle (E3.5 / #45). Approvals are first-class records:
 // who said yes/no, when, from what surface, with what comment.
 //
-// State-machine integration: the HTTP handler holds a SELECT FOR
-// UPDATE on the stage row inside the same transaction as the
-// approval INSERT, so concurrent approvers can't fork the state
-// machine. Approve transitions stage → succeeded; reject
+// State-machine integration: a decision bound to a plan
+// stage (SubmitParams.Observed) is recorded under a lock on the stage row,
+// together with the check that neither the stage nor its newest plan has
+// changed since the caller read them. The stage transition is a separate compare-and-swap in the
+// caller, so concurrent approvers can't fork the state machine. Approve
+// transitions stage → succeeded; reject
 // transitions stage → failed with category D (per OpenAPI). SLA
 // timeout handling is its own follow-up — the same category-D
 // transition fires when a background job observes the elapsed
@@ -76,6 +78,11 @@ type Approval struct {
 	Comment         *string
 	Surface         Surface
 	SubmittedAt     time.Time
+
+	// PlanArtifactID is the plan this Submit call compared under the stage
+	// lock. It is set only on the row that call inserted: the table has no
+	// column for it, so a row read back carries nil.
+	PlanArtifactID *uuid.UUID
 }
 
 // SubmitParams are the fields required to record a new approval.
@@ -87,6 +94,39 @@ type SubmitParams struct {
 	Decision        Decision
 	Comment         *string
 	Surface         Surface
+
+	// Observed, when set, binds the decision to the stage as the caller read
+	// it: Submit locks the stage row and records the decision only while the
+	// stage is still the same.
+	Observed *ObservedStage
+}
+
+// ObservedStage is a plan stage as a decision found it.
+type ObservedStage struct {
+	State        string
+	DispatchedAt *time.Time // the stage attempt; every dispatch stamps it anew
+
+	// PlanArtifactID is the plan that was decided on, uuid.Nil for a stage
+	// without one. It must still be the stage's newest standard_v1 plan. nil
+	// means the decision names no plan.
+	PlanArtifactID *uuid.UUID
+}
+
+// PlanChangedError is Submit's refusal when the bound plan is no longer the
+// stage's newest one. Nothing was recorded. Newest is uuid.Nil when the stage
+// holds no plan.
+type PlanChangedError struct{ Expected, Newest uuid.UUID }
+
+func (e *PlanChangedError) Error() string {
+	return "approval: the plan changed: decided on " + e.Expected.String() + ", newest is " + e.Newest.String()
+}
+
+// StageMovedError is Submit's refusal when the stage changed its state, or was
+// dispatched again, since the caller read it. Nothing was recorded.
+type StageMovedError struct{ State string }
+
+func (e *StageMovedError) Error() string {
+	return "approval: the stage changed while the decision was made (state " + e.State + ")"
 }
 
 // SubmitResult is what Submit returns: the canonical record plus a

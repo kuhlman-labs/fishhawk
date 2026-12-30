@@ -21,6 +21,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // watchActSeqReader is an in-memory audit.SequenceReader over a
@@ -2640,5 +2641,106 @@ func TestWatchActNotice_AllStopInventoryFold(t *testing.T) {
 	}
 	if !reflectEqualIDs(manual, wantOwed) {
 		t.Fatalf("manual-send list = %v, want exactly the owed set %v", manual, wantOwed)
+	}
+}
+
+// The page must start on commit, even if the parent has gone away or the
+// entire recipient lane is stalled. Count registrations before deduplication.
+func TestWatchActNotice_AllStopPageTrigger(t *testing.T) {
+	for _, n := range []int{0, 1} {
+		t.Run(fmt.Sprintf("recipients=%d", n), func(t *testing.T) {
+			f := newWatchPagePG(t)
+			runs := f.runs.createRunsIn(t, watchAllStopPGRepo, n, nil, run.StateRunning)
+			act := f.pageEngage(nil, f.s.nowFunc().Add(time.Minute), runs...).Entry
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if n == 0 {
+				cancel()
+			}
+
+			var starts, dispatches atomic.Int32
+			setVar(t, &watchActPageDispatch, func(e *audit.Entry) {
+				dispatches.Add(1)
+				if e != act {
+					t.Errorf("unexpected page dispatch: %+v", e)
+				}
+			})
+			prevStart, prevDeadline, prevSend := watchPageRegistered, noticeAfterSendDeadline, watchCrewSend
+			page, recipient := make(chan struct{}, 1), make(chan struct{}, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(func() {
+				unblock()
+				f.drain()
+				watchPageRegistered, noticeAfterSendDeadline, watchCrewSend = prevStart, prevDeadline, prevSend
+			})
+			watchPageRegistered = func(context.Context) { starts.Add(1) }
+			noticeAfterSendDeadline = func(_ context.Context, key string) {
+				if key == fmt.Sprintf("all-stop:%d:engage", act.Sequence) {
+					page <- struct{}{}
+					<-release
+				}
+			}
+			watchCrewSend = func(s *Server, ctx context.Context, p crewmessage.SendParams) (int64, error) {
+				select {
+				case recipient <- struct{}{}:
+				case <-release:
+				}
+				<-release
+				return prevSend(s, ctx, p)
+			}
+			await := func(ch <-chan struct{}, what string) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-time.After(timescale.D(5 * time.Second)):
+					t.Fatalf("%s stalled", what)
+				}
+			}
+			returned := make(chan struct{})
+			go func() {
+				f.s.startWatchActNoticeDelivery(ctx, act)
+				close(returned)
+			}()
+			await(returned, "detached dispatch")
+			cancel()
+			if starts.Load() != 1 || dispatches.Load() != 1 {
+				t.Fatalf("at return: dispatches=%d registrations=%d, want one each", dispatches.Load(), starts.Load())
+			}
+			drained := make(chan struct{})
+			go func() { f.drain(); close(drained) }()
+			if n != 0 {
+				await(recipient, "recipient")
+			}
+			await(page, "independent page")
+			if f.count("SELECT count(*) FROM audit_entries WHERE category=$1 AND sequence=$2", allstop.CategoryEngaged, act.Sequence) != 1 {
+				t.Fatal("engagement missing at send")
+			}
+			select {
+			case <-drained:
+				t.Fatal("drain returned with send blocked")
+			default:
+			}
+			unblock()
+			await(drained, "dual drain")
+			// Pin dispatch itself, independently of the page worker's source
+			// validation and the store's suppression of duplicate claims.
+			human, releaseAct, promotion, missingActor := *act, *act, *act, *act
+			subj := "github:human"
+			human.ActorSubject = &subj
+			releaseAct.Category = allstop.CategoryReleased
+			promoted := f.runs.createRunsIn(t, watchAllStopPGRepo, 1, nil, run.StateRunning)[0]
+			promotion.Category, promotion.RunID = CategoryMergeQueuePromoted, &promoted
+			missingActor.ActorSubject = nil
+			for _, other := range []*audit.Entry{&human, &releaseAct, &promotion, &missingActor, nil} {
+				f.s.startWatchActNoticeDelivery(ctx, other)
+				f.drain()
+			}
+			tick := f.s.sweepWatchActNotices(t.Context(), newWatchActSweepState())
+			f.drain()
+			if tick.ReadError || tick.Acts != 1 || dispatches.Load() != 1 || starts.Load() != 1 || len(f.pageEntries(allstop.CategoryWatchPage)) != 2 || len(f.pageEntries(crewmessage.CategorySent)) != 1 {
+				t.Fatalf("after replay: tick=%+v dispatches=%d starts=%d, want one page and one claim/outcome", tick, dispatches.Load(), starts.Load())
+			}
+		})
 	}
 }

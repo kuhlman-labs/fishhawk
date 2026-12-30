@@ -1,10 +1,9 @@
 package server
 
-// The officer of the watch's arm of the repository all-stop verbs (ADR-151
-// D2(b)/D5, #6185). The routes stay PENDING on the watch allow-list
-// (watchseat.Routes) until #6186 flips them, so in production a watch token
-// is refused watch_verb_unavailable before any handler runs; this arm is the
-// handler-level behaviour those entries will enable.
+// Watch all-stop handlers (ADR-151 D2(b)/D5). See watchseat.Routes for
+// availability. The watch act deadline includes prechecks and seat waits.
+// An error during commit leaves the outcome unconfirmed. Read status before
+// deciding whether to repeat the act.
 //
 //   - allStopVerbGuard admits a watch seat holding all_stop (partition = the
 //     seat's account); handleGetAllStop admits the same seat for the read.
@@ -19,7 +18,9 @@ package server
 //   - RELEASE: only a stop this seat's grant generation engaged
 //     (allstop.WatchOwns): a fast pre-check answers 403
 //     watch_all_stop_not_owned before the seat transaction; allstop.Release
-//     re-checks ownership and state under the record lock (authoritative).
+//     re-checks ownership and state under the record lock. Check applicable
+//     leases only under the ordered locks before
+//     scanning the audience. Only the locked decision authorizes release.
 //   - After COMMIT, startWatchActNoticeDelivery notifies every audience run
 //     (detached; the sweep is the backstop).
 //
@@ -37,6 +38,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -47,6 +49,51 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
+
+// CharterLeaseReader reports active leases for the exact repo. A tenant
+// stop includes that account and NULL. A NULL stop includes every partition.
+// Active must return an error unless it can see the entire applicable set,
+// even if the visible subset is empty. The transaction is required.
+//
+// The deciding read must use a fresh statement on the supplied READ COMMITTED
+// savepoint after allstop.LockRecord, without changing the audience's view,
+// taking a captain lock or publishing a lease. ADR-101 activation and
+// reactivation must fence the captain first, then take LockRecord for the
+// lease partition before publication and hold both through outer commit.
+type CharterLeaseReader interface {
+	Active(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, repo string) (bool, error)
+}
+
+// One caller-capped budget through WithLiveSeat, its callback and commit.
+// The 15s acquisition, 12s hold and 10s scan limits yield to this deadline.
+// Both savepoint rollbacks share 5s beyond it. A refusal gets 1s more.
+var watchAllStopActTimeout = 23 * time.Second
+var watchAllStopHold = allstop.WatchRecordHold
+
+const (
+	watchAllStopRefusalTimeout    = time.Second
+	watchAllStopPostCommitTimeout = time.Second
+)
+
+func watchAllStopMutation(r *http.Request) bool {
+	return r.Method == http.MethodPost &&
+		(r.URL.Path == "/v0/all-stop/engage" || r.URL.Path == "/v0/all-stop/release")
+}
+
+func watchAllStopDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if watchAllStopMutation(r) &&
+			watchseat.IsSubject(IdentityFrom(r.Context()).Subject) {
+			ctx, cancel := context.WithTimeout(r.Context(), watchAllStopActTimeout)
+			defer cancel()
+			// Context cancellation alone cannot interrupt a blocked body read.
+			deadline, _ := ctx.Deadline()
+			_ = http.NewResponseController(w).SetReadDeadline(deadline)
+			r = r.WithContext(ctx)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 // watchAllStopSetting names the server setting that bounds a watch engage's
 // expires_at, as both the env var and the flag (constraint 10).
@@ -309,6 +356,8 @@ func (s *Server) watchAllStopCommit(ctx context.Context, seat watchseat.Seat, ap
 	if hook := watchAllStopBeforeCommit; hook != nil {
 		hook(ctx, seat)
 	}
+	ctx, done := allstop.WithWatchBudget(ctx, watchAllStopHold)
+	defer done()
 	var applied *allstop.Applied
 	err := s.cfg.WatchSeatRepo.WithLiveSeat(ctx, seat.AccountID, seat.ID, func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) error {
 		if hook := watchAllStopInSeatTx; hook != nil {
@@ -352,7 +401,7 @@ func (s *Server) watchAllStopEngage(w http.ResponseWriter, r *http.Request, seat
 	if !s.watchAllStopRepoBound(w, r, &seat, req.Repo) {
 		return
 	}
-	now := time.Now().UTC()
+	now := s.nowFunc().UTC()
 	max := s.watchAllStopMaxExpiry()
 	if err := allstop.CheckWatchExpiry(req.ExpiresAt, now, max); err != nil {
 		s.writeAllStopVerbError(w, r, req.Repo, allStopActEngage, err, "", nil)
@@ -393,7 +442,34 @@ func (s *Server) watchAllStopEngage(w http.ResponseWriter, r *http.Request, seat
 			stop = st
 		}
 	}
-	s.writeJSON(w, r, http.StatusOK, s.allStopVerbBody(ctx, id, partition, req.Repo, stop, applied))
+	s.writeAllStopEngaged(w, r, id, req.Repo, stop, applied)
+}
+
+// A transaction snapshot established by the seat read can predate a lease
+// publication that won the record lock. Verify isolation, never change it.
+func checkLockedCharterLease(ctx context.Context, reader CharterLeaseReader, tx pgx.Tx, partition *uuid.UUID, repo string) error {
+	if tx == nil {
+		return fmt.Errorf("%w: missing savepoint", errCharterLeaseUnverifiable)
+	}
+	var isolation string
+	if err := tx.QueryRow(ctx, "SHOW transaction_isolation").Scan(&isolation); err != nil {
+		return fmt.Errorf("%w: read isolation: %v", errCharterLeaseUnverifiable, err)
+	}
+	if isolation != string(pgx.ReadCommitted) {
+		return fmt.Errorf("%w: unexpected isolation %q", errCharterLeaseUnverifiable, isolation)
+	}
+	// The stop fold also needs a fresh snapshot without a reader.
+	if reader == nil {
+		return nil
+	}
+	active, err := reader.Active(ctx, tx, partition, repo)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errCharterLeaseUnverifiable, err)
+	}
+	if active {
+		return errWatchAllStopCharterLease
+	}
+	return nil
 }
 
 // watchAllStopRelease is the watch arm of POST /v0/all-stop/release after
@@ -408,25 +484,46 @@ func (s *Server) watchAllStopRelease(w http.ResponseWriter, r *http.Request, sea
 		s.writeAllStopVerbError(w, r, req.Repo, allStopActRelease, allstop.ErrWatchStopNotOwned, "", &target)
 		return
 	}
+	reader := s.cfg.CharterLeases
 	kind := actorKindForSubject(id.Subject)
 	applied, err := s.watchAllStopCommit(ctx, seat, func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) (*allstop.Applied, error) {
+		if reader != nil && tx == nil {
+			return nil, fmt.Errorf("%w: missing seat transaction", errCharterLeaseUnverifiable)
+		}
 		owner := allstop.WatchOwner{SeatID: live.ID, Generation: live.Generation}
 		var aud watchAudience
+		audience := watchAllStopInLock(target.Partition, req.Repo, &aud)
+		in := allstop.ReleaseInput{
+			Repo: req.Repo, StopID: req.StopID, Actor: id.Subject, ActorKind: string(kind), Agent: true,
+			Partition: partition, Acknowledgment: req.Acknowledgment, Watch: &owner,
+		}
 		return s.cfg.AllStopStore.Apply(ctx, allstop.ApplyParams{
-			Partition: target.Partition, Repo: req.Repo, Actor: id.Subject, ActorKind: kind, Timestamp: time.Now().UTC(),
-			Tx: tx, InLock: watchAllStopInLock(target.Partition, req.Repo, &aud),
+			Partition: target.Partition, Repo: req.Repo, Actor: id.Subject, ActorKind: kind, Timestamp: s.nowFunc().UTC(),
+			Tx: tx, OrderWithCharter: true,
+			CheckLocked: func(st allstop.State) error {
+				_, err := allstop.Release(st, in)
+				return err
+			},
+			InLock: func(ctx context.Context, sp pgx.Tx) error {
+				if reader != nil || sp != nil {
+					if err := checkLockedCharterLease(ctx, reader, sp, target.Partition, req.Repo); err != nil {
+						return err
+					}
+				}
+				return audience(ctx, sp)
+			},
 		}, func(st allstop.State) (allstop.Event, error) {
-			return allstop.Release(st, allstop.ReleaseInput{
-				Repo: req.Repo, StopID: req.StopID, Actor: id.Subject, ActorKind: string(kind), Agent: true,
-				Partition: partition, Acknowledgment: req.Acknowledgment, Watch: &owner, NoticeRuns: aud.Runs,
-			})
+			in.NoticeRuns = aud.Runs
+			return allstop.Release(st, in)
 		})
 	})
 	if err != nil {
 		s.writeAllStopVerbError(w, r, req.Repo, allStopActRelease, err, "", &target)
 		return
 	}
-	resumed := s.resumeMergeQueueAfterAllStopRelease(ctx, req.Repo)
+	resume, cancel := context.WithTimeout(context.WithoutCancel(ctx), watchAllStopPostCommitTimeout)
+	defer cancel()
+	resumed := s.resumeMergeQueueAfterAllStopRelease(resume, req.Repo)
 	s.startWatchActNoticeDelivery(ctx, applied.Entry)
-	s.writeAllStopReleased(w, r, id, partition, req.Repo, target, applied, resumed)
+	s.writeAllStopReleased(w, r, id, req.Repo, target, applied, resumed)
 }

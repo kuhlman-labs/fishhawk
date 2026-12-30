@@ -1,0 +1,14 @@
+id: scenario:issue-5939/moving-pages
+statement: The CLI requests 200 entries per page and shows each qualified request and each escalation sequence only once across overlapping pages, retaining the first valid occurrence in order.
+verify_hint: Inspect limit, filters and cursor on every GET /v0/captain-requests and compare the ordered HTTP items with CLI stdout in the repository-local TestInboxList/overlap transcript. Changed age or state must not produce a second line or envelope. Distinct repository paths and distinct sequences remain visible.
+steps: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxList$/^(overlap)$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Require limit 200 on both pages and cursor continuation. Keep first valid occurrence by repository and ID or sequence.
+assertions:
+    expected: Require limit 200 on both pages and cursor continuation. Keep first valid occurrence by repository and ID or sequence.
+    observed_at_record: Two open GETs used limit 200, the second with cursor a/+?&= %. Order was acme/app D7, escalation 1, D8, org/other D7, D9, escalation 2, A3. No duplicate lines.
+    repro_handle: From the designated read-only merge candidate (tested at 0182d4d1109f), export GOPROXY=off GOFLAGS=-buildvcs=false. Run each parenthesized command from the root. (cd cli && go test -count=1 -v -run '^TestInboxList$/^(overlap)$' ./cmd/fishhawk). Inspect verbose CLI streams, status and fixture calls. Require limit 200 on both pages and cursor continuation. Keep first valid occurrence by repository and ID or sequence.
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 0182d4d1109f0b173abdf6587b808dce42bc1f1a
+    recorded_at: 2026-12-30T07:22:31Z

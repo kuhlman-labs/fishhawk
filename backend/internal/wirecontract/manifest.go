@@ -96,6 +96,12 @@ const (
 	// #5535 verify_pin_head_sha).
 	traceGo        = "backend/internal/server/trace.go"
 	runnerBundleGo = "runner/internal/bundle/bundle.go"
+
+	captainRequestGo = "backend/internal/server/captain_request.go"
+	captainViewGo    = "backend/internal/captainrequest/envelope.go"
+	captainRenderGo  = "backend/internal/captainrequest/render.go"
+	captainChainGo   = "backend/internal/captainrequest/chain.go"
+	inboxGo          = "cli/internal/httpclient/inbox.go"
 )
 
 // SeedManifest lists the cross-module contracts checked for tag parity.
@@ -533,8 +539,58 @@ func SeedManifest() Manifest {
 				Consumer: Endpoint{File: bundleGo, Type: "Manifest"},
 				Mode:     ModeExact,
 			},
+			{
+				Name: "captain_request_list", Anchor: "#5939",
+				Emitter:  Endpoint{File: captainRequestGo, Type: "captainRequestListResponse"},
+				Consumer: Endpoint{File: inboxGo, Type: "ListCaptainRequestsResult"},
+				Mode:     ModeExact,
+			},
+			{
+				Name: "captain_request_response", Anchor: "#5939",
+				Emitter:  Endpoint{File: captainRequestGo, Type: "captainRequestAgentResponse"},
+				Consumer: Endpoint{File: inboxGo, Type: "CaptainRequestResponse"},
+				Mode:     ModeExact,
+			},
+			{
+				Name: "escalation_reference", Anchor: "#5939",
+				Emitter:  Endpoint{File: captainRequestGo, Type: "escalationReference"},
+				Consumer: Endpoint{File: inboxGo, Type: "EscalationReference"},
+				Mode:     ModeExact,
+			},
+			{
+				Name: "escalation_anchor", Anchor: "#5939",
+				Emitter:  Endpoint{File: captainRequestGo, Type: "escalationAnchor"},
+				Consumer: Endpoint{File: inboxGo, Type: "EscalationAnchor"},
+				Mode:     ModeExact,
+			},
+			{
+				Name: "captain_request_view", Anchor: "#5939",
+				Emitter:  Endpoint{File: captainViewGo, Type: "AgentView"},
+				Consumer: Endpoint{File: inboxGo, Type: "CaptainRequestView"},
+				Mode:     ModeExact,
+			},
+			{
+				Name: "captain_request_rendered", Anchor: "#5939",
+				Emitter:  Endpoint{File: captainRenderGo, Type: "Rendered"},
+				Consumer: Endpoint{File: inboxGo, Type: "CaptainRequestRendered"},
+				Mode:     ModeSubset,
+				AllowedEmitterOnly: []Allowance{
+					{JSONName: "markdown", Reason: "the CLI prints the text envelope and never renders Markdown"},
+				},
+			},
+			{
+				Name: "captain_request_flags", Anchor: "#5939",
+				Emitter:  Endpoint{File: captainChainGo, Type: "Flags"},
+				Consumer: Endpoint{File: inboxGo, Type: "CaptainRequestFlags"},
+				Mode:     ModeExact,
+			},
 		},
 		CoveredFiles: []string{
+			captainRequestGo,
+			captainViewGo,
+			captainRenderGo,
+			captainChainGo,
+			inboxGo,
 			"backend/internal/server/reads.go",
 			"backend/internal/mcpserver/client.go",
 			promptFile,

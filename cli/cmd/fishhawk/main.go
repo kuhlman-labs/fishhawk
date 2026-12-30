@@ -9,8 +9,8 @@
 //	fishhawk run cancel   <run-id>
 //	fishhawk run open     <run-id>
 //	fishhawk run retry    <stage-id> [--output text|json]
-//	fishhawk plan approve <run-id> [--reason ...] [--output text|json]
-//	fishhawk plan reject  <run-id> [--reason ...] [--output text|json]
+//	fishhawk plan approve <run-id> [--plan-artifact-id ID] [--reason ...] [--output text|json]
+//	fishhawk plan reject  <run-id> [--plan-artifact-id ID] [--reason ...] [--output text|json]
 //	fishhawk approve-review-gate <run-id> --attest A [--output text|json]
 //	fishhawk token login  [--provider github] [--client-id ID]
 //	fishhawk token list
@@ -29,6 +29,9 @@
 //	fishhawk campaign resume <campaign-id> [--output text|json]
 //	fishhawk audit list   <run-id> [--category C] [--stage UUID] [--limit N] [--cursor X] [--output text|json]
 //	fishhawk audit tail   <run-id> [--interval D] [--output text|json] [--max-polls N]
+//	fishhawk inbox        [--repo R] [--state S]
+//	fishhawk inbox answer <ID> <choice> [--repo R] [--text T] [--reason R] [--yes]
+//	fishhawk inbox dismiss <ID> --reason R [--repo R] [--note N] [--yes]
 //	fishhawk init         [--preset low|medium|high] [--working-dir D] [--budget-usd N] [--single-reviewer] [--human-gates ids] [--force] [--repo R]
 //	fishhawk file-issue   --repo R --type T --summary S [--body B] [--label L]... [--parent-epic E] [--run-id ID] [--output text|json]
 //	fishhawk diagnose     <run-id> [--output text|json]
@@ -75,6 +78,7 @@ var dispatch = map[string]func([]string, io.Writer, io.Writer) int{
 	"release":      runRelease,
 	"campaign":     runCampaign,
 	"audit":        runAudit,
+	"inbox":        runInbox,
 	"init":         runInit,
 	"validate":     runValidate,
 	"migrate-spec": runMigrateSpec,

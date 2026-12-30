@@ -28,6 +28,7 @@ import (
 // rendered.text). Agent-facing responses deliver them only inside the
 // CAPTAIN REQUEST envelope; this type is the renderer's output, not a wire
 // contract on its own.
+// CROSS-MODULE WIRE CONTRACT: httpclient.CaptainRequestRendered (#5939).
 type Rendered struct {
 	Markdown string `json:"markdown"`
 	Text     string `json:"text"`

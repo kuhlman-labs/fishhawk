@@ -101,7 +101,7 @@ func (q *Queries) GetArtifactByHash(ctx context.Context, arg GetArtifactByHashPa
 const listArtifactsForStage = `-- name: ListArtifactsForStage :many
 SELECT id, stage_id, kind, schema_version, content, content_hash, created_at FROM artifacts
 WHERE stage_id = $1
-ORDER BY created_at ASC
+ORDER BY created_at ASC, id ASC
 `
 
 func (q *Queries) ListArtifactsForStage(ctx context.Context, stageID uuid.UUID) ([]Artifact, error) {

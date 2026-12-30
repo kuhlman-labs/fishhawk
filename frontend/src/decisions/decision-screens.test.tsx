@@ -442,29 +442,24 @@ describe('plan', () => {
     expect(screen.getByText(`Approved the plan for "${item.title}".`)).toBeVisible();
     expect(posts()).toHaveLength(1);
     expect(posts()[0][0]).toBe(`/v0/stages/${item.stage_id}/approvals`);
-    expect(sent()).toEqual({ decision: 'approve' });
+    expect(sent()).toEqual({ decision: 'approve', plan_artifact_id: planArtifact().id });
   });
 
-  it('does not approve a plan that was revised while the page was open', async () => {
+  it('names the plan that was shown, and stops when the server has a newer one', async () => {
     const artifacts = [planArtifact()] as { id: string }[];
-    const { posts } = open(cleanPlan(), { artifacts });
+    const shown = artifacts[0].id;
+    const { sent } = open(cleanPlan(), {
+      artifacts,
+      reply: { status: 409, body: { error: 'plan_changed', message: 'replaced' } },
+    });
     await screen.findByRole('button', { name: approve });
     artifacts[0] = { ...artifacts[0], id: 'a-newer-plan' };
     press(approve);
-    expect(await screen.findByRole('alert')).toHaveTextContent('The plan was revised');
-    expect(posts()).toHaveLength(0);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The plan was revised');
+    expect(alert).toHaveTextContent('Your answer was not recorded.');
+    expect(sent()).toMatchObject({ plan_artifact_id: shown });
     expect(verbs()).toEqual([]);
-  });
-
-  it('says that nothing was sent when the last check before sending fails', async () => {
-    open(itemOf('plan_gate'));
-    const button = await screen.findByRole('button', { name: /^Approve/ });
-    vi.stubGlobal('fetch', async () => {
-      throw new TypeError('network');
-    });
-    fireEvent.click(button);
-    expect(await screen.findByText(/your answer was not sent/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /^Approve/ })).toBeEnabled();
   });
 
   it("doesn't blame a gap in campaigns or other work on this plan", async () => {
@@ -503,7 +498,11 @@ describe('plan', () => {
     press('Approve with this condition');
     await onQueue();
     expect(screen.getByText(/with your condition\.$/)).toBeVisible();
-    expect(sent()).toEqual({ decision: 'approve', comment: 'Keep the old name.' });
+    expect(sent()).toEqual({
+      plan_artifact_id: planArtifact().id,
+      decision: 'approve',
+      comment: 'Keep the old name.',
+    });
   });
 
   it('rejects only when told what should change', async () => {
@@ -517,7 +516,11 @@ describe('plan', () => {
     type('Condition or change', 'Split it.');
     press('Reject plan');
     await onQueue();
-    expect(sent()).toEqual({ decision: 'reject', comment: 'Split it.' });
+    expect(sent()).toEqual({
+      plan_artifact_id: planArtifact().id,
+      decision: 'reject',
+      comment: 'Split it.',
+    });
   });
 
   it("doesn't call a plan approved while it needs more approvals", async () => {

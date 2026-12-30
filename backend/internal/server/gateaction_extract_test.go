@@ -28,8 +28,8 @@ import (
 
 // normalizeGateAuditPayload unmarshals a captured audit payload and drops the
 // stage-instance identifier so two entries written for different stages can be
-// compared field-for-field. The stage_id is the only payload field that
-// legitimately differs between the handler stage and the service stage.
+// compared field-for-field. The stage_id and the value of plan_artifact_id are
+// the only payload fields that legitimately differ between the two.
 func normalizeGateAuditPayload(t *testing.T, raw json.RawMessage) map[string]any {
 	t.Helper()
 	var m map[string]any
@@ -37,6 +37,9 @@ func normalizeGateAuditPayload(t *testing.T, raw json.RawMessage) map[string]any
 		t.Fatalf("unmarshal audit payload: %v", err)
 	}
 	delete(m, "stage_id")
+	if _, ok := m["plan_artifact_id"]; ok {
+		m["plan_artifact_id"] = "present"
+	}
 	return m
 }
 
@@ -96,8 +99,9 @@ func TestGateActionExtract_Approve_HandlerVsService(t *testing.T) {
 	ss, _, rrs, aus := newApprovalServer(t)
 	stageB := rrs.seedStage(run.StageStateAwaitingApproval)
 	res, err := ss.approveStageAs(context.Background(), op, approveActionParams{
-		Stage:    stageB,
-		Decision: "approve",
+		Stage:          stageB,
+		Decision:       "approve",
+		PlanArtifactID: new(uuid.New()),
 	})
 	if err != nil {
 		t.Fatalf("approveStageAs: %v", err)

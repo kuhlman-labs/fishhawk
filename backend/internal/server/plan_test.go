@@ -121,10 +121,11 @@ func (a *storingAuditFake) ListForRunByCategory(_ context.Context, runID uuid.UU
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var out []*audit.Entry
-	for _, p := range a.appended {
+	for i, p := range a.appended {
 		if p.RunID == runID && p.Category == category {
 			rid := p.RunID
 			out = append(out, &audit.Entry{
+				Sequence: int64(i + 1),
 				RunID:    &rid,
 				StageID:  p.StageID,
 				Category: p.Category,
