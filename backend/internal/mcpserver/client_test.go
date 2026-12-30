@@ -6189,3 +6189,40 @@ func TestFreshHostAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestStageMirror_AcceptanceProvisionEntitlement(t *testing.T) {
+	c := releaseTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"items":[
+			{"type":"acceptance","acceptance_provision_entitlement":"enabled","acceptance_provision":{"argv":["SECRET"]}},
+			{"type":"acceptance","acceptance_provision_entitlement":"not_enabled"},
+			{"type":"acceptance"},
+			{"type":"acceptance","acceptance_provision_entitlement":null},
+			{"type":"acceptance","acceptance_provision_entitlement":""},
+			{"type":"acceptance","acceptance_provision_entitlement":"UNKNOWN_CANARY"}
+		]}`)
+	})
+	stages, err := c.ListRunStages(t.Context(), uuid.New())
+	want := []string{"enabled", "not_enabled", "", "", "", "not_enabled"}
+	if err != nil || len(stages) != len(want) {
+		t.Fatalf("ListRunStages = %+v, %v", stages, err)
+	}
+	for i, st := range stages {
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatal(err)
+		}
+		got, present := obj["acceptance_provision_entitlement"]
+		if st.AcceptanceProvisionEntitlement != want[i] || present != (want[i] != "") || (present && got != want[i]) {
+			t.Errorf("stage %d: want verdict %q (omit empty), got %s", i, want[i], raw)
+		}
+		for _, forbidden := range []string{"argv", "SECRET", "UNKNOWN_CANARY"} {
+			if bytes.Contains(raw, []byte(forbidden)) {
+				t.Errorf("stage %d leaked %s", i, raw)
+			}
+		}
+	}
+}

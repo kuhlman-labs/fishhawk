@@ -459,7 +459,7 @@ func TestEveryResponsePathIsClassified(t *testing.T) {
 		}
 	}
 	// The walk must actually reach the nested levels, or the pin is vacuous.
-	for _, must := range []string{"run.issue_context", "run.concerns.items", "stages[].executor", "next_actions.actions"} {
+	for _, must := range []string{"run.issue_context", "run.concerns.items", "stages[].executor", "stages[].acceptance_provision_entitlement", "next_actions.actions"} {
 		found := false
 		for _, p := range classifiedResponsePaths() {
 			if p == must {
@@ -2122,4 +2122,28 @@ func TestFixupAdvisoryResponseBudget(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStageEntitlementBudget(t *testing.T) {
+	const path = "stages[].acceptance_provision_entitlement"
+	row, ok := pathClassificationFor(path)
+	if !ok || row.Tier != tierNever {
+		t.Fatalf("%s: classified=%v tier=%q, want tierNever", path, ok, row.Tier)
+	}
+	if _, retained := skeletonRetainedPaths[path]; retained {
+		t.Fatal("entitlement must not expand the minimum skeleton")
+	}
+	in := GetRunStatusOutput{Stages: []Stage{
+		{Type: "acceptance", AcceptanceProvisionEntitlement: "enabled"},
+		{Type: "acceptance", AcceptanceProvisionEntitlement: "not_enabled"},
+	}}
+	want := append([]Stage(nil), in.Stages...)
+	got, err := boundRunStatusOutput(in, "run", fixedBudget(64*1024))
+	if err != nil || !reflect.DeepEqual(got.Stages, want) {
+		t.Fatalf("normal budget changed stages: %+v, %v", got.Stages, err)
+	}
+	sk, _, err := skeletonRunStatus(in, "run", fixedBudget(64*1024))
+	if err != nil || len(sk.Stages) != 2 || strings.Contains(string(mustMarshal(t, sk.Stages)), "acceptance_provision_entitlement") {
+		t.Fatalf("unexpected diagnosis skeleton: %+v, %v", sk.Stages, err)
+	}
 }
