@@ -203,9 +203,9 @@ func TestPlanOut_ForeignSiblingNotAdopted(t *testing.T) {
 	}
 }
 
-// armedLegacyClaim returns a config armed for the legacy fallback, its legacy
-// path and an invokedAt a minute in the past.
-func armedLegacyClaim(t *testing.T) (config, string, time.Time) {
+// armedLegacyClaim returns a config armed for the legacy fallback and its legacy
+// path, where nothing lies yet.
+func armedLegacyClaim(t *testing.T) (config, string) {
 	t.Helper()
 	_, legacy := withPlanArtifactDirs(t)
 	cfg := config{runID: planOutTestRunID, stageID: planOutTestStageID, planOut: legacy}
@@ -213,7 +213,7 @@ func armedLegacyClaim(t *testing.T) (config, string, time.Time) {
 	if cfg.planOutLegacy == "" {
 		t.Fatal("fixture: legacy fallback not armed")
 	}
-	return cfg, legacy, time.Now().Add(-time.Minute)
+	return cfg, legacy
 }
 
 // oldPrompt is a prompt rendered by a pre-#4067 backend: it names only the
@@ -224,12 +224,12 @@ func oldPrompt(legacy string) string {
 
 // (a) armed, keyed absent, fresh legacy: claimed by rename.
 func TestClaimLegacyPlanArtifact_ClaimsFreshLegacy(t *testing.T) {
-	cfg, legacy, invokedAt := armedLegacyClaim(t)
+	cfg, legacy := armedLegacyClaim(t)
 	plan := planWithTicket(t, 4012)
 	mustWriteFile(t, legacy, plan)
 
 	var log strings.Builder
-	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), invokedAt, &log)
+	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), legacyPlanLook{}, &log)
 
 	if got := readFileOrEmpty(cfg.planOut); got != plan {
 		t.Errorf("keyed file = %q, want the claimed legacy plan", got)
@@ -242,15 +242,15 @@ func TestClaimLegacyPlanArtifact_ClaimsFreshLegacy(t *testing.T) {
 	}
 }
 
-// (b) the prompt names the keyed path (up-to-date backend): the fixed path is
-// never read, even when a fresh file sits there.
+// (b) the prompt names the keyed path (up-to-date backend): the file at
+// the fixed path is not claimed, even when it is fresh.
 func TestClaimLegacyPlanArtifact_KeyedPromptNotArmed(t *testing.T) {
-	cfg, legacy, invokedAt := armedLegacyClaim(t)
+	cfg, legacy := armedLegacyClaim(t)
 	foreign := planWithTicket(t, 4013)
 	mustWriteFile(t, legacy, foreign)
 
 	var log strings.Builder
-	claimLegacyPlanArtifact(cfg, "Write your plan JSON to "+cfg.planOut+" and stop.", invokedAt, &log)
+	claimLegacyPlanArtifact(cfg, "Write your plan JSON to "+cfg.planOut+" and stop.", legacyPlanLook{}, &log)
 
 	if pathExists(cfg.planOut) {
 		t.Errorf("keyed file created from the legacy path although the prompt names the keyed path")
@@ -260,39 +260,124 @@ func TestClaimLegacyPlanArtifact_KeyedPromptNotArmed(t *testing.T) {
 	}
 }
 
-// (c) a legacy file older than the invocation is a stale leftover: not claimed.
+// (c) a legacy file that nobody wrote since before the invocation is a stale
+// leftover, however recent: not claimed.
 func TestClaimLegacyPlanArtifact_StaleNotClaimed(t *testing.T) {
-	cfg, legacy, _ := armedLegacyClaim(t)
-	mustWriteFile(t, legacy, planWithTicket(t, 4013))
-	invokedAt := time.Now()
-	old := invokedAt.Add(-time.Hour)
-	if err := os.Chtimes(legacy, old, old); err != nil {
+	for _, age := range []time.Duration{0, time.Hour} {
+		t.Run(age.String(), func(t *testing.T) {
+			cfg, legacy := armedLegacyClaim(t)
+			mustWriteFile(t, legacy, planWithTicket(t, 4013))
+			mtime := time.Now().Add(-age)
+			if err := os.Chtimes(legacy, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			before := lookAtLegacyPlan(cfg)
+			if before.info == nil {
+				t.Fatal("the leftover was not seen")
+			}
+
+			var log strings.Builder
+			claimLegacyPlanArtifact(cfg, oldPrompt(legacy), before, &log)
+
+			if pathExists(cfg.planOut) {
+				t.Error("stale legacy file was claimed onto the keyed path")
+			}
+			if !pathExists(legacy) {
+				t.Error("stale legacy file was consumed")
+			}
+			if !strings.Contains(log.String(), `"event":"plan_artifact_legacy_stale"`) {
+				t.Errorf("missing plan_artifact_legacy_stale:\n%s", log.String())
+			}
+		})
+	}
+}
+
+// (c2) a leftover that the agent overwrites, or replaces by another file, is
+// this invocation's plan: claimed. Each case changes one property only.
+func TestClaimLegacyPlanArtifact_ChangedLeftoverClaimed(t *testing.T) {
+	const old = `{"n":1}`
+	for name, change := range map[string]func(t *testing.T, legacy string, mtime time.Time){
+		"newer mtime": func(t *testing.T, legacy string, mtime time.Time) {
+			later := mtime.Add(time.Minute)
+			if err := os.Chtimes(legacy, later, later); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"other size": func(t *testing.T, legacy string, mtime time.Time) {
+			mustWriteFile(t, legacy, old+"\n")
+			if err := os.Chtimes(legacy, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"other file": func(t *testing.T, legacy string, mtime time.Time) {
+			next := legacy + ".next"
+			mustWriteFile(t, next, old)
+			if err := os.Chtimes(next, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(next, legacy); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, legacy := armedLegacyClaim(t)
+			mustWriteFile(t, legacy, old)
+			mtime := time.Now().Add(-time.Hour).Truncate(time.Second)
+			if err := os.Chtimes(legacy, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			before := lookAtLegacyPlan(cfg)
+			change(t, legacy, mtime)
+
+			var log strings.Builder
+			claimLegacyPlanArtifact(cfg, oldPrompt(legacy), before, &log)
+			if !pathExists(cfg.planOut) {
+				t.Errorf("the changed legacy file was not claimed:\n%s", log.String())
+			}
+		})
+	}
+}
+
+// (c3) the look before the invocation failed for another reason than an absent
+// file: whether the file is a leftover is unknown, so it is not claimed.
+func TestClaimLegacyPlanArtifact_UnknownBeforeNotClaimed(t *testing.T) {
+	cfg, legacy := armedLegacyClaim(t)
+	// The parent of the path is a regular file: Lstat fails with ENOTDIR.
+	parent := filepath.Join(filepath.Dir(legacy), "parent")
+	mustWriteFile(t, parent, "")
+	cfg.planOutLegacy = filepath.Join(parent, "fishhawk-plan.json")
+	before := lookAtLegacyPlan(cfg)
+	if before.err == nil {
+		t.Fatal("fixture: the look did not fail")
+	}
+	if err := os.Remove(parent); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, cfg.planOutLegacy, planWithTicket(t, 4013))
 
 	var log strings.Builder
-	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), invokedAt, &log)
-
-	if pathExists(cfg.planOut) {
-		t.Error("stale legacy file was claimed onto the keyed path")
+	claimLegacyPlanArtifact(cfg, oldPrompt(cfg.planOutLegacy), before, &log)
+	if pathExists(cfg.planOut) || !pathExists(cfg.planOutLegacy) {
+		t.Error("a legacy file of unknown age was claimed")
 	}
-	if !pathExists(legacy) {
-		t.Error("stale legacy file was consumed")
-	}
-	if !strings.Contains(log.String(), `"event":"plan_artifact_legacy_stale"`) {
-		t.Errorf("missing plan_artifact_legacy_stale:\n%s", log.String())
+	if !strings.Contains(log.String(), `"reason":"unknown_before_invocation"`) {
+		t.Errorf("missing plan_artifact_legacy_unclaimable unknown_before_invocation:\n%s", log.String())
 	}
 }
 
 // (d) the agent already wrote the keyed file: the legacy file is left alone and
 // the keyed bytes survive.
 func TestClaimLegacyPlanArtifact_KeyedPresentWins(t *testing.T) {
-	cfg, legacy, invokedAt := armedLegacyClaim(t)
+	cfg, legacy := armedLegacyClaim(t)
 	own, foreign := planWithTicket(t, 4012), planWithTicket(t, 4013)
 	mustWriteFile(t, cfg.planOut, own)
 	mustWriteFile(t, legacy, foreign)
 
-	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), invokedAt, &strings.Builder{})
+	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), legacyPlanLook{}, &strings.Builder{})
 
 	if got := readFileOrEmpty(cfg.planOut); got != own {
 		t.Errorf("keyed file overwritten by the legacy file:\n%s", got)
@@ -305,15 +390,15 @@ func TestClaimLegacyPlanArtifact_KeyedPresentWins(t *testing.T) {
 // (e1) two claimants for one legacy file, in sequence: exactly one ends with
 // the bytes.
 func TestClaimLegacyPlanArtifact_SingleClaimant(t *testing.T) {
-	cfg, legacy, invokedAt := armedLegacyClaim(t)
+	cfg, legacy := armedLegacyClaim(t)
 	other := cfg
 	other.runID, other.stageID = "aaaaaaaa-2222-3333-4444-555555555555", "bbbbbbbb-3333-4444-5555-666666666666"
 	other.planOut = planArtifactPath(other.runID, other.stageID)
 	plan := planWithTicket(t, 4012)
 	mustWriteFile(t, legacy, plan)
 
-	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), invokedAt, &strings.Builder{})
-	claimLegacyPlanArtifact(other, oldPrompt(legacy), invokedAt, &strings.Builder{})
+	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), legacyPlanLook{}, &strings.Builder{})
+	claimLegacyPlanArtifact(other, oldPrompt(legacy), legacyPlanLook{}, &strings.Builder{})
 
 	if got := readFileOrEmpty(cfg.planOut); got != plan {
 		t.Errorf("first claimant keyed file = %q, want the plan", got)
@@ -326,7 +411,7 @@ func TestClaimLegacyPlanArtifact_SingleClaimant(t *testing.T) {
 // (e2) many claimants racing for one legacy file: exactly one wins, and a lost
 // race (rename ENOENT) is silent rather than logged as unclaimable.
 func TestClaimLegacyPlanArtifact_ConcurrentClaimantsOneWinner(t *testing.T) {
-	cfg, legacy, invokedAt := armedLegacyClaim(t)
+	cfg, legacy := armedLegacyClaim(t)
 	const rounds, claimants = 25, 8
 	for r := 0; r < rounds; r++ {
 		mustWriteFile(t, legacy, fmt.Sprintf(`{"round":%d}`, r))
@@ -346,7 +431,7 @@ func TestClaimLegacyPlanArtifact_ConcurrentClaimantsOneWinner(t *testing.T) {
 			go func(c config) {
 				defer done.Done()
 				start.Wait()
-				claimLegacyPlanArtifact(c, oldPrompt(legacy), invokedAt, log)
+				claimLegacyPlanArtifact(c, oldPrompt(legacy), legacyPlanLook{}, log)
 			}(c)
 		}
 		start.Done()
@@ -369,7 +454,7 @@ func TestClaimLegacyPlanArtifact_ConcurrentClaimantsOneWinner(t *testing.T) {
 
 // (f) a symlink at the legacy path is refused, never followed or moved.
 func TestClaimLegacyPlanArtifact_SymlinkRefused(t *testing.T) {
-	cfg, legacy, invokedAt := armedLegacyClaim(t)
+	cfg, legacy := armedLegacyClaim(t)
 	target := filepath.Join(t.TempDir(), "elsewhere.json")
 	mustWriteFile(t, target, planWithTicket(t, 4013))
 	if err := os.Symlink(target, legacy); err != nil {
@@ -377,7 +462,7 @@ func TestClaimLegacyPlanArtifact_SymlinkRefused(t *testing.T) {
 	}
 
 	var log strings.Builder
-	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), invokedAt, &log)
+	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), legacyPlanLook{}, &log)
 
 	if pathExists(cfg.planOut) {
 		t.Error("a symlinked legacy path was claimed onto the keyed path")
@@ -397,7 +482,7 @@ func TestClaimLegacyPlanArtifact_RenameErrorUnclaimable(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory write permission")
 	}
-	cfg, legacy, invokedAt := armedLegacyClaim(t)
+	cfg, legacy := armedLegacyClaim(t)
 	mustWriteFile(t, legacy, planWithTicket(t, 4012))
 	if err := os.Chmod(planArtifactDir, 0o500); err != nil {
 		t.Fatal(err)
@@ -405,7 +490,7 @@ func TestClaimLegacyPlanArtifact_RenameErrorUnclaimable(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(planArtifactDir, 0o700) })
 
 	var log strings.Builder
-	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), invokedAt, &log)
+	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), legacyPlanLook{}, &log)
 
 	if !strings.Contains(log.String(), `"event":"plan_artifact_legacy_unclaimable"`) {
 		t.Errorf("missing plan_artifact_legacy_unclaimable:\n%s", log.String())
@@ -420,9 +505,9 @@ func TestClaimLegacyPlanArtifact_RenameErrorUnclaimable(t *testing.T) {
 
 // (h) armed but no legacy file at all: a silent no-op.
 func TestClaimLegacyPlanArtifact_LegacyAbsentNoop(t *testing.T) {
-	cfg, legacy, invokedAt := armedLegacyClaim(t)
+	cfg, legacy := armedLegacyClaim(t)
 	var log strings.Builder
-	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), invokedAt, &log)
+	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), legacyPlanLook{}, &log)
 	if pathExists(cfg.planOut) || log.Len() != 0 {
 		t.Errorf("no-op expected: keyed exists=%t log=%q", pathExists(cfg.planOut), log.String())
 	}
@@ -436,7 +521,7 @@ func TestClaimLegacyPlanArtifact_UnarmedNoop(t *testing.T) {
 	resolvePlanOut(&cfg, &strings.Builder{})
 	mustWriteFile(t, legacy, planWithTicket(t, 4013))
 
-	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), time.Now().Add(-time.Minute), &strings.Builder{})
+	claimLegacyPlanArtifact(cfg, oldPrompt(legacy), legacyPlanLook{}, &strings.Builder{})
 
 	if pathExists(custom) || !pathExists(legacy) {
 		t.Errorf("unarmed config claimed the legacy file: custom exists=%t legacy exists=%t",
@@ -531,5 +616,88 @@ func TestRun_PlanStage_OldPromptClaimsFreshLegacyArtifact(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), `"event":"plan_artifact_legacy_path"`) {
 		t.Errorf("missing plan_artifact_legacy_path:\n%s", stderr.String())
+	}
+}
+
+// TestRun_PlanStage_ClaimsPlanStampedBeforeInvocation (#4362): the file clock
+// can lag the wall clock, so the plan that the agent writes gets an mtime from
+// before the invocation. It is still this invocation's own plan. An untouched
+// leftover in the same place is not.
+func TestRun_PlanStage_ClaimsPlanStampedBeforeInvocation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		leftover bool // the file is there before the agent runs, not written by it
+	}{{"written by the agent", false}, {"untouched leftover", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, legacy := withPlanArtifactDirs(t)
+			promptPath := filepath.Join(t.TempDir(), "prompt.txt")
+			mustWriteFile(t, promptPath, oldPrompt(legacy))
+			own := planWithTicket(t, 4012)
+			// Before the second in which the runner will invoke the agent.
+			stamp := time.Now().Truncate(time.Second).Add(-time.Millisecond)
+			write := func() {
+				mustWriteFile(t, legacy, own)
+				if err := os.Chtimes(legacy, stamp, stamp); err != nil {
+					t.Error(err)
+				}
+			}
+			fake := &fakeInvoker{canned: agent.Result{OK: true}}
+			if tc.leftover {
+				write()
+			} else {
+				fake.onInvoke = func(int, agent.Invocation) { write() }
+			}
+			withFakeInvoker(t, fake)
+			fu := newFakeUploader(t)
+			withFakeUploader(t, fu)
+
+			var stderr strings.Builder
+			got := run(planStageRunArgs(promptPath, legacy), &stderr)
+			shipped := fu.gotPlanArgs != nil && string(fu.gotPlanArgs.Plan) == own
+			if tc.leftover {
+				if got == exitOK || fu.gotPlanArgs != nil {
+					t.Errorf("run = %d, shipped a leftover = %t:\n%s", got, fu.gotPlanArgs != nil, stderr.String())
+				}
+			} else if got != exitOK || !shipped {
+				t.Errorf("run = %d, shipped = %t, want the agent's plan:\n%s", got, shipped, stderr.String())
+			}
+		})
+	}
+}
+
+// TestRun_PlanStage_SelfRetryIgnoresFailedAttemptsPlan (#4362): attempt 1
+// writes a plan to the legacy path and fails; attempt 2 ends without one. The
+// first attempt's plan is a leftover then, however recent, and is not shipped.
+func TestRun_PlanStage_SelfRetryIgnoresFailedAttemptsPlan(t *testing.T) {
+	_, legacy := withPlanArtifactDirs(t)
+	invoker := &fakeInvoker{
+		cannedSeq: []agent.Result{
+			{OK: false, FailureCategory: "A", FailureReason: "agent crash"},
+			{OK: true},
+		},
+		errSeq: []error{agent.ErrAgentFailed, nil},
+		onInvoke: func(call int, _ agent.Invocation) {
+			if call == 0 {
+				mustWriteFile(t, legacy, planWithTicket(t, 4012))
+			}
+		},
+	}
+	withFakeInvoker(t, invoker)
+	fu := newFakeUploader(t)
+	fu.mcpTokenTTL = time.Minute
+	fu.promptResp = selfRetryPromptResp(selfRetryStageID)
+	fu.promptResp.Prompt = oldPrompt(legacy)
+	withFakeUploader(t, fu)
+
+	var stderr strings.Builder
+	got := run(append(selfRetryArgs(), "--plan-out", legacy, "--upload-trace"), &stderr)
+	if invoker.callIdx != 2 {
+		t.Fatalf("agent invoked %d times, want 2:\n%s", invoker.callIdx, stderr.String())
+	}
+	if got == exitOK || fu.gotPlanArgs != nil {
+		t.Errorf("run = %d, shipped the failed attempt's plan = %t:\n%s", got, fu.gotPlanArgs != nil, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `"event":"plan_artifact_legacy_stale"`) {
+		t.Errorf("missing plan_artifact_legacy_stale:\n%s", stderr.String())
 	}
 }

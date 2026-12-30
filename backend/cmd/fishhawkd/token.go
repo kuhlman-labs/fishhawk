@@ -81,7 +81,7 @@ func runToken(args []string, logSink io.Writer) int {
 func runTokenIssue(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd token issue", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""),
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL",
 		"postgres URL")
 	subject := fs.String("subject", "",
 		"identity the token is bound to (e.g. \"github:42\", \"bootstrap\", \"operator-agent/<role-spec-version>\" for an operator-agent role instance, or \"host-dispatcher/<host>\" for an ADR-104 host dispatcher)")
@@ -172,7 +172,7 @@ func resolveIssueScopes(subject string, requested []string) (scopes []string, no
 func runTokenMigrate(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd token migrate", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	apply := fs.Bool("apply", false, "write changes (default is dry-run)")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage

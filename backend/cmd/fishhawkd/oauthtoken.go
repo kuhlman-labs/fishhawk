@@ -65,7 +65,7 @@ func resolveOAuthTokenRevocation(in oauthTokenRevocation) (oauthTokenRevocation,
 func runOAuthTokenRevoke(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd oauth token revoke", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	subject := fs.String("subject", "", "the subject whose AS-issued access AND refresh tokens are revoked (e.g. github:octocat) — required")
 	clientID := fs.String("client-id", "", "narrow the revocation to tokens issued to this client_id (optional; default every client)")
 	if err := fs.Parse(args); err != nil {
