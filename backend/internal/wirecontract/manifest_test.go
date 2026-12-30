@@ -3,6 +3,7 @@ package wirecontract
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -622,5 +623,56 @@ func TestSeedManifest_RegistersStageProgressReportPair(t *testing.T) {
 				t.Errorf("%s.%s carries no %s wire field: %+v", ep.File, ep.Type, want, fields)
 			}
 		}
+	}
+}
+
+// TestSeedManifest_Inbox pins both endpoints, including markers. The ordinary
+// completeness sweep alone cannot notice a missing marker or an unswept file.
+func TestSeedManifest_Inbox(t *testing.T) {
+	root, err := RepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := SeedManifest()
+	for _, want := range []struct {
+		name, file, emitter, consumer string
+		mode                          Mode
+	}{
+		{"captain_request_list", captainRequestGo, "captainRequestListResponse", "ListCaptainRequestsResult", ModeExact},
+		{"captain_request_response", captainRequestGo, "captainRequestAgentResponse", "CaptainRequestResponse", ModeExact},
+		{"escalation_reference", captainRequestGo, "escalationReference", "EscalationReference", ModeExact},
+		{"escalation_anchor", captainRequestGo, "escalationAnchor", "EscalationAnchor", ModeExact},
+		{"captain_request_view", captainViewGo, "AgentView", "CaptainRequestView", ModeExact},
+		{"captain_request_rendered", captainRenderGo, "Rendered", "CaptainRequestRendered", ModeSubset},
+		{"captain_request_flags", captainChainGo, "Flags", "CaptainRequestFlags", ModeExact},
+	} {
+		t.Run(want.name, func(t *testing.T) {
+			i := slices.IndexFunc(m.Pairs, func(p Pair) bool { return p.Name == want.name })
+			if i < 0 {
+				t.Fatalf("missing inbox pair %s", want.name)
+			}
+			p := m.Pairs[i]
+			if p.Emitter != (Endpoint{want.file, want.emitter}) || p.Consumer != (Endpoint{inboxGo, want.consumer}) ||
+				p.Anchor != "#5939" || p.Mode != want.mode || p.EmitterOnlyUnchecked {
+				t.Fatalf("wrong inbox pair: %+v", p)
+			}
+			a := p.AllowedEmitterOnly
+			if want.mode == ModeSubset {
+				if len(a) != 1 || a[0].JSONName != "markdown" || strings.TrimSpace(a[0].Reason) == "" {
+					t.Errorf("want only a reasoned markdown allowance, got %+v", a)
+				}
+			} else if len(a) != 0 {
+				t.Errorf("unexpected allowances: %+v", a)
+			}
+			for _, ep := range []Endpoint{p.Emitter, p.Consumer} {
+				if !slices.Contains(m.CoveredFiles, ep.File) {
+					t.Errorf("CoveredFiles missing %s", ep.File)
+				}
+				types, err := markerBearingStructs(filepath.Join(root, ep.File), ep.File)
+				if err != nil || !slices.Contains(types, ep.Type) {
+					t.Errorf("missing marker for %s.%s: %v", ep.File, ep.Type, err)
+				}
+			}
+		})
 	}
 }
