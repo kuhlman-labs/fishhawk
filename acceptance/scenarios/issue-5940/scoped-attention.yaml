@@ -1,0 +1,14 @@
+id: scenario:issue-5940/scoped-attention
+statement: A run-bound token lacking read:audit receives HTTP 403 insufficient_scope with required_scope read:audit on GET /v0/attention, without items, captain_inbox or escalation metadata.
+verify_hint: On the localhost preview seed trace-upload-target with POST /v0/dev/fixtures. Use its target-run and the disposable signing-key, dev/sign and mcp-token flow in docs/acceptance-preview.md and acceptance/scenarios/issue-5937/list-isolation.yaml. Send GET /v0/attention with that run-bound bearer. Decide from status, error.code, error.details.required_scope and absence of all queue and inbox fields. Keep credential values out of evidence.
+steps: GET /v0/dev/fixtures then POST {"scenario":"trace-upload-target"} there. Use runs["target-run"] or the sole run. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign {} via POST /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key. POST identical {} to P/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. GET /v0/attention and inspect status and full JSON. Check 403 insufficient_scope with required_scope read:audit and no queue or inbox data.
+assertions:
+    expected: 403 insufficient_scope with required_scope read:audit and no queue or inbox data.
+    observed_at_record: 403 with only error containing insufficient_scope, message and details.required_scope read:audit.
+    repro_handle: GET /v0/dev/fixtures then POST {"scenario":"trace-upload-target"} there. Use runs["target-run"] or the sole run. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign {} via POST /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key. POST identical {} to P/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. GET /v0/attention and inspect status and full JSON.
+origin:
+    issue: 5940
+    pr: 6701
+    run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
+    head_sha: 6084c5bd7999d9859164e8310da2730e4f04a9fe
+    recorded_at: 2026-12-30T16:10:33Z
