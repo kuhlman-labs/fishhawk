@@ -536,6 +536,10 @@ func withFakeInvoker(t *testing.T, fake *fakeInvoker) {
 // assertions can confirm the runner wired the right
 // run/stage/variant/bundle.
 type fakeUploader struct {
+	runState      func(context.Context, string) (string, error)
+	credentialNow func() time.Time
+	progressHook  func(upload.ReportStageProgressArgs)
+
 	// traceStageState / traceFailureKind are the trace 202's stage_state and
 	// stage_failure_kind (#5535) every ShipTrace answers with; empty is an
 	// older backend. traceStateByVariant overrides both for the named variant
@@ -717,6 +721,13 @@ func newFakeUploader(t *testing.T) *fakeUploader {
 	return &fakeUploader{priv: priv}
 }
 
+func (f *fakeUploader) RunState(ctx context.Context, id string) (string, error) {
+	if f.runState != nil {
+		return f.runState(ctx, id)
+	}
+	return "", errors.New("no scripted run state")
+}
+
 func (f *fakeUploader) IssueKey(_ context.Context, runID string, _ time.Duration) (*upload.IssuedKey, error) {
 	f.gotIssueRunID = runID
 	f.gotIssueCount++
@@ -738,12 +749,16 @@ func (f *fakeUploader) IssueKey(_ context.Context, runID string, _ time.Duration
 		priv = fresh
 		f.latestPriv = fresh
 	}
+	now := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
+	if f.credentialNow != nil {
+		now = f.credentialNow()
+	}
 	return &upload.IssuedKey{
 		RunID:      runID,
 		PrivateKey: priv,
 		PublicKey:  priv.Public().(ed25519.PublicKey),
-		IssuedAt:   time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC),
-		ExpiresAt:  time.Date(2026, 5, 2, 12, 30, 0, 0, time.UTC),
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(30 * time.Minute),
 	}, nil
 }
 
@@ -971,6 +986,10 @@ func (f *fakeUploader) FetchMCPToken(_ context.Context, args upload.FetchMCPToke
 	// every mint expires that soon, and each re-mint after the first hands
 	// back a DISTINCT token so a consumer's bearer proves which mint it holds.
 	f.mcpTokenCalls++
+	now := time.Now()
+	if f.credentialNow != nil {
+		now = f.credentialNow()
+	}
 	if f.mcpTokenTTL > 0 {
 		tok := "fhm_stubmcptokenforuse"
 		if f.mcpTokenCalls > 1 {
@@ -980,7 +999,7 @@ func (f *fakeUploader) FetchMCPToken(_ context.Context, args upload.FetchMCPToke
 			Token:     tok,
 			TokenID:   fmt.Sprintf("t-id-%d", f.mcpTokenCalls),
 			RunID:     args.RunID,
-			ExpiresAt: time.Now().Add(f.mcpTokenTTL),
+			ExpiresAt: now.Add(f.mcpTokenTTL),
 		}, nil
 	}
 	return &upload.FetchMCPTokenResult{
@@ -1064,6 +1083,9 @@ func (f *fakeUploader) RetryStage(_ context.Context, args upload.RetryStageArgs)
 
 func (f *fakeUploader) ReportStageProgress(_ context.Context, args upload.ReportStageProgressArgs) error {
 	f.progressMu.Lock()
+	if f.progressHook != nil {
+		f.progressHook(args)
+	}
 	f.gotProgressArgs = append(f.gotProgressArgs, args)
 	f.progressMu.Unlock()
 	return f.progressErr

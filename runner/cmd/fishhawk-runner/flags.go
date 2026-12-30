@@ -54,6 +54,9 @@ type config struct {
 	// nil-tolerant), so every un-armed path behaves exactly as before.
 	handoff *agentHandoff
 
+	// Shared across verify retries, deterministic fallback and both ship attempts.
+	signer *signerWait
+
 	// Runtime only. Keep the upload receipt independent of pushCheckpoint:
 	// either failure arm may replace that struct, including after a conflict.
 	childPrompt childPRPrompt

@@ -31,7 +31,7 @@ type stageProgressReporter interface {
 // backend, projecting it onto the stage row so an operator poll returns real
 // activity instead of a single 'running' bit (#2541).
 //
-// FAIL-OPEN BY CONSTRUCTION — the reporter can never fail or slow a stage. Four
+// Heartbeat forwarding never waits for the backend. Four
 // independent guards, each verified by a test:
 //
 //   - A nil client or an empty bearer token makes the tee a pure pass-through
@@ -77,8 +77,11 @@ type progressTee struct {
 	slot chan struct{}  // capacity 1: the single-in-flight cap, shared with reportPhase
 	wg   sync.WaitGroup // lets tests await in-flight reports deterministically
 
-	mu         sync.Mutex // guards lastTurns / lastTokens
-	lastTurns  int        // the last heartbeat's counters, carried by reportPhase
+	now        func() time.Time
+	warning    string     // set and read only by the stage goroutine, across gate transitions
+	mu         sync.Mutex // guards counters and lastAck
+	lastAck    time.Time
+	lastTurns  int // the last heartbeat's counters, carried by reportPhase
 	lastTokens int
 }
 
@@ -94,6 +97,7 @@ func newProgressTee(sink io.Writer, client stageProgressReporter, runID, stageID
 		stageID: stageID,
 		token:   token,
 		slot:    make(chan struct{}, 1),
+		now:     time.Now,
 	}
 }
 
@@ -147,7 +151,7 @@ func (t *progressTee) Write(p []byte) (int, error) {
 		}
 		applyPhaseSnapshot(&args, snap)
 		// Guard 4: swallow any error as a single diagnostic line, never return it.
-		t.logReportFailure(t.client.ReportStageProgress(ctx, args))
+		t.recordReport(t.client.ReportStageProgress(ctx, args))
 	}()
 	return n, err
 }
@@ -162,7 +166,8 @@ func (t *progressTee) Write(p []byte) (int, error) {
 // while it holds the slot is skipped, exactly like a tick behind another
 // heartbeat. The POST runs under progressReportTimeout and carries the last
 // heartbeat's turns/tokens plus a runner-authored last_event: agent_start,
-// gate, or gate:verify while a verify is in flight. A failure is one
+// gate, or gate:verify while a verify is in flight. A signer warning
+// overrides the gate text until the committed gates finish. A failure is one
 // stage_progress_report_failed line and is dropped (guard 4): it never fails
 // the stage. The bound per call is NOT progressReportTimeout alone: the slot
 // wait can cover an in-flight heartbeat's bearer refresh
@@ -170,6 +175,14 @@ func (t *progressTee) Write(p []byte) (int, error) {
 // own refresh and POST, so ~40s against a wedged backend. The stage clock
 // never charges that latency to the gate budget (startVerify re-stamps).
 func (t *progressTee) reportPhase(snap stagePhaseSnapshot) {
+	event := phaseReportEvent(snap)
+	if t != nil && snap.Phase == stagePhaseGate && t.warning != "" {
+		event = t.warning
+	}
+	t.reportEvent(snap, event)
+}
+
+func (t *progressTee) reportEvent(snap stagePhaseSnapshot, event string) {
 	if t == nil || t.client == nil || t.token == "" {
 		return
 	}
@@ -187,20 +200,28 @@ func (t *progressTee) reportPhase(snap stagePhaseSnapshot) {
 		RunID:             t.runID,
 		StageID:           t.stageID,
 		MCPToken:          token,
-		LastEvent:         phaseReportEvent(snap),
+		LastEvent:         event,
 		TurnsThisAttempt:  turns,
 		TokensThisAttempt: tokens,
 	}
 	applyPhaseSnapshot(&args, snap)
 	ctx, cancel := context.WithTimeout(context.Background(), progressReportTimeout)
 	defer cancel()
-	t.logReportFailure(t.client.ReportStageProgress(ctx, args))
+	t.recordReport(t.client.ReportStageProgress(ctx, args))
 }
 
-// logReportFailure writes the single stage_progress_report_failed diag line
-// for a non-nil report error and drops it.
-func (t *progressTee) logReportFailure(rerr error) {
+func (t *progressTee) acknowledged() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastAck
+}
+
+// Only a successful POST confirms a fresh holder inactivity window.
+func (t *progressTee) recordReport(rerr error) {
 	if rerr == nil {
+		t.mu.Lock()
+		t.lastAck = t.now()
+		t.mu.Unlock()
 		return
 	}
 	_, _ = fmt.Fprintf(t.diag,
