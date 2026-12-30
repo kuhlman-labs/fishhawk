@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -19,6 +23,54 @@ func TestCutoverLaterMigrations(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			m := migrationClone(t, state)
 			m.syntheticRoundTrip(t)
+		})
+	}
+}
+
+func TestCutoverGrantMigration(t *testing.T) {
+	files, _ := migrationSource(t)
+	names, err := fs.Glob(files, "*.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, err := fs.Glob(files, "*_account_member_forge_identity.up.sql")
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("expected one grant migration, got %v: %v", targets, err)
+	}
+	i := slices.Index(names, targets[0])
+	if i < 1 {
+		t.Fatal("missing grant migration predecessor")
+	}
+	version := func(name string) int {
+		prefix, _, _ := strings.Cut(name, "_")
+		n, err := strconv.Atoi(prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	target, previous := version(names[i]), version(names[i-1])
+	// Cap up at the actual grant boundary even after later migrations land.
+	for name := range files {
+		if version(name) > target {
+			delete(files, name)
+		}
+	}
+	for _, state := range []string{"inert", "aborted", "installed"} {
+		t.Run(state, func(t *testing.T) {
+			m := migrationClone(t, state)
+			m.rewindTo(t, previous)
+			check := func(want int) {
+				t.Helper()
+				if got := value[int](t, m.reader, `SELECT count(*) FROM pg_attribute WHERE NOT attisdropped AND (
+					(attrelid='public.account_members'::regclass AND attname='grant_revision') OR
+					(attrelid='public.sessions'::regclass AND attname='admitted_grant_id'))`); got != want {
+					t.Fatalf("grant migration columns = %d, want %d", got, want)
+				}
+			}
+			check(0)
+			m.step(t, target, false, func() error { return postgres.MigrateUpFS(files, m.dsn) })
+			check(2)
 		})
 	}
 }
@@ -104,10 +156,10 @@ func (m *migrationFixture) enterTerminal(t *testing.T, track bool) {
 	}
 }
 
-// Compare before making another write. The synthetic steps have no reason
-// to change anything in public except the journal. Real 0140 and 0141 change
-// stages and api_tokens, so compare protected data and recheck their catalog
-// projections separately. Carry one committed clock across each step.
+// Compare before making another write. The synthetic steps should change
+// only the journal in public. Real migrations can change unrelated tables,
+// so compare protected data and recheck the catalog projections separately.
+// Carry one committed clock across each step.
 func (m *migrationFixture) step(t *testing.T, version int, synthetic bool, apply func() error) {
 	t.Helper()
 	before := snapshot(t, m.fixture)
@@ -160,12 +212,12 @@ func (m *migrationFixture) syntheticRoundTrip(t *testing.T) {
 
 // Like postgres_test.downThrough, follow the embedded contiguous version
 // series. Check the actual journal at each boundary and stop on any failure.
-func (m *migrationFixture) rewind139(t *testing.T) {
+func (m *migrationFixture) rewindTo(t *testing.T, stop int) {
 	t.Helper()
 	if !cleanJournal(t, m.reader, m.tip) {
 		t.Fatalf("expected clean release %d", m.tip)
 	}
-	for version := m.tip; version > 139; version-- {
+	for version := m.tip; version > stop; version-- {
 		m.step(t, version-1, false, func() error { return postgres.MigrateDown(m.dsn) })
 	}
 }
@@ -183,9 +235,9 @@ func TestCutoverDowns(t *testing.T) {
 	clockBody := files["0138_run_terminal_clocks.down.sql"].Data
 	t.Run("installed", func(t *testing.T) {
 		installed.syntheticRoundTrip(t)
-		installed.rewind139(t)
+		installed.rewindTo(t, 139)
 		installed.step(t, installed.tip, false, func() error { return postgres.MigrateUp(installed.dsn) })
-		installed.rewind139(t)
+		installed.rewindTo(t, 139)
 		t.Run("0138-savepoint", func(t *testing.T) { installed.probeClockDown(t, clockBody) })
 		// A failed 0139 leaves dirty 138. Never attempt the next down on it.
 		installed.refuseDown(t, 139, files["0139_receipt_cutover_observation.down.sql"].Data, attached139)
@@ -196,7 +248,7 @@ func TestCutoverDowns(t *testing.T) {
 	}{{"0138-with-clock", nonempty138, true}, {"0138-without-clock", lifted138, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := migrationClone(t, "inert")
-			m.rewind139(t)
+			m.rewindTo(t, 139)
 			if err := postgres.MigrateDown(m.dsn); err != nil {
 				t.Fatal(err)
 			}
