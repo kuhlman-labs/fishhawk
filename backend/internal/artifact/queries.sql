@@ -12,7 +12,7 @@ SELECT * FROM artifacts WHERE id = $1;
 -- name: ListArtifactsForStage :many
 SELECT * FROM artifacts
 WHERE stage_id = $1
-ORDER BY created_at ASC;
+ORDER BY created_at ASC, id ASC;
 
 -- name: GetArtifactByHash :one
 -- Look up an existing artifact by content hash within a stage. Used

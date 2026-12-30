@@ -2681,6 +2681,9 @@ type StartRunParams struct {
 type approvalRequest struct {
 	Decision string `json:"decision"`
 	Comment  string `json:"comment,omitempty"`
+	// PlanArtifactID names the plan the caller read. It is sent only as the
+	// caller gave it: looking it up here would name a plan nobody read.
+	PlanArtifactID string `json:"plan_artifact_id,omitempty"`
 	// RejectClass is the structured plan-rejection class (E75.1 / #3729): the
 	// closed set scope | approach | verification | other, validated
 	// server-side and recorded verbatim on the approval_submitted audit
@@ -2943,7 +2946,7 @@ type approvalResult struct {
 //     model_source, and adapter. Pre-insert: retry with an allowed
 //     implement_model, or widen the allow-list)
 func (c *apiClient) SubmitApproval(ctx context.Context, stageID uuid.UUID, decision, comment, approverGithubLogin string, addScopeFiles, removeScopeFiles []string, addScopeFilesToSlice, moveScopeFilesToSlice map[string][]string, bindingAssertions []BindingAssertion, claimsConcernIDs []string, claimsAllOpenPlanConcerns bool, amendAcceptanceCriteria []AcceptanceCriteriaAmendment, implementModel, rejectClass string) (*approvalResult, error) {
-	body, err := json.Marshal(approvalRequest{
+	return c.submitApproval(ctx, stageID, approvalRequest{
 		Decision:                  decision,
 		Comment:                   comment,
 		ApproverGithubLogin:       approverGithubLogin,
@@ -2958,6 +2961,11 @@ func (c *apiClient) SubmitApproval(ctx context.Context, stageID uuid.UUID, decis
 		ImplementModel:            implementModel,
 		RejectClass:               rejectClass,
 	})
+}
+
+// submitApproval posts one approval request body.
+func (c *apiClient) submitApproval(ctx context.Context, stageID uuid.UUID, req approvalRequest) (*approvalResult, error) {
+	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal approval: %w", err)
 	}

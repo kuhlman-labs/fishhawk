@@ -34218,6 +34218,23 @@ paths:
                 decision:
                   type: string
                   enum: [approve, reject]
+                plan_artifact_id:
+                  type: string
+                  format: uuid
+                  description: |
+                    The plan artifact the caller read and decided on; plan
+                    stages only (`400 validation_failed` elsewhere). The
+                    decision applies to that plan and no other: when it is
+                    not the stage's newest plan the request is refused
+                    `409 plan_changed` and nothing is recorded. Send the id
+                    of the plan that was shown; do not look it up only to
+                    send it. When omitted, an `approve` is accepted only
+                    while the current planning attempt holds exactly one
+                    plan (`409 plan_artifact_id_required` otherwise), and a
+                    `reject` names no plan and stops the stage. A named reject
+                    is compared when it is recorded. Once recorded, a reject
+                    stops the stage unless it has already finished, also
+                    when another plan or a revision arrived in between.
                 comment:
                   type: string
                   description: |
@@ -35077,6 +35094,17 @@ paths:
               and `state` (the drifted actual state). The losing
               approval row and its `approval_submitted` audit entry
               are still recorded — only the advance is refused.
+              A decision on a PLAN stage is checked before it is
+              recorded: when the stage changed its state or was
+              dispatched again after this request read it, or when
+              an approve finds a stage that is not waiting for a
+              decision, nothing is recorded and the same person
+              can decide again. If another plan or a revision
+              arrives between an approve and its advance, the
+              approve stays on record but does not advance the run. An
+              approver has one vote per stage: another approver has
+              to decide on the newest plan, or the run is cancelled
+              and a new one started.
             - `review_stage_managed_by_github` — the target stage is
               a review stage that FAILS the human-executor admission
               conjunction (E54.53 / #3041). ADR-018 / #311 moved review-
@@ -35113,19 +35141,37 @@ paths:
               or `pull_request_managed`. The code, message and
               `pull_request_url` detail are byte-identical to pre-#3041
               for every reason.
+            - `plan_changed` — `plan_artifact_id` is not the plan
+              stage's newest plan. Nothing is recorded. `details`
+              carries `stage_id`, `plan_artifact_id` and
+              `newest_plan_artifact_id`, which is absent when the
+              stage holds no plan. Read the newest plan and its
+              reviews, then decide again.
+            - `plan_artifact_id_required` — an `approve` named no plan
+              and the current planning attempt holds more than one, so
+              the server cannot tell which one was read. Nothing is
+              recorded. Read the newest plan and send its id.
+              When the plans or the audit log cannot be read the answer
+              is `plan_binding_unverifiable`, with status 500, or 503
+              when no artifact store is configured.
             - `agent_review_pending` — ADR-036 / #875: the target is
-              a plan stage whose workflow declares `reviewers.agent`
-              > 0, a plan review was dispatched
-              (`plan_review_started` present), and fewer than the
-              configured agent count of TERMINAL review verdicts
-              (`plan_reviewed` / `plan_review_failed` /
-              `plan_review_skipped`) have landed. The approval is
+              a plan stage whose workflow declares agent reviewers
+              and the newest plan's own review round is open:
+              fewer than the configured agent count of TERMINAL
+              review verdicts (`plan_reviewed` / `plan_review_failed`
+              / `plan_review_skipped`) have landed for that plan. An
+              earlier plan's verdicts do not count. When a reviewer
+              is wired and the round has no `plan_review_started`
+              row, the gate waits for one, unless a failure before
+              the round was recorded.
+              The approval is
               refused before any row is recorded — poll until the
               review reaches a terminal state, then retry; the retry
               is idempotent. `details` includes `stage_id`,
               `configured_agents`, and `landed_terminal`. A hard
               backstop (`ReviewBudget.Cap` × configured agents,
-              measured from the earliest `plan_review_started`)
+              measured from the round's latest `plan_review_started`,
+              or from the time the plan was recorded when missing)
               allows the approval once elapsed even if no terminal
               verdict landed, recording a
               `plan_review_backstop_elapsed` audit entry — so a

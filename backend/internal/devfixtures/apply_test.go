@@ -1499,9 +1499,10 @@ func (p *previewDB) walkGate(t *testing.T, mode, clock string) {
 		previewOK(t, err)
 		return "Bearer " + token.PlainText
 	}
+	named := "" // the plan a vote names, if any
 	vote := func(header string) {
 		t.Helper()
-		p.request(t, path+"/approvals", `{"decision":"approve"}`, "Authorization", header, 200, "")
+		p.request(t, path+"/approvals", `{"decision":"approve"`+named+`}`, "Authorization", header, 200, "")
 	}
 	operator := authz("preview-reviewer")
 	var history []string
@@ -1519,6 +1520,9 @@ func (p *previewDB) walkGate(t *testing.T, mode, clock string) {
 	}
 	planID := generate(body)
 	history = append(history, "plan_generated")
+	if mode == "approved" {
+		named = `,"plan_artifact_id":"` + planID.String() + `"`
+	}
 	before := p.forge.reads.Load()
 	two := mode == "quorum" || mode == "membership"
 	if two {
@@ -1551,6 +1555,9 @@ func (p *previewDB) walkGate(t *testing.T, mode, clock string) {
 		t.Fatalf("history %v, want %v", got, history)
 	}
 	if mode != "marked" && mode != "old-vote" {
+		if last["plan_artifact_id"] != planID.String() {
+			t.Fatal("the final approval does not name the plan")
+		}
 		snapshot, present := last["predicate_snapshot"].(map[string]any)
 		if last["approver"] != "github:preview-reviewer" || present != (mode != "legacy") || present && snapshot["quorum_reached"] != true {
 			t.Fatal("wrong final approval or predicate")

@@ -1148,7 +1148,7 @@ func TestPlanDefectApprovalWriter(t *testing.T) {
 	d := newDefectDB(t, seat.pool, defectHistory{})
 	seat.seedCaptain(t, d.owner.Repo, "github:captain")
 	d.s.cfg.CaptainStore = seat.srv.cfg.CaptainStore
-	app := &approval.Approval{Decision: approval.DecisionApprove, Surface: approval.SurfaceAPI, ApproverSubject: "operator-agent/seat"}
+	app := &approval.Approval{Decision: approval.DecisionApprove, Surface: approval.SurfaceAPI, ApproverSubject: "operator-agent/seat", PlanArtifactID: new(uuid.New())}
 	var edits []acceptanceCriteriaAmendment
 	defectOK(t, json.Unmarshal([]byte("["+scenarioEdit+"]"), &edits))
 	// The captain is either the principal or recorded alongside a human driver.
@@ -1161,7 +1161,7 @@ func TestPlanDefectApprovalWriter(t *testing.T) {
 		payload := entries[len(entries)-1].Payload
 		var fields map[string]json.RawMessage
 		defectOK(t, json.Unmarshal(payload, &fields))
-		if len(fields) != 26 || fields[key] == nil {
+		if len(fields) != 27 || fields[key] == nil || fields["plan_artifact_id"] == nil {
 			t.Fatalf("incomplete approval fixture for %s: %s", key, payload)
 		}
 		if _, _, ok := defectDecision(payload); !ok {

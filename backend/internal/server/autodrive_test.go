@@ -3929,6 +3929,12 @@ func TestAutoDriveRunGate_ArchitecturalDecision_NewestArtifactWins(t *testing.T)
 			Content: withNADPlanJSON(t, validPlanBytes(t)), CreatedAt: base.Add(-time.Hour)},
 	)
 
+	// The newest plan has its own clean round.
+	seedReviewEntry(t, au, runID, 4, "plan_generated", map[string]any{"artifact_id": arts.all[0].ID.String()})
+	for i, cat := range []string{"plan_review_started", "plan_reviewed", "plan_reviewed"} {
+		seedReviewEntry(t, au, runID, int64(5+i), cat, planreview.PlanReviewedPayload{ReviewerKind: "agent", Verdict: planreview.VerdictApprove})
+	}
+
 	out, err := s.AutoDriveRunGate(context.Background(), getRun(t, repo, runID), campaignOperatorIdentity(), nil, nil)
 	if err != nil {
 		t.Fatalf("AutoDriveRunGate: %v", err)

@@ -120,6 +120,11 @@ func startedEntry(seq int64, configured int) *audit.Entry {
 	return entry(seq, planreview.ReviewStartedPayload{ConfiguredAgents: configured})
 }
 
+func ofPlan(id string, e *audit.Entry) *audit.Entry {
+	e.Payload = planreview.WithPlanArtifactID(e.Payload, id)
+	return e
+}
+
 func verdictEntry(seq int64, v planreview.Verdict) *audit.Entry {
 	return entry(seq, planreview.ImplementReviewedPayload{ReviewerKind: "agent", Verdict: v})
 }
@@ -530,6 +535,16 @@ func TestCleanDualApproval(t *testing.T) {
 				"plan_reviewed":       {verdictEntry(2, planreview.VerdictApprove), verdictEntry(3, planreview.VerdictApprove)},
 			}},
 			wantReason: "0 of 2 reviewer verdicts received",
+		},
+		{
+			name:   "unmet: a late verdict on the earlier plan",
+			stages: planGated,
+			audit: &fakeAudit{entries: map[string][]*audit.Entry{
+				"plan_review_started": {ofPlan("b", startedEntry(10, 2))},
+				"plan_reviewed": {ofPlan("a", verdictEntry(11, planreview.VerdictApprove)),
+					ofPlan("b", verdictEntry(12, planreview.VerdictApprove))},
+			}},
+			wantReason: "1 of 2 reviewer verdicts received",
 		},
 	}
 	for _, tt := range tests {

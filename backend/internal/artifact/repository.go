@@ -23,6 +23,19 @@ type CreateParams struct {
 	SchemaVersion *string
 	Content       json.RawMessage
 	ContentHash   string
+
+	// RefuseStageStates, when set, makes Create lock the stage row and insert
+	// only while the stage is in none of these states; otherwise it inserts
+	// nothing and returns a *StageSettledError. The lock is the one every
+	// stage transition takes, so an insert cannot slip in behind a transition.
+	RefuseStageStates []string
+}
+
+// StageSettledError is Create's refusal under CreateParams.RefuseStageStates.
+type StageSettledError struct{ State string }
+
+func (e *StageSettledError) Error() string {
+	return "artifact: stage no longer accepts this artifact (state " + e.State + ")"
 }
 
 // Repository persists artifacts and resolves them by id, by stage,

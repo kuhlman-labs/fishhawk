@@ -388,6 +388,9 @@ const (
 type SubmitApprovalInput struct {
 	Decision ApprovalDecision `json:"decision"`
 	Comment  string           `json:"comment,omitempty"`
+	// PlanArtifactID names the plan that was read. Never look it up only to
+	// fill it in.
+	PlanArtifactID string `json:"plan_artifact_id,omitempty"`
 }
 
 // ApprovalResult is the decoded 200 body of POST /v0/stages/{id}/

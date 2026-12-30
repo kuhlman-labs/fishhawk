@@ -9,8 +9,8 @@
 //	fishhawk run cancel   <run-id>
 //	fishhawk run open     <run-id>
 //	fishhawk run retry    <stage-id> [--output text|json]
-//	fishhawk plan approve <run-id> [--reason ...] [--output text|json]
-//	fishhawk plan reject  <run-id> [--reason ...] [--output text|json]
+//	fishhawk plan approve <run-id> [--plan-artifact-id ID] [--reason ...] [--output text|json]
+//	fishhawk plan reject  <run-id> [--plan-artifact-id ID] [--reason ...] [--output text|json]
 //	fishhawk approve-review-gate <run-id> --attest A [--output text|json]
 //	fishhawk token login  [--provider github] [--client-id ID]
 //	fishhawk token list

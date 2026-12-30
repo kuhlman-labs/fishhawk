@@ -985,6 +985,7 @@ type fakeArtifactRepo struct {
 	createErr    error
 	getByHashErr error
 	notFound     bool
+	lastCreate   artifact.CreateParams
 }
 
 func newFakeArtifactRepo() *fakeArtifactRepo {
@@ -994,6 +995,7 @@ func newFakeArtifactRepo() *fakeArtifactRepo {
 func (f *fakeArtifactRepo) Create(_ context.Context, p artifact.CreateParams) (*artifact.Artifact, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastCreate = p
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
