@@ -122,7 +122,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
-  document.documentElement.removeAttribute('data-theme');
 });
 
 describe('D6 decision and action', () => {
@@ -233,26 +232,22 @@ describe('D6 decision and action', () => {
     expect(screen.queryByText(/raiser-supplied/)).toBeNull();
   });
 
-  it.each(['light', 'dark'])(
-    'preserves command bytes, labels and focus in %s mode',
-    async (theme) => {
-      document.documentElement.setAttribute('data-theme', theme);
-      const command = '  echo  "<b>check</b>"   ' + 'x'.repeat(300) + '  ';
-      open(task({ command }));
-      expect(await title()).toHaveFocus();
-      const code = screen.getByText(/raiser-supplied/).querySelector('code')!;
-      expect(code.textContent).toBe(command);
-      expect(code).toBeVisible();
-      expect(code).toHaveClass('whitespace-pre-wrap', 'bg-surface');
-      expect(screen.getByRole('article')).toHaveClass('wrap-anywhere');
-      expect(code.children).toHaveLength(0);
-      expect(screen.getByRole('textbox', { name: 'Reason' })).toHaveClass(
-        'focus-visible:outline-ink',
-      );
-      expect(button('Decline')).toBeDisabled();
-      expect(screen.getByText(/To decline it/)).toBeVisible();
-    },
-  );
+  it('preserves command bytes, labels and focus', async () => {
+    const command = '  echo  "<b>check</b>"   ' + 'x'.repeat(300) + '  ';
+    open(task({ command }));
+    expect(await title()).toHaveFocus();
+    const code = screen.getByText(/raiser-supplied/).querySelector('code')!;
+    expect(code.textContent).toBe(command);
+    expect(code).toBeVisible();
+    expect(code).toHaveClass('whitespace-pre-wrap', 'bg-surface');
+    expect(screen.getByRole('article')).toHaveClass('wrap-anywhere');
+    expect(code.children).toHaveLength(0);
+    expect(screen.getByRole('textbox', { name: 'Reason' })).toHaveClass(
+      'focus-visible:outline-ink',
+    );
+    expect(button('Decline')).toBeDisabled();
+    expect(screen.getByText(/To decline it/)).toBeVisible();
+  });
 });
 
 const noFlags = {
@@ -293,6 +288,7 @@ describe('D6 hostile fields', () => {
     ['subject', ask({ raised_by: hostile }), header],
     ['self-declared label', ask({ seat_label: { value: hostile, self_declared: true } }), header],
     ['block', ask({ blocks: [{ kind: 'issue', ref: hostile }] }), '#' + header],
+    ['unknown block', ask({ blocks: [{ kind: 'future', ref: hostile }] }), 'future ' + header],
     ['question', ask({ question: hostile }), escaped],
     ['step', task({ step: hostile }), escaped],
     ['command', task({ command: hostile }), escaped],
@@ -314,6 +310,20 @@ describe('D6 hostile fields', () => {
     for (const link of within(article).queryAllByRole('link'))
       expect(link).toHaveAttribute('href', '/runs/' + run);
   });
+
+  it.each(['run', 'campaign'])(
+    'encodes a hostile %s reference as one local segment',
+    async (kind) => {
+      const ref = '//example.invalid/a?b#' + hostile;
+      open(ask({ blocks: [{ kind, ref }] }));
+      await title();
+      const article = screen.getByRole('article');
+      const link = within(article).getByRole('link');
+      expect(link).toHaveAttribute('href', '/' + kind + 's/' + encodeURIComponent(ref));
+      expect(article.querySelector('img')).toBeNull();
+    },
+  );
+
   it.each(['text', 'reason', 'closed_by'])('keeps closed answer %s inline', async (field) => {
     const record = terminal(ask(), 'other_reason');
     if (field === 'closed_by') record.closed_by = hostile;
@@ -510,6 +520,26 @@ describe('Request choices', () => {
     expect(await title()).toHaveTextContent(expected);
     expect(screen.queryByRole('button')).toBeNull();
     expect(posts()).toHaveLength(0);
+  });
+
+  it('keeps the choice and text for one retry after a CSRF refusal', async () => {
+    const request = ask();
+    const { posts, reply } = open(request);
+    await title();
+    pick('Other');
+    type('Other answer', 'Stage first');
+    reply(error(403, 'csrf_required'));
+    fireEvent.click(button('Send answer'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your answer was not recorded.');
+    expect(screen.getByRole('radio', { name: 'Other' })).toBeChecked();
+    expect(screen.getByLabelText('Other answer')).toHaveValue('Stage first');
+    expect(posts()).toHaveLength(1);
+
+    reply(terminal(request, 'other'));
+    fireEvent.click(button('Send answer'));
+    expect(await screen.findByText('Sent your answer to D7.')).toBeVisible();
+    expect(posts()).toHaveLength(2);
+    expect(JSON.parse(String(posts()[1][1]!.body))).toEqual(JSON.parse(wire.bodies.other));
   });
 
   it.each([

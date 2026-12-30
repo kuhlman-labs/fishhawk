@@ -49,6 +49,7 @@ func inboxConfig(pg *crPG) Config {
 func inboxRead(ctx context.Context, s *Server, id Identity, query string, list attentionListFunc) *httptest.ResponseRecorder {
 	req := withIdentity(httptest.NewRequestWithContext(ctx, http.MethodGet, "/v0/attention"+query, nil), id)
 	w := httptest.NewRecorder()
+	w.Code = 0 // Distinguish no write from an explicit 200.
 	s.listAttention(w, req, list)
 	return w
 }
@@ -180,15 +181,18 @@ func TestAttention_InboxCredentials(t *testing.T) {
 		cfg := inboxConfig(f)
 		cfg.APITokenRepo = apitoken.NewPostgresRepository(f.pool)
 		s := New(cfg)
-		if got := decodeAttention(t, getAttention(t, s, f.alice(), "")); len(got.Items) != 2 {
-			t.Fatalf("positive control: %+v", got)
+		parked := decodeAttention(t, getAttention(t, s, f.alice(), ""))
+		if len(parked.Items) != 2 || parked.Items[0].AmendmentID != attnID(3).String() {
+			t.Fatalf("positive control: %+v", parked)
 		}
+		parked.Items = parked.Items[:1]
+		parked.CaptainInbox = nil
 		before := f.crHeads(t)
 		check := func(t *testing.T, w *httptest.ResponseRecorder) {
 			t.Helper()
 			got := decodeAttention(t, w)
 			inboxKeys(t, inboxObject(t, w.Body.Bytes()), "degraded,items,scanned_runs,truncated")
-			if len(got.Items) != 1 || got.Items[0].AmendmentID != attnID(3).String() || !reflect.DeepEqual(before, f.crHeads(t)) {
+			if !reflect.DeepEqual(got, parked) || !reflect.DeepEqual(before, f.crHeads(t)) {
 				t.Fatalf("want read-only parked queue: %s", w.Body)
 			}
 		}
@@ -391,7 +395,7 @@ func TestAttention_InboxFailure(t *testing.T) {
 			t.Fatal(w.Body)
 		}
 	})
-	for _, mode := range []string{"store", "expiry"} {
+	for _, mode := range []string{"store", "expiry", "panic"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var logs bytes.Buffer
@@ -402,6 +406,9 @@ func TestAttention_InboxFailure(t *testing.T) {
 					cause = "250ms deadline exceeded"
 				}
 				w := inboxRead(t.Context(), New(c), id, "", func(ctx context.Context, _ captainrequest.ListParams) (captainrequest.ListResult, error) {
+					if mode == "panic" {
+						panic(cause)
+					}
 					if mode == "expiry" {
 						<-ctx.Done()
 						return captainrequest.ListResult{}, ctx.Err()
@@ -450,11 +457,19 @@ func TestAttention_InboxDeadline(t *testing.T) {
 				defer cancel()
 				release, finished := make(chan struct{}), make(chan struct{})
 				child := make(chan context.Context, 1)
+				var lookupErr error
+				var lookupTime time.Duration
 				start := time.Now()
 				w := inboxRead(parent, New(cfg), id, "?limit=500", func(ctx context.Context, p captainrequest.ListParams) (captainrequest.ListResult, error) {
 					defer close(finished)
 					child <- ctx
-					if mode == "lookup" || mode == "independent" {
+					if mode == "lookup" {
+						began := time.Now()
+						_, lookupErr = p.Visible(ctx, crHidden)
+						lookupTime = time.Since(began)
+						return captainrequest.ListResult{}, lookupErr
+					}
+					if mode == "independent" {
 						_, _ = p.Visible(ctx, crHidden)
 					}
 					<-release // ignore cancellation, including during cleanup
@@ -468,9 +483,12 @@ func TestAttention_InboxDeadline(t *testing.T) {
 				if w.Body.String() != body || (<-child).Err() == nil {
 					t.Fatal("late result changed response or child still live")
 				}
+				if mode == "lookup" && (lookupTime != 250*time.Millisecond || !errors.Is(lookupErr, context.DeadlineExceeded) || !strings.Contains(lookupErr.Error(), "mirror deadline")) {
+					t.Fatalf("visibility lookup after %s: %v", lookupTime, lookupErr)
+				}
 				if mode == "parent" {
-					if elapsed != wait || parent.Err() == nil || w.Body.Len() != 0 || logs.Len() != 0 {
-						t.Fatalf("parent cancellation after %s: %s %s", elapsed, w.Body, &logs)
+					if elapsed != wait || parent.Err() == nil || w.Code != 0 || len(w.Header()) != 0 || w.Body.Len() != 0 || logs.Len() != 0 {
+						t.Fatalf("parent cancellation after %s: status=%d headers=%v %s %s", elapsed, w.Code, w.Header(), w.Body, &logs)
 					}
 					return
 				}
@@ -505,6 +523,9 @@ func TestAttention_InboxGaps(t *testing.T) {
 		got := inboxMetadata(t, w, unavailable, cut, overflow, 0)
 		if got.ScannedRuns != 1 || got.Truncated || got.Degraded == nil || len(got.Degraded) != 0 || len(got.Items) != n || got.Items[0].AmendmentID != attnID(3).String() {
 			t.Fatalf("parked completeness or count changed: scanned=%d truncated=%t degraded=%v rows=%d", got.ScannedRuns, got.Truncated, got.Degraded, len(got.Items))
+		}
+		if n == 2 && got.Items[1].ID != "captain_request:D1" {
+			t.Fatalf("first Desk row = %s, want captain_request:D1", got.Items[1].ID)
 		}
 	}
 	check(t, getAttention(t, s, f.alice(), "?limit=1"), 1, false, false, false)

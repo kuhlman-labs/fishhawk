@@ -53,12 +53,15 @@ func TestAttention_WebUISession(t *testing.T) {
 			name += "_unconfirmed"
 		}
 		t.Run(name, func(t *testing.T) {
-			testWebUIReply(t, wire.Bodies[tc.body], tc.state, tc.confirmed)
+			testWebUIReply(t, wire.Bodies[tc.body], tc.state, tc.confirmed, "github:alice")
 		})
 	}
+	t.Run("different_raiser", func(t *testing.T) {
+		testWebUIReply(t, wire.Bodies["key"], "answered", true, "github:bob")
+	})
 }
 
-func testWebUIReply(t *testing.T, body, state string, confirmed bool) {
+func testWebUIReply(t *testing.T, body, state string, confirmed bool, raiser string) {
 	const repo = "group/team/app"
 	const actor = "github:alice"
 	f := newCRPG(t, captainrequest.Limits{}, nil, func(c *Config, pool *pgxpool.Pool) {
@@ -89,7 +92,7 @@ func testWebUIReply(t *testing.T, body, state string, confirmed bool) {
 	if state == "done" || state == "declined" {
 		raise = `{"kind":"action","repository":"group/team/app","step":"Check the tag"}`
 	}
-	raised := f.do(t, "raise", "", "", raise, f.alice(), nil)
+	raised := f.do(t, "raise", "", "", raise, f.bearer(raiser, crAllScopes...), nil)
 	if raised.Code != http.StatusCreated {
 		t.Fatal(raised.Body)
 	}
@@ -131,7 +134,7 @@ func testWebUIReply(t *testing.T, body, state string, confirmed bool) {
 	if state == "dismissed" {
 		verb, field, category, opposite = "dismiss", "dismissal", opposite, category
 	}
-	post := func(token string, confirm bool) *httptest.ResponseRecorder {
+	post := func(query, token string, confirm bool) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path+"/"+verb+query, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		if token != "" {
@@ -140,19 +143,22 @@ func testWebUIReply(t *testing.T, body, state string, confirmed bool) {
 		if confirm {
 			req.Header.Set("X-Fishhawk-Confirmation", "web_ui")
 		}
-		if req.Method != "POST" || req.RequestURI != "/v0/captain-requests/"+id+"/"+verb+"?repository=group%2Fteam%2Fapp" {
-			t.Fatalf("unexpected write: %s %s", req.Method, req.RequestURI)
-		}
 		return serve(req)
 	}
 	before, heads := f.total(t), f.crHeads(t)
+	if raiser != actor {
+		w := post("?repository=acme%2Fapp", csrf, true)
+		if w.Code != http.StatusNotFound || crCode(t, w) != "captain_request_not_found" || !reflect.DeepEqual(heads, f.crHeads(t)) {
+			t.Fatalf("wrong repository POST: %d %s, want 404 and unchanged heads", w.Code, w.Body)
+		}
+	}
 	if confirmed {
 		mismatch, err := generateCSRFToken()
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, token := range []string{"", mismatch} {
-			w := post(token, true)
+			w := post(query, token, true)
 			if w.Code != http.StatusForbidden || crCode(t, w) != "csrf_required" {
 				t.Fatalf("%s CSRF (missing=%v): %d %s", verb, token == "", w.Code, w.Body)
 			}
@@ -162,7 +168,7 @@ func testWebUIReply(t *testing.T, body, state string, confirmed bool) {
 		}
 	}
 
-	w := post(csrf, confirmed)
+	w := post(query, csrf, confirmed)
 	if w.Code != http.StatusOK {
 		t.Fatalf("%s: %d %s, want 200", verb, w.Code, crCode(t, w))
 	}
@@ -187,7 +193,7 @@ func testWebUIReply(t *testing.T, body, state string, confirmed bool) {
 	want := inboxObject(t, []byte(body))
 	want["repository"], want["kind"], want["number"] = repo, string(parsed.Kind), float64(parsed.Number)
 	want["credential_kind"], want["confirmed"] = "session", confirmed
-	want["flags"] = map[string]any{"answered_by_raiser": true, "non_session_credential": false, "not_sitting_captain": true}
+	want["flags"] = map[string]any{"answered_by_raiser": raiser == actor, "non_session_credential": false, "not_sitting_captain": true}
 	if verb == "dismiss" {
 		want["route"] = "dismiss"
 	}
@@ -200,7 +206,7 @@ func testWebUIReply(t *testing.T, body, state string, confirmed bool) {
 		t.Errorf("unexpected closure: %v", receipt)
 	}
 	heads = f.crHeads(t)
-	if repeat := post(csrf, confirmed); repeat.Code != http.StatusConflict || crCode(t, repeat) != "captain_request_closed" {
+	if repeat := post(query, csrf, confirmed); repeat.Code != http.StatusConflict || crCode(t, repeat) != "captain_request_closed" {
 		t.Fatalf("repeat: %d %s", repeat.Code, repeat.Body)
 	}
 	if !reflect.DeepEqual(heads, f.crHeads(t)) || !reflect.DeepEqual(closed, detail(state)) {

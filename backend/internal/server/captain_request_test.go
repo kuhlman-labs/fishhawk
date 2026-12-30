@@ -443,7 +443,7 @@ func TestCaptainRequestList_EscalationAge(t *testing.T) {
 		sent time.Time
 		want int64
 	}{
-		{time.Time{}, int64(crInstant.Sub(time.Time{}) / time.Second)},
+		{time.Time{}, 9_223_372_036},
 		{crInstant, 0}, {crInstant.Add(time.Minute), 0}, {crInstant.Add(-1900 * time.Millisecond), 1},
 	} {
 		if got := listedEscalation(&captainrequest.Escalation{SentAt: tc.sent}, crInstant).AgeSeconds; got != tc.want {

@@ -47,8 +47,14 @@ func readAttentionInbox(parent context.Context, filter *repoFilter, list attenti
 	}
 	done := make(chan result, 1)
 	go func() {
-		page, err := list(ctx, params)
-		done <- result{page, err}
+		var res result
+		defer func() {
+			if v := recover(); v != nil {
+				res.err = fmt.Errorf("attention inbox: panic: %v", v)
+			}
+			done <- res
+		}()
+		res.page, res.err = list(ctx, params)
 	}()
 	var out result
 	select {

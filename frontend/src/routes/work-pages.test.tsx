@@ -1,4 +1,6 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '@/App';
@@ -198,6 +200,20 @@ describe('work page', () => {
     expect(rowTexts('One thing needs you')).toHaveLength(1);
   });
 
+  it('shows only the parked decision beside both inbox kinds', async () => {
+    const mixed = JSON.parse(
+      readFileSync(resolve(__dirname, '../../../testdata/wire/attention_list_mixed.json'), 'utf8'),
+    );
+    const plan = { ...mixed.items[0], run_id: 'r1', title: 'Faster search' };
+    open('/runs/r1', {
+      '/v0/attention': { ...mixed, items: [plan, ...mixed.items.slice(-2)] },
+    });
+    expect(await title()).toBe('Faster search');
+    expect(rowTexts('One thing needs you')).toEqual([expect.stringContaining('Faster search')]);
+    expect(screen.queryByText(/Release the migration|Escalation 2/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   describe('when the work was split', () => {
     const child = {
       id: 'd3',
@@ -318,7 +334,7 @@ describe('published links', () => {
   it('opens the recorded entries for #audit', async () => {
     open('/runs/r1#audit');
     await title();
-    expect(document.getElementById('audit')).toHaveAttribute('open');
+    await waitFor(() => expect(document.getElementById('audit')).toHaveAttribute('open'));
   });
 
   it('opens the work for a stage link that has no stage id', async () => {

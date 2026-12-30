@@ -849,7 +849,15 @@ describe('one ordered inbox', () => {
     ],
     [
       'no usable page',
-      (cursor: string | null) => (cursor ? 'down' : { items: [], next_cursor: 'x' }),
+      (cursor: string | null) =>
+        cursor
+          ? 'down'
+          : {
+              items: [],
+              next_cursor: 'x',
+              closed_escalation_count: 4,
+              escalation_completeness_notice: 'Replacement notice',
+            },
     ],
   ])('retains the known cut prefix and metadata on %s', async (_, failure) => {
     requests = failure;
