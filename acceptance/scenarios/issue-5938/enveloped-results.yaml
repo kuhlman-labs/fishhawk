@@ -1,14 +1,14 @@
 id: scenario:issue-5938/enveloped-results
 statement: For both raise kinds, read, await, list, withdraw and errors carrying requests, fishhawk_captain_request preserves each retained server-rendered form byte for byte inside its complete CAPTAIN REQUEST envelope. Both forms appear when they fit. No result or error exposes a raw copy of request or reply text.
 verify_hint: Compare structuredContent and decoded text on MCP tool results and inspect error content against bearer responses in the repository-local TestCaptainRequestEnvelopes and TestCaptainRequestErrors in backend/internal/mcpserver/captain_request_test.go. Check the location of every distinctive probe and the fixed error on missing or empty forms.
-steps: Use the provided form and error probes including the approved field, rule and error_ref exceptions. In designated candidate f6d762056 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(Envelopes|Errors)$' ./internal/mcpserver. Require named checks to execute and pass.
+steps: In the designated read-only candidate 5176d8321 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(Envelopes|Errors)$' ./internal/mcpserver. Require the named checks to run and pass. Check Whole server envelopes for decision and action raises, read, await, list, withdrawal and errors. No raw duplicates. Only approved field, rule and bounded error_ref details survive.
 assertions:
-    expected: Preserve full server forms in envelopes across both raise kinds, reads, await, lists, withdrawal and errors. No raw copies. Retain only approved error details.
-    observed_at_record: SDK Envelopes and Errors passed against scripted bearer responses. No assertion failure on form integrity or error handling.
-    repro_handle: Use the provided form and error probes including the approved field, rule and error_ref exceptions. In designated candidate f6d762056 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(Envelopes|Errors)$' ./internal/mcpserver. Require named checks to execute and pass.
+    expected: Whole server envelopes for decision and action raises, read, await, list, withdrawal and errors. No raw duplicates. Only approved field, rule and bounded error_ref details survive.
+    observed_at_record: Envelopes and Errors both passed the supplied form and error probes under approval condition 2.
+    repro_handle: go test -count=1 -v -run '^TestCaptainRequest(Envelopes|Errors)$' ./internal/mcpserver
 origin:
     issue: 5938
     pr: 6670
     run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
-    head_sha: f6d762056f724a546f124ffbb055e91891041a00
-    recorded_at: 2026-12-29T21:31:18Z
+    head_sha: 5176d8321feb64b7a23774640cb30a9f3f9737f1
+    recorded_at: 2026-12-30T00:33:08Z
