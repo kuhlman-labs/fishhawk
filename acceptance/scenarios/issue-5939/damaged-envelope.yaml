@@ -1,0 +1,14 @@
+id: scenario:issue-5939/damaged-envelope
+statement: A missing or damaged request form exposes none of its text on either CLI stream. List prints the good entries, counts damaged entries separately on stderr and exits 1 even when redirected. A damaged preview prevents sending. A damaged receipt exits 1 without resending.
+verify_hint: Inspect CLI exit code, stdout, stderr and HTTP call counts in the repository-local TestInboxList/damaged, TestInboxPreviewRefusal and TestInboxReceipts transcripts. Compare the output with known good items before and after marked defects. Look for zero copies of each damaged marker, the exact count, no POST on preview failure and one on receipt failure.
+steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxList|TestInboxPreviewRefusal|TestInboxReceipts|TestInboxErrors)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Inspect damaged list, previews and receipts for no leaked markers, distinct count, status 1, no POST on invalid preview and one POST on damaged receipt.
+assertions:
+    expected: Inspect damaged list, previews and receipts for no leaked markers, distinct count, status 1, no POST on invalid preview and one POST on damaged receipt.
+    observed_at_record: List retained D7 and A3, omitted 27 damaged requests separately from one unsupported row and exited 1. Preview refusals stopped before POST. Damaged receipts emitted no block and warned of possible recording after one send.
+    repro_handle: go test -count=1 -v -run '^(TestInboxList|TestInboxPreviewRefusal|TestInboxReceipts|TestInboxErrors)$' ./cmd/fishhawk
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
+    recorded_at: 2026-12-30T05:38:30Z

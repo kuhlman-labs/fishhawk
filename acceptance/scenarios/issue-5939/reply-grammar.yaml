@@ -1,0 +1,14 @@
+id: scenario:issue-5939/reply-grammar
+statement: The CLI accepts decision keys in either case, other with text, done, and declined with a reason, and preserves allowed reasons. Dismiss reports dismissed and sends the reason code as its default note. An explicit --note overrides that default.
+verify_hint: Inspect the recorded HTTP POST bodies, response state, CLI receipts and exit codes in the repository-local TestInboxReplyGrammar transcript. Compare choice, text and reason for answers and reason and note for default and overridden dismissals.
+steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxReplyGrammar)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Compare POST JSON and resulting states for both key cases, other, done, declined, reasons and default or overridden dismissal notes.
+assertions:
+    expected: Compare POST JSON and resulting states for both key cases, other, done, declined, reasons and default or overridden dismissal notes.
+    observed_at_record: 13 cases passed. Keys mapped to A and B, other carried Stage first, done retained Tag checked, declined sent Missing access. Dismissed receipts followed moot/moot and duplicate/Already tracked.
+    repro_handle: go test -count=1 -v -run '^(TestInboxReplyGrammar)$' ./cmd/fishhawk
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
+    recorded_at: 2026-12-30T05:38:30Z

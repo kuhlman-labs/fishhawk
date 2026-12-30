@@ -1,0 +1,14 @@
+id: scenario:issue-5939/reply-redirect
+statement: When answer or dismiss receives a redirect, including 307 or 308, the CLI exits 1 without following it, repeating the POST or reporting success.
+verify_hint: Inspect CLI status, stderr, stdout and the two local HTTP request logs in the repository-local TestInboxRedirects transcript. Expect one original POST, zero requests at the redirect destination and no receipt, even with a valid-looking response body.
+steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxRedirects|TestInboxErrors)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. For both verbs check 301, 302, 303, 307 and 308. Require one source POST, zero destination calls, exit 1, no success and possible-recording warning.
+assertions:
+    expected: For both verbs check 301, 302, 303, 307 and 308. Require one source POST, zero destination calls, exit 1, no success and possible-recording warning.
+    observed_at_record: All 20 redirect cases passed across both terminal modes and verbs. Only source.test received a POST. Each exited 1 with the warning and no receipt.
+    repro_handle: go test -count=1 -v -run '^(TestInboxRedirects|TestInboxErrors)$' ./cmd/fishhawk
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
+    recorded_at: 2026-12-30T05:38:30Z

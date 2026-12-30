@@ -1,0 +1,14 @@
+id: scenario:issue-5939/terminal-confirmation
+statement: With both streams on terminals the CLI shows the matching server question or step, any command and warning, the selected label or reply, reason and effective note as applicable before prompting. Only affirmative input sends a confirmed reply. A mismatched repository or ID prevents the POST.
+verify_hint: Compare CLI stdout before the first read with the GET response in the repository-local TestInboxConfirmation and TestInboxPreviewRefusal transcripts. Inspect HTTP calls for zero POSTs on cancellation, EOF or mismatch and one POST carrying X-Fishhawk-Confirmation set to cli_terminal_prompt with confirmed true on consent.
+steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxConfirmation|TestInboxPreviewRefusal|TestInboxRealTerminal|TestInboxTerminalMatrix)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Compare server question or step, warning, command, selection, reason and note before prompt. Check cancellation, EOF and target mismatch prevent sending. Verify affirmative PTY input sends one cli_terminal_prompt POST and confirmed result.
+assertions:
+    expected: Compare server question or step, warning, command, selection, reason and note before prompt. Check cancellation, EOF and target mismatch prevent sending. Verify affirmative PTY input sends one cli_terminal_prompt POST and confirmed result.
+    observed_at_record: Decision and action previews included server content and applicable reply details before Send reply. Negative and mismatched cases made no POST. Real PTY exited 0 with one GET then one choice A POST carrying cli_terminal_prompt. Terminal matrix reported confirmed=true.
+    repro_handle: go test -count=1 -v -run '^(TestInboxConfirmation|TestInboxPreviewRefusal|TestInboxRealTerminal|TestInboxTerminalMatrix)$' ./cmd/fishhawk
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
+    recorded_at: 2026-12-30T05:38:30Z

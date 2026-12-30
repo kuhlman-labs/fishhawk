@@ -1,0 +1,14 @@
+id: scenario:issue-5939/incomplete-replies
+statement: Missing --text on other or --reason on declined or dismiss yields exit 2 naming the missing flag. All three commands reject leftover arguments including a lone - or -x after -- with exit 2 and no HTTP request.
+verify_hint: Inspect CLI stderr, exit code and empty HTTP log for otherwise valid invocations with just one defect in the repository-local TestInboxInvalidReply transcript.
+steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxInvalidReply)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Require exit 2, missing --text or --reason named as appropriate, and no calls for incomplete replies and leftover arguments including - and -- -x on all commands.
+assertions:
+    expected: Require exit 2, missing --text or --reason named as appropriate, and no calls for incomplete replies and leftover arguments including - and -- -x on all commands.
+    observed_at_record: 71 invalid cases passed with status 2 and empty call logs, including all missing flags and trailing argument forms.
+    repro_handle: go test -count=1 -v -run '^(TestInboxInvalidReply)$' ./cmd/fishhawk
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
+    recorded_at: 2026-12-30T05:38:30Z

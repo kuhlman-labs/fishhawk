@@ -1,0 +1,14 @@
+id: scenario:issue-5939/redirected-consent
+statement: When either stdin or stdout is redirected, answer and dismiss without --yes exit 2 with a --yes diagnostic and leave the request open. Supplying --yes sends one direct unconfirmed reply without reading stdin.
+verify_hint: Observe CLI stderr and exit code on valid redirected invocations. In the repository-local TestInboxTerminalMatrix transcript check each mixed stream pair, the absence of a POST on refusal, and a single POST without X-Fishhawk-Confirmation followed by an HTTP response with confirmed false on opt-in.
+steps: In the designated read-only candidate 42f82be0d with GOPROXY=off and GOFLAGS=-buildvcs=false, from cli run go test -count=1 -v -run '^(TestInboxTerminalMatrix|TestInboxDescriptors)$' ./cmd/fishhawk. Require named checks to run and pass. Inspect the verbose command results and any recorded fixture calls for this assertion. Check all stdin/stdout pairs for both verbs with and without --yes. Any redirected stream requires opt-in, then exactly one unconfirmed POST without a stdin read.
+assertions:
+    expected: Check all stdin/stdout pairs for both verbs with and without --yes. Any redirected stream requires opt-in, then exactly one unconfirmed POST without a stdin read.
+    observed_at_record: All six redirected refusal combinations returned 2 with --yes, no calls and open state. All six opt-ins logged zero reads, one POST, empty confirmation header and confirmed=false.
+    repro_handle: go test -count=1 -v -run '^(TestInboxTerminalMatrix|TestInboxDescriptors)$' ./cmd/fishhawk
+origin:
+    issue: 5939
+    pr: 6686
+    run_id: d59409fc-d97c-4a01-aa56-f1b2f4be0448
+    head_sha: 42f82be0dc0d49fce738b4860491eff80577f9e7
+    recorded_at: 2026-12-30T05:38:30Z
