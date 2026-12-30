@@ -740,9 +740,20 @@ as `acceptanceProvisionerFromSpec`; a named `target.provisioner` resolves nil.
 - **The #5988 interval is closed.** A `target.provision` stage is either
   served with `acceptance_provision` or refused; it is never served as
   undeclared, which would let an older runner fall back to the legacy
-  `FISHHAWK_ACCEPTANCE_PREVIEW_*` pair. Until #5991, the MCP pre-dispatch
-  preview path can still resolve the legacy pair from the stage read's empty
-  `acceptance_provisioner`.
+  `FISHHAWK_ACCEPTANCE_PREVIEW_*` pair.
+- **First-read limitation ([#6648](https://github.com/kuhlman-labs/fishhawk/issues/6648)).**
+  A failed run lookup during stage projection can omit both acceptance
+  fields. MCP refreshes a missing verdict once on the same stage ID before
+  admission. A verdict from that read or the admission-error reread selects
+  `target.provision` ahead of host hooks. When no verdict reaches the
+  launcher, including one seen only by the sibling guard, MCP may still
+  advise, probe or launch on the legacy path. The signed prompt retains
+  both checks and the runner rechecks the checkout.
+- **Rollout.** Upgrade fishhawkd first and configure the run's `owner/name`
+  in `FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`. Update MCP and every
+  eligible runner and set `FISHHAWK_RUNNER_SPEC_PROVISIONERS=1` in each
+  launcher before declaring `target.provision`. Keep both deprecated
+  families until pinned runs drain.
 
 Tests: `acceptance_provision_test.go` (`TestPromptResponse_AcceptanceProvision`,
 `TestSignedPrompt_AcceptanceProvisionNeverServedUndeclared`,
@@ -756,7 +767,9 @@ Tests: `acceptance_provision_test.go` (`TestPromptResponse_AcceptanceProvision`,
 `acceptance_admission.go::handleAcceptanceAdmission` —
 `POST /v0/stages/{stage_id}/acceptance-admission`, the pre-spawn admission step
 a local host dispatch (`fishhawk_dispatch_stage` / `fishhawk_run_stage` /
-`fishhawk_drive_run`) calls for an acceptance stage BEFORE it spawns a runner. It
+`fishhawk_drive_run` or the host dispatcher) calls for an acceptance stage
+after applicable directory and dispatch guards. Settlement precedes
+interactive runner lookup and all provisioning checks. It
 closes the parity gap where the acceptance all-skip / empty-criteria /
 out-of-scope short-circuit fired only on the `orchestrator.Advance` retry path,
 not at initial host dispatch — so a run whose every acceptance criterion is
@@ -855,8 +868,9 @@ unnecessary.
   - **Forge compare under the walk timeout (approval condition C7).** Admission
     now makes the hook's forge compare inside `acceptanceAdmissionWalkTimeout`
     (the children read and the compare run on the pre-mutation context). The MCP
-    dispatch verbs fail OPEN on a 5xx admission answer and proceed to the
-    host-dispatch marker, which independently rechecks pending and recovering host-parked
+    dispatch verbs can continue after a 5xx admission answer subject to
+    the reread and preflight below. The host-dispatch marker independently
+    rechecks pending and recovering host-parked
     acceptance. A failed read differs from a missing forge or run repository
     at the hook. The latter releases with `fan_in_verify_unavailable` and
     grants no verification or repair authority.
@@ -910,18 +924,18 @@ unnecessary.
 - **Fail-open by design (the reconciliation binding condition):** a
   non-admissible stage state (already settled, mixed criteria, an unconfigured
   orchestrator) returns `200 {short_circuited:false}` with NO warning — the
-  normal no-op path; the caller records spawn evidence and spawns a runner
-  exactly as today. A hit returns `200 {short_circuited:true, kind, basis,
-  criteria_total, stage}`. A non-acceptance stage is `422 validation_failed`; an
+  normal no-op path. The caller still applies launch preflight. A hit returns
+  `200 {short_circuited:true, kind, basis, criteria_total, stage}`. A non-acceptance stage is `422 validation_failed`; an
   unknown stage is `404`.
-- **MCP callers fail OPEN only on a TRANSPORT error** (network/5xx → warning +
-  spawn as today); `short_circuited:false` never adds a warning. A **4xx
-  admission REJECTION** (401 / 403 `cross_run_admission` / 404 / 422) is NOT
-  fail-open — the verb HALTS with a tool error and spawns nothing, so a runner
-  never executes after the run-subject authorization boundary rejected the
-  request. On the 5xx fail-open path the verb ALSO re-checks the target stage
-  before spawning: a mid-walk 500 can leave the acceptance stage `running`, and
-  an observed non-dispatchable state halts rather than double-driving it. Tests:
+- **MCP admission errors.** A 4xx rejection, including a decoded 404,
+  stops dispatch. Network errors, 5xx and a bare route-absent 404 (version
+  skew) trigger a bounded same-ID reread. The launcher can continue on
+  `pending` or `dispatched`. It accepts `awaiting_host_dispatch` only when
+  that reread carries an entitlement verdict. Every other observed state
+  stops dispatch to avoid double-driving a partially settled stage.
+  A missing row or failed read remains inconclusive. Continuing without admission target facts skips only the
+  host and head comparisons for `target.provision`. The launcher still
+  checks supply, entitlement and the checkout before the marker. Tests:
   `acceptance_admission_test.go` (endpoint) + the orchestrator's
   `TestTryShortCircuitAcceptance` + the MCP `*_Acceptance*FailsClosed` /
   `*_PostFetchFailure` cases.
