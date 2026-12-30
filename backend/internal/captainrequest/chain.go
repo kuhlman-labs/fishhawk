@@ -126,6 +126,7 @@ func (p RaisedPayload) Input() *RaiseInput {
 // Flags are ADR-159 D3's marks on an answer or a dismissal. answered_by_raiser
 // and non_session_credential are computed by the Desk; not_sitting_captain is
 // a caller input (#5934).
+// CROSS-MODULE WIRE CONTRACT: httpclient.CaptainRequestFlags (#5939).
 type Flags struct {
 	AnsweredByRaiser     bool `json:"answered_by_raiser"`
 	NonSessionCredential bool `json:"non_session_credential"`

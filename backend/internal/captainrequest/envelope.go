@@ -23,6 +23,7 @@ import (
 // timestamps); everything a raiser or a captain wrote reaches the agent only
 // through Rendered, and each rendered form is a whole CAPTAIN REQUEST
 // envelope, not the bare renderer output.
+// CROSS-MODULE WIRE CONTRACT: httpclient.CaptainRequestView (#5939).
 type AgentView struct {
 	Reference  string     `json:"reference,omitempty"`
 	Repository string     `json:"repository,omitempty"`

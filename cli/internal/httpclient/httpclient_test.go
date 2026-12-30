@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1621,5 +1622,57 @@ func TestStartRun_W2_AppliesToOverride_Serializes(t *testing.T) {
 	}
 	if strings.Contains(string(fb.gotStartBody), "applies_to_override") {
 		t.Errorf("applies_to_override present when unset: %s", fb.gotStartBody)
+	}
+}
+
+// TestInboxConfirmationHeader uses a willing endpoint for both marks. Check
+// the actual request even when the server would accept the wrong header.
+func TestInboxConfirmationHeader(t *testing.T) {
+	f := loadInboxFixture(t)
+	h := f.Header
+	for _, verb := range []string{"answer", "dismiss"} {
+		t.Run(verb, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				values, present := r.Header[h.Name]
+				if n == 1 {
+					if len(values) != 1 || values[0] != h.Value {
+						t.Errorf("prompt: %s = %q, want [%s]", h.Name, values, h.Value)
+					}
+				} else if present {
+					t.Errorf("call %d (%s): unexpected %s = %q", n, r.Method, h.Name, values)
+				}
+				if n == 2 {
+					if r.Method != "GET" {
+						t.Errorf("ordinary call: got %s", r.Method)
+					}
+				} else {
+					key := "key"
+					if verb == "dismiss" {
+						key = "dismiss"
+					}
+					body, err := io.ReadAll(r.Body)
+					if err != nil || r.Method != "POST" || string(body) != f.Bodies[key] {
+						t.Errorf("want only reply fields, got %s %q (%v)", r.Method, body, err)
+					}
+				}
+				_, _ = w.Write(f.Responses[verb+"ed"])
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "dummy")
+			if _, err := inboxReply(t, c, verb, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.GetRun(t.Context(), uuid.Nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := inboxReply(t, c, verb, false); err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() != 3 {
+				t.Fatalf("got %d calls, want 3", calls.Load())
+			}
+		})
 	}
 }
