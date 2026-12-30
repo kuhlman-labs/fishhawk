@@ -12,6 +12,7 @@ import type {
   RepoDelegation,
 } from './captain';
 import type {
+  CaptainEscalationReference,
   CaptainRequest,
   CaptainRequestAnswer,
   CaptainRequestCloseReason,
@@ -252,6 +253,25 @@ export function isCaptainRequest(item: unknown): item is CaptainRequest {
   return (
     (kind === 'decision' || kind === 'action') &&
     [id, repository, reference].every((part) => typeof part === 'string' && part.trim() !== '')
+  );
+}
+
+/** References are a closed wire shape. Never accept a message or a hybrid. */
+export function isEscalationReference(item: unknown): item is CaptainEscalationReference {
+  if (!item || typeof item !== 'object' || Object.keys(item).length !== 4) return false;
+  const { sent_sequence, sender_role, age_seconds, anchor } = item as CaptainEscalationReference;
+  if (!anchor || typeof anchor !== 'object' || Object.keys(anchor).length !== 1) return false;
+  const [[key, value]] = Object.entries(anchor);
+  return (
+    Number.isSafeInteger(sent_sequence) &&
+    sent_sequence > 0 &&
+    Number.isSafeInteger(age_seconds) &&
+    age_seconds >= 0 &&
+    typeof sender_role === 'string' &&
+    sender_role.trim() !== '' &&
+    ['run_id', 'repository', 'issue_ref'].includes(key) &&
+    typeof value === 'string' &&
+    value.trim() !== ''
   );
 }
 

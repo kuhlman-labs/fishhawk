@@ -2770,6 +2770,7 @@ func newPGRouteSeam(t *testing.T, workflowSpec []byte, requiresApproval bool, st
 	if err != nil {
 		t.Fatalf("setup: plan stage: %v", err)
 	}
+	finishPlan(t, realRuns, planStage.ID)
 	version := "standard_v1"
 	if _, err := arts.Create(ctx, artifact.CreateParams{StageID: planStage.ID, Kind: artifact.KindPlan, SchemaVersion: &version, Content: validPlanBytes(t), ContentHash: strings.Repeat("a", 64)}); err != nil {
 		t.Fatalf("setup: plan artifact: %v", err)

@@ -25,6 +25,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/operatorrole"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/policy"
@@ -1007,6 +1008,10 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 		// deploy reject routes through advanceStage (not this approve-only
 		// block), so a rejection still pages the human without write:deploy.
 		if !s.requireWriteScope(w, r, "write:deploy") {
+			return
+		}
+		// Plan hold: approving a deploy starts it.
+		if !s.refuseDeployBehindPlan(w, r, stage) {
 			return
 		}
 		if !s.checkDeployPreflight(w, r, stage, req.Comment) {
@@ -2581,6 +2586,26 @@ func (s *Server) advanceForDecision(ctx context.Context, stage *run.Stage, decis
 		return s.triggerDeploy(ctx, dispatched)
 	}
 	return s.advanceStage(ctx, stage, decision, planArtifactID)
+}
+
+// refuseDeployBehindPlan answers the approval of a deploy stage that waits
+// behind an unfinished plan stage, before the vote is recorded. The repository
+// refuses the start as well (run.PlanNotSucceededError).
+func (s *Server) refuseDeployBehindPlan(w http.ResponseWriter, r *http.Request, stage *run.Stage) bool {
+	stages, err := s.cfg.RunRepo.ListStagesForRun(r.Context(), stage.RunID)
+	if err != nil {
+		s.refuseDeploy(w, r, stage, "deploy_preflight_unevaluable",
+			"deploy pre-flight cannot be evaluated: the run's stages could not be listed; an unverifiable deploy is denied (fail-closed)",
+			map[string]any{"error": err.Error()})
+		return false
+	}
+	if held := orchestrator.PlanAheadNotSucceeded(stages, stage); held != nil {
+		s.writeError(w, r, http.StatusConflict, "plan_not_succeeded",
+			"the deploy is held until the plan stage has succeeded; finish the plan stage and its approval first",
+			map[string]any{"stage_id": stage.ID.String(), "plan_stage_id": held.ID.String(), "plan_state": string(held.State)})
+		return false
+	}
+	return true
 }
 
 // checkApproverAuthorization returns true when subject is allowed

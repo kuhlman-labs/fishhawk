@@ -1488,7 +1488,9 @@ func newPGEdgeSeam(t *testing.T) *pgEdgeSeam {
 		t.Fatal("setup: the postgres repository lacks the guarded edge")
 	}
 	s := &pgEdgeSeam{pool: pool, repo: repo, guarded: guarded, auditR: audit.NewPostgresRepository(pool)}
-	s.runID, _ = seedPGReviewRun(t, repo)
+	runID, planStage := seedPGReviewRun(t, repo)
+	finishPlan(t, repo, planStage)
+	s.runID = runID
 	s.stageID, s.attempt = s.addRunningStage(t, 1)
 	return s
 }

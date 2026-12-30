@@ -1,17 +1,46 @@
-import type { AttentionItem } from '@/api/types';
+import type { AttentionItem, CaptainRequest, CaptainEscalationReference } from '@/api/types';
 import { DECISION_VERBS } from '@/attention/decision-verbs';
 import { decisionPath } from '@/decisions/decision-path';
 import { countWord } from '@/lib/words';
+import { requestPath } from '@/requests/request-path';
+import { headerValue, neutralizeInline, segmentValue } from '@/requests/request-text';
 
 export interface QuestionRow {
   question: string;
   /** What kind of decision it is. */
   kind: string;
-  to: string;
+  to?: string;
 }
 
-/** The row for one waiting decision. The server's title is always shown as text. */
-export function questionFor(item: AttentionItem): QuestionRow {
+type InboxItem = Pick<AttentionItem, 'detail_path'> &
+  (
+    | { kind: 'captain_request'; context: { captain_request: CaptainRequest } }
+    | { kind: 'crew_escalation'; context: { crew_escalation: CaptainEscalationReference } }
+  );
+
+/** Inbox contexts have been checked by inboxRow. Only parked decisions use the outer title. */
+export function questionFor(item: AttentionItem | InboxItem): QuestionRow {
+  if (item.kind === 'captain_request') {
+    const request = item.context.captain_request!;
+    const { repository, id, kind } = request;
+    const text = kind === 'decision' ? request.question : request.step;
+    // Browsers normalize these path components even when percent-encoded.
+    const dot = /(^|\/)\.{1,2}(\/|$)/.test(repository);
+    return {
+      question: neutralizeInline(text ?? request.reference),
+      kind: `${kind === 'decision' ? 'Decision' : 'Action'} ${headerValue(id)}`,
+      to: dot ? undefined : requestPath(repository, id),
+    };
+  }
+  if (item.kind === 'crew_escalation') {
+    const { sent_sequence: seq, sender_role, anchor, age_seconds } = item.context.crew_escalation!;
+    const ref = Object.values(anchor)[0];
+    return {
+      question: `Escalation ${seq} · ${segmentValue(sender_role)} · ${segmentValue(ref)} · ${age_seconds}s`,
+      kind: `Read with fishhawk_read_crew_messages or GET /v0/crew-messages/${seq}. Decide with fishhawk_decide_crew_escalation or POST /v0/crew-messages/${seq}/escalation-decision.`,
+      to: undefined,
+    };
+  }
   const { context: ctx } = item;
   // Kinds with nothing to submit, or that this client doesn't know, open the work.
   const answerable =

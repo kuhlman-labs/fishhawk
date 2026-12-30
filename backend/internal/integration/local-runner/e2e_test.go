@@ -664,6 +664,7 @@ func TestE2E_LocalRunner_ImplementPRFailure_NoZombie(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateStage plan: %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	schema := "standard_v1"
 	if _, err := fx.artifactRepo.Create(ctx, artifact.CreateParams{
 		StageID:       planStage.ID,
@@ -835,6 +836,7 @@ func TestE2E_LocalRunner_DecomposedChildPushFailure_NoZombie(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateStage plan: %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	schema := "standard_v1"
 	if _, err := fx.artifactRepo.Create(ctx, artifact.CreateParams{
 		StageID:       planStage.ID,
@@ -999,6 +1001,7 @@ func TestE2E_LocalRunner_DecomposedChildPushFailure_AbsentDiff_FailsC(t *testing
 	if err != nil {
 		t.Fatalf("CreateStage plan: %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	schema := "standard_v1"
 	if _, err := fx.artifactRepo.Create(ctx, artifact.CreateParams{
 		StageID:       planStage.ID,
@@ -1175,6 +1178,7 @@ func TestE2E_LocalRunner_DecomposedChildNoChanges_TerminalizesFailedC(t *testing
 	if err != nil {
 		t.Fatalf("CreateStage plan: %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	schema := "standard_v1"
 	if _, err := fx.artifactRepo.Create(ctx, artifact.CreateParams{
 		StageID:       planStage.ID,
@@ -1357,6 +1361,7 @@ func seedScopedImplementRun(ctx context.Context, t *testing.T, fx *localRunnerFi
 	if err != nil {
 		t.Fatalf("CreateStage plan: %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	schema := "standard_v1"
 	if _, err := fx.artifactRepo.Create(ctx, artifact.CreateParams{
 		StageID:       planStage.ID,
@@ -1982,4 +1987,14 @@ func implementTimeoutPlanJSON(t *testing.T, predictedMinutes int) []byte {
 		t.Fatalf("marshal plan: %v", err)
 	}
 	return b
+}
+
+// finishPlan walks a plan stage to succeeded: a later stage starts only then.
+func finishPlan(t *testing.T, ctx context.Context, repo runpkg.Repository, id uuid.UUID) {
+	t.Helper()
+	for _, to := range []runpkg.StageState{runpkg.StageStateDispatched, runpkg.StageStateRunning, runpkg.StageStateSucceeded} {
+		if _, err := repo.TransitionStage(ctx, id, to, nil); err != nil {
+			t.Fatalf("plan stage → %s: %v", to, err)
+		}
+	}
 }

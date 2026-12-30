@@ -107,17 +107,8 @@ func (s *Server) captainRequestConfigured(w http.ResponseWriter, r *http.Request
 // operator agents may raise, list, read and withdraw (K5), and are refused on
 // answer and dismiss by refuseAgentCaptainRequestReply.
 func (s *Server) refuseCaptainRequestIdentity(w http.ResponseWriter, r *http.Request, id Identity, verb string) bool {
-	var actor string
-	switch {
-	case isRunBoundSubject(id.Subject):
-		actor = refusedActorRunToken
-	case firstofficer.IsSeatSubject(id.Subject):
-		actor = refusedActorFirstOfficerSeat
-	case watchseat.IsSubject(id.Subject):
-		actor = refusedActorWatchSeat
-	case hostdispatcher.IsSubject(id.Subject):
-		actor = refusedActorHostDispatcher
-	default:
+	actor := captainRequestRefusedActor(id.Subject)
+	if actor == "" {
 		return false
 	}
 	s.appendCaptainRequestRefused(r, id, actor, codeCaptainRequestIdentityRefused, verb)
@@ -125,6 +116,23 @@ func (s *Server) refuseCaptainRequestIdentity(w http.ResponseWriter, r *http.Req
 		"this identity may not use the captain-request routes",
 		map[string]any{"refused_actor": actor})
 	return true
+}
+
+// Attention omits the supplemental read for these subjects without refusing
+// the parked queue or appending a refusal.
+func captainRequestRefusedActor(subject string) string {
+	switch {
+	case isRunBoundSubject(subject):
+		return refusedActorRunToken
+	case firstofficer.IsSeatSubject(subject):
+		return refusedActorFirstOfficerSeat
+	case watchseat.IsSubject(subject):
+		return refusedActorWatchSeat
+	case hostdispatcher.IsSubject(subject):
+		return refusedActorHostDispatcher
+	default:
+		return ""
+	}
 }
 
 // appendCaptainRequestRefused appends one captain_request_refused row to the
@@ -433,20 +441,28 @@ type escalationReference struct {
 	AgeSeconds   int64            `json:"age_seconds"`
 }
 
+func listedEscalation(e *captainrequest.Escalation, asOf time.Time) escalationReference {
+	return escalationReference{
+		SentSequence: e.SentSequence, SenderRole: string(e.SenderRole),
+		Anchor:     escalationAnchor{RunID: e.Anchor.RunID, Repository: e.Anchor.Repository, IssueRef: e.Anchor.IssueRef},
+		AgeSeconds: max(0, int64(asOf.Sub(e.SentAt)/time.Second)),
+	}
+}
+
+func (s *Server) listedRequest(id Identity, l captainrequest.Listed, asOf time.Time) any {
+	return s.captainRequestBody(id, l.Request, captainRequestEcho{OpenBlocks: &l.OpenBlocks}, asOf)
+}
+
 // writeCaptainRequestList uses the membership instant for both variants.
 func (s *Server) writeCaptainRequestList(w http.ResponseWriter, r *http.Request, page captainrequest.ListResult, next string) {
 	id := IdentityFrom(r.Context())
 	items := make([]any, 0, len(page.Items))
 	for _, l := range page.Items {
 		if e := l.Escalation; e != nil {
-			items = append(items, escalationReference{
-				SentSequence: e.SentSequence, SenderRole: string(e.SenderRole),
-				Anchor:     escalationAnchor{RunID: e.Anchor.RunID, Repository: e.Anchor.Repository, IssueRef: e.Anchor.IssueRef},
-				AgeSeconds: max(0, int64(page.AsOf.Sub(e.SentAt)/time.Second)),
-			})
+			items = append(items, listedEscalation(e, page.AsOf))
 			continue
 		}
-		items = append(items, s.captainRequestBody(id, l.Request, captainRequestEcho{OpenBlocks: &l.OpenBlocks}, page.AsOf))
+		items = append(items, s.listedRequest(id, l, page.AsOf))
 	}
 	s.writeJSON(w, r, http.StatusOK, captainRequestListResponse{
 		Items: items, NextCursor: next, ClosedEscalationCount: page.ClosedEscalationCount,
@@ -504,6 +520,21 @@ func (s *Server) handleRaiseCaptainRequest(w http.ResponseWriter, r *http.Reques
 	s.writeCaptainRequest(w, r, status, res.Request, captainRequestEcho{Expanded: true, Collapsed: res.Collapsed})
 }
 
+// Record visibility failures at lookup time, before transaction cleanup can
+// replace the error. A nil account selects only untenanted rows.
+func captainListParams(ctx context.Context, filter *repoFilter, visibilityFault func(error)) captainrequest.ListParams {
+	return captainrequest.ListParams{
+		Account: identityAccountID(ctx), State: string(captainrequest.StateOpen),
+		Visible: func(ctx context.Context, repository string) (bool, error) {
+			ok, err := filter.allows(ctx, repository)
+			if err != nil {
+				visibilityFault(err)
+			}
+			return ok, err
+		},
+	}
+}
+
 // handleListCaptainRequests is GET /v0/captain-requests (ADR-159 D5):
 // tenant-scoped to the caller's account (never AnyAccount), visibility
 // applied before both list limits, the D5 order, and bounded offset
@@ -551,17 +582,9 @@ func (s *Server) handleListCaptainRequests(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var visErr error
-	result, err := s.cfg.CaptainRequestDesk.List(r.Context(), captainrequest.ListParams{
-		Account: identityAccountID(r.Context()), Repository: repo, Kind: kind,
-		RaisedBy: q.Get("raised_by"), State: state,
-		Visible: func(ctx context.Context, repository string) (bool, error) {
-			ok, err := filter.allows(ctx, repository)
-			if err != nil {
-				visErr = err
-			}
-			return ok, err
-		},
-	})
+	params := captainListParams(r.Context(), filter, func(err error) { visErr = err })
+	params.Repository, params.Kind, params.RaisedBy, params.State = repo, kind, q.Get("raised_by"), state
+	result, err := s.cfg.CaptainRequestDesk.List(r.Context(), params)
 	if visErr != nil {
 		s.writeRepoFilterUnavailable(w, r)
 		return
