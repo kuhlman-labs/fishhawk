@@ -17,7 +17,7 @@ import (
 // FuncDecls, TypeSpecs and ValueSpecs), not transcribed, so a drift between
 // an estimate and reality would surface as a test written from the tree.
 //
-// The bulk of these 393 names are tool I/O request/response structs. The MCP
+// The bulk of these 412 names are tool I/O request/response structs. The MCP
 // SDK's jsonschema reflection requires each tool's input/output type — and
 // its fields — to be EXPORTED to build the tool's schema, so unexporting them
 // would break tool registration. In `package main` their exportedness was
@@ -374,6 +374,13 @@ var exportBaseline = []string{
 	// the SDK's jsonschema reflection like every DTO.
 	"ProposeWaiveInput",
 	"ProposeWaiveOutput",
+	// ADR-180 (#5444): fishhawk_publish_pull_request's I/O and the client mirror
+	// of POST /v0/runs/{run_id}/publish-pull-request. Exported because
+	// PublishPullRequestOutput contains PublishPullRequestResult and the SDK
+	// reflects over the whole tree.
+	"PublishPullRequestInput",
+	"PublishPullRequestOutput",
+	"PublishPullRequestResult",
 	"ReadCrewMessagesInput",
 	"ReadCrewMessagesOutput",
 	"ReadHostDispatcherStatus", // E88.2 / #4526

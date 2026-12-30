@@ -104,6 +104,21 @@ components:
   # canonical types every endpoint returns.
   # -------------------------------------------------------------------------
   schemas:
+    PublishedPullRequest:
+      type: object
+      required: [run_id, publication_sequence, pr_number, pr_url, branch, base_ref, head_sha, created, vouched_commits, unattributed_commits]
+      properties:
+        run_id: { $ref: '#/components/schemas/UUID' }
+        publication_sequence: { type: integer, format: int64, description: 'The audit sequence of the publication''s started row.' }
+        pr_number: { type: integer }
+        pr_url: { type: string }
+        branch: { type: string }
+        base_ref: { type: string }
+        head_sha: { type: string }
+        created: { type: boolean, description: 'True when this call opened the pull request.' }
+        vouched_commits: { type: array, items: { type: string } }
+        unattributed_commits: { type: array, items: { type: string }, description: 'Declared commits GitHub attributes to no account.' }
+
     DevStubForgeIssue:
       type: object
       description: |
@@ -20641,6 +20656,111 @@ paths:
           description: |
             The run or audit repositories are not wired
             (`vouch_unconfigured`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/runs/{run_id}/publish-pull-request:
+    post:
+      operationId: publishPullRequest
+      summary: Publish a person's own branch as the app's pull request
+      description: |
+        Operator publication (ADR-180, #5444). The Fishhawk app opens the pull
+        request of a human-led run for an existing branch of the run's
+        repository. The caller declares the exact head and every commit between
+        `base_ref` and it as their own change; one `operator_commit_vouched` row
+        per commit records that before the pull request is requested.
+
+        The run's workflow has exactly one stage, a human review with a required
+        pull request input and one approval gate with `members`, `count: 1` and
+        `not: [author, agent]`. The base is the repository's default branch.
+
+        A repeated call for the same head completes the missing steps and never
+        opens a second pull request. A call with a new head declares it on the
+        pull request this run already published. The operation never approves,
+        merges, queues, arms auto-merge, closes or pushes, and never adopts a
+        pull request that somebody else opened.
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/UUID' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [branch, base_ref, head_sha, commits, reason, title]
+              properties:
+                branch: { type: string, description: 'An existing branch of the run''s own repository, not under `fishhawk/`.' }
+                base_ref: { type: string, description: 'The repository''s default branch.' }
+                head_sha:
+                  type: string
+                  pattern: '^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$'
+                  description: The full commit id the branch points at.
+                commits:
+                  type: array
+                  minItems: 1
+                  maxItems: 250
+                  items: { type: string, pattern: '^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$' }
+                  description: The full id of every commit between `base_ref` and `head_sha`, the head included, in any order.
+                reason: { type: string, description: 'Why these commits are the caller''s own change. Recorded on the audit rows. At most 4000 bytes.' }
+                title: { type: string, maxLength: 256 }
+                body: { type: string, description: 'The pull request text, at most 60000 bytes. Fishhawk adds a note naming the publisher and the run.' }
+                verification_claim: { type: string, description: 'What the caller checked, at most 4000 bytes. Recorded as their claim, never read as a verification.' }
+      responses:
+        '200':
+          description: An earlier publication was completed, repeated or updated to a new head.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublishedPullRequest' }
+        '201':
+          description: This call opened the pull request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublishedPullRequest' }
+        '400':
+          description: The declaration is malformed (`validation_failed`; `details.field` names the field).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `agent_token_forbidden` for an agent or service credential,
+            `forge_identity_required` for any credential but a
+            `fishhawk token login` token that stores the person's GitHub
+            account number, or `insufficient_scope` without `write:stages`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: |
+            The run, the branch, its commits or an existing pull request does not
+            admit this publication. `error.code` is one of the `publication_*`
+            codes listed in the API companion, and the message names the remedy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: A record could not be written (`publication_unrecorded`, `review_initialization_failed`). Repeat the same call.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502':
+          description: GitHub gave no clear answer (`publication_forge_error`). Repeat the same call.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            The run's lock was held or lapsed, a store or the GitHub client is
+            not wired, or an earlier request to GitHub has no known answer yet
+            (`publication_pending`; repeat the same call after a few minutes, or
+            publish a new branch from a new run).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

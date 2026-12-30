@@ -268,6 +268,10 @@ type PullRequest struct {
 	// excludes an entry whose head repository is empty or differs from the
 	// base repository. Populated by GetPullRequest on the GitHub adapter.
 	HeadRepoFullName string
+	// AutoMergeSet reports that the forge merges the pull request by itself once
+	// its requirements pass. Populated only by GetPullRequest on the GitHub
+	// adapter, so false elsewhere means unknown (#5444).
+	AutoMergeSet bool
 	// Number and HTMLURL are populated by CreatePullRequest and
 	// ListOpenPullRequestsByHead (the consolidated-PR path, #714).
 	// GetPullRequest leaves HTMLURL empty — its callers only need

@@ -22,8 +22,7 @@ import (
 )
 
 // The ADR-180 operator-publication merge hold (#5444). It is the reader half:
-// nothing writes the two publication categories yet, so no commit can satisfy
-// the hold until the publication operation ships.
+// operator_publication.go writes the rows it judges.
 //
 // The hold runs after the ADR-112 fold and only on a decision that would admit
 // the merge, so it can turn "approved" into a refusal and never the reverse.
@@ -154,7 +153,7 @@ func publicationHoldProse(reason string) string {
 	case publicationReasonBaseChanged:
 		return "The pull request no longer targets the base branch it was published against. Restore the base branch, then re-invoke the merge."
 	case publicationReasonUndeclared:
-		return "This run's workflow takes a person's change, and the pull request was not opened by a person. Fishhawk merges it only when an operator declared every commit through operator publication (ADR-180); fishhawk_vouch_commit does not replace that. Operator publication is not available yet (#5444), so merge it on the forge under the repository's own rules."
+		return "This run's workflow takes a person's change, and the pull request was not opened by a person. Fishhawk merges it only when an operator declared every commit through operator publication (ADR-180); fishhawk_vouch_commit does not replace that. Declare the current head with fishhawk_publish_pull_request if this run published the pull request; otherwise merge it on the forge under the repository's own rules."
 	case publicationReasonRepoMismatch:
 		return "The run's pull request URL is not a pull request link of the run's own repository, so Fishhawk merges nothing for it, whoever opened the pull request. If the repository was renamed or moved, start a new run under its current name; otherwise merge the pull request on the forge under the repository's own rules and cancel this run."
 	case publicationReasonNotRequested:
@@ -341,7 +340,7 @@ func (s *Server) recordAutoMergeHeld(ctx context.Context, runRow *run.Run, h *pu
 // wire only the repository. TestServeGo_WiresPublicationAuditReaders pins that
 // serve.go assigns both, so a deployment never reaches it.
 func (s *Server) publicationRows(ctx context.Context) ([]*audit.Entry, error) {
-	categories := []string{CategoryHumanLedPublicationStarted, CategoryHumanLedPublicationSettled}
+	categories := []string{CategoryHumanLedPublicationStarted, CategoryHumanLedPublicationRequested, CategoryHumanLedPublicationSettled}
 	var out []*audit.Entry
 	if s.cfg.AuditSequence != nil {
 		for after := int64(0); ; {
@@ -724,5 +723,9 @@ func publicationByPerson(e *audit.Entry) bool {
 		return false
 	}
 	login, ok := strings.CutPrefix(*e.ActorSubject, "github:")
-	return ok && len(login) <= publicationLoginMaxLen && publicationLogin.MatchString(login) && !strings.EqualFold(login, "ghost") && !isAgentSubject(*e.ActorSubject)
+	return ok && publicationLoginValid(login) && !isAgentSubject(*e.ActorSubject)
+}
+
+func publicationLoginValid(login string) bool {
+	return len(login) <= publicationLoginMaxLen && publicationLogin.MatchString(login) && !strings.EqualFold(login, "ghost")
 }
