@@ -380,18 +380,8 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Audit: append a chained entry tying the upload to this run's
-	// prior history. AppendChained holds a row-lock on runs so two
-	// concurrent uploads can't fork the chain.
-	auditPayload, _ := json.Marshal(auditFields)
-	systemKind := audit.ActorKind("system")
-	upload, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
-		RunID:     runID,
-		StageID:   &stageID,
-		Timestamp: time.Now().UTC(),
-		Category:  "trace_uploaded",
-		ActorKind: &systemKind,
-		Payload:   auditPayload,
-	})
+	// prior history, with the plan hold decided under the row-lock on runs.
+	upload, heldByPlan, err := s.appendTraceUploaded(r.Context(), runID, stageID, variant, tracePass(body, contentHash), auditFields)
 	if err != nil {
 		// Bundle is already stored; failing here would leave us
 		// with a stored bundle and no audit record. We surface
@@ -400,6 +390,14 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"append audit entry failed", map[string]any{"error": err.Error()})
 		return
+	}
+
+	if heldByPlan {
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+			"trace upload: pass is held until the plan stage has succeeded; the trace is stored and the stage does not start",
+			slog.String("run_id", runID.String()),
+			slog.String("stage_id", stageID.String()),
+			slog.String("variant", string(variant)))
 	}
 
 	if child && variant == tracestore.VariantRedacted {
@@ -501,6 +499,14 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 	// trace is already stored + audited; a stuck stage is
 	// surface-able via GET /v0/runs/{id}/stages and recoverable
 	// via a follow-up call once the orchestrator wraps this.
+
+	// Plan hold: a stage that waits behind an unfinished plan stage does not
+	// start. The bundle, its cost and its evidence are recorded above.
+	if heldByPlan {
+		s.writeTraceRefused(w, r, runID, stageID, variant, contentHash)
+		return
+	}
+
 	// Re-evaluate policy on the diff carried in the bundle. The
 	// runner already evaluated client-side; the backend's verdict
 	// is the auditable source of truth (per MVP_SPEC §4.4 +
@@ -653,6 +659,99 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
+}
+
+// tracePass identifies the pass a bundle belongs to: the time in its manifest,
+// which the runner sets once for the raw and the redacted variant. A manifest
+// without a time is recognised by its content only, so just a repeat matches.
+func tracePass(body []byte, contentHash string) string {
+	if manifest, err := bundle.PeekManifest(body); err == nil && manifest.GeneratedAt != "" {
+		return manifest.GeneratedAt
+	}
+	return contentHash
+}
+
+// appendTraceUploaded records the upload and decides, once for each pass, whether
+// the plan hold refuses it: the first entry of a pass decides for all its
+// uploads, also when the plan stage succeeds in between. Without that the
+// redacted trace would finish a stage whose review is only started by the raw
+// one. On a stage with a refused pass, a redacted trace that matches no earlier
+// upload is refused as well: its raw trace was not accepted.
+//
+// The entries are read under the row-lock on runs that the append takes, so two
+// overlapping uploads of a pass get one decision and can't fork the chain.
+// Repositories without that capability (in-memory fakes) read first.
+func (s *Server) appendTraceUploaded(ctx context.Context, runID, stageID uuid.UUID, variant tracestore.Variant, pass string, fields map[string]any) (*audit.Entry, bool, error) {
+	held, decided := false, false
+	if s.cfg.RunRepo != nil {
+		held, decided = s.traceHeldByPlan(ctx, runID, stageID)
+	}
+	stamp := func(ctx context.Context, read audit.ChainReader) (json.RawMessage, error) {
+		entries, err := read.ListForRunByCategory(ctx, runID, "trace_uploaded")
+		if err != nil {
+			return nil, err
+		}
+		known, anyHeld := false, false
+		for _, e := range entries {
+			var p struct {
+				HeldByPlan bool   `json:"held_by_plan"`
+				Pass       string `json:"pass"`
+			}
+			if e.StageID == nil || *e.StageID != stageID || json.Unmarshal(e.Payload, &p) != nil {
+				continue
+			}
+			anyHeld = anyHeld || p.HeldByPlan
+			if p.Pass == pass && !known {
+				known, held = true, p.HeldByPlan
+			}
+		}
+		if !known && anyHeld && variant == tracestore.VariantRedacted {
+			held = true
+		}
+		// A pass that could not be decided is not recorded as one, so that its next
+		// upload is decided anew.
+		if known || held || decided {
+			fields["pass"] = pass
+		}
+		if held {
+			fields["held_by_plan"] = true
+		}
+		return json.Marshal(fields)
+	}
+	systemKind := audit.ActorKind("system")
+	p := audit.ChainAppendParams{RunID: runID, StageID: &stageID, Timestamp: time.Now().UTC(), Category: "trace_uploaded", ActorKind: &systemKind}
+	if atomic, ok := s.cfg.AuditRepo.(audit.GuardedStampAppender); ok {
+		e, err := atomic.AppendChainedGuardedStamped(ctx, p, stamp)
+		return e, held, err
+	}
+	var err error
+	if p.Payload, err = stamp(ctx, s.cfg.AuditRepo); err != nil {
+		return nil, false, err
+	}
+	e, err := s.cfg.AuditRepo.AppendChained(ctx, p)
+	return e, held, err
+}
+
+// traceHeldByPlan reports whether the stage has not started and a plan stage
+// before it has not succeeded. Only a plan that has succeeded, which is final, or
+// a stage without one clears a pass for good. Every other answer reports decided
+// false: a failed read, where the repository refuses the start on its own
+// (run.PlanNotSucceededError), and a stage that has ended or moved on although its
+// plan is unfinished, which a retry can put back to waiting.
+func (s *Server) traceHeldByPlan(ctx context.Context, runID, stageID uuid.UUID) (held, decided bool) {
+	stage, err := s.cfg.RunRepo.GetStage(ctx, stageID)
+	if err != nil || stage == nil {
+		return false, false
+	}
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+	if err != nil {
+		return false, false
+	}
+	if orchestrator.PlanAheadNotSucceeded(stages, stage) == nil {
+		return false, true
+	}
+	held = stage.State == run.StageStatePending || stage.State == run.StageStateAwaitingHostDispatch
+	return held, held
 }
 
 // agentFailureCategoryC is the signed manifest's agent_failure_category value

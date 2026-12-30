@@ -7888,14 +7888,20 @@ func TestRun_StampsRunnerKindOnManifestsAndStartup(t *testing.T) {
 			// Both variants must carry the detected channel — the redacted
 			// manifest copies the raw one, so a regression that only stamped raw
 			// would surface here.
+			var packedAt []time.Time
 			for i, label := range []string{"raw", "redacted"} {
 				manifest, _, _, err := openBundleForTest(fu.gotShipCalls[i].Bundle)
 				if err != nil {
 					t.Fatalf("open %s bundle: %v", label, err)
 				}
+				packedAt = append(packedAt, manifest.GeneratedAt)
 				if manifest.RunnerKind != tc.want {
 					t.Errorf("%s manifest.RunnerKind = %q, want %q", label, manifest.RunnerKind, tc.want)
 				}
+			}
+			// The backend recognises the two variants of a pass by it.
+			if packedAt[0].IsZero() || !packedAt[0].Equal(packedAt[1]) {
+				t.Errorf("generated_at = %v, want one time in both variants", packedAt)
 			}
 			// Surfaced on runner_started for log observability.
 			wantLog := `"runner_kind":"` + tc.want + `"`

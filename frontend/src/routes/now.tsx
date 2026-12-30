@@ -48,13 +48,14 @@ function Lists() {
   const changed =
     !!shown?.items.length &&
     !!latest?.items.length &&
-    (added > 0 || latest.items.length !== shown.items.length);
+    (latest.items.length !== shown.items.length ||
+      latest.items.some((item, i) => item.id !== shown.items[i].id));
   const list = changed ? shown : latest;
   if (!changed && latest !== shown) setShown(latest);
 
   // What the page claims comes from the newest answer, even while the rows wait.
   const count = latest?.items.length ?? 0;
-  const partial = !latest?.complete;
+  const partial = !latest?.parkedComplete || !!latest.inboxGap;
   useEffect(() => {
     document.title = count > 0 ? `(${count}${partial ? '+' : ''}) Fishhawk` : 'Fishhawk';
     return () => {
@@ -83,7 +84,10 @@ function Lists() {
   const unlisted = work.data?.items.some((i) => i.state === 'needs_person') ?? false;
 
   let title: string;
-  if (offline)
+  if (offline && partial && count === 0) title = `Couldn't check everything at ${at}`;
+  else if (offline && partial)
+    title = `At least ${countWord(count)} ${count === 1 ? 'thing' : 'things'} needed you at ${at}`;
+  else if (offline)
     title = `${countWordCap(count)} ${count === 1 ? 'thing' : 'things'} needed you at ${at}`;
   else if (partial)
     title =
@@ -104,16 +108,24 @@ function Lists() {
         )}
         {partial && !offline && (
           <Notice tone="warning">
-            {latest.skippedOnly ? (
+            {latest.parkedComplete && latest.inboxGap === 'skipped' ? (
               <>
                 Some entries for the captain can&apos;t be shown here yet. The list is incomplete.
               </>
             ) : (
               <>
                 Part of the list didn&apos;t load, so something that needs you may be missing.{' '}
-                <Link to="/runs" className="underline underline-offset-4">
-                  See all work
-                </Link>
+                {latest.inboxGap && (
+                  <>
+                    The captain&apos;s inbox is incomplete. This page checks again every 30
+                    seconds.{' '}
+                  </>
+                )}
+                {!latest.parkedComplete && (
+                  <Link to="/runs" className="underline underline-offset-4">
+                    See all work
+                  </Link>
+                )}
               </>
             )}
           </Notice>
@@ -127,6 +139,13 @@ function Lists() {
           )}
         </div>
         <Decisions items={list.items} linked={!offline} />
+        {(list.escalation_completeness_notice || list.closed_escalation_count !== undefined) && (
+          <p className="text-small text-muted wrap-anywhere">
+            {list.escalation_completeness_notice}{' '}
+            {list.closed_escalation_count !== undefined &&
+              `Closed escalations: ${list.closed_escalation_count}.`}
+          </p>
+        )}
         {count === 0 && !partial && !offline && !unlisted && (
           <p className="text-muted">This page changes when something needs a decision.</p>
         )}
@@ -165,7 +184,12 @@ function Decisions({ items, linked }: { items: Need[]; linked: boolean }) {
                 {item.question}
               </>
             }
-            fact={`${item.kind}, ${item.repo}`}
+            fact={
+              <span className="wrap-anywhere">
+                {item.kind}
+                {item.repo && `, ${item.repo}`}
+              </span>
+            }
             end={waitedFor(item.since)}
           />
         ))}

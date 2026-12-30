@@ -36,6 +36,11 @@ const hostDispatchReasonDeployNotSucceeded = "deploy_not_succeeded"
 // comes first.
 const hostDispatchReasonEarlierStageFailed = "earlier_stage_failed"
 
+// hostDispatchReasonPlanNotSucceeded is the `reason` detail on the 409
+// dispatch_not_admissible for a stage behind a plan stage that has not
+// succeeded. A failed plan stage answers earlier_stage_failed.
+const hostDispatchReasonPlanNotSucceeded = "plan_not_succeeded"
+
 // hostDispatchReasonFanInVerifyPending is the `reason` detail on the
 // decomposed-parent fan-in verify hold's 409 dispatch_not_admissible (#4846):
 // a decomposed parent's initial acceptance hold or its first-round
@@ -179,6 +184,10 @@ type hostDispatchResponse struct {
 // leaves the run running, so this refusal is what keeps a downstream stage
 // from being host-spawned while the failed stage awaits a retry. The
 // idempotent `dispatched` arm is unchanged, exactly like the deploy hold.
+//
+// Plan hold: on the same two arms and the same read, a stage sequenced after a
+// plan stage that has not succeeded returns 409 dispatch_not_admissible with
+// reason plan_not_succeeded (details plan_stage_id, plan_state).
 //
 // Campaign dispatch hold (E83.100 / #4234): with Config.CampaignRepo wired,
 // an IMPLEMENT stage in either admissible arm whose run (or nearest
@@ -574,6 +583,16 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 				map[string]any{"stage_id": stageID.String(), "reason": hostDispatchReasonEarlierStageFailed,
 					"failed_stage_id": failed.ID.String(), "failed_stage_type": string(failed.Type),
 					"failure_category": category})
+			return
+		}
+		// Plan hold: the predicate Orchestrator.Advance applies, on both
+		// admissible arms. It holds until the CAS below, because a plan stage
+		// that has succeeded stays succeeded (run.ErrPlanStageSettled).
+		if held := orchestrator.PlanAheadNotSucceeded(runStages, stage); held != nil {
+			s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
+				"stage is held until the plan stage has succeeded; finish the plan stage and its approval first",
+				map[string]any{"stage_id": stageID.String(), "reason": hostDispatchReasonPlanNotSucceeded,
+					"plan_stage_id": held.ID.String(), "plan_state": string(held.State)})
 			return
 		}
 	}

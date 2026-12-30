@@ -4813,6 +4813,7 @@ func TestGetStagePrompt_Implement_RetryShowsApprovedAmendment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create plan stage: %v", err)
 	}
+	finishPlan(t, runRepo, planStage.ID)
 	implStage, err := runRepo.CreateStage(ctx, run.CreateStageParams{
 		RunID:        realRun.ID,
 		Sequence:     1,

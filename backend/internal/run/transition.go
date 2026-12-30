@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -426,6 +427,41 @@ var stageFixupTransitions = map[StageState]map[StageState]struct{}{
 	StageStateSucceeded: {
 		StageStatePending: {},
 	},
+}
+
+// ErrPlanStageSettled refuses to reopen a plan stage that has succeeded. The
+// fix-up table admits succeeded → pending for implement and review stages; the
+// repository checks the row-locked stage's type. A later stage may rely on it:
+// once it has read its plan stage as succeeded, that stays true. A revision
+// never meets this error: it moves the stage from its gate only (PlanReviser).
+var ErrPlanStageSettled = errors.New("a plan stage that has succeeded is not reopened")
+
+// PlanNotSucceededError refuses to start a stage while a plan stage sequenced
+// before it has not succeeded.
+type PlanNotSucceededError struct {
+	StageID     uuid.UUID
+	PlanStageID uuid.UUID
+	PlanState   StageState
+}
+
+func (e PlanNotSucceededError) Error() string {
+	return fmt.Sprintf("stage %s is held: plan stage %s is %s, not succeeded", e.StageID, e.PlanStageID, e.PlanState)
+}
+
+// startsStage reports whether from→to starts a stage that waits for its turn:
+// every way out of pending, of the host-spawn park and of the deploy gate,
+// except back to pending or to an end without work. A retry into the fan-in
+// park counts too, because it resumes the children.
+func startsStage(from, to StageState) bool {
+	switch to {
+	case StageStatePending, StageStateFailed, StageStateCancelled, StageStateSuperseded:
+		return false
+	}
+	switch from {
+	case StageStatePending, StageStateAwaitingHostDispatch, StageStateAwaitingDeployApproval:
+		return true
+	}
+	return from == StageStateFailed && to == StageStateAwaitingChildren
 }
 
 // ValidStageFixupTransition reports whether `from` is allowed to

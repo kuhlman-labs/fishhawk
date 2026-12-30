@@ -1,9 +1,7 @@
 /*
  * TypeScript mirrors of the OpenAPI schemas in docs/api/v0.openapi.yaml.
- * No runtime validation: the backend validates on ingest, and the only
- * way bad shapes reach the SPA is through bugs that we'd want to know
- * about loudly anyway. Add or update here whenever the OpenAPI surface
- * changes.
+ * The backend validates on ingest. For mixed inbox rows the browser also
+ * checks the variant before rendering. Update these types with the API.
  */
 
 export type RunState = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled';
@@ -478,7 +476,9 @@ export type AttentionItemKind =
   | 'split_verdict'
   | 'paged_concern'
   | 'review_gate'
-  | 'attend_human_led_campaign';
+  | 'attend_human_led_campaign'
+  | 'captain_request'
+  | 'crew_escalation';
 
 export type AttentionDegradedReason =
   | 'concern_store_unconfigured'
@@ -529,6 +529,8 @@ export interface AttentionFailedCriterion {
  * item kind — see the AttentionContext schema description.
  */
 export interface AttentionContext {
+  captain_request?: CaptainRequest;
+  crew_escalation?: CaptainEscalationReference;
   // plan_gate
   plan_summary?: string;
   review_verdicts?: AttentionReviewVerdict[];
@@ -615,7 +617,7 @@ export interface ScopeCompletenessDecision {
 }
 
 export interface AttentionItem {
-  /** Stable identity of the decision's subject (stage, amendment, concern or campaign id). */
+  /** Parked subject ID, captain_request:<ID> or crew_escalation:<sequence>. */
   id: string;
   kind: AttentionItemKind;
   priority: number;
@@ -628,7 +630,7 @@ export interface AttentionItem {
   title: string;
   context: AttentionContext;
   /** SPA-relative link target: /runs/{id}, /runs/{id}/stages/{id} or /campaigns/{id}. */
-  detail_path: string;
+  detail_path?: string;
   /** When the wait began. Absent when that was never recorded: say so, never show another time. */
   since?: string;
 }
@@ -642,13 +644,22 @@ export interface AttentionDegraded {
 
 /**
  * GET /v0/attention body. `truncated: true` or a non-empty `degraded`
- * means the list is INCOMPLETE — even when `items` is empty.
+ * means parked decisions may be missing. Inbox gaps are independent.
  */
 export interface AttentionList {
   items: AttentionItem[];
   degraded: AttentionDegraded[];
   truncated: boolean;
   scanned_runs: number;
+  captain_inbox?: CaptainInbox;
+}
+
+export interface CaptainInbox {
+  unavailable: boolean;
+  page_cut: boolean;
+  escalations_truncated: boolean;
+  closed_escalation_count?: number;
+  escalation_completeness_notice?: string;
 }
 
 /*
@@ -1206,6 +1217,44 @@ export interface CaptainRequest {
   blocks?: { kind: string; ref: string }[];
   /** A name the asker gave itself. It proves nothing. */
   seat_label?: { value: string; self_declared: boolean };
+  retire_when?: { predicate: string; ref?: string; at?: string }[];
+  topic?: string;
+  supersedes?: string;
+  open_blocks?: number;
+  collapsed?: boolean;
+  closed_at?: string;
+  closed_by?: string;
+  closed_by_actor_kind?: string;
+  answer?: CaptainRequestReceipt & CaptainRequestAnswer;
+  dismissal?: CaptainRequestReceipt & {
+    route: string;
+    reason: CaptainRequestCloseReason;
+    note: string;
+  };
+  withdrawal?: CaptainRequestRef & { route: string; reason: string; note: string };
+  retirement?: CaptainRequestRef & {
+    predicate: string;
+    superseded_by?: string;
+    evidence: { sequence?: number; observed_state?: string; observed_at?: string };
+  };
+}
+
+export interface CaptainRequestFlags {
+  answered_by_raiser: boolean;
+  non_session_credential: boolean;
+  not_sitting_captain: boolean;
+}
+
+interface CaptainRequestRef {
+  repository: string;
+  kind: CaptainRequest['kind'];
+  number: number;
+}
+
+interface CaptainRequestReceipt extends CaptainRequestRef {
+  credential_kind: string;
+  confirmed: boolean;
+  flags: CaptainRequestFlags;
 }
 
 export interface CaptainEscalationReference {

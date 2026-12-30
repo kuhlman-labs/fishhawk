@@ -9,7 +9,7 @@ export interface Live<T> {
   error: Error | null;
 }
 
-const TIMEOUT_MS = 20_000;
+export const TIMEOUT_MS = 20_000;
 
 /** Fails when nothing arrives in time, so a request that hangs can't stop the checks. */
 function inTime<T>(answer: Promise<T>): Promise<T> {
