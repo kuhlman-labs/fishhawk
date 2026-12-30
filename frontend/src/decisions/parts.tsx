@@ -192,6 +192,7 @@ export function Answers({
 }
 
 export function WorkLink({ item }: { item: AttentionItem }) {
+  if (!item.detail_path) return null;
   return (
     <p>
       <Link to={item.detail_path} className="text-muted underline underline-offset-4">

@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, ApiClientError, CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from './client';
+import {
+  api,
+  ApiClientError,
+  CSRF_COOKIE_NAME,
+  CSRF_HEADER_NAME,
+  isEscalationReference,
+} from './client';
 
 /*
  * The api.* wrappers are thin, but the CSRF auto-attach is the kind
@@ -798,5 +804,73 @@ describe('change of command on the bridge (E76.6 / #3769)', () => {
     await api.captainClaim('acme/app');
     expect(headerOf(lastInit(fetchMock), CSRF_HEADER_NAME)).toBe('tok-captain');
     clearCookie(CSRF_COOKIE_NAME);
+  });
+});
+
+it('recognizes only a crew reference', () => {
+  const ref = {
+    sent_sequence: 42,
+    sender_role: 'planner',
+    age_seconds: 0,
+    anchor: { issue_ref: 'a/b#7' },
+  };
+  for (const anchor of [ref.anchor, { repository: 'a/b' }, { run_id: 'run' }]) {
+    expect(isEscalationReference({ ...ref, anchor })).toBe(true);
+  }
+  for (const key of Object.keys(ref)) {
+    const rest = Object.fromEntries(Object.entries(ref).filter(([name]) => name !== key));
+    expect(isEscalationReference(rest), key).toBe(false);
+  }
+  for (const bad of [
+    null,
+    42,
+    [],
+    'message',
+    { ...ref, summary: 'secret' },
+    { ...ref, kind: 'decision' },
+    { ...ref, request: {} },
+    ...[0, -1, 1.2, 2 ** 53, '42'].map((sent_sequence) => ({ ...ref, sent_sequence })),
+    ...[-1, 1.2, 2 ** 53, '0'].map((age_seconds) => ({ ...ref, age_seconds })),
+    ...['  ', null, 123].map((sender_role) => ({ ...ref, sender_role })),
+    ...[
+      null,
+      'repo',
+      {},
+      { decision_record_id: 'x' },
+      { run_id: '  ' },
+      { repository: 7 },
+      { issue_ref: '' },
+      { run_id: 'run', repository: 'a/b' },
+      { ...ref.anchor, extra: '' },
+    ].map((anchor) => ({ ...ref, anchor })),
+  ]) {
+    expect(isEscalationReference(bad), JSON.stringify(bad)).toBe(false);
+  }
+});
+
+describe('session answer and dismiss headers', () => {
+  afterEach(() => {
+    clearCookie('__Host-csrf');
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['answer', 'dismiss'])('sends a qualified %s POST', async (verb) => {
+    setCookie('__Host-csrf', 'known-session-token');
+    const spy = mockFetch();
+    if (verb === 'answer') await api.answerCaptainRequest('org/team/repo', 'D7', { choice: 'A' });
+    else
+      await api.dismissCaptainRequest('org/team/repo', 'D7', { reason: 'moot', note: 'Resolved' });
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0][0]).toBe(
+      `/v0/captain-requests/D7/${verb}?repository=org%2Fteam%2Frepo`,
+    );
+    const init = lastInit(spy);
+    expect(init).toMatchObject({ method: 'POST', credentials: 'include' });
+    expect(JSON.parse(String(init.body))).toEqual(
+      verb === 'answer' ? { choice: 'A' } : { reason: 'moot', note: 'Resolved' },
+    );
+    expect(headerOf(init, 'X-CSRF-Token')).toBe('known-session-token');
+    expect(headerOf(init, 'X-Fishhawk-Confirmation')).toBe('web_ui');
   });
 });

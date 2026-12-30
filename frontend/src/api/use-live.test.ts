@@ -14,7 +14,9 @@ it('says so when an answer never comes, and checks again', async () => {
   const { result } = renderHook(() => useLive(fetcher, 30_000));
   await act(() => vi.advanceTimersByTimeAsync(0));
   expect(result.current.data).toBe('first');
-  await act(() => vi.advanceTimersByTimeAsync(55_000));
+  await act(() => vi.advanceTimersByTimeAsync(30_000 + 19_999));
+  expect(result.current.error).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(1));
   expect(result.current.error?.message).toContain('too long');
   expect(result.current.data).toBe('first');
   await act(() => vi.advanceTimersByTimeAsync(10_000));

@@ -716,6 +716,40 @@ describe('campaign page', () => {
     },
   });
 
+  describe.each(['/runs/r1', '/runs/r1/stages/s-plan', '/campaigns/c1'])(
+    'inbox gaps leave parked work complete on %s',
+    (path) => {
+      const flags = { unavailable: false, page_cut: false, escalations_truncated: false };
+      it.each([
+        ['unavailable', { captain_inbox: { ...flags, unavailable: true } }, false],
+        ['page cut', { captain_inbox: { ...flags, page_cut: true } }, false],
+        ['overflow', { captain_inbox: { ...flags, escalations_truncated: true } }, false],
+        ['parked truncation', { truncated: true }, true],
+        ['parked degradation', { degraded: [{ reason: 'stage_read_failed', run_id: 'r1' }] }, true],
+      ])('reports only parked gaps for %s', async (_, gap, missing) => {
+        const plan = {
+          id: 'd1',
+          kind: 'plan_gate',
+          priority: 1,
+          run_id: 'r1',
+          stage_id: 's-plan',
+          repo: 'acme/app',
+          title: 'Faster search',
+          context: {},
+          detail_path: '/runs/r1',
+        };
+        open(path, {
+          '/v0/campaigns/c1/status': status([item(3, 'running', { run_id: 'r1' })]),
+          '/v0/attention': queue([plan], gap),
+        });
+        expect(
+          await screen.findByRole('link', { name: /Approve the plan for "Faster search"/ }),
+        ).toHaveAttribute('href', '/decisions/d1');
+        expect(!!screen.queryByText(/a decision\s+may be missing here/)).toBe(missing);
+      });
+    },
+  );
+
   it('sums up progress and says what each piece waits for', async () => {
     open('/campaigns/c1', {
       '/v0/campaigns/c1/status': status([
