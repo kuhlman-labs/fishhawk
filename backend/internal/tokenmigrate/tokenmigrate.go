@@ -46,7 +46,8 @@ type Summary struct {
 //
 // When dryRun is true, the function reports what it would do but writes
 // nothing to the database. Output lines describing each candidate are
-// written to w before any DB write.
+// written to w before any DB write. A subject is free text, so it is quoted
+// (%q): one candidate is always one line, and the id cannot be forged.
 func MigrateScopes(ctx context.Context, db DB, operatorScopes []string, dryRun bool, w io.Writer) (Summary, error) {
 	var summary Summary
 
@@ -92,7 +93,7 @@ func MigrateScopes(ctx context.Context, db DB, operatorScopes []string, dryRun b
 		// operator set (write:approvals included). Skip it first, and name
 		// it, so the dry-run inventory shows it was left alone.
 		if hostdispatcher.IsSubject(tok.subject) {
-			_, _ = fmt.Fprintf(w, "skip  subject=%s id=%s (host-dispatcher profile)\n",
+			_, _ = fmt.Fprintf(w, "skip  subject=%q id=%s (host-dispatcher profile)\n",
 				tok.subject, tok.id)
 			summary.Skipped++
 			continue
@@ -110,14 +111,14 @@ func MigrateScopes(ctx context.Context, db DB, operatorScopes []string, dryRun b
 		// The skip is therefore by SUBJECT, before the subset rule, whatever
 		// the stored scopes.
 		if watchseat.IsSubject(tok.subject) {
-			_, _ = fmt.Fprintf(w, "skip  subject=%s id=%s (watch seat profile)\n",
+			_, _ = fmt.Fprintf(w, "skip  subject=%q id=%s (watch seat profile)\n",
 				tok.subject, tok.id)
 			summary.Skipped++
 			continue
 		}
 
 		if !isSubset(tok.scopes, operatorScopes) {
-			_, _ = fmt.Fprintf(w, "skip  subject=%s id=%s (has non-default scope)\n",
+			_, _ = fmt.Fprintf(w, "skip  subject=%q id=%s (has non-default scope)\n",
 				tok.subject, tok.id)
 			summary.Skipped++
 			continue
@@ -129,7 +130,7 @@ func MigrateScopes(ctx context.Context, db DB, operatorScopes []string, dryRun b
 			continue
 		}
 
-		_, _ = fmt.Fprintf(w, "migrate subject=%s id=%s add=%v\n",
+		_, _ = fmt.Fprintf(w, "migrate subject=%q id=%s add=%v\n",
 			tok.subject, tok.id, missing)
 
 		if !dryRun {

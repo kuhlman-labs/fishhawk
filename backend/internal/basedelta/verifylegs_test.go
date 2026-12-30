@@ -190,7 +190,8 @@ var realLegTable = legTable{
 		"test-in-gate-image":    {inputs: []legInput{g("deploy/gate-image/Dockerfile")}},
 		// Its real-lint arms (R0-R2) copy scripts/test, scripts/check-gate-image
 		// and the gate-image Dockerfile into a fixture (#5151).
-		"test-lint-cache": {inputs: []legInput{g("scripts/**"), g("deploy/gate-image/Dockerfile")}},
+		"test-lint-cache":    {inputs: []legInput{g("scripts/**"), g("deploy/gate-image/Dockerfile")}},
+		"test-token-migrate": {inputs: []legInput{g("scripts/**"), g(".agents/**")}},
 		"test-release-ldflags": {inputs: append(append([]legInput{}, versionFiles...),
 			r("backend/cmd/fishhawkd/*.go"), r("backend/cmd/fishhawk-mcp/*.go"), r("backend/cmd/fishhawk-mcp-shim/*.go"),
 			r("runner/cmd/fishhawk-runner/*.go"), r("cli/cmd/fishhawk/*.go"), g("go.work"))},
