@@ -4,13 +4,14 @@ verify_hint: On the localhost preview seed trace-upload-target with POST /v0/dev
 steps: |-
     GET /v0/dev/fixtures. POST {"scenario": "trace-upload-target"} there. Use runs["target-run"].run_id as R and P=/v0/runs/R. POST {} to P/signing-key. Sign each payload via POST /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key and send identical bytes with X-Fishhawk-Signature set to signature. Sign {} and POST to P/mcp-token. Use token as Bearer. GET /v0/attention. Inspect status and complete JSON.
     Check that the run bearer receives 403 insufficient_scope with required_scope read:audit and no queue or inbox metadata.
+steps_carried_from: head 28abc25e14f58bccc45e568dc51b569f616c8e5e recorded_at 2026-12-30T17:33:52Z
 assertions:
-    expected: the run bearer receives 403 insufficient_scope with required_scope read:audit and no queue or inbox metadata.
-    observed_at_record: 403. The sole top-level key was error with code insufficient_scope and details.required_scope read:audit. No escalation fields.
+    expected: 403 insufficient_scope with required_scope read:audit and no queue or inbox data.
+    observed_at_record: HTTP 403. Only error with code insufficient_scope, message and details.required_scope=read:audit.
     repro_handle: GET /v0/attention
 origin:
     issue: 5940
     pr: 6701
     run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
-    head_sha: 28abc25e14f58bccc45e568dc51b569f616c8e5e
-    recorded_at: 2026-12-30T17:33:52Z
+    head_sha: d4d85e8c1d267585978f5bb887cebe61e149ebfe
+    recorded_at: 2026-12-30T18:37:18Z

@@ -4,13 +4,14 @@ verify_hint: On the localhost preview send GET /v0/attention?limit=500 without c
 steps: |-
     GET /v0/attention?limit=500 without cookies or Authorization. Inspect every JSON key.
     Check that anonymous attention returns 401 authentication_required without queue, inbox or escalation data.
+steps_carried_from: head 28abc25e14f58bccc45e568dc51b569f616c8e5e recorded_at 2026-12-30T17:33:52Z
 assertions:
-    expected: anonymous attention returns 401 authentication_required without queue, inbox or escalation data.
-    observed_at_record: 401. Only error.code=authentication_required and error.message were present.
+    expected: 401 authentication_required without queue, inbox or escalation metadata.
+    observed_at_record: HTTP 401. Only error.code=authentication_required and error.message were present.
     repro_handle: GET /v0/attention?limit=500
 origin:
     issue: 5940
     pr: 6701
     run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
-    head_sha: 28abc25e14f58bccc45e568dc51b569f616c8e5e
-    recorded_at: 2026-12-30T17:33:52Z
+    head_sha: d4d85e8c1d267585978f5bb887cebe61e149ebfe
+    recorded_at: 2026-12-30T18:37:18Z

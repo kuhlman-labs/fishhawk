@@ -5,10 +5,11 @@ steps: |-
     In the sanctioned read-only candidate root export GOPROXY=off GOFLAGS=-buildvcs=false. Run each command from the root and inspect its output and exit status.
     jq -e 'def inbox: .kind=="captain_request" or .kind=="crew_escalation"; def nonempty: (type=="string" or type=="array") and length>0; def ident: type=="string" and length>0; .items | ((map(.kind)|unique)==("plan_gate clarification scope_amendment scope_completeness deploy_approval acceptance_disposition split_verdict paged_concern review_gate attend_human_led_campaign captain_request crew_escalation"|split(" ")|sort)) and (map(.priority) as $p | all($p[];type=="number") and $p==($p|sort)) and (map(inbox) as $b | $b==($b|sort)) and all(.[]; if inbox then (has("detail_path")|not) else (.context|type=="object" and any(.[];nonempty)) and (if .campaign_id then (.campaign_id|ident) and .detail_path==("/campaigns/"+.campaign_id) elif .stage_id then (.run_id|ident) and (.stage_id|ident) and .detail_path==("/runs/"+.run_id+"/stages/"+.stage_id) else (.run_id|ident) and .detail_path==("/runs/"+.run_id) end) end)' testdata/wire/attention_list_mixed.json && jq -r '.items[]|[.priority,.kind,.detail_path]|@tsv' testdata/wire/attention_list_mixed.json
     Check that all ten parked kinds have identifier-matched paths and meaningful context, priorities never decrease and both pathless inbox kinds follow parked decisions.
+steps_carried_from: head 28abc25e14f58bccc45e568dc51b569f616c8e5e recorded_at 2026-12-30T17:33:52Z
 assertions:
-    expected: all ten parked kinds have identifier-matched paths and meaningful context, priorities never decrease and both pathless inbox kinds follow parked decisions.
+    expected: All ten parked kinds have ID-matched paths and nonempty context. Numeric priorities never decrease. Both pathless inbox kinds come last.
     observed_at_record: |
-        jq true, exit 0. Recorded priority, kind and path for each row below. All 11 parked rows passed the context and identifier checks. Both final keys were absent.
+        jq true, exit 0. Recorded fixture only. Priority, kind and path follow.
         1	plan_gate	/runs/00000000-0000-4000-8000-000000000010/stages/00000000-0000-4000-8000-000000000011
         2	clarification	/runs/00000000-0000-4000-8000-000000000080/stages/00000000-0000-4000-8000-000000000081
         3	scope_amendment	/runs/00000000-0000-4000-8000-000000000020/stages/00000000-0000-4000-8000-000000000021
@@ -27,5 +28,5 @@ origin:
     issue: 5940
     pr: 6701
     run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
-    head_sha: 28abc25e14f58bccc45e568dc51b569f616c8e5e
-    recorded_at: 2026-12-30T17:33:52Z
+    head_sha: d4d85e8c1d267585978f5bb887cebe61e149ebfe
+    recorded_at: 2026-12-30T18:37:18Z
