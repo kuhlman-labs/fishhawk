@@ -99,7 +99,7 @@ func TestSignerWait_Limits(t *testing.T) {
 		{"parent", "parent deadline", 11 * time.Minute},
 		{"lost progress", "progress acknowledgement limit", 39 * time.Minute},
 		{"no acknowledgement", "no confirmed progress window", 0},
-		{"renewal failed", "upload key limit", 24 * time.Minute},
+		{"renewal failed", "upload key limit", 25 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := signerTestWait(t)
@@ -136,11 +136,18 @@ func TestSignerWait_Limits(t *testing.T) {
 				}
 				return signerUnavailable
 			}
-			if err := f.beforeMint(ctx, f.cfg, f.key); err != nil {
-				t.Fatal(err)
-			}
+			err := f.beforeMint(ctx, f.cfg, f.key)
 			if elapsed := f.mc.now().Sub(start); elapsed != tc.want || !strings.Contains(f.log.String(), tc.reason) {
 				t.Fatalf("handoff at %v want %v, reason %s want %s", elapsed, tc.want, f.limit, tc.reason)
+			}
+			if tc.name == "renewal failed" {
+				if err == nil || !strings.Contains(err.Error(), "upload key renewal failed") {
+					t.Fatalf("handoff without key headroom: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			if tc.name == "two hours" {
 				// Ten seconds spent in each probe, then a full minute (five after ten minutes).
@@ -168,6 +175,32 @@ func TestSignerWait_Limits(t *testing.T) {
 			}
 		})
 	}
+	t.Run("transient renewal failure", func(t *testing.T) {
+		f := signerTestWait(t)
+		f.tee.reportPhase(stagePhaseSnapshot{Phase: stagePhaseGate})
+		start := f.mc.now()
+		f.fu.issueErrAfterN = 1
+		f.fu.progressHook = func(upload.ReportStageProgressArgs) {
+			if f.fu.gotIssueCount == 2 {
+				f.fu.issueErrAfterN = 0
+			}
+		}
+		f.probe = func(context.Context, config, time.Duration) signerResult {
+			if f.mc.now().Sub(start) >= 30*time.Minute {
+				if got := f.key.IssuedAt.Sub(start); got != 25*time.Minute {
+					t.Fatalf("key renewed at %v, want one minute after failure (runner/cmd/fishhawk-runner/README.md)", got)
+				}
+				return signerReady
+			}
+			return signerUnavailable
+		}
+		if err := f.beforeMint(t.Context(), f.cfg, f.key); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := f.mc.now().Sub(start); elapsed != 30*time.Minute || f.fu.gotIssueCount != 4 || f.limit != "" {
+			t.Fatalf("handoff at %v, key issues %d, limit %q", elapsed, f.fu.gotIssueCount, f.limit)
+		}
+	})
 	t.Run("hung then refused", func(t *testing.T) {
 		f := signerTestWait(t)
 		f.tee.reportEvent(stagePhaseSnapshot{}, "gate")

@@ -324,8 +324,9 @@ the runner checks the configured Git signer after its first throwaway commit.
 This covers the single-shot and verify-fix paths, decomposition children,
 agent fix-ups and deterministic apply (including fallback) on either forge.
 A failed check warns once and verification continues. After a green gate
-with a verified tree and the trace checks, the runner checks again before
-minting the push token. A stage without a committed gate, including
+with a verified tree and the trace checks, the runner checks again immediately
+before minting the push token, even if the pre-gate check hung or the last
+progress acknowledgement expired. A stage without a committed gate, including
 `--no-pr`, skips both checks.
 
 Each check reads `commit.gpgsign` in the prepared worktree. False or unset
@@ -345,9 +346,10 @@ identity settings.
 Each check has 15 seconds including Git configuration and cleanup. A check
 can open a dialog. The runner terminates only its own probe process group.
 A shared signing agent can leave a dialog on screen after the probe ends,
-and another request may open a new one. Retries start one minute after a
-refusal for the first ten minutes, then five minutes later. A hung probe
-always gets a five-minute gap.
+and another request may open a new one. During the post-gate wait, retries
+start one minute after a refusal for the first ten minutes, then five
+minutes later. If a probe times out during that wait, the runner waits
+five minutes before retrying.
 
 The waiting stage keeps its build slot for up to **two hours**, including
 the first post-gate check and time reserved for the cutoff read, progress
@@ -355,12 +357,14 @@ report and key renewal. A base-rebase retry shares this limit. The wait is
 outside the verify lock, the agent invocation timeout and the 17 × verify
 execution budget. A hosted job with its own time limit can end sooner.
 The runner reserves five minutes before a parent deadline. Without a
-confirmed progress window it skips the delay. With a reporting outage it
-stops within 40 minutes of the last acknowledged report, ahead of the
-45-minute holder expiry. The progress bearer refreshes separately from
-the terminal upload key. The runner renews that key at six minutes left
-and again before handing off to the commit path, even on early recovery.
-A failed renewal ends the wait while the prior key has headroom.
+current progress acknowledgement it skips retries. During a reporting
+outage, retries stop within 40 minutes of the last acknowledged report,
+ahead of the 45-minute holder expiry. The progress bearer refreshes
+separately from the terminal upload key. The runner renews that key at
+six minutes left. If renewal fails, it retries one minute later, when
+the five-minute handoff reserve begins. A second failure ends the wait.
+The runner renews the key again before handing off to the commit path,
+even on early recovery.
 
 During a wait the runner checks run state immediately, every 30 seconds,
 on recovery or cutoff, and again after mint and preparation immediately

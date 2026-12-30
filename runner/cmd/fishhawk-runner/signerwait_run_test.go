@@ -96,6 +96,18 @@ func (r *signerRun) run(t *testing.T, want int) {
 	}
 }
 
+// A long verify followed by a failed gate-end report leaves a stale acknowledgement.
+func (r *signerRun) expireProgress() {
+	verifying := false
+	r.fu.progressHook = func(a upload.ReportStageProgressArgs) {
+		if verifying && !a.GateVerifying {
+			r.mc.advance(41 * time.Minute)
+			r.fu.progressErr = fmt.Errorf("offline")
+		}
+		verifying = a.GateVerifying
+	}
+}
+
 func (r *signerRun) count(t *testing.T, file string) int {
 	t.Helper()
 	b, err := os.ReadFile(r.dir + "/" + file)
@@ -180,6 +192,7 @@ func TestRun_SignerFastPaths(t *testing.T) {
 		{"empty", exitOK, 0, 0},
 		{"red", exitFailure, 1, 1},
 		{"healthy", exitOK, 2, 3},
+		{"stale progress", exitOK, 2, 3},
 		{"trace rejected", exitFailure, 1, 1},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -188,6 +201,8 @@ func TestRun_SignerFastPaths(t *testing.T) {
 			switch tc.mode {
 			case "unsigned":
 				tgit(t, r.repo, "config", "commit.gpgsign", "false")
+			case "stale progress":
+				r.expireProgress()
 			case "no PR":
 				r.args = append(r.args, "--no-pr")
 			case "no gate":
@@ -200,6 +215,9 @@ func TestRun_SignerFastPaths(t *testing.T) {
 				r.fu.traceStageState, r.fu.traceFailureKind = "failed", "trace_rejected"
 			}
 			r.run(t, tc.want)
+			if tc.mode == "stale progress" && (r.fu.gotIssueCount != 2 || strings.Contains(r.log.String(), "Signer wait ended")) {
+				t.Fatalf("healthy signer entered wait: key issues %d, reads %d (runner/cmd/fishhawk-runner/README.md)", r.fu.gotIssueCount, r.reads)
+			}
 			if r.probes != tc.checks || r.count(t, "calls") != tc.signatures || r.reads != 0 {
 				t.Fatalf("checks %d signatures %d reads %d", r.probes, r.count(t, "calls"), r.reads)
 			}
@@ -257,15 +275,18 @@ func TestRun_SignerRoutes(t *testing.T) {
 }
 
 func TestRun_SignerExpiry(t *testing.T) {
-	for _, mode := range []string{"refused", "hang", "short hang", "timeout then refusal", "hook rejection", "unknown"} {
+	for _, mode := range []string{"refused", "hang", "short hang", "stale hang", "timeout then refusal", "hook rejection", "unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			r := newSignerRun(t)
 			hooks := 1
 			reason := "gitops: commit:"
 			switch mode {
-			case "hang", "short hang":
-				if mode == "short hang" {
+			case "hang", "short hang", "stale hang":
+				switch mode {
+				case "short hang":
 					r.fu.progressErr = fmt.Errorf("offline")
+				case "stale hang":
+					r.expireProgress()
 				}
 				r.onProbe = func(int) signerResult { r.mc.advance(15 * time.Second); return signerTimedOut }
 				hooks, reason = 0, "commit signer didn't answer. Nothing was committed. Unlock or restart the signer"
@@ -294,8 +315,8 @@ func TestRun_SignerExpiry(t *testing.T) {
 			if mode == "hang" && r.probes != 24 {
 				t.Fatalf("hung probes %d, want pre-gate plus 23", r.probes)
 			}
-			if mode == "short hang" && r.probes != 2 {
-				t.Fatalf("hung probes without progress %d", r.probes)
+			if (mode == "short hang" || mode == "stale hang") && r.probes != 2 {
+				t.Fatalf("hung probes without a current progress window %d (runner/cmd/fishhawk-runner/README.md)", r.probes)
 			}
 		})
 	}
@@ -318,8 +339,12 @@ func TestRun_SignerCancelled(t *testing.T) {
 					minted = true
 				}
 			}
-			r.onSleep = func(time.Duration) {
-				mustWrite(t, r.dir+"/unlocked", "")
+			var elapsed time.Duration
+			r.onSleep = func(d time.Duration) {
+				elapsed = d
+				if elapsed >= time.Minute {
+					mustWrite(t, r.dir+"/unlocked", "")
+				}
 				if mode == "sleep" {
 					cancel()
 				}
@@ -340,6 +365,9 @@ func TestRun_SignerCancelled(t *testing.T) {
 			}
 			r.run(t, 130)
 			r.unpublished(t, 0)
+			if mode == "mid wait" && (elapsed != 30*time.Second || r.probes != 2) {
+				t.Fatalf("expected cancellation before recovery at the 30s poll, got %v and %d probes", elapsed, r.probes)
+			}
 			if spy.calls != 0 || len(r.fu.gotPRCalls) != 0 || !strings.Contains(r.log.String(), "runner_cancelled") || minted != (mode == "after mint" || mode == "final context") {
 				t.Fatalf("pusher calls %d minted %t\n%s", spy.calls, minted, r.log.String())
 			}

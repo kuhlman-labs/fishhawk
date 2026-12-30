@@ -134,18 +134,14 @@ func (s *signerWait) beforeMint(ctx context.Context, cfg config, key *upload.Iss
 	if s.start.IsZero() {
 		s.start = now
 	}
-	// Even with no confirmed progress window, check once: a healthy
-	// signer (including signing off) never needs a wait or a state read.
+	// Progress limits retries only. Always check after the gate, even if
+	// the last acknowledgement expired during verification.
 	budget := min(signerProbeBudget, s.start.Add(signerWaitLimit).Sub(now))
 	if deadline, ok := ctx.Deadline(); ok {
 		budget = min(budget, deadline.Sub(now))
 	}
-	if !s.tee.acknowledged().IsZero() {
-		end, _ := s.cutoff(ctx)
-		budget = min(budget, end.Sub(now))
-	}
 	result := signerUnavailable
-	if s.limit == "" && budget > signerPipeGrace {
+	if s.limit == "" && budget > 0 {
 		result = s.probe(ctx, cfg, budget)
 	}
 	if ctx.Err() != nil {
@@ -171,6 +167,7 @@ func (s *signerWait) nextProbe(result signerResult) time.Time {
 // cutoff. A failed post-mint read re-enters here in state-only mode.
 func (s *signerWait) wait(ctx context.Context, cfg config, key *upload.IssuedKey, result signerResult, retryRead bool) error {
 	nextProbe := s.nextProbe(result)
+	renewAt := key.ExpiresAt.Add(-signerHandoff - time.Minute)
 	var nextRead, nextReport time.Time
 	if retryRead {
 		nextRead = s.tee.now().Add(30 * time.Second)
@@ -208,10 +205,16 @@ func (s *signerWait) wait(ctx context.Context, cfg config, key *upload.IssuedKey
 		}
 
 		// Renew before a slow progress send can eat the key's headroom.
-		renewAt := key.ExpiresAt.Add(-6 * time.Minute)
-		if !now.Before(renewAt) {
-			if stop.Sub(now) < signerRenewBudget || !s.renew(ctx, cfg, key) || !key.ExpiresAt.After(s.tee.now().Add(6*time.Minute)) {
+		if !now.Before(renewAt) && stop.Sub(now) >= signerRenewBudget {
+			s.renew(ctx, cfg, key)
+			// A failed renewal leaves the old key in place. Retry one
+			// minute later, at the start of its handoff reserve.
+			renewAt = key.ExpiresAt.Add(-signerHandoff)
+			now = s.tee.now()
+			if !renewAt.After(now) {
 				s.limit = "upload key limit"
+			} else if renewAt.Sub(now) > time.Minute {
+				renewAt = renewAt.Add(-time.Minute)
 			}
 			continue
 		}
