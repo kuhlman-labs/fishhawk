@@ -190,12 +190,13 @@ Right-align numbers, and keep headers visible when the table scrolls.
 In this order:
 
 1. **What needs you.** The title gives the count: "Three things need you". Each
-   row is a question, what kind of decision it is, and how long it has waited.
+   decision row gives the question, kind and waiting time. Follow parked
+   decisions with the captain inbox in server order.
 2. **What is moving.** The heading counts problems separately: "Three moving,
    one quiet, one failed".
 3. **What shipped** since yesterday, in one line.
 4. **The total, and when it was last checked.** The sections must add up to the
-   total, so nothing goes missing without notice.
+   work total. Count requests and references only under Needs You.
 
 - Keep the server's ranking of decisions, and don't re-sort in the browser.
 - List every waiting decision. If there are more than seven _(starting point)_,
@@ -207,7 +208,7 @@ In this order:
 
 ## Decisions
 
-A decision screen contains, in this order:
+A parked decision screen contains, in this order:
 
 1. **The question**, answerable by the buttons below it.
 2. **What will change**, in one sentence.
@@ -326,15 +327,47 @@ Use these labels everywhere. The API value appears only in raw data.
 | `split_verdict`             | Waive the concern about "_title_"?                      | Waive concern, Defer to a follow-up                                               |
 | `paged_concern`             | Waive the concern about "_title_"?                      | Waive concern, Defer to a follow-up                                               |
 | `attend_human_led_campaign` | "_title_" needs someone to lead it                      | None. Link to the campaign                                                        |
+| `captain_request`           | Kind, ID, repository and question or step               | Send answer, I did this, Decline, Dismiss                                         |
+| `crew_escalation`           | `Escalation {sequence} · {role} · {anchor} · {age}s`    | None. Show read and decision instructions                                         |
 
-A question or task for the captain uses the asker's own words as its title. The
-screen says who asks, what it holds up, and that an answer approves nothing.
+For parked decisions, follow these rules.
 
 - The server supplies the title, which can be text an agent wrote. Put it in
   quotation marks and never build a claim from it.
 - The decision screen asks the same question without the title, then says what it
   is about below.
 - A kind this client doesn't know reads "needs a person" and links to the work.
+
+### Captain inbox
+
+- Use the attention tail or the replacement paged inbox described in the
+  [frontend guide](README.md#captain-requests). Keep the inbox warning separate
+  from missing parked decisions. Show the closed count and omission notice as
+  supporting text, even for an empty result.
+- Use `/requests/<repository>/<ID>` for a question or task. Keep a repository
+  with a `.` or `..` path component as text. Crew references have no destination.
+  Give one wrapping fact with `fishhawk_read_crew_messages` or
+  `GET /v0/crew-messages/{sequence}` to read and
+  `fishhawk_decide_crew_escalation` or
+  `POST /v0/crew-messages/{sequence}/escalation-decision` to decide.
+- Follow ADR-159 D6. Start with **⚑ DECISION** or **▶ ACTION**, ID, repository,
+  blocks in order, `from` and the authenticated subject. Mark the optional label
+  `self-declared` and show `stale` when present. Only run and campaign blocks
+  link. Keep the question or step as the page heading.
+- Label options by key with `(recommended)` when supplied, or say `no options`.
+  Never preselect one. Put an optional command in wrapping code under
+  “raiser-supplied, not checked by Fishhawk:”. Preserve spaces. Use
+  `request-text.ts` to neutralize control characters and reserved separators.
+  Render supplied content as text throughout.
+- Show `Reply:` with ID-qualified choices and “record with `fishhawk inbox answer`
+  or Needs You”. Fold `retires when`, `topic`, `supersedes`, `raised` and each
+  `detail:` line in that order. Keep the warning that a reply approves no work
+  outside the fold.
+- Other needs text. Reason is optional for a decision or completed action and
+  required to decline. Dismiss needs a reason and Note. Explain disabled buttons.
+  On success show the returned flags in order as “by raiser”, “non-session”
+  and “not sitting captain”. Keep them on closed outcomes and on the receipt
+  even if Now fails to refresh. A fresh open list has no past receipts.
 
 ### Product terms
 
@@ -377,7 +410,8 @@ UI, also:
 | No access               | What the person can't see and who can grant access                            |
 
 **"Nothing needs you" must appear only after a complete, current check.** If the
-attention list is truncated or degraded, it isn't complete.
+parked list is truncated or degraded, or an inbox gap remains after recovery,
+the check is incomplete.
 
 ## Accessibility
 
