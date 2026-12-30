@@ -1,6 +1,9 @@
 package main
 
-import "flag"
+import (
+	"flag"
+	"strings"
+)
 
 // parseIntermixed parses args against fs, collecting positional arguments
 // that halt the standard flag parser and resuming on the remaining args so
@@ -24,4 +27,34 @@ func parseIntermixed(fs *flag.FlagSet, args []string) ([]string, error) {
 		args = remaining[1:]
 	}
 	return positionals, nil
+}
+
+// parseInboxFlags lets FlagSet consume one flag and its value at a time.
+// This keeps a value of "--" distinct from the end of options and preserves
+// every positional, including empty arguments and a lone dash.
+func parseInboxFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for len(args) > 0 {
+		arg := args[0]
+		if arg == "--" {
+			return append(pos, args[1:]...), nil
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			pos = append(pos, arg)
+			args = args[1:]
+			continue
+		}
+		n := 1
+		name, _, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+		if f := fs.Lookup(name); f != nil && !inline && len(args) > 1 {
+			if b, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+				n++
+			}
+		}
+		if err := fs.Parse(args[:n]); err != nil {
+			return nil, err
+		}
+		args = args[n:]
+	}
+	return pos, nil
 }

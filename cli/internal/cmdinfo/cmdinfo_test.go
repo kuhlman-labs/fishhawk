@@ -1,6 +1,7 @@
 package cmdinfo
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -84,4 +85,30 @@ func TestTokenLoginListsBothLoginPaths(t *testing.T) {
 			t.Errorf("token login omits flag %q (check cli/README.md, docs/configuration-ownership.md and regenerate the CLI reference)", want)
 		}
 	}
+}
+
+func TestInboxInventory(t *testing.T) {
+	const sites = "check cli/README.md, docs/configuration-ownership.md and regenerate the CLI reference"
+	want := map[string]Command{
+		"inbox":         {Flags: []string{"backend-url", "token", "timeout", "repo", "state"}},
+		"inbox answer":  {Args: "<ID> <choice>", Flags: []string{"backend-url", "token", "timeout", "repo", "text", "reason", "yes"}},
+		"inbox dismiss": {Args: "<ID>", Flags: []string{"backend-url", "token", "timeout", "repo", "reason", "note", "yes"}},
+	}
+	for _, c := range Commands() {
+		if w, ok := want[c.Key]; ok {
+			if w.Args != c.Args || !slices.Equal(w.Flags, c.Flags) {
+				t.Errorf("%s args=%q flags=%v, want %q %v (%s)", c.Key, c.Args, c.Flags, w.Args, w.Flags, sites)
+			}
+			delete(want, c.Key)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing inbox commands %v (%s)", want, sites)
+	}
+	for _, g := range Groups() {
+		if g.Name == "inbox" && slices.Equal(g.Subcommands, []string{"answer", "dismiss"}) {
+			return
+		}
+	}
+	t.Errorf("missing inbox reply group (%s)", sites)
 }

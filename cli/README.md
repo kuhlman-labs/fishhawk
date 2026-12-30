@@ -45,6 +45,9 @@ fishhawk campaign list   [--repo R] [--state S] [--limit N] [--cursor X]
 fishhawk campaign resume <campaign-id> [--output text|json]
 fishhawk audit list   <run-id> [--category C] [--stage UUID] [--limit N] [--cursor X] [--output text|json]
 fishhawk audit tail   <run-id> [--interval D] [--output text|json] [--max-polls N]
+fishhawk inbox        [--repo R] [--state S]
+fishhawk inbox answer <ID> <choice> [--repo R] [--text TEXT] [--reason REASON] [--yes]
+fishhawk inbox dismiss <ID> --reason CODE [--note NOTE] [--repo R] [--yes]
 fishhawk diagnose     <run-id> [--output text|json]
 fishhawk report-issue <run-id> [--kind bug|feature] [--description T] [--include-free-text] [--output text|json]
 fishhawk export       [--from RFC3339] [--to RFC3339] [--repo owner/name] [--run UUID]... [--limit N] [--csv] [--out PATH]
@@ -178,6 +181,73 @@ The credential store now ships as the shared top-level [`credstore/`](../credsto
 `audit list` outputs NDJSON (one entry per line) when `--output json` is set so a long page can be piped through `head`/`tail` without breaking the parser.
 
 `audit tail` polls the audit endpoint on a configurable interval (default 2s, minimum 500ms) and prints new entries as they land. It exits cleanly on Ctrl-C. There's no server-side SSE today — if streaming demand grows we'd add one and migrate the client.
+
+## Captain request inbox (ADR-159 D3–D6, #5939)
+
+`fishhawk inbox` lists open requests and display-only escalation references
+across all visible repositories. Use `--repo acme/app` to narrow the list and
+`--state` to select `open`, `closed`, `all`, `answered`, `done`, `declined`,
+`withdrawn`, `dismissed` or `retired`. Individual request states exclude
+escalations. Reads and terminal previews need `read:audit`.
+
+The CLI follows the server's cursors in order. Entries can change between
+pages. Repeat entries are shown once, at their first valid occurrence.
+Concurrent changes can also make an entry disappear from this listing.
+Run the list again for a fresh view. Each escalation occupies one line with
+its sequence, sender role, anchor and age in seconds. Stderr carries the
+completeness notice, first page's closed escalation count and any truncation,
+skipped row or damaged request totals.
+
+Use a human credential with `write:approvals` to reply. Each reply needs a
+repository. An explicit `--repo` wins over the checkout's Git origin, including
+for nested namespaces. Match the spelling and case exactly. IDs start with
+`D` (decision) or `A` (action) followed by 1–18 digits without a leading zero.
+The prefix and answer choice are case-insensitive.
+
+| Reply | Example |
+|---|---|
+| Select one letter | `fishhawk inbox answer D7 A --repo acme/app` |
+| Supply another answer | `fishhawk inbox answer D7 other --text "Stage first" --repo acme/app` |
+| Report completion | `fishhawk inbox answer A3 done --repo acme/app` |
+| Decline with a reason | `fishhawk inbox answer A3 declined --reason "Missing access" --repo acme/app` |
+| Dismiss with the default note | `fishhawk inbox dismiss A3 --reason moot --repo acme/app` |
+| Override the note | `fishhawk inbox dismiss A3 --reason duplicate --note "Already tracked" --repo acme/app` |
+
+Only `other` accepts `--text` and requires nonblank text. A letter, `other`
+and `done` accept an optional `--reason`. A dismissal requires `moot`,
+`duplicate`, `answered_elsewhere` or `misaddressed`. The reason code is the
+default note. A nonblank `--note` overrides it.
+
+With stdin and stdout on terminals, even `--yes` leaves the preview and
+prompt in place. Inspect the server's block and the proposed reply. The CLI
+never runs a displayed command. Enter `y` or `yes` and press Return to send
+one confirmed reply. The preview takes no lock. Confirmation grants no
+authority and satisfies no gate.
+
+If either stream is redirected, replies require `--yes` and send a single
+unconfirmed POST without a preview or prompt. Redirected stdout preserves
+each complete server text envelope byte for byte. Reply metadata, including
+the recorded state, credential kind, confirmation and flags, goes to stderr
+when stdout is redirected. An unknown flag or confirmation differs from
+`false`. Relay the whole envelope or its qualified reference.
+
+In a host with a shell escape, the host consumes the leading `!`. Use
+`!fishhawk inbox` to read and `!fishhawk inbox answer D7 A --repo acme/app`
+to answer on a terminal. For a redirected reply use
+`!fishhawk inbox answer D7 A --repo acme/app --yes > receipt.txt`.
+
+Exit 0 means success, 2 means incorrect usage and 1 covers cancellation,
+service failures and damaged or unwritable output. Unsupported list rows
+are skipped. Damaged requests cause exit 1 after the remaining pages.
+For `captain_request_not_found`, check the reported repository and pass
+`--repo` explicitly. An agent can receive `captain_request_requires_human`
+and a concurrent close can return `captain_request_closed`. If a reply may
+have been recorded, inspect `fishhawk inbox --repo acme/app --state all`
+for that qualified ID before doing anything else. The CLI never resends it.
+
+Inbox flags are client configuration outside the environment-name counts.
+The common `--backend-url`, `--token` and per-request `--timeout` flags apply
+to all three commands.
 
 ## Spec migration internals (`fishhawk migrate-spec`, E52.8 / #2220)
 
