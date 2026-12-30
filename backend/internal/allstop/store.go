@@ -84,7 +84,10 @@ type ApplyParams struct {
 	ActorKind audit.ActorKind
 	Timestamp time.Time
 	Tx        pgx.Tx
-	InLock    func(ctx context.Context, tx pgx.Tx) error
+	// CheckLocked rejects a stale release target on the fresh fold before
+	// InLock checks the lease or scans the audience. decide still checks it.
+	CheckLocked func(State) error
+	InLock      func(ctx context.Context, tx pgx.Tx) error
 	// OrderWithCharter selects LockRecord for watch release, even without
 	// a lease reader. Human acts and watch engage leave it false.
 	OrderWithCharter bool
@@ -610,6 +613,11 @@ func (s *Store) applyLocked(ctx context.Context, tx pgx.Tx, p ApplyParams, decid
 		state := Derive(p.Repo, entries)
 		if s.afterRead != nil {
 			s.afterRead()
+		}
+		if p.CheckLocked != nil {
+			if err := p.CheckLocked(state); err != nil {
+				return err
+			}
 		}
 		if p.InLock != nil {
 			if err := p.InLock(ctx, tx); err != nil {

@@ -172,6 +172,12 @@ func TestWatchSeat_MCPHTTPGate(t *testing.T) {
 		if failed || json.Unmarshal(raw, &got) != nil || got.Action != "status" || got.Repo != watchAllStopE2ERepo || got.Frozen == nil || *got.Frozen {
 			t.Fatalf("listed tool unavailable: %s %s", raw, detail)
 		}
+		before := pg.lastSequence()
+		failed, _, detail = wpgToolResult(t, mf, seat.Token, callToolBody(2, "fishhawk_all_stop", map[string]any{"action": "status", "repo": "acme/another"}))
+		if !failed || !strings.Contains(detail, "watch_repository_mismatch") || !strings.Contains(detail, "use the exact repository bound to this watch seat") {
+			t.Fatalf("wrong repository: %s", detail)
+		}
+		pg.assertRefusal(before, "watch_repository_mismatch")
 	})
 }
 

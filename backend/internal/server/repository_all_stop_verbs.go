@@ -105,11 +105,11 @@ const (
 var allStopUnconfirmedMessages = map[allStopAct]string{
 	allStopActStatus: "the all stop record could not be read: it is unknown whether this repository is stopped. " +
 		"Retry; if it keeps failing, read the backend log. Until then do not rely on a stop",
-	allStopActEngage: "the all stop could not be confirmed: do not assume that this repository is stopped. " +
-		"Read the stops with fishhawk_all_stop action=status, and engage again if none is listed with you as its owner and with your reason. " +
+	allStopActEngage: "The stop may already be in force. The all stop could not be confirmed, so do not assume that this repository is stopped. " +
+		"Read the status with fishhawk_all_stop action=status. Engaging again is safe, but if the first engage succeeded it adds a second stop. Each needs its own release. " +
 		"If the status cannot be read either, the stop is still unconfirmed",
-	allStopActRelease: "the release could not be confirmed: do not assume that the all stop is released. " +
-		"Read the stops with fishhawk_all_stop action=status, and release again if it is still engaged. " +
+	allStopActRelease: "The release may already be in force. The release could not be confirmed, so do not assume that the all stop is released. " +
+		"Read the status with fishhawk_all_stop action=status, and release again if it is still engaged. Repeating a release for one stop_id never releases another stop. " +
 		"If the status cannot be read either, the release is still unconfirmed",
 }
 
@@ -386,6 +386,11 @@ func (s *Server) allStopVerbBody(w http.ResponseWriter, r *http.Request, id Iden
 	now := s.nowFunc().UTC()
 	remaining, err := s.repositoryAllStop(ctx, id.AccountID, repo)
 	if err != nil {
+		// The act committed. Report the read failure directly so the
+		// deferred watch recorder cannot classify it as a refused act.
+		if rec, ok := w.(*watchAllStopRefusalWriter); ok {
+			w = rec.ResponseWriter
+		}
 		s.writeAllStopUnconfirmed(w, r, repo, act, err)
 		return allStopVerbResponse{}, false
 	}

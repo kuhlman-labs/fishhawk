@@ -265,8 +265,8 @@ func requireAllStopUnconfirmed(t *testing.T, w *httptest.ResponseRecorder, act a
 	}
 	want := map[allStopAct][]string{
 		allStopActStatus:  {"it is unknown whether this repository is stopped", "Retry", "read the backend log", "do not rely on a stop"},
-		allStopActEngage:  {"could not be confirmed", "do not assume that this repository is stopped", "action=status", "engage again if none is listed with you as its owner and with your reason", "the stop is still unconfirmed"},
-		allStopActRelease: {"could not be confirmed", "do not assume that the all stop is released", "action=status", "release again", "the release is still unconfirmed"},
+		allStopActEngage:  {"could not be confirmed", "do not assume that this repository is stopped", "action=status", "may already be in force", "Read the status", "Engaging again is safe", "second stop", "Each needs its own release", "the stop is still unconfirmed"},
+		allStopActRelease: {"could not be confirmed", "do not assume that the all stop is released", "action=status", "may already be in force", "Read the status", "release again", "one stop_id never releases another stop", "the release is still unconfirmed"},
 	}[act]
 	for _, text := range want {
 		if !strings.Contains(w.Body.String(), text) {

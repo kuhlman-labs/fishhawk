@@ -4044,8 +4044,23 @@ func checkWatchPageAudit(t *testing.T, includeBadAnchor bool) {
 	all, local := []uuid.UUID{malformed, untenanted, peer, own}, []uuid.UUID{malformed, own}
 	var onRun []uuid.UUID
 	if includeBadAnchor {
-		onRun = []uuid.UUID{anchored(7, page)}
-		all, local = slices.Concat(onRun, all), slices.Concat(onRun, local)
+		ownAnchor := anchored(7, page)
+		// Seed a legacy run anchor with no account on its audit row. Restore
+		// the run to B so the workspace fence cannot hide a bad subject filter.
+		if _, err := pool.Exec(ctx, "UPDATE runs SET account_id=NULL WHERE id=$1", r.ID); err != nil {
+			t.Fatal(err)
+		}
+		nullAnchor := anchored(8, page)
+		if _, err := pool.Exec(ctx, "UPDATE runs SET account_id=$1 WHERE id=$2", b, r.ID); err != nil {
+			t.Fatal(err)
+		}
+		var missing bool
+		if err := pool.QueryRow(ctx, "SELECT account_id IS NULL FROM audit_entries WHERE id=$1 AND run_id=$2", nullAnchor, r.ID).Scan(&missing); err != nil || !missing {
+			t.Fatalf("expected an accountless run anchor: %v", err)
+		}
+		onRun = []uuid.UUID{ownAnchor, nullAnchor}
+		newest := []uuid.UUID{nullAnchor, ownAnchor}
+		all, local = slices.Concat(newest, all), slices.Concat(newest, local)
 	}
 
 	runToken, _ := f.mintWatch("mcp:run:"+r.ID.String(), b.String(), "read:runs", "read:audit")

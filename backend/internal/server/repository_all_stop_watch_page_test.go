@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,21 +33,31 @@ type watchPageFaults struct {
 
 func newWatchPageFaults(t *testing.T, kind string) *watchPageFaults {
 	t.Helper()
+	return newWatchPageFaultsFor(t, kind, false)
+}
+
+func newWatchPageFaultsFor(t *testing.T, kind string, tenanted bool) *watchPageFaults {
+	t.Helper()
 	pg := newWatchPagePG(t)
 	f := &watchPageFaults{watchAllStopPG: pg, clock: &testClock{t: pg.s.nowFunc()}}
 	f.pager = &stubRepositoryPager{pageClassRecorder: &pageClassRecorder{}, sinks: []string{"local"},
 		res: issuecomment.RepositoryPageResult{Sinks: []string{"local"}, ClaimSequences: []int64{42}}}
 	f.s.cfg.Logger = slog.New(slog.NewTextHandler(&f.log, nil))
-	f.wire()
-	f.act = f.pageEngage(nil, f.clock.now())
+	var account *uuid.UUID
+	if tenanted {
+		id := seedPGAccount(t, f.pool)
+		account = &id
+	}
+	f.act = f.pageEngage(account, f.clock.now())
 	f.id = pageIDFor(f.act, kind)
+	f.wire()
 	f.key = fmt.Sprintf("all-stop:%d:%s", f.act.Entry.Sequence, kind)
 	return f
 }
 
 func (f *watchPageFaults) wire() {
 	captain := &captainStub{}
-	captain.seat(nil, watchAllStopPGRepo, "github:captain", true)
+	captain.seat(f.id.Partition, watchAllStopPGRepo, "github:captain", true)
 	f.s.watchCaptainRead, f.s.issueNotifier, f.s.nowFunc = captain.read, f.pager, f.clock.now
 }
 
@@ -58,7 +69,7 @@ func (f *watchPageFaults) restart() {
 
 func (f *watchPageFaults) candidate() watchPageCandidate {
 	f.t.Helper()
-	st, err := f.store.Read(f.t.Context(), nil, f.id.Repo)
+	st, err := f.store.Read(f.t.Context(), f.id.Partition, f.id.Repo)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -68,7 +79,7 @@ func (f *watchPageFaults) candidate() watchPageCandidate {
 			Timestamp: e.Timestamp, AccountID: e.AccountID, Payload: e.Payload})
 	}
 	for _, c := range watchPageCandidates(st, pages, f.clock.now()) {
-		if c.id == f.id {
+		if c.id.matches(f.id) {
 			return c
 		}
 	}
@@ -101,13 +112,14 @@ func (f *watchPageFaults) protocol(phases ...string) watchPagePayload {
 		if err := json.Unmarshal(e.Payload, &p); err != nil {
 			f.t.Fatal(err)
 		}
+		p.Partition = e.AccountID
 		if phases[i] == "claimed" {
 			attempt++
 			claim = e.Sequence
 		} else if p.ClaimSequence != claim {
 			f.t.Fatalf("outcome references claim %d, want %d", p.ClaimSequence, claim)
 		}
-		if p.Phase != phases[i] || p.Attempt != attempt || p.DedupeKey != f.key || p.watchPageID != f.id {
+		if p.Phase != phases[i] || p.Attempt != attempt || p.DedupeKey != f.key || !p.matches(f.id) {
 			f.t.Fatalf("row %d: got %s, want %s attempt %d key %s", i, e.Payload, phases[i], attempt, f.key)
 		}
 		last = p
@@ -128,6 +140,10 @@ func (f *watchPageFaults) reports(want int) []*audit.Entry {
 		var page crewEscalationPagePayload
 		if err := json.Unmarshal(pages[i].Payload, &page); err != nil {
 			f.t.Fatal(err)
+		}
+		if !allstop.SamePartition(e.AccountID, f.id.Partition) || !allstop.SamePartition(pages[i].AccountID, f.id.Partition) ||
+			!allstop.SamePartition(calls[i].AccountID, f.id.Partition) {
+			f.t.Fatal("crew message or pager crossed accounts")
 		}
 		if calls[i].SourceSequence != e.Sequence || page.SourceSequence != e.Sequence || page.Outcome != "paged" {
 			f.t.Fatalf("crew %d: pager source %d, record %+v", e.Sequence, calls[i].SourceSequence, page)
@@ -303,7 +319,6 @@ func TestWatchPage_LeaseWindows(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		lock, build             time.Duration
-		parent                  time.Duration
 		cancelBuilt, cancelSent bool
 		wantBuild, wantSend     int
 	}{
@@ -313,21 +328,12 @@ func TestWatchPage_LeaseWindows(t *testing.T) {
 		{name: "build boundary", build: 80 * time.Second, wantBuild: 1, wantSend: 1},
 		{name: "cancel before send", cancelBuilt: true, wantBuild: 1},
 		{name: "cancel during send", lock: 20 * time.Second, build: 40 * time.Second, cancelSent: true, wantBuild: 1, wantSend: 1},
-		{name: "detached lock short", parent: 25 * time.Second, lock: 16 * time.Second},
-		{name: "detached build short", parent: 25 * time.Second, build: 16 * time.Second, wantBuild: 1},
-		{name: "detached pause", parent: 25 * time.Second, lock: 5 * time.Second, build: 5 * time.Second, wantBuild: 1, wantSend: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWatchPageFaults(t, "engage")
 			stamp := f.clock.now()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			if tc.parent != 0 {
-				var stop context.CancelFunc
-				ctx, stop = context.WithTimeout(ctx, tc.parent)
-				defer stop()
-			}
-			parentEnd, capped := ctx.Deadline()
 			var sendStart, outcomeStart time.Time
 			builds, sends, appends := 0, 0, 0
 			prev := noticeAfterSendDeadline
@@ -349,13 +355,7 @@ func TestWatchPage_LeaseWindows(t *testing.T) {
 				decide func(allstop.State, []allstop.ChainEntry) (json.RawMessage, error)) (*audit.Entry, error) {
 				appends++
 				if appends == 1 {
-					if capped {
-						if end, ok := c.Deadline(); !ok || !end.Equal(parentEnd) {
-							t.Fatalf("claim deadline %v, want parent %v", end, parentEnd)
-						}
-					} else {
-						requireWatchPageDeadline(t, c, start, 30*time.Second)
-					}
+					requireWatchPageDeadline(t, c, start, 30*time.Second)
 					f.clock.advance(tc.lock)
 					outcomeStart = time.Now()
 				} else {
@@ -370,17 +370,7 @@ func TestWatchPage_LeaseWindows(t *testing.T) {
 			sender := watchPageSendFunc(func(c context.Context, _ crewmessage.SendParams) (*crewmessage.Row, error) {
 				sends++
 				pause := tc.lock + tc.build
-				if capped {
-					// The parent was mapped to event time between start and
-					// store entry. Its budget also shrinks by the fake pause.
-					end, ok := c.Deadline()
-					minEnd := parentEnd.Add(-pause)
-					if !ok || end.Before(minEnd) || end.After(minEnd.Add(time.Since(start))) {
-						t.Fatalf("send deadline %v did not charge %v to parent %v", end, pause, parentEnd)
-					}
-				} else {
-					requireWatchPageDeadline(t, c, sendStart, 90*time.Second-pause)
-				}
+				requireWatchPageDeadline(t, c, sendStart, 90*time.Second-pause)
 				if tc.cancelSent {
 					cancel()
 					f.clock.advance(105*time.Second - pause)
@@ -404,10 +394,65 @@ func TestWatchPage_LeaseWindows(t *testing.T) {
 			f.reports(0)
 		})
 	}
+	// Advance both the parent deadline and event clock in virtual time.
+	// Only the locked state comes from PostgreSQL, outside the time bubble.
+	f := newWatchPageFaults(t, "engage")
+	for _, tc := range []struct {
+		name                string
+		lock, build         time.Duration
+		wantBuild, wantSend int
+	}{
+		{"detached lock short", 16 * time.Second, 0, 0, 0},
+		{"detached build short", 0, 16 * time.Second, 1, 0},
+		{"detached pause", 5 * time.Second, 5 * time.Second, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+				defer cancel()
+				end, _ := ctx.Deadline()
+				s := New(Config{})
+				s.nowFunc = time.Now
+				builds, sends := 0, 0
+				setVar(t, &noticeAfterSendDeadline, func(context.Context, string) {
+					builds++
+					time.Sleep(tc.build)
+				})
+				store := watchPageAppendFunc(func(c context.Context, _ *uuid.UUID, _, _ string, _ time.Time,
+					decide func(allstop.State, []allstop.ChainEntry) (json.RawMessage, error)) (*audit.Entry, error) {
+					if d, _ := c.Deadline(); !d.Equal(end) {
+						t.Fatalf("claim deadline %v, want %v", d, end)
+					}
+					time.Sleep(tc.lock)
+					_, err := decide(f.act.State, nil)
+					return &audit.Entry{Sequence: 1}, err
+				})
+				claim, err := s.claimWatchPage(ctx, store, f.id)
+				if err != nil || !claim.deadline.Equal(end) {
+					t.Fatalf("claim=%+v err=%v", claim, err)
+				}
+				sender := watchPageSendFunc(func(c context.Context, _ crewmessage.SendParams) (*crewmessage.Row, error) {
+					sends++
+					if d, _ := c.Deadline(); !d.Equal(end) {
+						t.Fatalf("send deadline %v, want %v", d, end)
+					}
+					return nil, errors.New("transient send")
+				})
+				_, class, err := s.sendWatchPage(ctx, sender, claim)
+				want := "lease_short"
+				if tc.wantSend == 1 {
+					want = "send_failed"
+				}
+				if err == nil || class != want || builds != tc.wantBuild || sends != tc.wantSend {
+					t.Fatalf("class=%s builds=%d sends=%d err=%v", class, builds, sends, err)
+				}
+			})
+		})
+	}
 }
 
 func TestWatchPage_AtLeastOnce(t *testing.T) {
-	for _, fault := range []string{"sent append", "failed append", "crash after claim", "lost commit reply", "backoff exceeds lease"} {
+	for _, fault := range []string{"sent append", "failed append", "refused append", "crash after claim", "lost commit reply", "backoff exceeds lease"} {
 		t.Run(fault, func(t *testing.T) {
 			f := newWatchPageFaults(t, "expiry")
 			// Leave room for prior expired claims in the longer backoff case.
@@ -419,18 +464,25 @@ func TestWatchPage_AtLeastOnce(t *testing.T) {
 			calls := 0
 			sender := watchPageSendFunc(func(ctx context.Context, p crewmessage.SendParams) (*crewmessage.Row, error) {
 				calls++
+				if fault == "refused append" {
+					return nil, &crewmessage.ParseError{Msg: "invalid content"}
+				}
 				return f.s.cfg.CrewMailbox.Send(ctx, p)
 			})
 			switch fault {
-			case "sent append", "failed append":
+			case "sent append", "failed append", "refused append":
 				// Reject only the outcome, leaving both claim and mailbox
 				// transactions free to commit.
 				f.exec(`ALTER TABLE audit_entries ADD CONSTRAINT reject_outcome CHECK
-					(category <> 'repository_all_stop_watch_page' OR payload->>'phase' NOT IN ('sent','failed')) NOT VALID`)
-				if fault == "sent append" {
+					(category <> 'repository_all_stop_watch_page' OR payload->>'phase' NOT IN ('sent','failed','refused')) NOT VALID`)
+				switch fault {
+				case "refused append":
+					f.deliver(f.id, sender)
+					f.requireLog("ERROR", "error_class=message_invalid")
+				case "sent append":
 					f.deliver(f.id, sender)
 					committed = 1
-				} else {
+				default:
 					f.deliver(f.id, watchPageSendFunc(func(context.Context, crewmessage.SendParams) (*crewmessage.Row, error) {
 						calls++
 						return nil, errors.New("mailbox unavailable")
@@ -491,6 +543,16 @@ func TestWatchPage_AtLeastOnce(t *testing.T) {
 			if calls != 1 {
 				t.Fatalf("calls at retry deadline=%d, want exactly one", calls)
 			}
+			if fault == "refused append" {
+				f.clock.advance(24 * time.Hour)
+				f.deliver(c.id, sender)
+				p := f.protocol("claimed", "claimed", "refused")
+				if calls != 1 || p.ErrorClass != "message_invalid" || p.RetryAt != nil {
+					t.Fatalf("terminal retry: calls=%d payload=%+v", calls, p)
+				}
+				f.reports(0)
+				return
+			}
 			phases = append(phases, "claimed", "sent")
 			p := f.protocol(phases...)
 			crew := f.reports(committed + 1)
@@ -519,7 +581,7 @@ func TestWatchPage_LateDelivery(t *testing.T) {
 		{"release after claim", "expiry", "expiry", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newWatchPageFaults(t, tc.kind)
+			f := newWatchPageFaultsFor(t, tc.kind, tc.name == "failed expiry")
 			stamp := f.clock.now()
 			var phases []string
 			switch tc.name {
@@ -579,6 +641,33 @@ func TestWatchPage_LateDelivery(t *testing.T) {
 			}
 			if n, m := len(f.pageEntries(allstop.CategoryEngaged)), len(f.pageEntries(allstop.CategoryReleased)); n != 1 || m != 1 {
 				t.Fatalf("delivery changed stop acts: engaged=%d released=%d", n, m)
+			}
+		})
+	}
+}
+
+func TestWatchPage_MissingRow(t *testing.T) {
+	for _, projection := range []bool{false, true} {
+		t.Run(fmt.Sprintf("projection=%t", projection), func(t *testing.T) {
+			f := newWatchPageFaults(t, "engage")
+			if projection {
+				f.exec("ALTER TABLE crew_messages ADD CONSTRAINT reject_projection CHECK (false) NOT VALID")
+			}
+			f.deliver(f.id, watchPageSendFunc(func(ctx context.Context, p crewmessage.SendParams) (*crewmessage.Row, error) {
+				if !projection {
+					return nil, nil
+				}
+				_, err := f.s.cfg.CrewMailbox.Send(ctx, p)
+				return nil, err
+			}))
+			if projection {
+				p := f.protocol("claimed", "sent")
+				crew := f.pageEntries(crewmessage.CategorySent)
+				if len(crew) != 1 || p.CrewSequence != crew[0].Sequence {
+					t.Fatalf("lost projected sequence: %+v", p)
+				}
+			} else if p := f.protocol("claimed", "failed"); p.ErrorClass != "send_failed" || p.RetryAt == nil {
+				t.Fatalf("missing row must retry: %+v", p)
 			}
 		})
 	}

@@ -493,9 +493,17 @@ func (s *Server) watchAllStopRelease(w http.ResponseWriter, r *http.Request, sea
 		owner := allstop.WatchOwner{SeatID: live.ID, Generation: live.Generation}
 		var aud watchAudience
 		audience := watchAllStopInLock(target.Partition, req.Repo, &aud)
+		in := allstop.ReleaseInput{
+			Repo: req.Repo, StopID: req.StopID, Actor: id.Subject, ActorKind: string(kind), Agent: true,
+			Partition: partition, Acknowledgment: req.Acknowledgment, Watch: &owner,
+		}
 		return s.cfg.AllStopStore.Apply(ctx, allstop.ApplyParams{
 			Partition: target.Partition, Repo: req.Repo, Actor: id.Subject, ActorKind: kind, Timestamp: s.nowFunc().UTC(),
 			Tx: tx, OrderWithCharter: true,
+			CheckLocked: func(st allstop.State) error {
+				_, err := allstop.Release(st, in)
+				return err
+			},
 			InLock: func(ctx context.Context, sp pgx.Tx) error {
 				if reader != nil || sp != nil {
 					if err := checkLockedCharterLease(ctx, reader, sp, target.Partition, req.Repo); err != nil {
@@ -505,10 +513,8 @@ func (s *Server) watchAllStopRelease(w http.ResponseWriter, r *http.Request, sea
 				return audience(ctx, sp)
 			},
 		}, func(st allstop.State) (allstop.Event, error) {
-			return allstop.Release(st, allstop.ReleaseInput{
-				Repo: req.Repo, StopID: req.StopID, Actor: id.Subject, ActorKind: string(kind), Agent: true,
-				Partition: partition, Acknowledgment: req.Acknowledgment, Watch: &owner, NoticeRuns: aud.Runs,
-			})
+			in.NoticeRuns = aud.Runs
+			return allstop.Release(st, in)
 		})
 	})
 	if err != nil {

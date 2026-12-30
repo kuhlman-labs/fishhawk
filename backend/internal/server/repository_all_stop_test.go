@@ -137,6 +137,11 @@ func (f *fakeAllStopStore) Apply(ctx context.Context, p allstop.ApplyParams, dec
 	if applyErr != nil {
 		return nil, applyErr
 	}
+	if p.CheckLocked != nil {
+		if err := p.CheckLocked(st); err != nil {
+			return nil, err
+		}
+	}
 	if p.InLock != nil {
 		if err := p.InLock(ctx, nil); err != nil {
 			return nil, fmt.Errorf("allstop: in-lock step: %w", err)
@@ -1759,5 +1764,54 @@ func TestWatchAllStopPG_WaitingHumanDoesNotBlockRetirement(t *testing.T) {
 			}
 			f.checkAccountAct(part, <-human, allStopTestOwner, "")
 		})
+	}
+}
+
+func TestWatchAllStopPG_ReleasedBeforeLeaseCheck(t *testing.T) {
+	f := newWatchLeasePG(t)
+	seat := f.attach(&f.a, allStopVerbRepo)
+	stop := f.seed(seat)
+	key := leaseLockKey("allstop", &f.a, seat.Repository)
+	human := f.holdRecord(key)
+	if err := postgres.SetTenant(f.ctx, human, seat.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan uint32, 1)
+	f.s.cfg.AllStopStore = leaseApplyStore{f.store, func(_ context.Context, p *allstop.ApplyParams) {
+		started <- p.Tx.Conn().PgConn().PID()
+	}}
+	f.s.cfg.CharterLeases = leaseReadFunc(func(context.Context, pgx.Tx, *uuid.UUID, string) (bool, error) {
+		t.Error("stale target reached active lease")
+		return true, nil
+	})
+	setVar(t, &watchAllStopAudience, func(context.Context, pgx.Tx, *uuid.UUID, string) (watchAudience, error) {
+		t.Error("stale target scanned audience")
+		return watchAudience{}, nil
+	})
+	ctx, cancel := context.WithTimeout(f.ctx, timescale.D(8*time.Second))
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	wg.Go(func() { done <- f.requestAct(ctx, seat, allStopActRelease, releaseBody(seat.Repository, stop)) })
+	select {
+	case pid := <-started:
+		f.waitBlocked(pid, human.Conn().PgConn().PID(), key)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, err := f.store.Apply(ctx, allstop.ApplyParams{Tx: human, Partition: &f.a, Repo: seat.Repository, Actor: "github:cap", ActorKind: audit.ActorUser, Timestamp: time.Now()}, func(st allstop.State) (allstop.Event, error) {
+		return allstop.Release(st, allstop.ReleaseInput{Repo: seat.Repository, StopID: stop, Partition: &f.a, Actor: "github:cap", ActorKind: "user", Authority: allstop.AuthoritySittingCaptain, Acknowledgment: "cleared"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := human.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w := <-done
+	if w.Code != 409 || allStopErrCode(t, w) != "all_stop_already_released" ||
+		f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryReleased) != 1 ||
+		f.count("SELECT count(*) FROM audit_entries WHERE category=$1 AND actor_subject=$2", allstop.CategoryReleased, seat.Subject()) != 0 {
+		t.Fatalf("expected only the human release, watch got %d %s", w.Code, w.Body)
 	}
 }

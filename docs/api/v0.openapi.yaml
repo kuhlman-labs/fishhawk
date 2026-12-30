@@ -25162,7 +25162,10 @@ paths:
         for run-bound callers, watch seats and callers lacking `read:audit`,
         before pagination and even when the request names the category.
         An authorized operator bound to an account sees only that account's
-        pages. An unpartitioned operator can also read pages without an account.
+        run-less pages. An unpartitioned operator can also read pages
+        without an account. The exception for rows without an account
+        applies to a page incorrectly anchored to a run. An authorized
+        operator with `read:audit` can see it even when bound to an account.
         A watch bearer is refused this route `403 watch_route_forbidden`.
 
         **Run-less entries need `read:audit`.** An entry without a `run_id`
@@ -36985,7 +36988,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record could not be read, or no all stop store is wired. It is unknown whether the repository is stopped: retry, and do not rely on a stop until the read succeeds.'
+          description: '`repository_all_stop_unavailable` — the stop record could not be read, or no all stop store is wired. It is unknown whether the repository is stopped. Retry and do not rely on a stop until the read succeeds. `watch_seat_unverifiable` means the watch seat could not be verified.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -37054,7 +37057,8 @@ paths:
         and 10 s audience scan end earlier if needed. Both rollbacks share
         5 s beyond the act deadline within the hold. Refusal append,
         post-commit queue resume and status read each get 1 s. A failed
-        status read returns 503.
+        status read returns 503. After a known commit this read failure
+        does not append a `watch_action_refused` row.
         A timeout during commit can hide success. After a timeout or lost
         connection read all-stop status first, then decide whether to repeat.
       tags: [runs]
@@ -37086,7 +37090,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. The stop is unconfirmed: do not assume that the repository is stopped; read `GET /v0/all-stop` and engage again if no stop is listed with you as its owner and with your reason. `watch_seat_unverifiable` — the seat store is unavailable. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope; no stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
+          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. The stop may already be in force. Read the status with `GET /v0/all-stop` and do not assume that the repository is stopped. Engaging again is safe, but if the first engage succeeded it adds a second stop. Each needs its own release. `watch_seat_unverifiable` — the seat store is unavailable. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope; no stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -37148,8 +37152,10 @@ paths:
         For this repository an applicable active charter lease blocks watch
         release only. An account stop checks its own account and NULL.
         An untenanted stop checks every partition. Until ADR-101 storage
-        ships, no check runs without a configured reader. The sole lease
-        check follows both locks. The deciding read needs a
+        ships, no lease check runs without a configured reader. After both
+        locks the server rechecks the engaged stop ID and owner before
+        checking leases or scanning the audience. A concurrent release
+        that won the lock gives `409 all_stop_already_released` first. The deciding read needs a
         fresh, complete READ COMMITTED view on the seat transaction after
         locking and before the audience scan. Either lease refusal leaves
         the stop engaged and starts no queue pump or notices.
@@ -37180,7 +37186,8 @@ paths:
         and 10 s audience scan end earlier if needed. Both rollbacks share
         5 s beyond the act deadline within the hold. Refusal append,
         post-commit queue resume and status read each get 1 s. A failed
-        status read returns 503.
+        status read returns 503. After a known commit this read failure
+        does not append a `watch_action_refused` row.
         A timeout during commit can hide success. After a timeout or lost
         connection read all-stop status first, then decide whether to repeat.
       tags: [runs]
@@ -37234,8 +37241,9 @@ paths:
             `repository_all_stop_unavailable` — the stop record, the captain
             basis or the strictest-gate predicate could not be read, the
             release could not be written, or no all stop store is wired.
-            The release is unconfirmed: do not assume that the stop is released;
-            read `GET /v0/all-stop` and release again if it is still engaged.
+            The release may already be in force. Read the status with
+            `GET /v0/all-stop` and do not assume that the stop is released.
+            Repeating a release for one `stop_id` never releases another stop.
 
             `charter_lease_unverifiable` — lease status, transaction isolation
             or completeness could not be verified. Check lease status before

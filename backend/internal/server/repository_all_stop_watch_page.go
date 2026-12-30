@@ -255,12 +255,16 @@ func (s *Server) sendWatchPage(ctx context.Context, sender holdNoticeSender, cla
 	case errors.As(err, &pe):
 		s.cfg.Logger.WarnContext(ctx, "watch all-stop escalation committed but projection failed",
 			"dedupe_key", claim.id.key(), "crew_sequence", pe.Sequence, "error", err)
+		if row == nil {
+			return pe.Sequence, "", nil
+		}
 	case errors.As(err, &parse), errors.As(err, &schema):
 		return 0, holdNoticeErrorClassInvalid, err
 	case err != nil:
 		return 0, holdNoticeErrorClassSend, err
+	case row == nil:
+		return 0, holdNoticeErrorClassSend, errors.New("watch all-stop escalation returned no crew row")
 	}
-	// Mailbox.Send also returns the committed row on a projection error.
 	s.notifyRootEscalationPage(ctx, &msg, nil, row)
 	return row.SentSequence, "", nil
 }

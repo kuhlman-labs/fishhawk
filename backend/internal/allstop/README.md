@@ -206,7 +206,8 @@ the same nonqueuing record acquisition and **12 s** outer hold. The
 Earlier caller deadlines apply. Both savepoint rollbacks share at most
 **5 s** beyond the act deadline, within the hold. A refusal append gets
 1 s. After commit, queue resume and status read each get a fresh 1 s.
-A failed status read returns 503. These budgets fit the MCP client's
+A failed status read returns 503. A known commit records the act without
+a refusal row even if that read fails. These budgets fit the MCP client's
 **30 s** timeout but cannot guarantee end-to-end response time.
 
 ### Charter leases
@@ -265,7 +266,9 @@ separately.
 
 The detached engagement attempt is independent of run notices. At boot
 and every 60 s the page sweep reads from zero in batches of 500 to a short
-page. Incomplete reads abort the pass. Discovery precedes the 45 s execution
+page. All discovery reads share a 30 s limit. A timeout or read failure
+ends the pass without sending, resets the slow streak and logs one WARN
+with elapsed time and rows scanned. Discovery precedes the 45 s execution
 budget (200 starts, 100 per class with spill). Three consecutive discoveries
 of at least 15 s emit one WARN with elapsed time and rows scanned. Revisit
 full replay then, on slipping ticks or under memory or database pressure.

@@ -469,20 +469,29 @@ func TestWatchPageSweep_Cost(t *testing.T) {
 	inner := f.reader
 	var duration time.Duration
 	f.reader = pageSweepRead(func(ctx context.Context, p audit.SequenceReadParams) ([]*audit.Entry, error) {
+		if duration < 0 {
+			return nil, errors.New("discovery failed")
+		}
 		if p.After == 1000 {
 			f.clock.advance(duration)
 		}
 		return inner.ReadAfterSequence(ctx, p)
 	})
-	for i, seconds := range []int{46, 15, 14, 15, 15, 15, 16, 0, 16, 16, 17} {
+	for i, seconds := range []int{16, 15, 14, 15, 15, 15, 16, 0, 16, 16, 17, -1, 15, 15, 15} {
 		duration = time.Duration(seconds) * time.Second
 		before := len(f.log.String())
 		f.starts = nil
 		f.tick(t.Context())
 		line := f.log.String()[before:]
+		if duration < 0 {
+			if len(f.starts) != 0 || !strings.Contains(line, "level=WARN") || !strings.Contains(line, "discovery failed") {
+				t.Fatalf("failed discovery: %s", line)
+			}
+			continue
+		}
 		if len(f.starts) != 200 || strings.Count(line, "\n") != 1 || !strings.Contains(line, "rows=1001") ||
 			!strings.Contains(line, "elapsed="+duration.String()+" ") || strings.Contains(line, "private-canary") ||
-			strings.Contains(line, "level=WARN") != (i == 5 || i == 10) {
+			strings.Contains(line, "level=WARN") != (i == 5 || i == 10 || i == 14) {
 			t.Fatalf("pass %d started %d, log %q (see fishhawkd README replay threshold)", i+1, len(f.starts), line)
 		}
 	}
@@ -685,4 +694,50 @@ func TestStartWatchAllStopPageSweep_StartThenImmediateDrain(t *testing.T) {
 	}
 	f.drain()
 	f.reports(1)
+}
+
+func TestWatchPageSweep_DiscoveryDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// No history to fold on a late empty read. The tick must still
+		// distinguish expiry from a successful, empty discovery.
+		empty := newWatchPageSweepFixture(0)
+		empty.reader = pageSweepRead(func(ctx context.Context, _ audit.SequenceReadParams) ([]*audit.Entry, error) {
+			time.Sleep(31 * time.Second)
+			return nil, nil
+		})
+		empty.tick(t.Context())
+		if !strings.Contains(empty.log.String(), "context deadline exceeded") {
+			t.Errorf("late empty read accepted: %s", empty.log.String())
+		}
+		f := newWatchPageSweepFixture(501)
+		reader := f.reader
+		start := time.Now()
+		var cursors []int64
+		f.reader = pageSweepRead(func(ctx context.Context, p audit.SequenceReadParams) ([]*audit.Entry, error) {
+			cursors = append(cursors, p.After)
+			switch len(cursors) {
+			case 1:
+				time.Sleep(10 * time.Second)
+			case 2:
+				if end, ok := ctx.Deadline(); !ok || !end.Equal(start.Add(30*time.Second)) {
+					t.Fatalf("second discovery read lost shared deadline: %v (update fishhawkd and allstop READMEs and self-hosted.md)", end)
+				}
+				<-ctx.Done()
+				f.clock.advance(time.Since(start))
+				// A late empty result must not permit partial delivery.
+				return nil, nil
+			}
+			return reader.ReadAfterSequence(ctx, p)
+		})
+		f.tick(t.Context())
+		log := f.log.String()
+		if len(f.starts) != 0 || strings.Count(log, "level=WARN") != 1 || !strings.Contains(log, "elapsed=30s") ||
+			!strings.Contains(log, "rows=500") || !strings.Contains(log, "context deadline exceeded") {
+			t.Fatalf("timed out discovery: starts=%d log=%s", len(f.starts), log)
+		}
+		f.tick(t.Context())
+		if !slices.Equal(cursors, []int64{0, 500, 0, 500}) || len(f.starts) != 200 {
+			t.Fatalf("replay cursors=%v starts=%d", cursors, len(f.starts))
+		}
+	})
 }

@@ -481,7 +481,7 @@ func allStopRefusalHint(code, action string) string {
 	case "account_unresolved":
 		return "this session has no resolved workspace account; sign in again (or use a human API token) and retry"
 	case "all_stop_release_forbidden":
-		return "only the owner who engaged the stop (the human, or for a watch-engaged stop the watch seat whose current grant generation engaged it), or a captain-tier human in your own partition (the sitting captain, or a human meeting the repository's strictest human gate predicate), may release it; details.release_by names who may, and details.predicate_basis why you do not qualify"
+		return "only the owner who engaged the stop (the human, or for a watch-engaged stop the watch seat whose current grant generation engaged it if no applicable charter lease is active), or a captain-tier human in your own partition (the sitting captain, or a human meeting the repository's strictest human gate predicate), may release it; details.release_by names who may, and details.predicate_basis why you do not qualify"
 	case "all_stop_not_found":
 		return "no engaged stop with that id binds your partition on this repository; read the stops with fishhawk_all_stop action status"
 	case "all_stop_already_released":
@@ -509,9 +509,11 @@ func allStopRefusalHint(code, action string) string {
 	case allStopUnavailableRefusalCode:
 		switch action {
 		case allStopActionEngage:
-			return "do not assume that the repository is stopped; read it with fishhawk_all_stop action status, engage again if no stop is listed with you as its owner and with your reason; if the status cannot be read either, the stop is still unconfirmed: read the status again, and if it keeps failing read the backend log"
+			return "The stop may already be in force. Read the status with fishhawk_all_stop action status, but do not assume that the repository is stopped. " +
+				"Engaging again is safe, but if the first engage succeeded it adds a second stop. Each needs its own release. If the status cannot be read, retry the status read and check the backend log."
 		case allStopActionRelease:
-			return "do not assume that the stop is released; read it with fishhawk_all_stop action status, release again if the stop is still engaged; if the status cannot be read either, the release is still unconfirmed: read the status again, and if it keeps failing read the backend log"
+			return "The release may already be in force. Read the status with fishhawk_all_stop action status, but do not assume that the stop is released. " +
+				"Release again if it is still engaged. Repeating a release for one stop_id never releases another stop. If the status cannot be read, retry the status read and check the backend log."
 		}
 		return "the backend could not read the all stop record, so it is unknown whether the repository is stopped; retry, and if it keeps failing read the backend log; until then do not rely on a stop"
 	}

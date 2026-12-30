@@ -644,6 +644,14 @@ func TestWatchPage_CommittedHandoff(t *testing.T) {
 			f.s.issueNotifier, f.s.watchCaptainRead = pager, captain.read
 			runID := uuid.New()
 			a := f.pageEngage(account, f.s.nowFunc(), runID)
+			guidance := "This stop may since have been released. Check current status before acting."
+			if want == "no_channel" {
+				f.pageRelease(a)
+				if f.lastRow(allstop.CategoryReleased)["acknowledgment"] != "private-ack-canary" {
+					t.Fatal("missing private acknowledgment in source")
+				}
+				guidance = "This stop has already been released."
+			}
 			id := pageIDFor(a, "engage")
 			key := fmt.Sprintf("all-stop:%d:engage", a.Entry.Sequence)
 			// Reserve a different connection for the pre-send observation.
@@ -709,7 +717,7 @@ func TestWatchPage_CommittedHandoff(t *testing.T) {
 				len(msg.Evidence) != 1 || msg.Evidence[0].Kind != "audit_entry" || msg.Evidence[0].Ref != fmt.Sprint(a.Entry.Sequence) {
 				t.Fatalf("invalid escalation: %+v, err %v", msg, err)
 			}
-			for _, text := range []string{key, id.Repo, id.StopID, "engagement", "reason", "This stop may since have been released. Check current status before acting."} {
+			for _, text := range []string{key, id.Repo, id.StopID, "engagement", "reason", guidance} {
 				if !strings.Contains(msg.Payload.Summary, text) {
 					t.Errorf("summary missing %q: %s", text, msg.Payload.Summary)
 				}
@@ -728,6 +736,9 @@ func TestWatchPage_CommittedHandoff(t *testing.T) {
 				t.Fatalf("unexpected push: %+v", calls)
 			}
 
+			if want == "no_channel" {
+				return // Release cancelled the unclaimed expiry.
+			}
 			// Use a second open claim. A terminal fold cannot mask the
 			// correlation check, and a real claim exists for the wrong kind.
 			c, err := f.s.claimWatchPage(t.Context(), f.store, pageIDFor(a, "expiry"))
@@ -841,5 +852,82 @@ func TestWatchPage_DetachedMissingDependencies(t *testing.T) {
 	if starts.Load() != 1 || appends.Load() != 2 || len(f.pageEntries(allstop.CategoryWatchPage)) != 2 ||
 		len(f.pageEntries(crewmessage.CategorySent)) != 1 || len(f.pageEntries(CategoryCrewEscalationPage)) != 1 {
 		t.Fatalf("valid zero-recipient act: %d starts and %d appends, expected one complete delivery", starts.Load(), appends.Load())
+	}
+}
+
+// Hold the record until PostgreSQL has observed both attempts. The existing
+// mailbox barrier in ConcurrentClaims covers the separate post-commit race.
+func TestWatchPage_WaitingClaims(t *testing.T) {
+	for _, abandon := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", abandon), func(t *testing.T) {
+			f := newWatchPagePG(t)
+			id := pageIDFor(f.pageEngage(nil, f.s.nowFunc()), "engage")
+			key := leaseLockKey("allstop", nil, id.Repo)
+			ctx, cancel := context.WithTimeout(t.Context(), timescale.D(30*time.Second))
+			var wg sync.WaitGroup
+			defer func() { cancel(); wg.Wait() }()
+			holder, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holder.Rollback(t.Context()) }()
+			if _, err := holder.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", key); err != nil {
+				t.Fatal(err)
+			}
+			var callbacks, sends atomic.Int32
+			store := watchPageAppendFunc(func(c context.Context, part *uuid.UUID, repo, stop string, at time.Time,
+				decide func(allstop.State, []allstop.ChainEntry) (json.RawMessage, error)) (*audit.Entry, error) {
+				return f.store.AppendWatchPage(c, part, repo, stop, at, func(st allstop.State, pages []allstop.ChainEntry) (json.RawMessage, error) {
+					callbacks.Add(1)
+					return decide(st, pages)
+				})
+			})
+			sender := watchPageSendFunc(func(c context.Context, p crewmessage.SendParams) (*crewmessage.Row, error) {
+				sends.Add(1)
+				return f.s.cfg.CrewMailbox.Send(c, p)
+			})
+			n := 2
+			if abandon {
+				n = 1
+			}
+			done := make(chan error, n)
+			for range n {
+				wg.Go(func() { done <- f.s.deliverWatchPage(ctx, store, sender, id) })
+			}
+			for f.count(`SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+				AND state='idle in transaction' AND query LIKE 'SELECT 1 WHERE pg_try_advisory_xact_lock%'`) != n {
+				select {
+				case <-ctx.Done():
+					t.Fatal("claims never contended for the record")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			if abandon {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) || callbacks.Load() != 0 || sends.Load() != 0 || len(f.pageEntries(allstop.CategoryWatchPage)) != 0 {
+					t.Fatalf("cancelled claim: err=%v callbacks=%d sends=%d", err, callbacks.Load(), sends.Load())
+				}
+			}
+			if err := holder.Rollback(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !abandon {
+				for range n {
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.drain()
+				rows := f.pageEntries(allstop.CategoryWatchPage)
+				if len(rows) != 2 || sends.Load() != 1 || len(f.pageEntries(crewmessage.CategorySent)) != 1 ||
+					f.lastRow(allstop.CategoryWatchPage)["claim_sequence"] != float64(rows[0].Sequence) {
+					t.Fatalf("contending claims: rows=%d sends=%d", len(rows), sends.Load())
+				}
+			}
+			var free bool
+			if err := f.pool.QueryRow(t.Context(), "SELECT pg_try_advisory_xact_lock($1)", key).Scan(&free); err != nil || !free {
+				t.Fatalf("record still held: %v", err)
+			}
+		})
 	}
 }

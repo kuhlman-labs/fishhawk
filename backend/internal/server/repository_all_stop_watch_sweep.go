@@ -165,7 +165,13 @@ func (w *watchPageSweep) schedule(owed []watchPageCandidate) []noticeCandidate[w
 
 func (w *watchPageSweep) tick(ctx context.Context) {
 	start := w.s.nowFunc()
-	owed, rows, err := w.discover(ctx)
+	// Bound the complete replay, including every read from sequence zero.
+	discovery, cancel := context.WithTimeout(ctx, 30*time.Second)
+	owed, rows, err := w.discover(discovery)
+	if err == nil {
+		err = discovery.Err()
+	}
+	cancel()
 	elapsed := w.s.nowFunc().Sub(start)
 	logger := w.s.cfg.Logger
 	if err != nil {

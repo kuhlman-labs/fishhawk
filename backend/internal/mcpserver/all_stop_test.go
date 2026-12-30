@@ -229,6 +229,8 @@ func TestAllStopTool_RefusalCodesPassThrough(t *testing.T) {
 		in     AllStopInput
 		hint   string
 	}{
+		{"watch_grant_not_held", http.StatusForbidden, AllStopInput{Action: "status", Repo: "acme/widgets"}, "all_stop grant"},
+		{"watch_repository_mismatch", http.StatusForbidden, AllStopInput{Action: "status", Repo: "acme/widgets"}, "exact repository bound"},
 		{"run_token_forbidden", http.StatusForbidden, AllStopInput{Action: "status", Repo: "acme/widgets"}, "run-bound"},
 		{"all_stop_agent_forbidden", http.StatusForbidden, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r"}, "human credential"},
 		{"account_unresolved", http.StatusForbidden, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r"}, "sign in again"},
@@ -241,7 +243,7 @@ func TestAllStopTool_RefusalCodesPassThrough(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.code+"/"+tc.in.Action, func(t *testing.T) {
-			_, r := newAllStopFakeBackend(t, tc.status, `{"error":{"code":"`+tc.code+`","message":"refused"}}`)
+			f, r := newAllStopFakeBackend(t, tc.status, `{"error":{"code":"`+tc.code+`","message":"refused"}}`)
 			_, _, err := r.allStop(context.Background(), nil, tc.in)
 			var ae *apiError
 			if !errors.As(err, &ae) || ae.Code != tc.code || ae.StatusCode != tc.status {
@@ -249,6 +251,24 @@ func TestAllStopTool_RefusalCodesPassThrough(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.hint) {
 				t.Fatalf("err = %v, want the remedy hint containing %q", err, tc.hint)
+			}
+			if tc.in.Action == "status" {
+				if got := f.recorded(); len(got) != 1 || got[0].method != "GET" || got[0].path != "/v0/all-stop" || got[0].query != "repo=acme%2Fwidgets" {
+					t.Fatalf("unexpected status read: %+v", got)
+				}
+			}
+			if tc.code == allStopUnavailableRefusalCode && tc.in.Action != "status" {
+				want := []string{"may already be in force", "Read the status"}
+				if tc.in.Action == "engage" {
+					want = append(want, "Engaging again is safe", "second stop", "Each needs its own release")
+				} else {
+					want = append(want, "one stop_id never releases another stop")
+				}
+				for _, phrase := range want {
+					if !strings.Contains(err.Error(), phrase) {
+						t.Errorf("missing %q in %v", phrase, err)
+					}
+				}
 			}
 			if tc.code == allStopUnavailableRefusalCode && strings.Contains(err.Error(), "nothing was recorded") {
 				t.Fatalf("err = %v claims that nothing was recorded; the outcome is unknown", err)
@@ -674,7 +694,7 @@ func TestAllStopRefusalHint_WatchCodes(t *testing.T) {
 		"watch_all_stop_not_owned":           "current grant generation",
 		"watch_notice_audience_unverifiable": "recorded nothing",
 		"watch_all_stop_bound_invalid":       "FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY",
-		"all_stop_release_forbidden":         "the watch seat whose current grant generation engaged it",
+		"all_stop_release_forbidden":         "the watch seat whose current grant generation engaged it if no applicable charter lease is active",
 		"validation_failed":                  "group/sub/project",
 	} {
 		if hint := allStopRefusalHint(code, allStopActionEngage); !strings.Contains(hint, want) {

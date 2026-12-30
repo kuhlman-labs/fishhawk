@@ -430,17 +430,17 @@ Status needs `read:runs`, engagement and release need `write:runs`.
 
 ### Roll out to every replica
 
-1. Inventory existing `all_stop` grants. Prevent their use during the
-   mixed-version window, including through MCP. The grant becomes usable
-   on upgraded replicas and old readers lack the page-history protections.
-2. Upgrade and verify **every API replica** before attaching a watch seat
-   with `all_stop` or permitting an existing grant to be used. Check the
+1. Before the upgrade, the captain retires every seat with an `all_stop`
+   grant using `POST /v0/watch-seats/retire`. Attach those seats again only
+   after every replica is verified. During a mixed-version rollout the
+   upgraded replicas accept the grant while old readers lack page-history
+   protections.
+2. Upgrade and verify **every API replica**. Check the
    expiry setting, startup warnings, page and run-notice workers and audit
    visibility on each. Never serve page history through an unprotected
    replica. Do not deploy individual slices.
-3. Only then let the captain attach or resume seats. For seats predating
-   `write:runs` the captain must retire and reattach, never widen a seat
-   token in place. A replacement generation cannot release its predecessor's
+3. The captain can now reattach the seats. Never widen an old token
+   in place. A replacement generation cannot release its predecessor's
    stop. Arrange captain-tier human release for older stops.
 
 At startup a nil `Config.CharterLeases` produces one warning. Watch release
@@ -495,7 +495,9 @@ These are interim limits, with no guarantee on total response time.
 A timeout during commit or a lost connection can hide a committed act.
 Read `GET /v0/all-stop?repo=…` first, then decide whether to repeat. Retry
 a failed status read. Look for the engager and reason or the still-engaged
-`stop_id`. Repeat only a missing act. The one-minute periodic pump resumes
+`stop_id`. Engaging again is safe, but if the first act succeeded it adds a
+second stop. Each needs its own release. Repeating a release for one
+`stop_id` never releases another stop. The one-minute periodic pump resumes
 merge-queue admission after a lost release answer if no other stop binds.
 Verify the next admission. Re-dispatch slot waiters and `drive_run` manually.
 
@@ -518,7 +520,9 @@ in logs by source sequence. Follow each sink's `push_notification_sent`
 claim and `push_notification_failed` evidence separately.
 
 At boot and every 60 s the page sweep reads full history from zero in
-batches of 500. An incomplete read aborts the pass. Check warnings for a
+batches of 500. All discovery reads share a 30 s limit. An incomplete
+read or timeout ends the pass without sending and logs one WARN with
+elapsed time and rows scanned. The next tick starts at zero. Check for a
 missing page store, sequence reader or mailbox. Discovery is outside the
 45 s execution budget. The third consecutive discovery taking at least
 15 s produces one WARN for the streak with elapsed time and rows scanned.

@@ -2292,6 +2292,9 @@ func TestWatchAllStopPG_AfterCommit(t *testing.T) {
 			if f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryReleased) != 1 {
 				t.Fatalf("missing committed release: %s", w.Body)
 			}
+			if n := f.count("SELECT count(*) FROM audit_entries WHERE category='watch_action_refused'"); n != 0 {
+				t.Errorf("committed release recorded %d refusals", n)
+			}
 			if fail {
 				if w.Code != 503 || strings.Contains(w.Body.String(), `"frozen":false`) {
 					t.Fatalf("unconfirmed status: %d %s", w.Code, w.Body)

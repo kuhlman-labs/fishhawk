@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -33,6 +36,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pushnotify"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
@@ -87,13 +91,18 @@ func (f *watchAllStopE2E) config(pool *pgxpool.Pool) Config {
 // with the plaintext of its minted watch token.
 func (f *watchAllStopE2E) seatWithToken(repo string) (watchseat.Seat, string) {
 	f.t.Helper()
-	tok, err := f.tokens.Issue(context.Background(), watchseat.SubjectPrefix+repo, []string{"read:runs", "write:runs"})
+	return f.seatWithScopes(repo, 1, "read:runs", "write:runs")
+}
+
+func (f *watchAllStopE2E) seatWithScopes(repo string, captainSeq int64, scopes ...string) (watchseat.Seat, string) {
+	f.t.Helper()
+	tok, err := f.tokens.Issue(context.Background(), watchseat.SubjectPrefix+repo, scopes)
 	if err != nil {
 		f.t.Fatalf("issue: %v", err)
 	}
 	seat, err := f.seats.Attach(context.Background(), watchseat.AttachParams{Repository: repo,
 		Grants: []string{watchseat.GrantAllStop}, TokenID: tok.ID.String(), AttachedBy: "github:captain",
-		CaptainSubject: "github:captain", CaptainSequence: 1, ProofBasis: "test"})
+		CaptainSubject: "github:captain", CaptainSequence: captainSeq, ProofBasis: "test"})
 	if err != nil {
 		f.t.Fatalf("attach: %v", err)
 	}
@@ -269,6 +278,12 @@ func TestWatchAllStopE2E_ConfiguredBoundChangesResult(t *testing.T) {
 // Mint through the same captain and token endpoints as the launcher. Seed
 // a sitting captain for nested coordinates or an isolated tenant partition.
 func (f *watchAllStopE2E) mint(repo string, acct *uuid.UUID) (watchSeatAttachResponse, string) {
+	f.t.Helper()
+	capToken := f.seatCaptain(repo, acct)
+	return f.attach(repo, capToken), capToken
+}
+
+func (f *watchAllStopE2E) seatCaptain(repo string, acct *uuid.UUID) string {
 	t := f.t
 	t.Helper()
 	capToken := f.bearer("github:captain", acct, "write:approvals", "write:runs", "read:runs", "read:audit")
@@ -289,7 +304,7 @@ func (f *watchAllStopE2E) mint(repo string, acct *uuid.UUID) (watchSeatAttachRes
 			t.Fatal(err)
 		}
 	}
-	return f.attach(repo, capToken), capToken
+	return capToken
 }
 
 func (f *watchAllStopE2E) attach(repo, capToken string) watchSeatAttachResponse {
@@ -1537,6 +1552,166 @@ func TestWatchAllStopE2E_ReleaseByRESTAndMCPBothOrders(t *testing.T) {
 			var mrb allStopReleaseBy
 			if err := json.Unmarshal(viaMCP, &mrb); err != nil || !reflect.DeepEqual(mrb.OwnerSubjects, rb.OwnerSubjects) || mrb.Rule != rb.Rule {
 				t.Fatalf("MCP release_by %s: order or rule differs from REST %s (err %v)", viaMCP, rest.ReleaseBy, err)
+			}
+		})
+	}
+}
+
+func TestWatchAllStopE2E_ActConnection(t *testing.T) {
+	for _, stalled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stalledBody=%t", stalled), func(t *testing.T) {
+			f := newWatchAllStopE2E(t)
+			seat, _ := f.mint(watchAllStopE2ERepo, nil)
+			token := seat.Token
+			limit := timescale.D(400 * time.Millisecond)
+			setVar(t, &watchAllStopActTimeout, limit)
+			var entered atomic.Bool
+			setVar(t, &watchAllStopInSeatTx, func(ctx context.Context, _ watchseat.Seat) error {
+				entered.Store(true)
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			ts := httptest.NewServer(f.s.Handler())
+			defer ts.Close()
+			conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), timescale.D(3*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			reader := bufio.NewReader(conn)
+			exchange := func(method, path, body string, length int, want int, text string) {
+				t.Helper()
+				if err := conn.SetDeadline(time.Now().Add(6 * limit)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", method, path, token, length, body); err != nil {
+					t.Fatal(err)
+				}
+				resp, err := http.ReadResponse(reader, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				raw, err := io.ReadAll(resp.Body)
+				if err != nil || resp.StatusCode != want || !strings.Contains(string(raw), text) {
+					t.Fatalf("%s: %d %s err=%v", path, resp.StatusCode, raw, err)
+				}
+			}
+			body := watchEngageBody(watchAllStopE2ERepo, inHours(1))
+			start := time.Now()
+			if stalled {
+				exchange("POST", "/v0/all-stop/engage", "{", len(body), 400, "timeout")
+			} else {
+				exchange("POST", "/v0/all-stop/engage", body, len(body), 503, allStopUnavailableCode)
+				exchange("GET", "/v0/all-stop?repo="+watchAllStopE2ERepo, "", 0, 200, `"frozen":false`)
+			}
+			if elapsed := time.Since(start); elapsed < limit || elapsed > 5*limit || entered.Load() == stalled ||
+				f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryEngaged) != 0 {
+				t.Fatalf("elapsed=%v seat transaction=%v", elapsed, entered.Load())
+			}
+		})
+	}
+}
+
+func TestWatchAllStopE2E_ReadOnlySeat(t *testing.T) {
+	f := newWatchAllStopE2E(t)
+	const repo = "acme/nested/read-only"
+	f.seatCaptain(repo, nil)
+	seq, _ := f.committedRow(captain.CategoryAssigned)
+	seat, token := f.seatWithScopes(repo, seq, "read:runs")
+	stop, _ := f.engage(seat, "existing hold", 1)
+	for act, body := range map[string]string{
+		"engage":  watchEngageBody(seat.Repository, inHours(1)),
+		"release": releaseBody(seat.Repository, stop.Stop.StopID),
+	} {
+		before := f.lastSequence()
+		w := f.do("POST", "/v0/all-stop/"+act, token, body)
+		if w.Code != 403 || allStopErrCode(t, w) != "insufficient_scope" {
+			t.Fatalf("%s: %d %s", act, w.Code, w.Body)
+		}
+		f.assertRefusal(before, "insufficient_scope")
+		if status := f.status(token, seat.Repository); !status.Frozen || len(status.Stops) != 1 || status.Stops[0].StopID != stop.Stop.StopID {
+			t.Fatalf("read-only status: %+v", status)
+		}
+	}
+}
+
+// Fail only the caller's first post-commit read. The pump has a different
+// account and must still see the committed release of the NULL stop.
+type humanCommitReadFault struct {
+	AllStopStore
+	committed atomic.Bool
+}
+
+func (s *humanCommitReadFault) Apply(ctx context.Context, p allstop.ApplyParams, decide func(allstop.State) (allstop.Event, error)) (*allstop.Applied, error) {
+	a, err := s.AllStopStore.Apply(ctx, p, decide)
+	s.committed.Store(err == nil)
+	return a, err
+}
+
+func (s *humanCommitReadFault) ReadAdmission(ctx context.Context, scope allstop.AdmissionScope) (allstop.State, error) {
+	if scope.AccountID == nil && s.committed.Swap(false) {
+		return allstop.State{}, fmt.Errorf("post-commit read failed")
+	}
+	return s.AllStopStore.ReadAdmission(ctx, scope)
+}
+
+func TestAllStopVerbs_HumanAfterCommit(t *testing.T) {
+	for _, transport := range []string{"REST", "MCP"} {
+		t.Run(transport, func(t *testing.T) {
+			f := newWatchAllStopE2E(t)
+			mf := f.mcpHTTP()
+			token := f.bearer(allStopTestOwner, nil, "read:runs", "write:runs")
+			account := f.account()
+			const repo = allStopVerbRepo
+			fault := func(act allStopAct, body, stop string) {
+				t.Helper()
+				f.s.cfg.AllStopStore = &humanCommitReadFault{AllStopStore: f.store}
+				defer func() { f.drain(); f.s.cfg.AllStopStore = f.store }()
+				if transport == "REST" {
+					w := f.do("POST", "/v0/all-stop/"+string(act), token, body)
+					requireAllStopUnconfirmed(t, w, act, "post-commit read failed")
+					return
+				}
+				args := map[string]any{"action": act, "repo": repo}
+				want := "Each needs its own release"
+				if act == allStopActEngage {
+					args["reason"] = "emergency"
+				} else {
+					args["stop_id"], args["acknowledgment"] = stop, "reviewed"
+					want = "one stop_id never releases another stop"
+				}
+				failed, _, detail := wpgToolResult(t, mf, token, callToolBody(1, "fishhawk_all_stop", args))
+				if !failed || !strings.Contains(detail, allStopUnavailableCode) || !strings.Contains(detail, want) ||
+					!strings.Contains(detail, "may already be in force") || !strings.Contains(detail, "Read the status") || !strings.Contains(detail, "do not assume") {
+					t.Fatalf("missing %s recovery advice: %s", act, detail)
+				}
+			}
+			body := engageBody(repo, "emergency")
+			fault(allStopActEngage, body, "")
+			status := f.status(token, repo)
+			if !status.Frozen || len(status.Stops) != 1 {
+				t.Fatalf("first engage lost: %+v", status)
+			}
+			first := status.Stops[0].StopID
+			second := f.verb(token, "engage", body)
+			if second.Stop.StopID == first || len(second.Stops) != 2 || !f.verb(token, "release", releaseBody(repo, first)).Frozen {
+				t.Fatal("both stops must be released independently")
+			}
+			queue := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) {
+				return []mergequeue.Base{{Repo: repo, BaseRef: "main", AccountID: account.String()}}, nil
+			}, admitNext: func(mergequeue.Base) (mergequeue.Admission, error) { return mergequeue.Admission{}, nil }}
+			f.s.cfg.MergeQueue = queue
+			release := releaseBody(repo, second.Stop.StopID)
+			fault(allStopActRelease, release, second.Stop.StopID)
+			if f.status(token, repo).Frozen || queue.called("AdmitNext") != 1 {
+				t.Fatal("committed last release failed to resume the queue")
+			}
+			other := f.humanEngage(repo, "github:other", "")
+			w := f.do("POST", "/v0/all-stop/release", token, release)
+			status = f.status(token, repo)
+			if w.Code != 409 || allStopErrCode(t, w) != "all_stop_already_released" || !status.Frozen || len(status.Stops) != 1 || status.Stops[0].StopID != other {
+				t.Fatalf("old release retried: %d %s status=%+v", w.Code, w.Body, status)
 			}
 		})
 	}
