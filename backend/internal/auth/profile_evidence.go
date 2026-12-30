@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -63,23 +64,66 @@ func observeOAuth(client *http.Client) (*http.Client, *oauthHops) {
 	return &c, hops
 }
 
-// Only the user API may use GitHub's public api.github.com alias. Compare
-// the actual OAuth authorities in the canonical HTTPS roots, including ports.
-func (e OAuthExchange) sessionHost(client *http.Client, user string) (string, bool) {
-	host, _, err := identity.IdentityEndpoint(e.provider, user)
-	_, authRoot, authErr := identity.IdentityEndpoint(e.provider, e.authorizeURL)
-	_, tokenRoot, tokenErr := identity.IdentityEndpoint(e.provider, e.tokenURL)
-	prefix := "https://" + host + "/"
-	return host, client == e.client && err == nil && authErr == nil && tokenErr == nil &&
-		strings.HasPrefix(authRoot+"/", prefix) && strings.HasPrefix(tokenRoot+"/", prefix)
+// grantEndpoint uses IdentityEndpoint's syntax checks even on HTTP deployments.
+// Keep the real scheme in the origin so HTTP can never qualify as proof.
+func grantEndpoint(provider, raw string) (host, origin string, err error) {
+	scheme, rest, _ := strings.Cut(raw, "://")
+	scheme = strings.ToLower(scheme)
+	if scheme == "http" {
+		raw = "https://" + rest
+	}
+	host, root, err := identity.IdentityEndpoint(provider, raw)
+	// ErrResidency is returned only after syntax validation, without
+	// a canonical root. Preserve that API origin for the issuer check.
+	if err == identity.ErrResidency {
+		root = strings.ToLower(raw)
+	}
+	authority, _, _ := strings.Cut(strings.TrimPrefix(root, "https://"), "/")
+	return host, scheme + "://" + authority, err
+}
+
+// A nonempty host with eligible=false means the configuration cannot supply
+// proof. Empty means invalid or uncertain. Never use an ineligible host as
+// evidence. Only the API may use the public api.github.com alias.
+// An offline caller can also check the configured list for residency.
+func (e OAuthExchange) sessionHost(client *http.Client, user string, lists ...string) (host string, eligible bool) {
+	if client != e.client {
+		return "", false
+	}
+	_, issuer, authErr := grantEndpoint(e.provider, e.authorizeURL)
+	_, token, tokenErr := grantEndpoint(e.provider, e.tokenURL)
+	if authErr != nil || tokenErr != nil {
+		return "", false
+	}
+	host, api, err := grantEndpoint(e.provider, user)
+	for _, list := range lists {
+		_, listOrigin, listErr := grantEndpoint(e.provider, list)
+		if listErr != err || (err == identity.ErrResidency && listOrigin != api) {
+			return "", false
+		}
+	}
+	if err == identity.ErrResidency {
+		// ErrResidency has already checked URL syntax. A tenant's API
+		// must correspond to the exact EMU issuer, including its port.
+		tenant, secureAPI := strings.CutPrefix(api, "https://api.")
+		if secureAPI && issuer == "https://"+tenant && issuer == token && IsEMUOAuthHost(issuer) {
+			return "api." + tenant, false
+		}
+		return "", false
+	}
+	return host, err == nil && strings.HasPrefix(api, "https://") && issuer == "https://"+host && token == issuer
 }
 
 func (e OAuthExchange) observeProfile(p *GitHubProfile, client *http.Client, hops *oauthHops, user string) {
-	if !e.direct || hops.count != 1 {
+	if !e.direct || hops.count != 1 || p.ID <= 0 || strings.TrimSpace(p.Login) == "" {
 		return
 	}
 	host, eligible := e.sessionHost(client, user)
+	if host == "" {
+		return
+	}
 	if !eligible {
+		p.unsupportedProvider = e.provider
 		return
 	}
 	observation := identity.ForgeUser{
@@ -91,4 +135,88 @@ func (e OAuthExchange) observeProfile(p *GitHubProfile, client *http.Client, hop
 	if observation.Valid() {
 		p.observation = observation
 	}
+}
+
+// grantIdentity returns the only evidence usable for a new grant. A zero
+// identity with ok=true permits only an unbound grant.
+func (p GitHubProfile) grantIdentity(provider string) (identity.ForgeUser, bool) {
+	o := p.observation
+	if o.Matches(identity.ForgeUser{Provider: provider, Subject: provider + ":" + p.Login, Host: o.Host, UserID: p.ID}) {
+		return o, true
+	}
+	return identity.ForgeUser{}, provider != "" && provider == p.unsupportedProvider &&
+		p.ID > 0 && strings.TrimSpace(p.Login) != ""
+}
+
+// ConfiguredGrantAuthority resolves the web OAuth defaults without credentials
+// or network I/O. An empty host with no error permits only unbound grants.
+func ConfiguredGrantAuthority(provider string, github OAuthURLs, gitlabBase string) (string, error) {
+	var urls OAuthURLs
+	switch provider {
+	case identity.ProviderGitHub:
+		urls = NewGitHubOAuth("", "", "", github).urls
+	case identity.ProviderGitLab:
+		gl := NewGitLabOAuth(gitlabBase, "", "", "", GitLabOAuthURLs{}).urls
+		urls = OAuthURLs{AuthorizeURL: gl.AuthorizeURL, TokenURL: gl.TokenURL, UserURL: gl.UserURL,
+			OrgsURL: strings.TrimRight(strings.TrimSpace(gitlabBase), "/") + gitLabGroupsPath}
+	default:
+		return "", identity.ErrUnsafeBase
+	}
+	e := OAuthExchange{provider: provider, authorizeURL: urls.AuthorizeURL, tokenURL: urls.TokenURL}
+	host, supported := e.sessionHost(nil, urls.UserURL, urls.OrgsURL)
+	if host == "" {
+		return "", identity.ErrUnsafeBase
+	}
+	if supported {
+		return host, nil
+	}
+	return "", nil
+}
+
+// listMemberships preserves ordinary membership results, including errors.
+// Only a direct read from the paired authority may support a new grant.
+func (p GitHubProfile) listMemberships(ctx context.Context, provider, token string, lister ForgeMembershipLister) ([]string, bool, error) {
+	var keys []string
+	var direct bool
+	var github OAuthURLs
+	var gitlabBase, endpoint string
+	var err error
+	switch l := lister.(type) {
+	case *GitHubOAuth:
+		g := *l
+		client, hops := observeOAuth(g.http)
+		g.http = client
+		keys, err = g.ListUserOrgKeys(ctx, token)
+		direct = provider == identity.ProviderGitHub && hops.count == 1
+		github, endpoint = g.urls, g.urls.OrgsURL
+	case *GitLabMembershipLister:
+		g := *l
+		keys, direct, err = g.listGroups(ctx, token)
+		direct = provider == identity.ProviderGitLab && direct
+		gitlabBase, endpoint = g.baseURL, g.baseURL+gitLabGroupsPath
+	default:
+		keys, err = lister.ListUserOrgKeys(ctx, token)
+		return keys, false, err
+	}
+	o, ok := p.grantIdentity(provider)
+	if !direct || err != nil || !ok {
+		return keys, false, err
+	}
+	if o.Host == "" {
+		// With no observation, require the lister's own deployment
+		// configuration to confirm the unsupported mode.
+		host, configErr := ConfiguredGrantAuthority(provider, github, gitlabBase)
+		return keys, configErr == nil && host == "", nil
+	}
+	host, _, _ := identity.IdentityEndpoint(provider, endpoint)
+	return keys, host == o.Host, nil
+}
+
+// Each page starts its own hop count on a private copy, including pages
+// reached after an earlier redirect. Never change the shared lister.
+func (l GitLabMembershipLister) observeGroupPage(ctx context.Context, token string, page int) ([]string, bool, bool, error) {
+	client, hops := observeOAuth(l.http)
+	l.http = client
+	keys, more, err := l.listGroupPage(ctx, token, page)
+	return keys, more, hops.count == 1, err
 }

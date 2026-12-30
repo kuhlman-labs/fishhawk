@@ -19,6 +19,9 @@ type GitHubProfile struct {
 
 	// Only a paired callback exchange and profile read can supply this.
 	observation identity.ForgeUser
+	// Set only for a direct sign-in on a forge that cannot supply proof.
+	// An empty observation alone never permits a new unbound grant.
+	unsupportedProvider string
 }
 
 // Repository persists the user + session state. v0 has a single
