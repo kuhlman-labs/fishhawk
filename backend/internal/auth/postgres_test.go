@@ -8,16 +8,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 func newRepoWithPool(t *testing.T) (auth.Repository, *pgxpool.Pool) {
@@ -504,4 +509,471 @@ func TestSessionForgeIdentity_Postgres(t *testing.T) {
 			}
 		})
 	}
+}
+
+type admissionTrace struct {
+	upserts, reads atomic.Int32
+}
+
+func (tr *admissionTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	switch {
+	case strings.HasPrefix(data.SQL, "-- name: UpsertUser "):
+		tr.upserts.Add(1)
+	case strings.HasPrefix(data.SQL, "-- name: GetSessionAdmission "):
+		tr.reads.Add(1)
+	}
+	return ctx
+}
+
+func (*admissionTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+type signInFixture struct {
+	*grantFixture
+	trace    admissionTrace
+	repo     auth.Repository
+	selected auth.Admission
+}
+
+func newSignInFixture(t *testing.T, name string) *signInFixture {
+	t.Helper()
+	provider, mode := "github", "direct"
+	switch name {
+	case "automatic":
+		provider = "gitlab"
+	case "wrong-disposition", "unsupported":
+		mode = "unsupported"
+	case "uncertain":
+		mode = "uncertain"
+	}
+	f := &signInFixture{grantFixture: newGrantFixture(t, provider, mode)}
+	id := f.account(t, f.profile.Login, "user")
+	if name == "zero-account" {
+		f.exec(t, "UPDATE accounts SET id=$1 WHERE id=$2", uuid.Nil, id)
+		id = uuid.Nil
+	}
+	origin, host, number := "invited", f.forge.host, f.profile.ID
+	var listCalls int32
+	switch name {
+	case "policy-lost", "policy-change", "automatic":
+		origin, listCalls = "auto_join", 1
+	case "stored-unbound", "reserved", "wrong-disposition", "unsupported", "uncertain", "invalid-profile":
+		host, number = "", 0
+	}
+	if name == "invalid-profile" {
+		f.profile.ID = 0
+	}
+	grant := f.seed(t, id, f.profile.Login, origin, host, number)
+	if name == "zero-grant" {
+		f.exec(t, "UPDATE account_members SET id=$1 WHERE id=$2", uuid.Nil, grant)
+		grant = uuid.Nil
+	}
+	f.exec(t, "UPDATE account_members SET role='member' WHERE id=$1", grant)
+	got := f.resolve(t, listCalls, 0)
+	if len(got) != 1 || got[0].AccountID != id || got[0].GrantID != grant {
+		t.Fatalf("%s: resolver did not select the seeded grant: %v", name, got)
+	}
+	f.selected = got[0]
+
+	// Trace only the issuer. All setup and durable checks use other connections.
+	cfg := f.pool.Config()
+	cfg.ConnConfig.Tracer = &f.trace
+	writer, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(writer.Close)
+	f.repo = auth.NewPostgresRepository(writer)
+	return f
+}
+
+func (f *signInFixture) prepare(t *testing.T) auth.AdmissionIssuer {
+	t.Helper()
+	issuer, err := f.repo.(auth.AdmissionRepository).ForAdmission(f.selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noReceipt(t, issuer)
+	return issuer
+}
+
+func noReceipt(t *testing.T, issuer auth.AdmissionIssuer) {
+	t.Helper()
+	if got, ok := issuer.StoredAdmission(); ok || got != (auth.StoredAdmission{}) {
+		t.Errorf("unexpected receipt %+v (ok=%v)", got, ok)
+	}
+}
+
+func (f *signInFixture) checkRollback(t *testing.T, before string) {
+	t.Helper()
+	var users string
+	var sessions int
+	err := f.pool.QueryRow(t.Context(), `SELECT coalesce(jsonb_agg(u ORDER BY id)::text, '[]'),
+		(SELECT count(*) FROM sessions) FROM users u`).Scan(&users, &sessions)
+	if err != nil || users != before || sessions != 0 {
+		t.Errorf("rollback: users changed=%v, sessions=%d, err=%v", users != before, sessions, err)
+	}
+}
+
+func (f *signInFixture) sessionTrigger(t *testing.T, event, body string) {
+	t.Helper()
+	f.exec(t, `CREATE FUNCTION change_session() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN `+body+` END $$;
+		CREATE TRIGGER change_session BEFORE `+event+` ON sessions FOR EACH ROW EXECUTE FUNCTION change_session()`)
+}
+
+func TestAdmittedSignIn(t *testing.T) {
+	for _, name := range []string{
+		"missing-private-snapshot", "tampered-account", "tampered-grant", "zero-account", "zero-grant", "invalid-profile",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignInFixture(t, name)
+			a := f.selected
+			switch name {
+			case "missing-private-snapshot":
+				a = auth.Admission{AccountID: a.AccountID, GrantID: a.GrantID}
+			case "tampered-account":
+				a.AccountID = uuid.New()
+			case "tampered-grant":
+				a.GrantID = uuid.New()
+			}
+			issuer, err := f.repo.(auth.AdmissionRepository).ForAdmission(a)
+			if err == nil || issuer != nil || err.Error() != "auth: invalid admission snapshot" {
+				t.Errorf("preparation returned issuer=%v, err=%v", issuer != nil, err)
+			}
+			f.checkRollback(t, "[]")
+		})
+	}
+
+	for _, name := range []string{"stored-bound", "stored-unbound", "automatic", "unsupported", "uncertain", "unprepared"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSignInFixture(t, name)
+			a := f.selected
+			shared := f.repo.(auth.AdmissionIssuer)
+			issuer := shared
+			if name != "unprepared" {
+				issuer = f.prepare(t)
+			}
+			other := f.prepare(t)
+			u, s, err := issuer.SignIn(ctx, f.provider, f.profile, a.AccountID)
+			if err != nil || u == nil || s == nil || s.PlainText == "" || u.ID != s.UserID || s.AccountID != a.AccountID.String() {
+				t.Fatalf("expected a session for the selected account: %v", err)
+			}
+			noReceipt(t, shared)
+			noReceipt(t, other)
+			hash, err := auth.HashPlaintext(s.PlainText)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := auth.StoredAdmission{SessionID: uuid.MustParse(s.ID), UserID: uuid.MustParse(u.ID), AccountID: a.AccountID, GrantID: a.GrantID}
+			row, err := f.reader.GetSessionAdmission(ctx, accountdb.GetSessionAdmissionParams{
+				ID: want.SessionID, AccountID: a.AccountID, TokenHash: hash,
+			})
+			if err != nil || !row.TokenMatches || row.UserID != want.UserID || !row.IssuedAt.Time.Equal(s.IssuedAt) {
+				t.Fatalf("wrong persisted user, timestamp or token: %v", err)
+			}
+			proof := identity.ForgeUser{Provider: f.provider, Subject: f.provider + ":" + f.profile.Login, Host: f.forge.host, UserID: f.profile.ID}
+			if name == "unsupported" || name == "uncertain" {
+				proof = identity.ForgeUser{}
+				if row.ForgeSubject != nil || row.ForgeHost != nil || row.ForgeUserID != nil {
+					t.Error("sign-in without direct evidence persisted an observation")
+				}
+			} else if row.ForgeSubject == nil || *row.ForgeSubject != proof.Subject || row.ForgeHost == nil || *row.ForgeHost != proof.Host || row.ForgeUserID == nil || *row.ForgeUserID != proof.UserID {
+				t.Error("stored observation differs from the paired profile")
+			}
+			if s.VerifiedForgeUser(u) != proof {
+				t.Error("returned observation differs from the paired profile")
+			}
+			if name == "unprepared" {
+				if row.AdmittedGrantID != nil {
+					t.Error("direct fixture acquired a grant link")
+				}
+				return
+			}
+			if got, ok := issuer.StoredAdmission(); !ok || got != want || row.AdmittedGrantID == nil || *row.AdmittedGrantID != a.GrantID {
+				t.Fatalf("committed link or receipt mismatch: %+v, want %+v", got, want)
+			}
+			assertConsumed(t, f, issuer)
+		})
+	}
+
+	for _, name := range []string{
+		"wrong-account", "wrong-provider", "wrong-profile", "wrong-login", "wrong-observation", "wrong-disposition",
+		"missing-grant", "changed-role", "changed-origin", "changed-revision", "changed-binding", "changed-key",
+		"policy-lost", "reserved", "revoked", "user-upsert", "session-insert", "link-error", "link-zero",
+		"link-wrong", "read-error", "wrong-token-hash", "wrong-user", "missing-link", "wrong-session",
+		"wrong-host", "wrong-subject", "wrong-id", "stale-issue", "changed-issue", "infinite-issue", "infinite-grant",
+		"commit-error", "new-user-rollback",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newSignInFixture(t, name)
+			a := f.selected
+			issuer := f.prepare(t)
+			id, p, provider := a.AccountID, f.profile, f.provider
+			var before string
+			if name != "new-user-rollback" {
+				f.exec(t, `INSERT INTO users (id,provider,github_user_id,github_login,name)
+					VALUES ($1,'github',$2,'previous','prior name')`, uuid.New(), p.ID)
+			}
+			var writes, reads int32
+			const mismatch = "auth: sign-in does not match admission"
+			reason := account.ErrGrantConflict.Error()
+			switch name {
+			case "wrong-account":
+				reason = mismatch
+				id = f.account(t, "other", "organization")
+			case "wrong-provider":
+				reason = mismatch
+				provider = ""
+			case "wrong-profile":
+				reason = mismatch
+				p.ID++
+			case "wrong-login":
+				reason = mismatch
+				p.Login = "bob"
+			case "wrong-observation":
+				reason = mismatch
+				p = newMembershipForge(t, provider, "direct").profile(t, p.Login)
+			case "wrong-disposition":
+				reason = mismatch
+				p = auth.GitHubProfile{ID: p.ID, Login: p.Login}
+			case "missing-grant":
+				f.exec(t, "DELETE FROM account_members WHERE id=$1", a.GrantID)
+				reason = "lock admitted grant: no rows"
+			case "changed-role":
+				f.exec(t, "UPDATE account_members SET role='admin' WHERE id=$1", a.GrantID)
+			case "changed-origin":
+				f.exec(t, "UPDATE account_members SET origin='auto_join' WHERE id=$1", a.GrantID)
+			case "changed-revision":
+				f.exec(t, "UPDATE account_members SET role='admin',grant_revision=grant_revision+1 WHERE id=$1", a.GrantID)
+				f.exec(t, "UPDATE account_members SET role='member',grant_revision=grant_revision+1 WHERE id=$1", a.GrantID)
+			case "changed-binding":
+				f.exec(t, "UPDATE account_members SET forge_host=NULL,forge_user_id=NULL WHERE id=$1", a.GrantID)
+			case "changed-key":
+				f.exec(t, "UPDATE accounts SET account_key='other' WHERE id=$1", id)
+			case "policy-lost":
+				f.exec(t, "UPDATE accounts SET auto_join_role=NULL WHERE id=$1", id)
+			case "reserved":
+				f.seed(t, id, "alias", "invited", f.forge.host, p.ID)
+			case "revoked":
+				f.exec(t, "UPDATE account_members SET revoked_at=now() WHERE id=$1", a.GrantID)
+			case "user-upsert":
+				f.exec(t, "ALTER TABLE users ADD CONSTRAINT reject_login CHECK (github_login='previous')")
+				writes, reason = 1, "auth: upsert user:"
+			case "session-insert":
+				f.sessionTrigger(t, "INSERT", "RETURN NULL;")
+				writes, reason = 1, "auth: create session: no rows"
+			case "link-error":
+				f.sessionTrigger(t, "UPDATE", "RAISE EXCEPTION 'link failed';")
+				writes, reason = 1, "auth: link session grant: ERROR: link failed"
+			case "link-zero":
+				f.sessionTrigger(t, "UPDATE", "RETURN NULL;")
+				writes, reason = 1, "auth: linked 0 sessions, want one"
+			case "wrong-session":
+				f.sessionTrigger(t, "INSERT", "NEW.id=gen_random_uuid(); RETURN NEW;")
+				writes, reason = 1, "auth: linked 0 sessions, want one"
+			case "read-error":
+				f.sessionTrigger(t, "UPDATE", "NEW.account_id=NULL; RETURN NEW;")
+				writes, reads, reason = 1, 1, "auth: read session admission: no rows"
+			case "commit-error", "new-user-rollback":
+				f.exec(t, `CREATE FUNCTION abort_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RAISE EXCEPTION 'deferred sign-in failure'; END $$;
+					CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON sessions
+					DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION abort_commit()`)
+				writes, reads, reason = 1, 1, "deferred sign-in failure"
+			default:
+				f.divertAdmission(t, name)
+				writes, reads, reason = 1, 1, "auth: persisted session does not match admission"
+			}
+			if err := f.pool.QueryRow(ctx, "SELECT coalesce(jsonb_agg(u ORDER BY id)::text, '[]') FROM users u").Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			u, s, err := issuer.SignIn(ctx, provider, p, id)
+			if err == nil || !strings.Contains(err.Error(), reason) || u != nil || s != nil {
+				t.Errorf("sign-in returned user=%v session=%v err=%v, want %q", u != nil, s != nil, err, reason)
+			}
+			if f.trace.upserts.Load() != writes || f.trace.reads.Load() != reads {
+				t.Errorf("upserts=%d reads=%d, want %d/%d", f.trace.upserts.Load(), f.trace.reads.Load(), writes, reads)
+			}
+			noReceipt(t, issuer)
+			f.checkRollback(t, before)
+			if name == "wrong-profile" {
+				assertConsumed(t, f, issuer)
+			}
+		})
+	}
+}
+
+func assertConsumed(t *testing.T, f *signInFixture, issuer auth.AdmissionIssuer) {
+	t.Helper()
+	attempts := f.trace.upserts.Load()
+	u, s, err := issuer.SignIn(t.Context(), f.provider, f.profile, f.selected.AccountID)
+	if err == nil || err.Error() != "auth: admission issuer already used" || u != nil || s != nil || attempts != f.trace.upserts.Load() {
+		t.Errorf("reused issuer returned user=%v session=%v err=%v", u != nil, s != nil, err)
+	}
+}
+
+// Change just one field with a successful command tag. The hash and initial
+// issue time are changed on INSERT so trusting RETURNING would mask the fault.
+func (f *signInFixture) divertAdmission(t *testing.T, name string) {
+	t.Helper()
+	event := "UPDATE"
+	var change string
+	switch name {
+	case "link-wrong":
+		other := f.seed(t, f.selected.AccountID, "bob", "invited", "", 0)
+		change = fmt.Sprintf("admitted_grant_id='%s'", other)
+	case "missing-link":
+		change = "admitted_grant_id=NULL"
+	case "wrong-token-hash":
+		event, change = "INSERT", "token_hash=repeat('0',64)"
+	case "wrong-user":
+		other := uuid.New()
+		f.exec(t, "INSERT INTO users(id,provider,github_user_id,github_login,name) VALUES ($1,'github',999,'bob','bob')", other)
+		change = fmt.Sprintf("user_id='%s'", other)
+	case "wrong-host":
+		change = "forge_host='another.example'"
+	case "wrong-subject":
+		change = "forge_subject='github:bob'"
+	case "wrong-id":
+		change = "forge_user_id=999"
+	case "stale-issue":
+		event, change = "INSERT", "issued_at=now()-interval '1 day'"
+	case "changed-issue":
+		change = "issued_at=now()+interval '1 hour'"
+	case "infinite-issue":
+		event, change = "INSERT", "issued_at='infinity'"
+	case "infinite-grant":
+		f.exec(t, "ALTER TABLE account_members DISABLE TRIGGER account_members_set_updated_at")
+		f.exec(t, "UPDATE account_members SET updated_at='infinity' WHERE id=$1", f.selected.GrantID)
+		return
+	default:
+		t.Fatalf("unknown diversion %s", name)
+	}
+	f.sessionTrigger(t, event, "NEW."+change+"; RETURN NEW;")
+}
+
+func TestAdmissionInterleaving(t *testing.T) {
+	for _, name := range []string{"sign-in-first", "revoke-first", "replace-first", "policy-change"} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignInFixture(t, name)
+			a := f.selected
+			issuer := f.prepare(t)
+			ctx, cancel := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
+			defer cancel()
+			tx, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(t.Context())
+			if err := postgres.SetTenant(ctx, tx, a.AccountID.String()); err != nil {
+				t.Fatal(err)
+			}
+			// Leave the grant free and allow the session FK's KEY SHARE.
+			var blocker int32
+			if err := tx.QueryRow(ctx, "SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR NO KEY UPDATE", a.AccountID).Scan(&blocker); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := issuer.SignIn(ctx, f.provider, f.profile, a.AccountID)
+				done <- err
+			}()
+			for {
+				select {
+				case err := <-done:
+					t.Fatalf("sign-in completed while workspace lock held: %v", err)
+				default:
+				}
+				var waiting bool
+				err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+					WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))
+					AND query LIKE '%LockGrantAccount%')`, blocker).Scan(&waiting)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if waiting {
+					break
+				}
+			}
+			noReceipt(t, issuer)
+			switch name {
+			case "policy-change":
+				_, err = tx.Exec(ctx, "UPDATE accounts SET auto_join_role=NULL WHERE id=$1", a.AccountID)
+			case "revoke-first", "replace-first":
+				err = revokeSelected(ctx, accountdb.New(tx), a, name == "replace-first")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+			if name != "sign-in-first" {
+				if !errors.Is(err, account.ErrGrantConflict) || f.trace.upserts.Load() != 0 {
+					t.Errorf("stale selection reached %d upserts, err=%v", f.trace.upserts.Load(), err)
+				}
+				noReceipt(t, issuer)
+				f.checkRollback(t, "[]")
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, ok := issuer.StoredAdmission()
+			var live int
+			err = f.pool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE id=$1 AND user_id=$2 AND account_id=$3
+				AND admitted_grant_id=$4 AND revoked_at IS NULL`, receipt.SessionID, receipt.UserID, a.AccountID, a.GrantID).Scan(&live)
+			if err != nil || !ok || live != 1 {
+				t.Fatalf("after lock release: receipt=%v live=%d err=%v", ok, live, err)
+			}
+			// A later removal must find precisely the committed session.
+			err = account.WithGrantTransaction(ctx, accountdb.New(f.pool), a.AccountID, func(g account.GrantTx) error {
+				return revokeSelected(ctx, g.Queries, a, false)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ended bool
+			if err := f.pool.QueryRow(ctx, "SELECT revoked_at IS NOT NULL FROM sessions WHERE id=$1", receipt.SessionID).Scan(&ended); err != nil || !ended {
+				t.Errorf("session escaped the subsequent sweep: %v", err)
+			}
+		})
+	}
+}
+
+// Exercise the statement primitives under the workspace lock, independently
+// of the operator command and its selection logic.
+func revokeSelected(ctx context.Context, q *accountdb.Queries, a auth.Admission, replace bool) error {
+	m, err := q.LockMemberGrant(ctx, accountdb.LockMemberGrantParams{AccountID: a.AccountID, ID: a.GrantID})
+	if err != nil {
+		return err
+	}
+	ids, err := q.LockGrantSessions(ctx, accountdb.LockGrantSessionsParams{
+		AccountID: m.AccountID, GrantID: m.ID, Provider: m.Provider, MemberRef: *m.MemberRef,
+		ForgeHost: m.ForgeHost, ForgeUserID: m.ForgeUserID,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := q.RevokeGrantSessions(ctx, accountdb.GrantSessionIDs{AccountID: m.AccountID, IDs: ids}); err != nil {
+		return err
+	}
+	change := accountdb.UpdateMemberGrantParams{Expected: m, MemberRef: m.MemberRef, Role: m.Role, Origin: m.Origin,
+		ForgeHost: m.ForgeHost, ForgeUserID: m.ForgeUserID, Revoked: true}
+	revoked, err := q.UpdateMemberGrant(ctx, change)
+	if err != nil || !replace {
+		return err
+	}
+	change.Expected, change.MemberRef = revoked, nil
+	if _, err := q.UpdateMemberGrant(ctx, change); err != nil {
+		return err
+	}
+	_, err = q.InsertInvitedGrant(ctx, accountdb.InsertInvitedGrantParams{
+		ID: uuid.New(), AccountID: m.AccountID, Provider: m.Provider, MemberRef: *m.MemberRef,
+		Role: "member", ForgeHost: m.ForgeHost, ForgeUserID: new(*m.ForgeUserID + 1),
+	})
+	return err
 }
