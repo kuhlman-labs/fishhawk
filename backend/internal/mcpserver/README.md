@@ -3788,7 +3788,7 @@ Returns the egress outcome (`report.action` `created`\|`occurrence`, `fingerprin
 
 ## Response byte budget (the bounded surfaces, ADR-077 / [#2508](https://github.com/kuhlman-labs/fishhawk/issues/2508), [#2510](https://github.com/kuhlman-labs/fishhawk/issues/2510))
 
-Three surface families are bounded to **32,768 marshalled bytes BY CONSTRUCTION**: `fishhawk_get_run_status` (`bound.go`), `fishhawk_list_audit`, and **every verb that returns a run row** (`bound_surfaces.go`) — `fishhawk_get_active_run`, `fishhawk_start_run`, `fishhawk_cancel_run`, `fishhawk_list_runs`, `fishhawk_start_campaign_item_run`, `fishhawk_revive_run`, `fishhawk_resume_run`. `fishhawk_drive_run` needs no bound and the reason is structural, not an oversight: `DriveRunOutput` carries `run_id` / `run_state` only and never embeds a `Run`, so the criterion is "does the response type embed `Run`", not an enumerated list a future verb can fall off.
+The default **32,768 marshalled byte** budget applies to captain requests (see [Captain requests](#captain-requests-fishhawk_captain_request-adr-159-d5-5938)), delegation, precedent and other bounded results. The run and audit families include `fishhawk_get_run_status` (`bound.go`), `fishhawk_list_audit`, and **every verb that returns a run row** (`bound_surfaces.go`) — `fishhawk_get_active_run`, `fishhawk_start_run`, `fishhawk_cancel_run`, `fishhawk_list_runs`, `fishhawk_start_campaign_item_run`, `fishhawk_revive_run`, `fishhawk_resume_run`. `fishhawk_drive_run` needs no bound and the reason is structural, not an oversight: `DriveRunOutput` carries `run_id` / `run_state` only and never embeds a `Run`, so the criterion is "does the response type embed `Run`", not an enumerated list a future verb can fall off.
 
 `fishhawk_get_run_status` is bounded to **32,768 marshalled bytes BY CONSTRUCTION** (`bound.go`). This is a **bound**, not another opt-in projection: the `#1727`/`#1749` `include_*` levers still apply first, and the ladder runs after them regardless of which flags were passed.
 
@@ -4754,6 +4754,26 @@ detail is absent.
 - **Actions.** `read` (default — the only action that writes nothing), `offer` (+`successor`), `withdraw`, `accept`, `relinquish`, `claim`. An unknown action, a `successor` on a non-offer action, and a missing repo are refused BEFORE any request (`TestCaptainTool_LocalRefusals` counts backend hits). Every OTHER refusal is the backend's and passes through as the typed `*apiError` with its code (`TestCaptainTool_RefusalPassthrough`) — the tool never re-checks the agent guard, so there is one refusal site.
 - **Separate flags.** `CaptainRecord` carries `identity_verified` and `claim_verified` as distinct fields (`TestCaptainTool_ReadRendersFlagsSeparately`).
 - **ADR-077 bound** (`boundCaptainOutput`). B1 halves `record.history` from the OLDEST end, keeping the newest entries, under a stored elision naming the dropped count and `GET /v0/captain`; the FLOOR drops history and the verb event's payload and caps every retained string, keeping captain, pending offer and last captain under one aggregate elision. `TestCaptainTool_BoundsHistoryAtSessionBudget` and `TestCaptainTool_FloorWhenOneEntryDoesNotFit` pin both at the 4 KiB floor budget.
+
+## Captain requests (`fishhawk_captain_request`, ADR-159 D5, #5938)
+
+Both transports use the same five actions. An operator or operator agent
+supplies `repository` explicitly (optional on list), plus `id` on read, await
+and withdraw. With `write:stages`, raise a decision or action using the flat
+captain-request-v1 fields, or withdraw your own request with reason and note.
+REST owns collapse, visibility and ownership. MCP cannot answer or dismiss.
+With `read:audit`, read, await (0–60 seconds, default 30, resume on timeout
+with the same qualified ID) or list. Keep the returned order and follow
+`next_cursor` with unchanged filters. An oversized multi-item page gets one
+smaller read from the original cursor. Only that page supplies the continuation,
+history count, truncation flag, completeness notice and skipped count.
+
+The raw SDK registration validates its advertised schema inside the handler
+so enum diagnostics cannot echo input. The client passes both server-rendered
+forms intact. If over budget it omits text first, then markdown if necessary,
+with a qualified REST GET requiring `read:audit`. Never replay a write for
+missing content. See [the runbook](runbook.md#captain-requests) for relay,
+chat replies and the separate crew verbs.
 
 ## Handover brief (`fishhawk_handover_brief`, [E76.4 / #3767](https://github.com/kuhlman-labs/fishhawk/issues/3767))
 

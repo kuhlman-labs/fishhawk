@@ -1,0 +1,14 @@
+id: scenario:issue-5938/repository-required
+statement: The fishhawk_captain_request tool refuses read, await and withdraw with a missing or blank repository before contacting REST. A qualified call sends the specified repository even if the local checkout differs.
+verify_hint: Compare MCP errors and the recorded HTTP queries for the three ID actions in the repository-local TestCaptainRequestInputs and TestCaptainRequestWire in backend/internal/mcpserver/captain_request_test.go and backend/internal/mcpserver/captain_request_client_test.go.
+steps: In the designated read-only candidate 5176d8321 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(Inputs|Wire)$' ./internal/mcpserver. Require the named checks to run and pass. Check Read, await and withdraw reject absent or blank repository before REST. Explicit repository overrides checkout.
+assertions:
+    expected: Read, await and withdraw reject absent or blank repository before REST. Explicit repository overrides checkout.
+    observed_at_record: Inputs passed two repository cases per ID action. Wire passed the qualified request checks.
+    repro_handle: go test -count=1 -v -run '^TestCaptainRequest(Inputs|Wire)$' ./internal/mcpserver
+origin:
+    issue: 5938
+    pr: 6670
+    run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
+    head_sha: 5176d8321feb64b7a23774640cb30a9f3f9737f1
+    recorded_at: 2026-12-30T00:33:08Z

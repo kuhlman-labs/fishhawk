@@ -154,8 +154,7 @@ func TestReceiptProgressConstraints(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			timer := pg16StartTiming(t)
 			defer timer.done()
-			dsn := startContainer(t)
-			historicalPrefix(t, dsn, "0136")
+			dsn := progressFixtureURL(t, 136)
 			db := historicalOpen(t, timer, dsn, 136)
 			xmin := receiptSeed(t, db.reader)
 			repositoryExec(t, db.writer, "BEGIN")
@@ -247,8 +246,7 @@ func TestReceiptProgressUpFailure(t *testing.T) {
 	t.Run("collision", func(t *testing.T) {
 		timer := pg16StartTiming(t)
 		defer timer.done()
-		dsn := startContainer(t)
-		historicalPrefix(t, dsn, "0135")
+		dsn := progressFixtureURL(t, 135)
 		db := historicalOpen(t, timer, dsn, 135)
 		checkReceiptVersion(t, dsn, db.reader, 135, false)
 		newChildPRFixture(t, db.writer, nil)

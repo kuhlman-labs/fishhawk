@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
@@ -1163,5 +1164,69 @@ func TestPlanDefectBearerPreflight(t *testing.T) {
 				t.Fatal("expected exact immutable authority and no response")
 			}
 		})
+	}
+}
+
+// The outer gate admits either scope. Only the REST action can decide
+// whether it is the right one. Count both hops before inspecting the row.
+func TestMCPToolScopeTable_CaptainRequest(t *testing.T) {
+	const name = "fishhawk_captain_request"
+	list := callToolBody(1, name, map[string]any{"action": "list"})
+	raise := callToolBody(2, name, map[string]any{"action": "raise", "kind": "action", "repository": crRepo, "step": "Check the release"})
+	pg := newCRPG(t, captainrequest.Limits{}, nil)
+	factory := &countingMCPFactory{}
+	f := newMCPFixture(t, func(c *Config) {
+		c.MCPServerFactory = factory.factory
+		c.CaptainRequestDesk = pg.desk
+		c.AuditRepo = pg.audit
+	})
+	issue := func(scopes ...string) string {
+		tok, err := f.tokens.IssueForAccount(t.Context(), "operator-agent/inbox", scopes, pg.account.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok.PlainText
+	}
+	status, body := f.postMCP(t, issue("write:approvals"), "", list)
+	if status != 403 || !strings.Contains(body, "insufficient_scope") || factory.calls.Load() != 0 || len(f.recorder.snapshot()) != 0 {
+		t.Fatalf("approvals-only list: HTTP %d, factory=%d inner=%d, want 403 insufficient_scope and zero forwarding: %.300s", status, factory.calls.Load(), len(f.recorder.snapshot()), body)
+	}
+	for _, tc := range []struct {
+		scope, call, want string
+		refused           bool
+	}{
+		{"read:audit", list, `"items":[]`, false},
+		{"read:audit", raise, "insufficient_scope", true},
+		{"write:stages", list, "insufficient_scope", true},
+		{"write:stages", raise, `"id":"A1"`, false},
+	} {
+		before := factory.calls.Load()
+		f.recorder.reset()
+		bearer := issue(tc.scope)
+		failed, _, text := wpgToolResult(t, f, bearer, tc.call)
+		calls := f.recorder.snapshot()
+		if failed != tc.refused || !strings.Contains(text, tc.want) || factory.calls.Load() <= before || len(calls) != 1 || calls[0].path != "/v0/captain-requests" || calls[0].auth != "Bearer "+bearer || calls[0].cookie != "" {
+			t.Errorf("%s want %s through one REST call, got failure=%v calls=%d %.300s", tc.scope, tc.want, failed, len(calls), text)
+		}
+	}
+	rule, ok := mcpToolScopeFor(name)
+	if !ok || rule.runBoundSubjectOK || !slices.Equal(rule.anyOf, []string{"read:audit", "write:stages"}) {
+		t.Fatalf("wrong scope rule: %+v", rule)
+	}
+	for _, tc := range []struct {
+		subject string
+		scopes  []string
+		want    bool
+	}{
+		{"svc:operator", nil, false},
+		{"svc:operator", []string{"write:approvals"}, false},
+		{"svc:operator", []string{"read:audit"}, true},
+		{"svc:operator", []string{"write:stages"}, true},
+		{"svc:operator", []string{"read:audit", "write:stages"}, true},
+		{"mcp:run:44444444-4444-4444-4444-444444444444", []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages}, false},
+	} {
+		if rule.satisfiedBy(Identity{Subject: tc.subject, TokenID: "tok", Scopes: tc.scopes}) != tc.want {
+			t.Errorf("%s scopes %v want admitted=%v", tc.subject, tc.scopes, tc.want)
+		}
 	}
 }
