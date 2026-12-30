@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -62,6 +63,7 @@ SELECT role FROM account_members
  WHERE account_id = $1
    AND provider = $2
    AND member_ref = $3
+   AND revoked_at IS NULL AND forge_user_id IS NULL
 `
 
 type GetAccountMemberRoleParams struct {
@@ -70,11 +72,7 @@ type GetAccountMemberRoleParams struct {
 	MemberRef string    `json:"member_ref"`
 }
 
-// The handler-authz role lookup (E44.5 / #1829): the caller's role in an
-// account, keyed on the forge-neutral (account_id, provider, member_ref).
-// role is nullable — a grant with no explicit role scans as NULL, which the
-// Go layer interprets as member-tier (least privilege). No row (no membership)
-// surfaces as pgx.ErrNoRows, also member-tier at the caller.
+// Login-only callers cannot establish a bound identity.
 func (q *Queries) GetAccountMemberRole(ctx context.Context, arg GetAccountMemberRoleParams) (*string, error) {
 	row := q.db.QueryRow(ctx, getAccountMemberRole, arg.AccountID, arg.Provider, arg.MemberRef)
 	var role *string
@@ -249,7 +247,7 @@ func (q *Queries) ListInstallations(ctx context.Context) ([]ListInstallationsRow
 
 const listAccountMembers = `-- name: ListAccountMembers :many
 SELECT id, account_id, provider, member_ref, role, created_at, updated_at FROM account_members
- WHERE account_id = $1
+ WHERE account_id = $1 AND revoked_at IS NULL
  ORDER BY created_at ASC, id ASC
 `
 
@@ -287,6 +285,7 @@ const listAccountMembersWithAccountKey = `-- name: ListAccountMembersWithAccount
 SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin, m.created_at, a.account_key
   FROM account_members m
   JOIN accounts a ON a.id = m.account_id
+ WHERE m.revoked_at IS NULL
  ORDER BY a.provider ASC, a.account_key ASC, m.created_at ASC, m.id ASC
 `
 
@@ -301,13 +300,7 @@ type ListAccountMembersWithAccountKeyRow struct {
 	AccountKey string             `json:"account_key"`
 }
 
-// The operator inventory read behind ` + "`fishhawkd member list`" + ` (E44.34 / #2924):
-// every membership grant JOINed with its owning account's account_key, so the
-// operator's real question — who is admitted to which account, and via which
-// origin — is answered in one row. EXPLICIT column list (not m.*) so the joined
-// account_key is carried and the scan order is pinned; origin is surfaced so an
-// invited grant (admits DB-only) is distinguishable from a login-minted
-// auto_join one.
+// Compatibility roster of active grants with non-NULL current refs.
 func (q *Queries) ListAccountMembersWithAccountKey(ctx context.Context) ([]ListAccountMembersWithAccountKeyRow, error) {
 	rows, err := q.db.Query(ctx, listAccountMembersWithAccountKey)
 	if err != nil {
@@ -446,6 +439,7 @@ SELECT m.account_id, m.origin, a.account_key, a.granularity, a.auto_join_role
   JOIN accounts a ON a.id = m.account_id
  WHERE m.provider = $1
    AND m.member_ref = $2
+   AND m.revoked_at IS NULL AND m.forge_user_id IS NULL
  ORDER BY m.created_at ASC, m.id ASC
 `
 
@@ -462,11 +456,7 @@ type ListMemberGrantsByRefRow struct {
 	AutoJoinRole *string   `json:"auto_join_role"`
 }
 
-// The login-gate admission read (E44.3 / ADR-057 Amendment A2): every grant for
-// a forge member joined with its account's admission fields, so the resolver
-// can admit invited rows DB-only and re-verify auto_join rows against their
-// policy predicate. Explicit columns (a per-query Row struct) — the resolver
-// needs only the admission slice, not the whole roster row.
+// Legacy admission by login alone sees only active unbound grants.
 func (q *Queries) ListMemberGrantsByRef(ctx context.Context, arg ListMemberGrantsByRefParams) ([]ListMemberGrantsByRefRow, error) {
 	rows, err := q.db.Query(ctx, listMemberGrantsByRef, arg.Provider, arg.MemberRef)
 	if err != nil {
@@ -652,7 +642,9 @@ const upsertAccountMember = `-- name: UpsertAccountMember :one
 INSERT INTO account_members (id, account_id, provider, member_ref, role)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (account_id, provider, member_ref) DO UPDATE
-   SET role = EXCLUDED.role
+   SET role = EXCLUDED.role,
+       grant_revision = account_members.grant_revision + 1
+ WHERE account_members.revoked_at IS NULL AND account_members.forge_user_id IS NULL
 RETURNING id, account_id, provider, member_ref, role, created_at, updated_at
 `
 
@@ -664,7 +656,7 @@ type UpsertAccountMemberParams struct {
 	Role      *string   `json:"role"`
 }
 
-// Idempotent create-or-update keyed on (account_id, provider, member_ref).
+// Compatibility writer for active, unbound slots only.
 func (q *Queries) UpsertAccountMember(ctx context.Context, arg UpsertAccountMemberParams) (AccountMember, error) {
 	row := q.db.QueryRow(ctx, upsertAccountMember,
 		arg.ID,
@@ -691,7 +683,9 @@ INSERT INTO account_members (id, account_id, provider, member_ref, role, origin)
 VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (account_id, provider, member_ref) DO UPDATE
    SET role   = EXCLUDED.role,
-       origin = EXCLUDED.origin
+       origin = EXCLUDED.origin,
+       grant_revision = account_members.grant_revision + 1
+ WHERE account_members.revoked_at IS NULL AND account_members.forge_user_id IS NULL
 `
 
 type UpsertAccountMemberWithOriginParams struct {
@@ -703,9 +697,7 @@ type UpsertAccountMemberWithOriginParams struct {
 	Origin    string    `json:"origin"`
 }
 
-// Mint (or refresh) a grant with an explicit origin — the auto-join bootstrap's
-// audited origin='auto_join' write. UpsertAccountMember above keeps its
-// pre-0056 shape (origin defaults to 'invited').
+// Legacy no-result writer. A protected conflict leaves the row unchanged.
 func (q *Queries) UpsertAccountMemberWithOrigin(ctx context.Context, arg UpsertAccountMemberWithOriginParams) error {
 	_, err := q.db.Exec(ctx, upsertAccountMemberWithOrigin,
 		arg.ID,
@@ -723,7 +715,9 @@ INSERT INTO account_members (id, account_id, provider, member_ref, role, origin)
 VALUES ($1, $2, $3, $4, $5, 'invited')
 ON CONFLICT (account_id, provider, member_ref) DO UPDATE
    SET role   = EXCLUDED.role,
-       origin = EXCLUDED.origin
+       origin = EXCLUDED.origin,
+       grant_revision = account_members.grant_revision + 1
+ WHERE account_members.revoked_at IS NULL AND account_members.forge_user_id IS NULL
 RETURNING id, account_id, provider, member_ref, role, origin, created_at, updated_at
 `
 
@@ -746,12 +740,7 @@ type UpsertInvitedAccountMemberRow struct {
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
 
-// The operator invite write behind ` + "`fishhawkd member invite`" + ` (E44.34 / #2924).
-// Idempotent create-or-update keyed on (account_id, provider, member_ref).
-// Distinct from UpsertAccountMember (no origin) and UpsertAccountMemberWithOrigin
-// (:exec, no RETURNING): the CLI must PRINT the row it wrote AND pins origin to
-// the literal 'invited'. The origin in the DO UPDATE is deliberate: an operator
-// invite OVERWRITES a prior auto_join grant, upgrading to DB-only admission.
+// Compatibility invitation. Only active, unbound grants may be upgraded.
 func (q *Queries) UpsertInvitedAccountMember(ctx context.Context, arg UpsertInvitedAccountMemberParams) (UpsertInvitedAccountMemberRow, error) {
 	row := q.db.QueryRow(ctx, upsertInvitedAccountMember,
 		arg.ID,
@@ -820,4 +809,401 @@ func (q *Queries) UpsertInstallation(ctx context.Context, arg UpsertInstallation
 		&i.ProjectPath,
 	)
 	return i, err
+}
+
+// DBTX is hand-written. Keep this accessor when refreshing the sqlc mirror.
+// The account package checks the handle and owns the transaction.
+func (q *Queries) DBTX() DBTX { return q.db }
+
+func (m *MemberGrant) scanTargets() []any {
+	return []any{&m.ID, &m.AccountID, &m.Provider, &m.MemberRef, &m.Role, &m.Origin,
+		&m.ForgeHost, &m.ForgeUserID, &m.RevokedAt, &m.RetiredMemberRef,
+		&m.GrantRevision, &m.CreatedAt, &m.UpdatedAt}
+}
+
+func scanMemberGrant(row pgx.Row) (MemberGrant, error) {
+	var m MemberGrant
+	err := row.Scan(m.scanTargets()...)
+	return m, err
+}
+
+func scanGrantInventory(row pgx.CollectableRow) (GrantInventoryRow, error) {
+	var m GrantInventoryRow
+	err := row.Scan(append(m.scanTargets(), &m.AccountKey, &m.Granularity, &m.AutoJoinRole)...)
+	return m, err
+}
+
+const listGrantInventory = `-- name: ListGrantInventory :many
+SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin,
+       m.forge_host, m.forge_user_id, m.revoked_at, m.retired_member_ref,
+       m.grant_revision, m.created_at, m.updated_at,
+       a.account_key, a.granularity, a.auto_join_role
+  FROM account_members m JOIN accounts a ON a.id = m.account_id
+ ORDER BY m.provider, a.account_key, m.created_at, m.id
+`
+
+func (q *Queries) ListGrantInventory(ctx context.Context) ([]GrantInventoryRow, error) {
+	rows, err := q.db.Query(ctx, listGrantInventory)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanGrantInventory)
+}
+
+const listGrantConflicts = `-- name: ListGrantConflicts :many
+SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin,
+       m.forge_host, m.forge_user_id, m.revoked_at, m.retired_member_ref,
+       m.grant_revision, m.created_at, m.updated_at,
+       a.account_key, a.granularity, a.auto_join_role
+  FROM account_members m JOIN accounts a ON a.id = m.account_id
+ WHERE m.provider = $1
+   AND (m.member_ref = $2 OR
+        (m.forge_user_id = $3 AND ($4::text IS NULL OR m.forge_host = $4)))
+ ORDER BY m.account_id, m.id
+`
+
+type ListGrantConflictsParams struct {
+	Provider    string  `json:"provider"`
+	MemberRef   string  `json:"member_ref"`
+	ForgeUserID *int64  `json:"forge_user_id"`
+	ForgeHost   *string `json:"forge_host"`
+}
+
+func (q *Queries) ListGrantConflicts(ctx context.Context, arg ListGrantConflictsParams) ([]GrantInventoryRow, error) {
+	rows, err := q.db.Query(ctx, listGrantConflicts, arg.Provider, arg.MemberRef, arg.ForgeUserID, arg.ForgeHost)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanGrantInventory)
+}
+
+const lockGrantAccount = `-- name: LockGrantAccount :one
+SELECT id, provider, account_key, granularity, auto_join_role
+  FROM accounts WHERE id = $1 FOR UPDATE
+`
+
+type LockGrantAccountRow struct {
+	ID           uuid.UUID `json:"id"`
+	Provider     string    `json:"provider"`
+	AccountKey   string    `json:"account_key"`
+	Granularity  string    `json:"granularity"`
+	AutoJoinRole *string   `json:"auto_join_role"`
+}
+
+func (q *Queries) LockGrantAccount(ctx context.Context, accountID uuid.UUID) (LockGrantAccountRow, error) {
+	row := q.db.QueryRow(ctx, lockGrantAccount, accountID)
+	var i LockGrantAccountRow
+	err := row.Scan(&i.ID, &i.Provider, &i.AccountKey, &i.Granularity, &i.AutoJoinRole)
+	return i, err
+}
+
+const lockMemberGrant = `-- name: LockMemberGrant :one
+SELECT id, account_id, provider, member_ref, role, origin,
+       forge_host, forge_user_id, revoked_at, retired_member_ref,
+       grant_revision, created_at, updated_at
+  FROM account_members WHERE account_id = $1 AND id = $2 FOR UPDATE
+`
+
+type LockMemberGrantParams struct {
+	AccountID uuid.UUID `json:"account_id"`
+	ID        uuid.UUID `json:"id"`
+}
+
+func (q *Queries) LockMemberGrant(ctx context.Context, arg LockMemberGrantParams) (MemberGrant, error) {
+	return scanMemberGrant(q.db.QueryRow(ctx, lockMemberGrant, arg.AccountID, arg.ID))
+}
+
+const insertInvitedGrant = `-- name: InsertInvitedGrant :one
+INSERT INTO account_members (id, account_id, provider, member_ref, role, origin, forge_host, forge_user_id)
+VALUES ($1, $2, $3, $4, $5, 'invited', $6, $7)
+ON CONFLICT DO NOTHING
+RETURNING id, account_id, provider, member_ref, role, origin,
+          forge_host, forge_user_id, revoked_at, retired_member_ref,
+          grant_revision, created_at, updated_at
+`
+
+type InsertInvitedGrantParams struct {
+	ID          uuid.UUID `json:"id"`
+	AccountID   uuid.UUID `json:"account_id"`
+	Provider    string    `json:"provider"`
+	MemberRef   string    `json:"member_ref"`
+	Role        string    `json:"role"`
+	ForgeHost   *string   `json:"forge_host"`
+	ForgeUserID *int64    `json:"forge_user_id"`
+}
+
+func (q *Queries) InsertInvitedGrant(ctx context.Context, arg InsertInvitedGrantParams) (MemberGrant, error) {
+	return scanMemberGrant(q.db.QueryRow(ctx, insertInvitedGrant,
+		arg.ID, arg.AccountID, arg.Provider, arg.MemberRef, arg.Role, arg.ForgeHost, arg.ForgeUserID))
+}
+
+const insertAutoJoinGrant = `-- name: InsertAutoJoinGrant :one
+INSERT INTO account_members (id, account_id, provider, member_ref, role, origin, forge_host, forge_user_id)
+SELECT $1, a.id, a.provider, $4, a.auto_join_role, 'auto_join', $5, $6
+  FROM accounts a
+ WHERE a.id = $2 AND a.provider = $3 AND a.account_key = $7
+   AND a.granularity = $8 AND a.auto_join_role = $9
+ON CONFLICT DO NOTHING
+RETURNING id, account_id, provider, member_ref, role, origin,
+          forge_host, forge_user_id, revoked_at, retired_member_ref,
+          grant_revision, created_at, updated_at
+`
+
+type InsertAutoJoinGrantParams struct {
+	ID           uuid.UUID `json:"id"`
+	AccountID    uuid.UUID `json:"account_id"`
+	Provider     string    `json:"provider"`
+	MemberRef    string    `json:"member_ref"`
+	ForgeHost    *string   `json:"forge_host"`
+	ForgeUserID  *int64    `json:"forge_user_id"`
+	AccountKey   string    `json:"account_key"`
+	Granularity  string    `json:"granularity"`
+	AutoJoinRole string    `json:"auto_join_role"`
+}
+
+func (q *Queries) InsertAutoJoinGrant(ctx context.Context, arg InsertAutoJoinGrantParams) (MemberGrant, error) {
+	return scanMemberGrant(q.db.QueryRow(ctx, insertAutoJoinGrant,
+		arg.ID, arg.AccountID, arg.Provider, arg.MemberRef, arg.ForgeHost, arg.ForgeUserID,
+		arg.AccountKey, arg.Granularity, arg.AutoJoinRole))
+}
+
+const updateMemberGrant = `-- name: UpdateMemberGrant :one
+UPDATE account_members
+   SET member_ref = $11, role = $12, origin = $13,
+       forge_host = $14, forge_user_id = $15,
+       revoked_at = CASE WHEN $16::boolean THEN COALESCE(revoked_at, now()) END,
+       retired_member_ref = CASE WHEN $11::text IS NULL THEN member_ref END,
+       grant_revision = grant_revision + 1
+ WHERE id = $1 AND account_id = $2 AND provider = $3
+   AND member_ref = $4 AND grant_revision = $5
+   AND role IS NOT DISTINCT FROM $6 AND origin = $7
+   AND forge_host IS NOT DISTINCT FROM $8
+   AND forge_user_id IS NOT DISTINCT FROM $9
+   AND revoked_at IS NOT DISTINCT FROM $10
+RETURNING id, account_id, provider, member_ref, role, origin,
+          forge_host, forge_user_id, revoked_at, retired_member_ref,
+          grant_revision, created_at, updated_at
+`
+
+type UpdateMemberGrantParams struct {
+	Expected    MemberGrant `json:"expected"`
+	MemberRef   *string     `json:"member_ref"`
+	Role        *string     `json:"role"`
+	Origin      string      `json:"origin"`
+	ForgeHost   *string     `json:"forge_host"`
+	ForgeUserID *int64      `json:"forge_user_id"`
+	Revoked     bool        `json:"revoked"`
+}
+
+func (q *Queries) UpdateMemberGrant(ctx context.Context, arg UpdateMemberGrantParams) (MemberGrant, error) {
+	old := arg.Expected
+	return scanMemberGrant(q.db.QueryRow(ctx, updateMemberGrant,
+		old.ID, old.AccountID, old.Provider, old.MemberRef, old.GrantRevision,
+		old.Role, old.Origin, old.ForgeHost, old.ForgeUserID, old.RevokedAt,
+		arg.MemberRef, arg.Role, arg.Origin, arg.ForgeHost, arg.ForgeUserID, arg.Revoked))
+}
+
+const currentGrantTenant = `-- name: CurrentGrantTenant :one
+SELECT current_setting('app.account_id', true)::text
+`
+
+func (q *Queries) CurrentGrantTenant(ctx context.Context) (*string, error) {
+	row := q.db.QueryRow(ctx, currentGrantTenant)
+	var i *string
+	err := row.Scan(&i)
+	return i, err
+}
+
+const linkSessionGrant = `-- name: LinkSessionGrant :execrows
+UPDATE sessions SET admitted_grant_id = $4
+ WHERE id = $1 AND user_id = $2 AND account_id = $3 AND admitted_grant_id IS NULL
+`
+
+type LinkSessionGrantParams struct {
+	ID              uuid.UUID `json:"id"`
+	UserID          uuid.UUID `json:"user_id"`
+	AccountID       uuid.UUID `json:"account_id"`
+	AdmittedGrantID uuid.UUID `json:"admitted_grant_id"`
+}
+
+func (q *Queries) LinkSessionGrant(ctx context.Context, arg LinkSessionGrantParams) (int64, error) {
+	tag, err := q.db.Exec(ctx, linkSessionGrant, arg.ID, arg.UserID, arg.AccountID, arg.AdmittedGrantID)
+	return tag.RowsAffected(), err
+}
+
+const getSessionAdmission = `-- name: GetSessionAdmission :one
+SELECT id, user_id, account_id, admitted_grant_id, issued_at, token_hash = $3 AS token_matches,
+       forge_subject, forge_host, forge_user_id
+  FROM sessions WHERE id = $1 AND account_id = $2
+`
+
+type GetSessionAdmissionParams struct {
+	ID        uuid.UUID `json:"id"`
+	AccountID uuid.UUID `json:"account_id"`
+	TokenHash string    `json:"-"`
+}
+
+type GetSessionAdmissionRow struct {
+	ID              uuid.UUID          `json:"id"`
+	UserID          uuid.UUID          `json:"user_id"`
+	AccountID       uuid.UUID          `json:"account_id"`
+	AdmittedGrantID *uuid.UUID         `json:"admitted_grant_id"`
+	IssuedAt        pgtype.Timestamptz `json:"issued_at"`
+	TokenMatches    bool               `json:"token_matches"`
+	ForgeSubject    *string            `json:"forge_subject"`
+	ForgeHost       *string            `json:"forge_host"`
+	ForgeUserID     *int64             `json:"forge_user_id"`
+}
+
+func (q *Queries) GetSessionAdmission(ctx context.Context, arg GetSessionAdmissionParams) (GetSessionAdmissionRow, error) {
+	row := q.db.QueryRow(ctx, getSessionAdmission, arg.ID, arg.AccountID, arg.TokenHash)
+	var i GetSessionAdmissionRow
+	err := row.Scan(&i.ID, &i.UserID, &i.AccountID, &i.AdmittedGrantID, &i.IssuedAt, &i.TokenMatches,
+		&i.ForgeSubject, &i.ForgeHost, &i.ForgeUserID)
+	return i, err
+}
+
+const getSessionGrantRole = `-- name: GetSessionGrantRole :one
+SELECT m.id, m.role, m.origin, m.forge_host, m.forge_user_id,
+       s.forge_subject, s.forge_host AS session_host, s.forge_user_id AS session_forge_user_id,
+       a.account_key, a.granularity, a.auto_join_role
+  FROM sessions s
+  JOIN users u ON u.id = s.user_id
+  JOIN account_members m ON m.id = s.admitted_grant_id AND m.account_id = s.account_id
+  JOIN accounts a ON a.id = m.account_id
+ WHERE s.id = $1 AND s.user_id = $2 AND s.account_id = $3
+   AND u.provider = $4 AND m.provider = u.provider
+   AND m.member_ref = u.github_login AND u.provider || ':' || u.github_login = $5
+   AND s.revoked_at IS NULL AND s.sliding_expires_at > now() AND s.absolute_expires_at > now()
+   AND m.revoked_at IS NULL AND s.issued_at >= m.updated_at
+   AND (m.origin = 'invited' OR a.auto_join_role = m.role)
+`
+
+type GetSessionGrantRoleParams struct {
+	SessionID uuid.UUID `json:"session_id"`
+	UserID    uuid.UUID `json:"user_id"`
+	AccountID uuid.UUID `json:"account_id"`
+	Provider  string    `json:"provider"`
+	Subject   string    `json:"subject"`
+}
+
+type GetSessionGrantRoleRow struct {
+	ID                 uuid.UUID `json:"id"`
+	Role               *string   `json:"role"`
+	Origin             string    `json:"origin"`
+	ForgeHost          *string   `json:"forge_host"`
+	ForgeUserID        *int64    `json:"forge_user_id"`
+	ForgeSubject       *string   `json:"forge_subject"`
+	SessionHost        *string   `json:"session_host"`
+	SessionForgeUserID *int64    `json:"session_forge_user_id"`
+	AccountKey         string    `json:"account_key"`
+	Granularity        string    `json:"granularity"`
+	AutoJoinRole       *string   `json:"auto_join_role"`
+}
+
+func (q *Queries) GetSessionGrantRole(ctx context.Context, arg GetSessionGrantRoleParams) (GetSessionGrantRoleRow, error) {
+	row := q.db.QueryRow(ctx, getSessionGrantRole,
+		arg.SessionID, arg.UserID, arg.AccountID, arg.Provider, arg.Subject)
+	var i GetSessionGrantRoleRow
+	err := row.Scan(&i.ID, &i.Role, &i.Origin, &i.ForgeHost, &i.ForgeUserID,
+		&i.ForgeSubject, &i.SessionHost, &i.SessionForgeUserID, &i.AccountKey, &i.Granularity, &i.AutoJoinRole)
+	return i, err
+}
+
+const latestGrantSessionIssue = `-- name: LatestGrantSessionIssue :one
+SELECT max(issued_at)::timestamptz FROM sessions
+ WHERE account_id = $1 AND admitted_grant_id = $2 AND revoked_at IS NULL
+   AND sliding_expires_at > now() AND absolute_expires_at > now()
+`
+
+type LatestGrantSessionIssueParams struct {
+	AccountID       uuid.UUID `json:"account_id"`
+	AdmittedGrantID uuid.UUID `json:"admitted_grant_id"`
+}
+
+func (q *Queries) LatestGrantSessionIssue(ctx context.Context, arg LatestGrantSessionIssueParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, latestGrantSessionIssue, arg.AccountID, arg.AdmittedGrantID)
+	var i pgtype.Timestamptz
+	err := row.Scan(&i)
+	return i, err
+}
+
+const lockGrantSessions = `-- name: LockGrantSessions :many
+SELECT s.id
+  FROM sessions s JOIN users u ON u.id = s.user_id
+ WHERE s.account_id = $1 AND s.revoked_at IS NULL
+   AND (
+       (s.admitted_grant_id = $2 AND (
+           NOT $7::boolean OR u.provider <> $3 OR
+           CASE WHEN s.forge_subject IS NULL THEN u.github_user_id <> $6
+                ELSE NOT starts_with(s.forge_subject, $3 || ':')
+                     OR s.forge_host <> $5 OR s.forge_user_id <> $6 END
+       ))
+       OR (NOT $7 AND s.admitted_grant_id IS NULL AND u.provider = $3 AND
+           CASE WHEN $6::bigint IS NULL THEN
+                    CASE WHEN s.forge_subject IS NULL THEN u.github_login = $4
+                         ELSE s.forge_subject = $3 || ':' || $4 END
+                WHEN s.forge_subject IS NULL THEN u.github_user_id = $6
+                ELSE starts_with(s.forge_subject, $3 || ':')
+                     AND s.forge_host = $5 AND s.forge_user_id = $6 END
+       )
+   )
+ ORDER BY s.id FOR UPDATE OF s
+`
+
+type LockGrantSessionsParams struct {
+	AccountID      uuid.UUID `json:"account_id"`
+	GrantID        uuid.UUID `json:"grant_id"`
+	Provider       string    `json:"provider"`
+	MemberRef      string    `json:"member_ref"`
+	ForgeHost      *string   `json:"forge_host"`
+	ForgeUserID    *int64    `json:"forge_user_id"`
+	EnrollmentOnly bool      `json:"enrollment_only"`
+}
+
+func (q *Queries) LockGrantSessions(ctx context.Context, arg LockGrantSessionsParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, lockGrantSessions,
+		arg.AccountID, arg.GrantID, arg.Provider, arg.MemberRef, arg.ForgeHost, arg.ForgeUserID, arg.EnrollmentOnly)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+const revokeGrantSessions = `-- name: RevokeGrantSessions :many
+UPDATE sessions SET revoked_at = now()
+ WHERE account_id = $1 AND id = ANY($2::uuid[]) AND revoked_at IS NULL
+RETURNING id
+`
+
+type GrantSessionIDs struct {
+	AccountID uuid.UUID   `json:"account_id"`
+	IDs       []uuid.UUID `json:"ids"`
+}
+
+func (q *Queries) RevokeGrantSessions(ctx context.Context, arg GrantSessionIDs) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, revokeGrantSessions, arg.AccountID, arg.IDs)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+const readGrantSessions = `-- name: ReadGrantSessions :many
+SELECT id, revoked_at FROM sessions
+ WHERE account_id = $1 AND id = ANY($2::uuid[])
+ ORDER BY id
+`
+
+type ReadGrantSessionsRow struct {
+	ID        uuid.UUID          `json:"id"`
+	RevokedAt pgtype.Timestamptz `json:"revoked_at"`
+}
+
+func (q *Queries) ReadGrantSessions(ctx context.Context, arg GrantSessionIDs) ([]ReadGrantSessionsRow, error) {
+	rows, err := q.db.Query(ctx, readGrantSessions, arg.AccountID, arg.IDs)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ReadGrantSessionsRow])
 }
