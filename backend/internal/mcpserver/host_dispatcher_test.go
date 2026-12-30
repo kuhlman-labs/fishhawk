@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -2731,5 +2732,263 @@ func TestHDRepositoryAllStopDetail_Bounds(t *testing.T) {
 	two := hdRepositoryAllStopDetail([]string{ids[0], ids[1]})
 	if bounded := boundHostDispatchText(two); bounded != two {
 		t.Fatalf("a two-stop detail (%d bytes) is cut by hostDispatchTextMax (%d): %q", len(two), hostDispatchTextMax, bounded)
+	}
+}
+
+// A failed release leaves the marker epoch consumed. Its error is local.
+type hdSpecReleaseFailure struct{ *hdCounter }
+
+func (hdSpecReleaseFailure) Release(string, time.Time) error {
+	return errors.New("release-error-canary")
+}
+
+func TestHostDispatcher_SpecProvision(t *testing.T) {
+	const (
+		off         = "spec_provisioner_capability_missing"
+		denied      = "acceptance_provisioner_not_enabled"
+		mismatch    = "acceptance_provisioner_checkout_mismatch"
+		missingHost = "acceptance_target_unverifiable"
+		noHead      = "acceptance_expected_head_unresolved"
+		admitFailed = "acceptance_admission_failed"
+	)
+	repairs := map[string]string{
+		off: "FISHHAWK_RUNNER_SPEC_PROVISIONERS=1", denied: "FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS",
+		mismatch: "working_dir", missingHost: "first acceptance target host", noHead: "merge-candidate head",
+	}
+	dir := specProvisionCheckout(t, specDispatchRepo)
+	wrong := specProvisionCheckout(t, "other/checkout-canary")
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, code string }{
+		{"denied", denied}, {"supply_off", off}, {"wrong_origin", mismatch}, {"unusable", mismatch},
+		{"missing_host", missingHost}, {"unresolved_head", noHead}, {"success", ""},
+		{"unbound", mismatch}, {"unbound_off", off}, {"unbound_denied", denied},
+		{"absent", mismatch}, {"file", mismatch}, {"outside", "path_outside_allowed_roots"},
+		{"unmarked", "not_eligible"}, {"review", "implement_review_in_flight"}, {"campaign", "campaign_not_running"},
+		{"settlement", "acceptance_short_circuited"}, {"hard_4xx", admitFailed},
+		{"fresh_denied", denied}, {"fresh_enabled", ""}, {"reread_denied", denied},
+		{"connection_off", off}, {"connection_denied", denied}, {"connection_wrong_origin", mismatch}, {"connection_success", ""},
+		{"connection_running", admitFailed}, {"connection_failed", admitFailed}, {"connection_succeeded", admitFailed},
+		{"connection_legacy", admitFailed},
+		{"noop_off", off}, {"noop_denied", denied}, {"noop_wrong_origin", mismatch}, {"noop_success", ""},
+		{"stale_denied", denied}, {"release_error", denied}, {"long_repo", denied},
+		{"redirect", mismatch}, {"earlier_stage", "working_dir_unbound"}, {"no_stage", "working_dir_unbound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHDHarness(t)
+			run := featureChangeAcceptanceRun(h, hdIntPtr(0), nil)
+			run.Repo, run.WorkingDir = specDispatchRepo, link
+			h.d.r.allowedRoots = []string{dir, wrong, h.root}
+			st := &run.Stages[2]
+			verdict, supply := "enabled", "1"
+			if strings.HasSuffix(tc.name, "denied") || tc.name == "release_error" || tc.name == "long_repo" {
+				verdict = "not_enabled"
+			}
+			if strings.HasSuffix(tc.name, "off") {
+				supply = "switch-canary"
+			}
+			if strings.HasSuffix(tc.name, "wrong_origin") {
+				run.WorkingDir = wrong
+			}
+			host, hits := countingHealthz(t, probeExpectedSHA)
+			head := probeExpectedSHA
+			if tc.name == "missing_host" {
+				host = ""
+			}
+			if tc.name == "unresolved_head" {
+				head = ""
+			}
+			h.b.admission = fmt.Sprintf(`{"needs_target":%t,"target_hosts":[%q],"expected_head_sha":%q}`, !strings.HasPrefix(tc.name, "noop_"), host, head)
+			beforeLink := false
+			switch tc.name {
+			case "unusable":
+				run.WorkingDir = h.root
+			case "unmarked":
+				run.AutoDispatch, beforeLink = false, true
+			case "unbound", "unbound_off", "unbound_denied", "earlier_stage", "no_stage":
+				run.WorkingDir, beforeLink = "", true
+				if tc.name == "earlier_stage" {
+					run.Stages[1].State = "awaiting_host_dispatch"
+				}
+			case "absent", "file":
+				run.WorkingDir, beforeLink = filepath.Join(h.root, "missing"), true
+				if tc.name == "file" {
+					if err := os.WriteFile(run.WorkingDir, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "outside":
+				h.d.r.allowedRoots, beforeLink = []string{h.root}, true
+			case "review":
+				run.Stages[1].ReviewAgentsConfigured = hdIntPtr(2)
+				h.hdStartRound(run, 2)
+			case "campaign":
+				run.Link = hdLinked("paused")
+			case "settlement":
+				verdict, supply = "not_enabled", "0"
+				h.b.admission = `{"short_circuited":true}`
+			case "fresh_denied", "fresh_enabled":
+				later := verdict
+				verdict = ""
+				// Only the read after all guards can see this verdict.
+				h.gate.onAdmit = func() string {
+					h.b.mu.Lock()
+					defer h.b.mu.Unlock()
+					st.AcceptanceProvisionEntitlement = later
+					return ""
+				}
+			case "connection_legacy", "reread_denied":
+				verdict = ""
+			case "long_repo":
+				run.Repo += strings.Repeat("界", 150)
+			case "redirect":
+				h.d.r.allowedRoots = []string{dir}
+				run.WorkingDir = filepath.Join(h.root, "redirect")
+				if err := os.Symlink(dir, run.WorkingDir); err != nil {
+					t.Fatal(err)
+				}
+				outside := specProvisionCheckout(t, run.Repo)
+				h.gate.onAdmit = func() string {
+					if err := os.Remove(run.WorkingDir); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outside, run.WorkingDir); err != nil {
+						t.Fatal(err)
+					}
+					return ""
+				}
+			}
+			row := specProvisionStage(verdict)
+			row.ID, row.RunID, row.Sequence, row.State = st.ID, run.ID, st.Sequence, st.State
+			*st = row
+			stale := tc.name == "stale_denied" || tc.name == "release_error"
+			if stale {
+				st.State, st.UpdatedAt = "dispatched", time.Now().Add(-time.Hour)
+				if tc.name == "release_error" {
+					h.d.respawns = hdSpecReleaseFailure{newHDCounter()}
+				}
+			}
+			if tc.name == "no_stage" {
+				st.State = "running"
+			}
+			id, wantState := st.ID, st.State
+			offline := strings.HasPrefix(tc.name, "connection_") || tc.name == "reread_denied"
+			attempts := 0
+			if offline {
+				failSpecAdmission(h.d.r, func() {
+					attempts++
+					h.b.mu.Lock()
+					defer h.b.mu.Unlock()
+					switch tc.name {
+					case "connection_running", "connection_failed", "connection_succeeded":
+						wantState = strings.TrimPrefix(tc.name, "connection_")
+						st.State = wantState
+					case "reread_denied":
+						st.AcceptanceProvisionEntitlement = "not_enabled"
+					}
+				})
+			} else if tc.name == "hard_4xx" {
+				h.d.r.api.http.Transport = crTransport(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/acceptance-admission") {
+						attempts++
+						w := httptest.NewRecorder()
+						writeJSON(w, 403, apiErrBody("forbidden", "admission refused"))
+						return w.Result(), nil
+					}
+					return http.DefaultTransport.RoundTrip(req)
+				})
+			}
+			if strings.HasPrefix(tc.name, "connection_") && tc.code == admitFailed {
+				supply = "0"
+			}
+			wantEnv := []string{"PATH=/usr/bin", specProvisionersEnv + "=" + supply, acceptancePreviewCmdEnv + "=true # hook-canary"}
+			reads, hooks, probes := 0, 0, 0
+			h.d.environ = func() []string {
+				reads++
+				if reads > 1 {
+					return []string{specProvisionersEnv + "=0"}
+				}
+				return append(wantEnv, "FISHHAWK_API_TOKEN="+hdTestBearer, "ALIAS="+hdTestBearer)
+			}
+			h.d.r.getenv = func(k string) string {
+				if k == specProvisionersEnv {
+					if supply == "1" {
+						return "0"
+					}
+					return "1"
+				}
+				hooks++
+				return "true # hook-canary"
+			}
+			original := checkoutGit
+			t.Cleanup(func() { checkoutGit = original })
+			checkoutGit = func(ctx context.Context, path string, args ...string) (string, error) {
+				probes++
+				return original(ctx, path, args...)
+			}
+			waiters := captureSlotWaiterStarts(t)
+			got := h.eval(t, run)
+			spawns, acts, markers := h.spawner.n(), h.b.count(isRecordReq), h.b.count(isMarkerReq)
+			state := h.b.stageState(run.ID, id)
+			attempts += h.b.count(func(q hdRequest) bool { return q.Path == "/v0/stages/"+id+"/acceptance-admission" })
+			if got.Refusal != tc.code || got.Spawned != (tc.code == "") {
+				t.Fatalf("refusal=%q want %q, state=%s acts=%d markers=%d launches=%d detail=%s", got.Refusal, tc.code, state, acts, markers, spawns, got.Detail)
+			}
+			if hooks != 0 || atomic.LoadInt64(hits) != 0 || len(*waiters) != 0 {
+				t.Fatalf("hook reads=%d health=%d waiters=%d", hooks, atomic.LoadInt64(hits), len(*waiters))
+			}
+			if beforeLink && h.b.count(isLinkReq) != 0 {
+				t.Fatal("ineligible directory or run reached the campaign read")
+			}
+			wantAttempts := 1
+			if beforeLink || tc.name == "review" || tc.name == "campaign" {
+				wantAttempts = 0
+			}
+			if attempts != wantAttempts || h.gate.admits != wantAttempts {
+				t.Fatalf("admission=%d gate=%d want %d", attempts, h.gate.admits, wantAttempts)
+			}
+			if tc.code == "" {
+				if spawns != 1 || acts != 1 || markers != 1 || state != "dispatched" || probes != 2 || h.gate.releases != 0 {
+					t.Fatalf("launches=%d acts=%d markers=%d state=%s probes=%d releases=%d", spawns, acts, markers, state, probes, h.gate.releases)
+				}
+				sp := h.spawner.spawns[0]
+				if argvValue(sp.Argv, "--working-dir") != dir || argvValue(sp.Argv, "--stage-id") != id ||
+					!reflect.DeepEqual(sp.Env, wantEnv) || reads != 1 {
+					t.Fatalf("spawn=%+v env reads=%d", sp, reads)
+				}
+				return
+			}
+			if acts+markers+spawns != 0 || state != wantState || got.LogPath != "" || got.QueueEpisode || h.gate.releases != wantAttempts || got.Held != (wantAttempts == 1) {
+				t.Fatalf("refusal=%+v state=%s acts=%d markers=%d launches=%d releases=%d", got, state, acts, markers, spawns, h.gate.releases)
+			}
+			if (tc.code != mismatch || beforeLink || tc.name == "redirect") && probes != 0 {
+				t.Fatalf("unexpected checkout probes: %d", probes)
+			}
+			if repair := repairs[tc.code]; repair != "" {
+				if got.StageID != id || !strings.HasPrefix(got.Detail, tc.code+": ") || len(got.Detail) > 300 || !utf8.ValidString(got.Detail) {
+					t.Fatalf("unscoped or unbounded refusal: %+v", got)
+				}
+				hdoContainsAll(t, "detail", got.Detail, "target.provision", repair, specDispatchRepo)
+				hdoContainsNone(t, "detail", got.Detail, "release-error-canary", "switch-canary", "hook-canary", "checkout-canary", "127.0.0.1", probeExpectedSHA, h.root, link)
+			}
+			if stale {
+				released := h.d.respawns.Allowed(id, st.UpdatedAt)
+				if !got.Respawn || released != (tc.name == "stale_denied") {
+					t.Fatalf("respawn=%v epoch available=%v", got.Respawn, released)
+				}
+				if released {
+					h.b.mu.Lock()
+					st.AcceptanceProvisionEntitlement = "enabled"
+					h.b.mu.Unlock()
+					reads = 0
+					retry := h.eval(t, run)
+					if !retry.Spawned || !retry.Respawn || h.spawner.n() != 1 || h.b.count(isMarkerReq) != 1 || h.b.count(isRecordReq) != 1 || h.d.respawns.Allowed(id, st.UpdatedAt) {
+						t.Fatalf("clean retry = %+v", retry)
+					}
+				}
+			}
+		})
 	}
 }

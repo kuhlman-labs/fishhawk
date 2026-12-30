@@ -1841,3 +1841,54 @@ func TestOverlayCampaignHostDispatch_HeartbeatReviewRoundKeepsOrphanEscalation(t
 		})
 	}
 }
+
+func TestHostDispatchOverlay_SpecProvisionNextStep(t *testing.T) {
+	runID, stageID := uuid.NewString(), uuid.NewString()
+	for _, tc := range []struct {
+		code, repair string
+	}{
+		{"spec_provisioner_capability_missing", "FISHHAWK_RUNNER_SPEC_PROVISIONERS=1"},
+		{"acceptance_provisioner_not_enabled", "FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS"},
+		{"acceptance_target_unverifiable", "first acceptance target host"},
+		{"acceptance_expected_head_unresolved", "merge-candidate head"},
+		{"acceptance_provisioner_checkout_mismatch", "working_dir"},
+		{"campaign_not_running", ""},
+		{"unrelated", ""},
+		{"stale", ""},
+		{"mismatch", ""},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			dir := t.TempDir()
+			st := hdoStatus()
+			ref := hostDispatchRunRefusal{RunID: runID, StageID: stageID, Code: tc.code,
+				FirstAt: hdoNow.Add(-time.Minute), LastAt: st.LastTickAt, Detail: "arbitrary-local-text"}
+			kind, reason, state := "human", "host_dispatch_refused", "refusing"
+			switch tc.code {
+			case "stale":
+				ref.Code = "acceptance_provisioner_not_enabled"
+				st.LastTickAt, st.LastCompleteTickAt = hdoNow.Add(-time.Hour), hdoNow.Add(-time.Hour)
+				reason, state = "host_dispatcher_absent", "stale"
+			case "mismatch":
+				ref.Code, ref.StageID = "acceptance_provisioner_not_enabled", uuid.NewString()
+				kind, reason, state = "host_dispatcher", "host_dispatch_unverified", "unverified"
+			case "campaign_not_running":
+				state = "held"
+			}
+			st.RunRefusals = map[string]hostDispatchRunRefusal{runID: ref}
+			hdoWrite(t, dir, st)
+			got := hdoOverlayOne(t, hdoResolver(map[string]string{hostDispatchStateDirEnv: dir}, t.TempDir(), nil), runID, stageID)
+			if got.Kind != kind || got.Reason != reason || got.HostDispatch.State != state {
+				t.Fatalf("awaiting = %+v, observation = %+v", got, got.HostDispatch)
+			}
+			if tc.repair != "" {
+				hdoContainsAll(t, "next_step (update mcpserver/README.md if changed)", got.NextStep, tc.code, "target.provision", tc.repair, "next tick")
+				hdoContainsNone(t, "next_step", got.NextStep, "fishhawk_dispatch_stage", "by hand", ref.Detail)
+			} else {
+				hdoContainsNone(t, "next_step", got.NextStep, "target.provision")
+				if tc.code == "unrelated" {
+					hdoContainsAll(t, "next_step", got.NextStep, "fishhawk_dispatch_stage")
+				}
+			}
+		})
+	}
+}

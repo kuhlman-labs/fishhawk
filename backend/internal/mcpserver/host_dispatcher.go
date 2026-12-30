@@ -24,7 +24,8 @@ import (
 //	repository all stop (fail closed) -> operator dispatch hold (fail
 //	closed) -> campaign-link read (fail closed)
 //	-> blocking-budget verdict (fail closed) -> review round and lineage-lock
-//	holds -> gate (caps + pause, injected) -> record run_auto_driven (fail
+//	holds -> gate (caps + pause, injected) -> acceptance admission and
+//	provisioning preflight -> record run_auto_driven (fail
 //	closed) -> host-dispatch marker -> spawn
 //
 // The core has NO goroutines and never acts on its own: the tick loop
@@ -308,7 +309,7 @@ func hostDispatchWorkingDirPresent(workingDir string) bool {
 // hostDispatchConfined reports whether workingDir is non-empty, absolute and
 // inside one of roots. It is independent of the resolver's httpTransport: an
 // empty working_dir would otherwise fall back to the process cwd. evaluate
-// refuses an empty working_dir as working_dir_unbound before it calls this;
+// handles an empty working_dir separately before it calls this;
 // the empty check here is defence in depth.
 func hostDispatchConfined(workingDir string, roots []string) bool {
 	if workingDir == "" || !filepath.IsAbs(workingDir) {
@@ -354,6 +355,29 @@ func hostDispatchRunnerEnv(env []string, bearer string) []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+// runnerEnv is the launch snapshot. Check supply on the very slice passed
+// to the spawner, after stripping the dispatcher bearer and its aliases.
+func (h *hostDispatcher) runnerEnv() []string {
+	return hostDispatchRunnerEnv(h.environ(), h.r.api.token)
+}
+
+// Both the local overlay and the published refusal use fixed repairs.
+// Never interpolate an interactive diagnosis, local error or checkout value.
+func hdSpecProvisionRepair(code string) string {
+	switch code {
+	case specProvisionCapabilityMissing:
+		return "Use a compatible runner and set FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 in the dispatcher launcher."
+	case specProvisionNotEnabled:
+		return "Include the run repository in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS on fishhawkd."
+	default:
+		return specProvisionRepairs[code]
+	}
+}
+
+func hdSpecProvisionDetail(code, repo string) string {
+	return boundHostDispatchText(code + ": target.provision. " + hdSpecProvisionRepair(code) + " Run repository: " + repo)
 }
 
 // hdIneligibleRedactedParent is eligible()'s reason for an unmarked child
@@ -690,7 +714,9 @@ func hdLineageLockProbeFailedDetail(err error) string {
 // (working_dir_unbound), confinement (path_outside_allowed_roots: relative or
 // outside every allowed root), then the directory on this host
 // (working_dir_absent). Eligibility comes first so an unmarked run always
-// reads not_eligible, whatever its working_dir.
+// reads not_eligible, whatever its working_dir. For a missing directory
+// the read-only stage selection can refine the refusal for target.provision.
+// No campaign read, probe, reservation or admission follows that refusal.
 //
 // After the stage read and argv composition come the campaign-link read, then
 // (ADR-030 Amendment A1 / #5473) the blocking-budget verdict on every selected
@@ -737,21 +763,32 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	if !ok {
 		return h.refuse(o, hdRefuseNotEligible, why)
 	}
-	if run.WorkingDir == "" {
-		return h.refuse(o, hdRefuseWorkingDirUnbound, "the run has no working_dir bound; start it with an absolute working_dir")
-	}
-	if !hostDispatchConfined(run.WorkingDir, h.r.allowedRoots) {
+	switch {
+	case run.WorkingDir == "":
+		o = h.refuse(o, hdRefuseWorkingDirUnbound, "the run has no working_dir bound; start it with an absolute working_dir")
+	case !hostDispatchConfined(run.WorkingDir, h.r.allowedRoots):
 		return h.refuse(o, hdRefusePathOutside, fmt.Sprintf("working_dir %q is relative or outside every allowed root", run.WorkingDir))
-	}
-	if !hostDispatchWorkingDirPresent(run.WorkingDir) {
-		return h.refuse(o, hdRefuseWorkingDirAbsent, fmt.Sprintf("working_dir %q is not a directory on this host; the run's checkout lives elsewhere", run.WorkingDir))
+	case !hostDispatchWorkingDirPresent(run.WorkingDir):
+		o = h.refuse(o, hdRefuseWorkingDirAbsent, fmt.Sprintf("working_dir %q is not a directory on this host; the run's checkout lives elsewhere", run.WorkingDir))
 	}
 
 	stages, serr := h.r.api.ListRunStages(ctx, runID)
+	disp := driveDispatchableStage(stages, nil, view.DerivedStatus == derivedAcceptancePending)
+	if o.Refusal != "" {
+		// Keep the directory refusal unless the current row proves a spec
+		// declaration. No usable directory means this check always refuses.
+		if disp == nil || !isSpecProvisionStage(*disp) {
+			return o
+		}
+		o.StageID, o.StageType = disp.ID, disp.Type
+		_, refusal, _ := h.r.checkAcceptanceDispatch(ctx, nil, acceptanceTargetOpts{
+			dispatcher: true, provisioning: resolveStageProvisioning(*disp, run.Repo, h.runnerEnv(), nil),
+		})
+		return h.refuse(o, refusal.Code, hdSpecProvisionDetail(refusal.Code, run.Repo))
+	}
 	if serr != nil {
 		return h.refuse(o, hdRefuseStagesReadFailed, serr.Error())
 	}
-	disp := driveDispatchableStage(stages, nil, view.DerivedStatus == derivedAcceptancePending)
 	if disp == nil {
 		return h.refuse(o, hdRefuseNothingDispatchable, "")
 	}
@@ -840,6 +877,12 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		repo = run.Repo
 	}
 	isChild := run.SliceIndex != nil && disp.Type == "implement"
+	compose := func(dir string) ([]string, error) {
+		return h.r.composeStageRunnerArgv(RunStageInput{
+			RunID: run.ID, Workflow: run.WorkflowID, Stage: disp.Type,
+			WorkingDir: dir, GitHubRepo: repo, BaseBranch: baseBranch,
+		}, *disp, repo, baseBranch, true, forgeTarget)
+	}
 	var argv []string
 	var agent string
 	if isChild {
@@ -850,14 +893,7 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		agent = a
 		argv = childRunnerArgv(run.ID, disp.ID, h.r.api.baseURL, run.WorkflowID, run.WorkingDir, repo, forgeTarget, agent, baseBranch)
 	} else {
-		a, aerr := h.r.composeStageRunnerArgv(RunStageInput{
-			RunID:      run.ID,
-			Workflow:   run.WorkflowID,
-			Stage:      disp.Type,
-			WorkingDir: run.WorkingDir,
-			GitHubRepo: repo,
-			BaseBranch: baseBranch,
-		}, *disp, repo, baseBranch, true, forgeTarget)
+		a, aerr := compose(run.WorkingDir)
 		if aerr != nil {
 			return h.refuse(o, hdRefuseExecutorUnsupported, aerr.Error())
 		}
@@ -989,7 +1025,12 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	fail := func(code, detail string) hostDispatchOutcome {
 		release()
 		o.Held = !o.StopMarkers
-		return h.refuse(o, code, releaseRespawn(detail))
+		detail = releaseRespawn(detail)
+		if isSpecProvisionRefusal(code) {
+			// Cleanup errors also contain local data. Rebuild last.
+			detail = hdSpecProvisionDetail(code, repo)
+		}
+		return h.refuse(o, code, detail)
 	}
 
 	if respawn {
@@ -1003,32 +1044,34 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		respawnHeld = true
 	}
 
+	env := h.runnerEnv()
 	// Acceptance admission and target check run after the campaign and pause
 	// checks so a held campaign's acceptance stage is never settled here.
 	if disp.Type == "acceptance" {
-		admission, _, admitErr := h.r.maybeShortCircuitAcceptance(ctx, runID, stageUUID)
+		selected, admission, _, admitErr := h.r.admitAcceptance(ctx, runID, stageUUID, *disp)
 		if admitErr != nil {
 			return fail(hdRefuseAcceptanceAdmission, admitErr.Error())
 		}
 		if admission != nil && admission.ShortCircuited {
 			return fail(hdRefuseAcceptanceShortCircut, "the server settled the acceptance stage without a runner")
 		}
-		// The dispatcher resolves as auto_preview does: an undeclared stage
-		// without the legacy variable refuses preview_unconfigured, a declared
-		// but unregistered provisioner refuses
-		// acceptance_provisioner_unregistered, before the marker. Nothing is
-		// injected: the spawned runner inherits the registry from h.environ().
-		prov := resolveAcceptanceProvisioning(h.r.getenv, disp.AcceptanceProvisioner)
-		if refusal, _ := h.r.checkAcceptanceTarget(ctx, admission, acceptanceTargetOpts{
-			workingDir: run.WorkingDir, provisioning: prov, autoPreview: true,
-		}); refusal != nil {
-			switch refusal.Code {
-			case acceptancePreviewUnconfiguredCode:
-				return fail(hdRefusePreviewUnconfigured, refusal.Detail)
-			case acceptanceProvisionerUnregisteredCode:
-				return fail(hdRefuseProvisionerUnregistered, refusal.Detail)
+		checkedDir, refusal, _ := h.r.checkAcceptanceDispatch(ctx, admission, acceptanceTargetOpts{
+			workingDir: run.WorkingDir, dirProvided: true, dispatcher: true, autoPreview: true,
+			provisioning: resolveStageProvisioning(selected, repo, env, h.r.getenv),
+		})
+		if refusal != nil {
+			code := refusal.Code
+			if code == "" {
+				code = hdRefuseAcceptanceNeedsTarget
 			}
-			return fail(hdRefuseAcceptanceNeedsTarget, refusal.Detail)
+			return fail(code, refusal.Detail)
+		}
+		if checkedDir != run.WorkingDir {
+			// Pin the canonical path used by both Git probes, not its alias.
+			argv, err = compose(checkedDir)
+			if err != nil {
+				return fail(hdRefuseExecutorUnsupported, err.Error())
+			}
 		}
 	}
 
@@ -1103,7 +1146,6 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		argv = childRunnerArgv(run.ID, disp.ID, h.r.api.baseURL, run.WorkflowID, run.WorkingDir, repo, forgeTarget, agent, hdr.BaseBranch)
 	}
 
-	env := hostDispatchRunnerEnv(h.environ(), h.r.api.token)
 	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
 		_, e := h.r.api.ReportStageFailure(ctx, runID, stageUUID, category, reason, detail, exitCode)
 		return e
