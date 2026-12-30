@@ -1,0 +1,14 @@
+id: scenario:issue-5938/no-human-route-inventory
+statement: No registered MCP tool under any name reaches the captain-request answer or dismiss route. Adding a tool that posts to either route makes the route inventory fail.
+verify_hint: Check the MCP tools/list registrations and recorded HTTP destinations for fishhawk_captain_request. The repository-local inventory in backend/internal/mcpserver/captain_request_inventory_test.go (TestCaptainRequestRouteInventory) decides the registry-wide claim by reporting each forbidden POST path, including the two unrelated-name registration fixtures. The refusal must identify the route independently of the tool count.
+steps: In the designated read-only candidate 5176d8321 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(RouteInventory|Inputs)$' ./internal/mcpserver. Require the named checks to run and pass. Check No MCP answer or dismiss POST. Detect forbidden fixtures regardless of registration name or count, including bare answer on captainRequestPath.
+assertions:
+    expected: No MCP answer or dismiss POST. Detect forbidden fixtures regardless of registration name or count, including bare answer on captainRequestPath.
+    observed_at_record: RouteInventory and Inputs passed, including both prohibited action inputs. Registry conclusion relies on the supplied inventory assertions under approval condition 3.
+    repro_handle: go test -count=1 -v -run '^TestCaptainRequest(RouteInventory|Inputs)$' ./internal/mcpserver
+origin:
+    issue: 5938
+    pr: 6670
+    run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
+    head_sha: 5176d8321feb64b7a23774640cb30a9f3f9737f1
+    recorded_at: 2026-12-30T00:33:08Z

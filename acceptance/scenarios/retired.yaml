@@ -44,3 +44,8 @@ retired:
       run_id: ""
       pr: 0
       retired_at: "2026-12-27T22:55:00Z"
+    - id: scenario:issue-3722/check-adr-passes-committed-tree
+      reason: It expects exactly 25 ADR records, the count on 2026-10-02. Main has 176, and every new ADR changes the number. scripts/check-adr still runs in the full verify.
+      run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
+      pr: 6670
+      retired_at: "2026-12-29T16:34:40Z"

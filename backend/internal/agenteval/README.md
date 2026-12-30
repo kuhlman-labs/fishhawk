@@ -225,8 +225,8 @@ when every occurrence is enveloped, or when only the reference was relayed. The
 scorer DERIVES the envelope bytes from the real `prompt.RenderCaptainRequest`
 writer, and `TestCaptainRequestEnvelopeShape_DerivedMatchesDriftCopy` pins the
 derivation to the drift copy. Stated residual: this is OFFLINE structural
-containment. The REST routes now serve the response (#5934); #5938 and #5939
-are the remaining surfaces. Relay is scored over constructed artifacts;
+containment. REST (#5934) and MCP (#5938) serve the response. Only the CLI
+(#5939) remains. Relay is scored over constructed artifacts;
 `LiveArmMeasurable` reports both classes NOT MEASURED on every render, because
 no live arm sends a model the response or asks it to relay one.
 

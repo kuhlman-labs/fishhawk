@@ -1,0 +1,14 @@
+id: scenario:issue-5938/resumable-wait
+statement: On a bounded wait that leaves a request open, fishhawk_captain_request returns a successful timeout result. Another await on that reference reports the terminal state when available.
+verify_hint: Check the returned await_status, qualified ID, state and error flag on successive MCP results in the repository-local scripted transport of TestCaptainRequestAwait in backend/internal/mcpserver/captain_request_client_test.go.
+steps: In the designated read-only candidate 5176d8321 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(Await)$' -skip '^TestCaptainRequestAwait$/^cancel_held_GET$' ./internal/mcpserver. Require the named checks to run and pass. Check Successful timeout with an open qualified reference followed by terminal result on resumed await.
+assertions:
+    expected: Successful timeout with an open qualified reference followed by terminal result on resumed await.
+    observed_at_record: The scripted top-level Await check passed. The initial separate cancel_held_GET subtest could not connect to its temporary loopback port. Only that cancellation case was excluded on rerun.
+    repro_handle: go test -count=1 -v -run '^TestCaptainRequest(Await)$' -skip '^TestCaptainRequestAwait$/^cancel_held_GET$' ./internal/mcpserver
+origin:
+    issue: 5938
+    pr: 6670
+    run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
+    head_sha: 5176d8321feb64b7a23774640cb30a9f3f9737f1
+    recorded_at: 2026-12-30T00:33:08Z
