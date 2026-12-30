@@ -151,6 +151,7 @@ WHERE p.pronamespace = 'public'::regnamespace
 | Functions | none | exactly the two signatures above |
 | Definition | none | body matches the release SQL. SECURITY DEFINER, STABLE (`s`), not strict, scalar boolean, `search_path=pg_catalog, pg_temp` and `row_security=off` |
 | Rights | none | one row each: owner EXECUTE, not grantable, `built_in` false |
+| Effective access (fourth query) | no rows | only the owner, superusers (they always appear) and logins you designated in advance. **Stop** if `can_execute`, `inherits_owner` or `can_set_owner` is true for any other role. |
 | Dependencies | none | uses schema `public` and language `plpgsql`. Nothing uses the functions. |
 | Receipt barrier | `operator_action_receipts_inert` present | unchanged |
 | Inert database | no observation, tracker unattached | unchanged |
@@ -159,23 +160,37 @@ WHERE p.pronamespace = 'public'::regnamespace
 The observation keeps the release version of its own cutover. On a database
 cut over at 142 it still says 142 at 143.
 
-Prove that both answers work without printing keys. A sample of zero gives
-no evidence.
+Prove that both answers work without printing stored keys. The second
+query shows that the pair for the negative answer is really unused. All
+queries share one snapshot.
 
 ```sql
-BEGIN READ ONLY;
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL row_security = off;
-SELECT count(*) AS sampled,
+SELECT EXISTS (SELECT FROM public.runs WHERE idempotency_key IS NOT NULL) AS keyed_runs,
+       count(*) AS sampled,
        count(*) FILTER (WHERE public.fishhawk_start_key_occupied(repo, idempotency_key)) AS start_hits,
        count(*) FILTER (WHERE public.fishhawk_legacy_key_occupied(repo, idempotency_key)) AS legacy_hits
 FROM (SELECT repo, idempotency_key FROM public.runs
       WHERE repo <> '' AND idempotency_key ~ '^[[:graph:]]+$' LIMIT 20) s;
+SELECT EXISTS (SELECT FROM public.runs
+               WHERE repo = 'no/such-repository' AND idempotency_key = 'no-such-key') AS pair_in_runs,
+       EXISTS (SELECT FROM public.operator_action_receipts a
+               JOIN public.runs target ON target.id = a.target_run_id
+               WHERE target.repo = 'no/such-repository' AND a.idempotency_key = 'no-such-key') AS pair_in_receipts;
 SELECT public.fishhawk_start_key_occupied('no/such-repository', 'no-such-key') AS start_miss,
        public.fishhawk_legacy_key_occupied('no/such-repository', 'no-such-key') AS legacy_miss;
 ROLLBACK;
 ```
 
-Require three equal nonzero counts and two false answers.
+| Result | Meaning |
+| --- | --- |
+| `keyed_runs` true | Require three equal nonzero counts. Anything else is a stop. |
+| `keyed_runs` false | A new installation can have no keyed run. Three zero counts are then expected and do not refuse the installation. They are no positive evidence. Repeat the check once keyed runs exist, before the first use. |
+| `pair_in_runs` or `pair_in_receipts` true | The pair is in use and proves nothing. Choose another pair in both statements and repeat. |
+| Both pair columns false | Require two false answers. |
+
+Never insert a row into a shared database to get a hit.
 
 ### What the functions cannot prove
 

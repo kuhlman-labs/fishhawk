@@ -552,6 +552,7 @@ func keyRoutineDrift(t *testing.T, s *keySession, login, fn, other string) {
 				case "rename":
 					repositoryExec(t, s.Conn, "ALTER FUNCTION "+fn+keyArgs+" RENAME TO relocated")
 					keyRequire(t, keySavedCall(t, s, fn, "Real"), "42883")
+					keyRequire(t, keySavedCall(t, s, other, "Real"), "true")
 					return keyDiff(keySavedCall(t, s, "public.relocated", "Real"), "55000")
 				case "grant":
 					repositoryExec(t, s.Conn, "GRANT EXECUTE ON FUNCTION "+fn+keyArgs+" TO PUBLIC")
@@ -678,8 +679,24 @@ func (m keyMarkers) private(t *testing.T, pg *pgconn.PgError) {
 	}
 }
 
+// The two lookups exactly as PostgreSQL quotes them in an error context.
+const (
+	keyRunsLookup = `SELECT EXISTS (
+            SELECT FROM public.runs r
+            WHERE r.repo = $1 COLLATE pg_catalog."default"
+              AND r.idempotency_key = $2 COLLATE pg_catalog."default"
+        )`
+	keyReceiptLookup = `SELECT EXISTS (
+            SELECT FROM public.operator_action_receipts a
+            JOIN public.runs target ON target.id = a.target_run_id
+            WHERE target.repo = $1 COLLATE pg_catalog."default"
+              AND a.idempotency_key = $2 COLLATE pg_catalog."default"
+        )`
+)
+
 // Match the entire static statement and function frame. In particular, a
 // result count cannot pass as extra text, even if it resembles a line number.
+// at is RAISE or the one lookup that must have been interrupted.
 func keyFrame(t *testing.T, fn string, pg *pgconn.PgError, at string) {
 	t.Helper()
 	if fn == "" {
@@ -688,13 +705,12 @@ func keyFrame(t *testing.T, fn string, pg *pgconn.PgError, at string) {
 		}
 		return
 	}
+	read, lookup := at, at != "RAISE"
+	if lookup {
+		at = "SQL statement"
+	}
 	frame := `PL/pgSQL function (public\.)?` + strings.TrimPrefix(fn, "public.") + `\(text,text\) line [1-9][0-9]* at ` + at
-	if at == "SQL statement" {
-		const read = `SELECT EXISTS (
-            SELECT FROM public.runs r
-            WHERE r.repo = $1 COLLATE pg_catalog."default"
-              AND r.idempotency_key = $2 COLLATE pg_catalog."default"
-        )`
+	if lookup {
 		switch pg.InternalQuery {
 		case read: // The lock wait interrupted planning.
 		case "":
@@ -722,22 +738,24 @@ func (m keyMarkers) fixed(t *testing.T, fn string, pg *pgconn.PgError) string {
 	return pg.Code
 }
 
+// table is the relation whose lock the peer holds.
 type keyIncident struct {
-	edit          keyEdit
-	code, message string
+	edit                 keyEdit
+	table, code, message string
 }
 
 type keyBlockers struct {
-	check, peer, observer   *keySession
-	runs, scratch, database uint32
+	check, peer, observer             *keySession
+	runs, receipts, scratch, database uint32
 }
 
 func newKeyBlockers(t *testing.T, open func() *keySession) keyBlockers {
 	t.Helper()
 	b := keyBlockers{check: open(), peer: open(), observer: open()}
 	repositoryExec(t, b.observer.Conn, "CREATE TABLE public.key_scratch(i int)")
-	if err := b.observer.QueryRow(t.Context(), `SELECT 'public.runs'::regclass::oid,'public.key_scratch'::regclass::oid,oid
-		FROM pg_database WHERE datname=current_database()`).Scan(&b.runs, &b.scratch, &b.database); err != nil {
+	if err := b.observer.QueryRow(t.Context(), `SELECT 'public.runs'::regclass::oid,'public.operator_action_receipts'::regclass::oid,
+		'public.key_scratch'::regclass::oid,oid
+		FROM pg_database WHERE datname=current_database()`).Scan(&b.runs, &b.receipts, &b.scratch, &b.database); err != nil {
 		t.Fatal("missing blocker identities")
 	}
 	if b.check.PgConn().PID() == b.peer.PgConn().PID() || b.check.PgConn().PID() == b.observer.PgConn().PID() || b.observer.PgConn().PID() == b.peer.PgConn().PID() {
@@ -746,7 +764,7 @@ func newKeyBlockers(t *testing.T, open func() *keySession) keyBlockers {
 	return b
 }
 
-func (b keyBlockers) ready(t *testing.T, ctx context.Context, cancel bool) {
+func (b keyBlockers) ready(t *testing.T, ctx context.Context, table string, cancel bool) {
 	t.Helper()
 	// Cancel only the observed waiter, in the same statement that proves
 	// its backend identity, database, lock and blocking peer.
@@ -755,9 +773,13 @@ func (b keyBlockers) ready(t *testing.T, ctx context.Context, cancel bool) {
 		WHERE l.pid=$1 AND l.relation=$2 AND l.database=$3 AND a.datid=l.database
 		AND a.usename=current_user AND a.wait_event_type='Lock' AND l.mode='AccessShareLock'
 		AND NOT l.granted AND $4=ANY(pg_blocking_pids(l.pid))`
+	relation := b.runs
+	if table == op137Table {
+		relation = b.receipts
+	}
 	for {
 		var ok bool
-		err := b.observer.QueryRow(ctx, wait, b.check.PgConn().PID(), b.runs, b.database, b.peer.PgConn().PID(), cancel).Scan(&ok)
+		err := b.observer.QueryRow(ctx, wait, b.check.PgConn().PID(), relation, b.database, b.peer.PgConn().PID(), cancel).Scan(&ok)
 		if err == nil && ok {
 			return
 		}
@@ -782,8 +804,8 @@ func (b keyBlockers) cleanup(t *testing.T) {
 	// A finished serializable transaction keeps its SIReadLocks while any
 	// overlapping one is open, even in another database of this cluster.
 	if !repositoryValue[bool](t, b.observer.Conn, `SELECT NOT EXISTS(SELECT FROM pg_locks WHERE pid IN ($1,$2)
-		AND relation IN ($3,$4) AND database=$5 AND mode<>'SIReadLock') AND (SELECT count(*)=2 FROM pg_stat_activity
-		WHERE pid IN ($1,$2) AND datid=$5 AND xact_start IS NULL)`, b.check.PgConn().PID(), b.peer.PgConn().PID(), b.runs, b.scratch, b.database) {
+		AND relation IN ($3,$4,$5) AND database=$6 AND mode<>'SIReadLock') AND (SELECT count(*)=2 FROM pg_stat_activity
+		WHERE pid IN ($1,$2) AND datid=$6 AND xact_start IS NULL)`, b.check.PgConn().PID(), b.peer.PgConn().PID(), b.runs, b.receipts, b.scratch, b.database) {
 		t.Fatal("incident left open transactions or locks")
 	}
 }
@@ -811,12 +833,12 @@ func (b keyBlockers) attempt(t *testing.T, tc keyIncident, m keyMarkers, sql str
 	if tc.code == "40001" {
 		return b.serial(t, ctx, m, sql), false
 	}
-	repositoryExec(t, b.peer.Conn, "BEGIN; LOCK public.runs IN ACCESS EXCLUSIVE MODE")
+	repositoryExec(t, b.peer.Conn, "BEGIN; LOCK "+tc.table+" IN ACCESS EXCLUSIVE MODE")
 	repositoryExec(t, b.check.Conn, "BEGIN")
 	lock, stmt := time.Duration(0), timescale.D(8*time.Second)
-	short := timescale.D(350 * time.Millisecond)
+	short := timescale.D(750 * time.Millisecond)
 	switch tc.edit.id {
-	case "R17":
+	case "R17", "R17 receipts":
 		lock = short
 	case "R18 timeout":
 		stmt = short
@@ -832,7 +854,7 @@ func (b keyBlockers) attempt(t *testing.T, tc keyIncident, m keyMarkers, sql str
 	}()
 	// Join the query before rollback, including on a failed readiness probe.
 	defer func() { cancel(); <-done }()
-	b.ready(t, ctx, tc.edit.id == "R18 cancel")
+	b.ready(t, ctx, tc.table, strings.HasPrefix(tc.edit.id, "R18 cancel"))
 	if tc.code == "40P01" {
 		// The check began waiting first. Start the peer clearly later, so the
 		// check's own deadlock_timeout expires while the cycle is complete.
@@ -889,7 +911,11 @@ func (b keyBlockers) native(t *testing.T, tc keyIncident, m keyMarkers, fn strin
 	if pg.Detail != detail || pg.Hint != hint {
 		t.Fatalf("%s: unexpected native detail or hint (lengths %d/%d)", tc.edit.id, len(pg.Detail), len(pg.Hint))
 	}
-	keyFrame(t, fn, pg, "SQL statement")
+	lookup := keyRunsLookup
+	if tc.table == op137Table {
+		lookup = keyReceiptLookup
+	}
+	keyFrame(t, fn, pg, lookup)
 }
 
 func TestReceiptKeyErrors(t *testing.T) {
@@ -900,6 +926,9 @@ func TestReceiptKeyErrors(t *testing.T) {
 			b := newKeyBlockers(t, open)
 			keyCatchable(t, dsn, b.check, fn, keyMark(t, b.observer, 217))
 			keyNative(t, dsn, b, fn)
+			if fn == keyLegacy {
+				keyReceiptsLocked(t, dsn, b)
+			}
 		})
 	}
 }
@@ -908,14 +937,29 @@ func keyNative(t *testing.T, dsn string, b keyBlockers, fn string) {
 	t.Helper()
 	const handlers = "WHEN lock_not_available OR deadlock_detected OR serialization_failure THEN"
 	const cancelled = "WHEN query_canceled THEN RAISE EXCEPTION 'occupancy check unavailable' USING ERRCODE = '55000';\n        " + handlers
-	const direct = "SELECT EXISTS(SELECT FROM public.runs WHERE repo=$1::text AND idempotency_key=$2::text)"
-	for i, tc := range []keyIncident{
-		{keyEdit{"R17", "lock_not_available OR ", ""}, "55P03", "canceling statement due to lock timeout"},
-		{keyEdit{"R18 timeout", handlers, cancelled}, "57014", "canceling statement due to statement timeout"},
-		{keyEdit{"R18 cancel", handlers, cancelled}, "57014", "canceling statement due to user request"},
-		{keyEdit{"R19", " OR deadlock_detected", ""}, "40P01", "deadlock detected"},
-		{keyEdit{"R20", " OR serialization_failure", ""}, "40001", "could not serialize access due to read/write dependencies among transactions"},
-	} {
+	const (
+		lockTimeout = "canceling statement due to lock timeout"
+		userCancel  = "canceling statement due to user request"
+	)
+	incidents := []keyIncident{
+		{keyEdit{"R17", "lock_not_available OR ", ""}, keyRuns, "55P03", lockTimeout},
+		{keyEdit{"R18 timeout", handlers, cancelled}, keyRuns, "57014", "canceling statement due to statement timeout"},
+		{keyEdit{"R18 cancel", handlers, cancelled}, keyRuns, "57014", userCancel},
+		{keyEdit{"R19", " OR deadlock_detected", ""}, keyRuns, "40P01", "deadlock detected"},
+		{keyEdit{"R20", " OR serialization_failure", ""}, keyRuns, "40001", "could not serialize access due to read/write dependencies among transactions"},
+	}
+	if fn == keyStart {
+		// The runs lookup finishes. Only the receipt lookup waits.
+		incidents = append(incidents,
+			keyIncident{keyEdit{"R17 receipts", "lock_not_available OR ", ""}, op137Table, "55P03", lockTimeout},
+			keyIncident{keyEdit{"R18 cancel receipts", handlers, cancelled}, op137Table, "57014", userCancel})
+	}
+	for i, tc := range incidents {
+		direct := "SELECT EXISTS(SELECT FROM public.runs WHERE repo=$1::text AND idempotency_key=$2::text)"
+		if tc.table == op137Table {
+			direct = `SELECT EXISTS(SELECT FROM public.operator_action_receipts a JOIN public.runs r ON r.id=a.target_run_id
+				WHERE r.repo=$1::text AND a.idempotency_key=$2::text)`
+		}
 		m := keyMark(t, b.observer, 101+i)
 		control := b.incident(t, tc, m, direct)
 		b.native(t, tc, m, "", control)
@@ -931,6 +975,24 @@ func keyNative(t *testing.T, dsn string, b keyBlockers, fn string) {
 			return pg.Code
 		})
 	}
+}
+
+// The legacy check reads no receipts, so a lock on them cannot delay it.
+func keyReceiptsLocked(t *testing.T, dsn string, b keyBlockers) {
+	t.Helper()
+	m := keyMark(t, b.observer, 108)
+	timeout := strconv.FormatInt(timescale.D(100*time.Millisecond).Milliseconds(), 10)
+	edit := keyEdit{"receipts locked", "RETURN legacy_hit;", "PERFORM FROM public.operator_action_receipts; RETURN legacy_hit;"}
+	edit.reuse(t, dsn, keyLegacy, "true", "55P03", func() string {
+		defer b.cleanup(t)
+		repositoryExec(t, b.peer.Conn, "BEGIN; LOCK "+op137Table+" IN ACCESS EXCLUSIVE MODE")
+		return keyDriftProbe(t, b.check, "SET LOCAL lock_timeout="+timeout, func() string {
+			op137Savepoint(t, b.check.Conn, func() {
+				keyRequire(t, b.check.query(t, "SELECT EXISTS(SELECT FROM "+op137Table+")"), "55P03")
+			})
+			return b.check.query(t, "SELECT "+keyLegacy+keyBinds, m.repo, m.key)
+		})
+	})
 }
 
 const keyTranslate = "RAISE EXCEPTION 'occupancy check unavailable' USING ERRCODE = '55000';"
