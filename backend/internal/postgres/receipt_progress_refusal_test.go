@@ -107,6 +107,7 @@ func checkReversalFailure(t *testing.T, dsn string, before reversalState, target
 }
 
 func TestReceiptProgressRefusal(t *testing.T) {
+	t.Parallel()
 	const (
 		auto = `SELECT count(*)>0 FROM pg_depend WHERE refclassid='pg_class'::regclass
 			AND refobjid='public.receipt_expiry_progress'::regclass AND deptype='a' AND `
@@ -221,12 +222,11 @@ func TestReceiptProgressRollback(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			timer := pg16StartTiming(t)
 			defer timer.done()
-			dsn := startContainer(t)
 			from, target := uint(136), uint(135)
 			if name == "clean-up" {
 				from, target = 135, 136
 			}
-			historicalPrefix(t, dsn, fmt.Sprintf("%04d", from))
+			dsn := progressFixtureURL(t, from)
 			db := historicalOpen(t, timer, dsn, from)
 			checkReceiptVersion(t, dsn, db.reader, from, false)
 			newChildPRFixture(t, db.writer, nil)
