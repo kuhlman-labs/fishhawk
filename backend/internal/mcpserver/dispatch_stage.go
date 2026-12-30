@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -26,12 +25,12 @@ type DispatchStageInput struct {
 	StageID       string `json:"stage_id,omitempty" jsonschema:"stage UUID inside the run; optional — when omitted it is auto-resolved from (run_id, stage type), same as fishhawk_run_stage"`
 	Workflow      string `json:"workflow" jsonschema:"workflow ID matching the run's workflow"`
 	Stage         string `json:"stage" jsonschema:"stage type: plan | implement | review | acceptance. dispatch is the DEFAULT verb for a local acceptance stage (E31.9) — it validates against a running preview/target instance and runs long, so non-blocking dispatch keeps the session free; no new argv (composeRunnerArgv passes --stage through, and acceptance takes neither --plan-out nor --check-base-ref)"`
-	WorkingDir    string `json:"working_dir,omitempty" jsonschema:"checkout the agent runs in. OPTIONAL when the run carries a start_run binding (E66.42 / #2482): omit it to INHERIT the bound checkout. An explicit value is an override and must match the binding after path cleaning — a conflicting value is refused. Over the HTTP MCP transport (fishhawkd's /mcp route, or fishhawk-mcp --transport http) an omitted-and-unbound or relative value is refused — the server's cwd is the daemon's own checkout. On the stdio transport an omitted-and-unbound value defaults to the client-spawned process's own directory (resolved to an absolute path) Over the HTTP MCP transport the path must resolve inside an operator-configured allowed checkout root (fishhawkd --mcp-allowed-roots / FISHHAWKD_MCP_ALLOWED_ROOTS, fishhawk-mcp --allowed-roots / FISHHAWK_MCP_ALLOWED_ROOTS); a path outside every root — or any path at all when no root is configured — is refused path_outside_allowed_roots. The INHERITED binding is confined identically, so a bound checkout stays usable exactly when it is itself inside a root."`
-	GitHubRepo    string `json:"github_repo,omitempty" jsonschema:"repo slug (owner/name, or the GitLab path_with_namespace); defaults to the run row's repo for a gitlab run, else auto-detected from working_dir's origin remote when empty"`
+	WorkingDir    string `json:"working_dir,omitempty" jsonschema:"checkout the agent runs in. OPTIONAL when the run carries a start_run binding (E66.42 / #2482): omit it to INHERIT the bound checkout. An explicit value is an override and must match the binding after path cleaning — a conflicting value is refused. Over the HTTP MCP transport (fishhawkd's /mcp route, or fishhawk-mcp --transport http) an omitted-and-unbound or relative value is refused — the server's cwd is the daemon's own checkout. On stdio ordinary stages can use the client process's directory. A target.provision launch requires an explicit or inherited checkout matching the run repository. Over the HTTP MCP transport the path must resolve inside an operator-configured allowed checkout root (fishhawkd --mcp-allowed-roots / FISHHAWKD_MCP_ALLOWED_ROOTS, fishhawk-mcp --allowed-roots / FISHHAWK_MCP_ALLOWED_ROOTS); a path outside every root — or any path at all when no root is configured — is refused path_outside_allowed_roots. The INHERITED binding is confined identically, so a bound checkout stays usable exactly when it is itself inside a root."`
+	GitHubRepo    string `json:"github_repo,omitempty" jsonschema:"repo slug (owner/name, or the GitLab path_with_namespace); defaults to the run row's repo for a gitlab run or target.provision stage, else auto-detected from working_dir's origin remote when empty"`
 	BaseBranch    string `json:"base_branch,omitempty" jsonschema:"base branch for the stage; when omitted, the run's forge default_branch (GET /v0/runs/{run_id}); an omitted base_branch on a run whose default branch is unresolved is REFUSED naming default_branch_unresolved_reason (a gitlab run always reports forge_unsupported, so pass it). It applies even when push_and_open_pr is false — the runner passes --base-branch (and --check-base-ref for every implement stage) unconditionally and provisions the run worktree from it. On a DEPENDENT decomposition child the host-dispatch marker's base_branch (the parent's consolidated branch, #2363) wins over this value and over the default branch, and the marker refuses wave_not_integrated until the predecessor slices are merged"`
 	PushAndOpenPR *bool  `json:"push_and_open_pr,omitempty" jsonschema:"when true, the implement stage pushes and opens a PR. Defaults to TRUE for the MCP-driven local loop (ADR-031 Phase 1), same as fishhawk_run_stage. A bare omitted value resolves to true. On a STANDALONE implement stage false is supported and unchanged (the E22.8/#406 commit-yourself flow): the agent's work is left in the working tree for the operator to commit, and the stage settles on its trace upload. On a DECOMPOSITION CHILD or a FIX-UP pass false is REFUSED (#2691), because those stages settle on a push this flag suppresses — use fishhawk_run_children for a decomposition child, and re-dispatch without push_and_open_pr=false for a fix-up"`
 	RunnerBinary  string `json:"runner_binary,omitempty" jsonschema:"path to fishhawk-runner; on stdio resolved in order: this input, FISHHAWK_RUNNER_BIN env, fishhawk-runner sibling to this binary, then PATH. Over the HTTP MCP transport a supplied value is refused runner_binary_not_allowed_over_http and the daemon resolves only from its own FISHHAWK_RUNNER_BIN, sibling, then PATH"`
-	AutoPreview   bool   `json:"auto_preview,omitempty" jsonschema:"ACCEPTANCE STAGE ONLY (inert on every other stage): dispatch without provisioning the acceptance target by hand first. Nothing is injected into the spawned runner: when the acceptance stage declares a registered target.provisioner (FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD set on this host), or this host sets the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD, the runner provisions and tears down the target itself and the dispatch proceeds with or without this flag. With neither, this flag refuses preview_unconfigured instead of probing; declare target.provisioner and register it, or declare target: {provisioner: none} for an externally managed target (which is probed only). Defaults to false, which probes an undeclared stage's target"`
+	AutoPreview   bool   `json:"auto_preview,omitempty" jsonschema:"ACCEPTANCE STAGE ONLY (inert on every other stage): dispatch without provisioning the acceptance target by hand first. With either flag value target.provision takes precedence and requires both repository entitlement and launcher supply. Nothing is injected into the spawned runner: when the acceptance stage declares a registered target.provisioner (FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD set on this host), or this host sets the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD, the runner provisions and tears down the target itself and the dispatch proceeds with or without this flag. With neither, this flag refuses preview_unconfigured instead of probing; declare target.provisioner and register it, or declare target: {provisioner: none} for an externally managed target (which is probed only). Defaults to false, which probes an undeclared stage's target"`
 }
 
 // DispatchStageOutput is the non-blocking dispatch handle (#1232). Unlike
@@ -62,17 +61,12 @@ type DispatchStageOutput struct {
 	// on a grouped admission, the group/limit/queued_before block. Every
 	// host-dispatched agent stage now holds the host capacity group (#4241),
 	// so it is absent only when the server runs no concurrency store.
-	ConcurrencySlot *StageConcurrency `json:"concurrency_slot,omitempty" jsonschema:"local concurrency-slot state. status awaiting_concurrency_slot means the dispatch was QUEUED behind this host's slot holders and NO runner was spawned: this session's slot waiter (waiter started | already_waiting) spawns it on admission, so call next_step fishhawk_await_stage. On an immediate grouped admission it carries group, limit and queued_before (the stage-type group when the set has one, else host:<host>:capacity). Inspect the stage and slot after an uncertain admission or launch"`
+	ConcurrencySlot *StageConcurrency `json:"concurrency_slot,omitempty" jsonschema:"local concurrency-slot state. status awaiting_concurrency_slot means the dispatch was QUEUED behind this host's slot holders and NO runner was spawned: this session's slot waiter (waiter started | already_waiting) spawns it on admission if launch checks pass, so call next_step fishhawk_await_stage. On an immediate grouped admission it carries group, limit and queued_before (the stage-type group when the set has one, else host:<host>:capacity). Inspect the stage and slot after an uncertain admission or launch"`
 
 	Warnings []string `json:"warnings,omitempty"`
 
-	// NeedsTarget is the pre-spawn acceptance refusal (E48.6 / #1953): set only
-	// when the acceptance-admission endpoint reported the plan needs live
-	// validation against a declared target and the verb-side probe found that
-	// target unreachable or stale. No spawn evidence was recorded and no runner
-	// was spawned — the stage stays awaiting_host_dispatch for a clean
-	// re-dispatch once the operator brings up the target at the named head SHA.
-	NeedsTarget *AcceptanceNeedsTarget `json:"needs_target,omitempty" jsonschema:"present when the acceptance target is unreachable or stale, so no runner was dispatched. Names the target_host and expected_head_sha to provision (remediation), then re-dispatch. The stage remains awaiting_host_dispatch"`
+	// NeedsTarget precedes any dispatch act, marker or spawn.
+	NeedsTarget *AcceptanceNeedsTarget `json:"needs_target,omitempty" jsonschema:"acceptance preflight refused dispatch. For target.provision follow the code and remediation to repair launcher supply, repository entitlement, target evidence or checkout before retrying."`
 }
 
 // dispatchStageSourceTag is the run_auto_driven source that distinguishes a
@@ -171,7 +165,14 @@ loop, and since #2588 it OBSERVES that amendment channel — it releases with
 status "amendment_pending" carrying the amendment row, so the channel this verb
 exists to enable no longer requires hand-polling to see.
 
-For a local ACCEPTANCE stage, provisioning comes from the stage's declared
+For a local ACCEPTANCE stage, the server can settle the stage without a
+runner. With either auto_preview setting, target.provision takes precedence.
+Before launch, enable the run repo in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS,
+set FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 in the launcher, and supply or bind a
+matching checkout. The runner provisions and checks identity. A queued launch
+rechecks these prerequisites at admission and conditionally reports category C
+on failure without repeating acceptance admission.
+Otherwise provisioning comes from the stage's declared
 target.provisioner, a NAME the dispatch host registers as
 FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD (and _TEARDOWN_CMD), or from the
 legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD; the spawned runner provisions and tears
@@ -223,7 +224,7 @@ runner-allocated port block and does not serialize on the slot, and one whose
 targets are all off-host holds no preview-target group. When a group is full, the dispatch is QUEUED, not refused: NO runner is spawned, the stage
 stays awaiting_host_dispatch, and the result carries concurrency_slot (status
 awaiting_concurrency_slot, position, holders, waiter). This session's slot
-waiter then re-polls every 5s and spawns the runner when a slot frees (for up
+waiter then re-polls every 5s and rechecks launch inputs when a slot frees (for up
 to 3 hours); the queue is FIFO per stage-type group across every session on
 the host. Call the
 returned next_step fishhawk_await_stage — it holds through the queue while the
@@ -233,7 +234,7 @@ ownership. Dispatch only a fresh eligible local park without competing work. Eve
 fishhawk_run_stage returns outcome awaiting_concurrency_slot,
 fishhawk_drive_run stops awaiting_concurrency_slot, and fishhawk_run_children
 marks the child queued; in each case this session's slot waiter spawns the
-runner on admission. A plan stage queues only when holders plus earlier
+runner on admission if launch checks pass. A plan stage queues only when holders plus earlier
 capacity-bound reservations reach the limit; an acceptance stage queues then
 too, or when it holds host:<host>:preview-target and another stage holds that
 slot. An invalid FISHHAWK_HOST_CAPACITY fails every
@@ -248,7 +249,7 @@ is refused: the marker answers wave_not_integrated until the predecessor
 slices are merged, and NO runner is spawned. The marker's base wins over the
 base_branch input and over the run's default branch.
 
-Requires the fishhawk-runner binary to resolve on the MCP server's host,
+Launch requires the fishhawk-runner binary to resolve on the MCP server's host,
 exactly like fishhawk_run_stage (this tool is local-only by design, ADR-024 Q5).
 A future native MCP Tasks mode would layer onto this same handle, but it is
 unavailable today — the io.modelcontextprotocol/tasks extension (SEP-2663)
@@ -300,8 +301,11 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	// no runner behind it. Run-aware (E66.42 / #2482): an omitted parameter
 	// inherits the run's start_run binding; a conflicting explicit value is
 	// refused; a run-read failure fails closed over HTTP.
-	workingDir, err := r.resolveWorkingDirForRun(ctx, runUUID, in.WorkingDir)
+	d, err := r.resolveDispatchDir(ctx, runUUID, in.WorkingDir)
 	if err != nil {
+		if refusal := r.unboundSpecRefusal(ctx, runUUID, in.Stage, in.StageID, d, false); refusal != nil {
+			return nil, r.dispatchNeedsTarget(runUUID, in.StageID, nil, refusal), nil
+		}
 		return nil, DispatchStageOutput{}, err
 	}
 
@@ -365,12 +369,85 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	// Seeded with any guard fail-open warning from step (1a) and (2a).
 	warnings := append(append(append(guardWarnings, siblingWarnings...), noPRWarnings...), selfHostWarnings...)
 
-	// Steps (3)-(5a') build the spawn inputs in ONE closure (#3964): it runs
+	stageUUID, err := uuid.Parse(resolvedStageID)
+	if err != nil {
+		return nil, DispatchStageOutput{}, fmt.Errorf("resolved stage_id %q is not a valid UUID: %w", resolvedStageID, err)
+	}
+
+	baseBranch, err := forgeTarget.resolveSpawnBaseBranch(runUUID, in.BaseBranch)
+	if err != nil {
+		return nil, DispatchStageOutput{}, err
+	}
+
+	// Keep executor rejection ahead of admission (#5095). Server settlement
+	// precedes all local runner prerequisites, including binary lookup.
+	var admission *AcceptanceAdmissionResult
+	if in.Stage == "acceptance" {
+		if _, err := stageRunnerAgent(in.RunID, resolvedStageID, resolvedStage.Executor); err != nil {
+			return nil, DispatchStageOutput{}, err
+		}
+		var warn string
+		var admitErr error
+		resolvedStage, admission, warn, admitErr = r.admitAcceptance(ctx, runUUID, stageUUID, resolvedStage)
+		if admitErr != nil {
+			return nil, DispatchStageOutput{}, admitErr
+		}
+		if warn != "" {
+			warnings = append(warnings, warn)
+		}
+		if admission != nil && admission.ShortCircuited {
+			// The stage settled server-side; record NO spawn evidence and spawn
+			// NO runner. Compose the output from the freshly-settled (terminal)
+			// stage — a fetch failure omits the wait status with a warning.
+			stageWaitStatus, fetchErr := r.postDispatchStageWaitStatus(runUUID, in.Stage, resolvedStageID)
+			if fetchErr != nil {
+				warnings = append(warnings,
+					fmt.Sprintf("post-short-circuit stage fetch failed (stage_wait_status omitted): %v", fetchErr))
+			}
+			warnings = append(warnings, acceptanceShortCircuitWarning(admission, true))
+			return nil, DispatchStageOutput{
+				RunID:           runUUID.String(),
+				StageID:         resolvedStageID,
+				StageWaitStatus: stageWaitStatus,
+				RunURL:          r.api.baseURL + "/runs/" + runUUID.String(),
+				Warnings:        warnings,
+			}, nil
+		}
+	}
+
+	workingDir := d.path
+	if !isSpecProvisionStage(resolvedStage) {
+		workingDir, err = d.ordinaryPath(r)
+		if err != nil {
+			return nil, DispatchStageOutput{}, err
+		}
+	}
+	env := r.interactiveRunnerEnv()
+	if in.Stage == "acceptance" {
+		prov := resolveStageProvisioning(resolvedStage, forgeTarget.Repo, env, r.getenv)
+		if prov.LegacyShadowed {
+			warnings = append(warnings, fmt.Sprintf(
+				"acceptance: the stage's declared target.provisioner %s takes precedence over %s, which is set on this host and ignored for this stage.",
+				prov.quotedName(), acceptancePreviewCmdEnv))
+		}
+		checked, refusal, warning := r.checkAcceptanceDispatch(ctx, admission, acceptanceTargetOpts{
+			workingDir: workingDir, dirProvided: d.provided(), provisioning: prov, autoPreview: in.AutoPreview,
+		})
+		if refusal != nil {
+			return nil, r.dispatchNeedsTarget(runUUID, resolvedStageID, warnings, refusal), nil
+		}
+		workingDir = checked
+		if warning != "" {
+			warnings = append(warnings, warning)
+		}
+	}
+
+	// Steps (3)-(5) build the spawn inputs in ONE closure (#3964): it runs
 	// once here, before the marker, so bad inputs still fail fast, and the
 	// concurrency-slot waiter runs it AGAIN at admission, so a queued stage
 	// spawns with the runner binary, argv and env (current token) of that
 	// moment rather than of queue time.
-	prepareSpawn := func() (dispatchSpawnPlan, error) {
+	prepareSpawn := func(env []string) (dispatchSpawnPlan, error) {
 		var plan dispatchSpawnPlan
 		// (3) Resolve the runner binary (input (stdio only) > env > sibling > PATH > error).
 		binary, err := r.resolveRunnerBinary(in.RunnerBinary)
@@ -381,10 +458,10 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 
 		// (4) Resolve the GitHub repo with the same soft-fail rule run_stage uses:
 		// push_and_open_pr=false makes a missing repo a warning, not an error.
-		// A gitlab run defaults an omitted github_repo to the run row's project
-		// path BEFORE the github.com-only origin auto-detect (E45.46 / #3463).
+		// GitLab and target.provision default to the run repo. A spec
+		// launch has already checked that repo against the checkout.
 		repo := in.GitHubRepo
-		if repo == "" && forgeTarget.Forge == startRunForgeGitLab {
+		if repo == "" && (forgeTarget.Forge == startRunForgeGitLab || isSpecProvisionStage(resolvedStage)) {
 			repo = forgeTarget.Repo
 		}
 		if repo == "" {
@@ -401,15 +478,8 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 			}
 		}
 
-		// (5) Compose the runner argv via the shared composer so the dispatched
-		// argv is byte-identical to fishhawk_run_stage's for the same input. An
-		// unsupported executor agent refuses here (#5095): this closure's first
-		// run precedes acceptance admission, the record-act and the marker, so the
-		// refusal commits no state and spawns nothing.
-		baseBranch, err := forgeTarget.resolveSpawnBaseBranch(runUUID, in.BaseBranch)
-		if err != nil {
-			return plan, err
-		}
+		// Compose only with the checked directory. The selection and executor
+		// are unchanged by the entitlement refresh.
 		runStageIn := RunStageInput{
 			RunID:         in.RunID,
 			StageID:       in.StageID,
@@ -425,162 +495,14 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		if err != nil {
 			return plan, err
 		}
-		plan.env = append(os.Environ(), "FISHHAWK_API_TOKEN="+r.api.token)
-
-		// (5a') Acceptance provisioning (ADR-086 decision 4 / #3796, #4659).
-		// ONE resolution feeds the gate's decision (5b' below). NOTHING is
-		// appended to the spawn env: a declared provisioner's registry
-		// variables and the legacy FISHHAWK_ACCEPTANCE_PREVIEW_CMD already ride
-		// os.Environ() above, and the runner resolves them itself. There is no
-		// built-in default any more; auto_preview's remaining effect is to
-		// refuse preview_unconfigured when neither a declaration nor the legacy
-		// variable exists. The acceptance-stage conjunct confines the flag: it
-		// is inert on every other stage type.
-		//
-		// LOCAL-ONLY BY CONSTRUCTION (#3321 operator constraint item 2): this
-		// verb's ONLY spawn is dispatchSpawnDetached, an os/exec of the runner
-		// binary on the MCP server's OWN host, so the registry this process
-		// reads is the one the spawned runner inherits.
-		// TestDispatchStage_AutoPreviewCannotReachNonLocalRunnerKind is the
-		// regression alarm if a remote-dispatch branch is ever added here.
-		if in.Stage == "acceptance" {
-			plan.provisioning = resolveAcceptanceProvisioning(r.getenv, resolvedStage.AcceptanceProvisioner)
-			if plan.provisioning.LegacyShadowed {
-				plan.warnings = append(plan.warnings, fmt.Sprintf(
-					"acceptance: the stage's declared target.provisioner %s takes precedence over %s, which is set on this host and ignored for this stage.",
-					plan.provisioning.quotedName(), acceptancePreviewCmdEnv))
-			}
-		}
-		plan.autoPreview = in.AutoPreview && in.Stage == "acceptance"
+		plan.env = env
 		return plan, nil
 	}
-	spawnPlan, err := prepareSpawn()
+	spawnPlan, err := prepareSpawn(env)
 	if err != nil {
 		return nil, DispatchStageOutput{}, err
 	}
 	warnings = append(warnings, spawnPlan.warnings...)
-
-	// (6) Spawn DETACHED — start and return; the runner outlives this call. The
-	// reporter closure binds the backend client + durable handle so the detached
-	// reaper can report a spawn-phase non-zero exit (a runner that died before
-	// registering a terminal stage state) to the backend. A category C report
-	// can fail or lose a race. Verify the stored outcome (#1747).
-	stageUUID, err := uuid.Parse(resolvedStageID)
-	if err != nil {
-		return nil, DispatchStageOutput{}, fmt.Errorf("resolved stage_id %q is not a valid UUID: %w", resolvedStageID, err)
-	}
-
-	// (5b) Acceptance-dispatch admission (#1928). For an acceptance stage, ask
-	// the backend to evaluate the approved plan's short-circuit predicates
-	// BEFORE recording spawn evidence or spawning a runner: an
-	// all-skip-with-basis / empty-criteria plan settles the stage server-side to
-	// a not_validated verdict (#2347), and an out-of-scope plan settles it to an
-	// acceptance_skipped_out_of_scope marker with no verdict at all — either way
-	// with no preview, so spawning a runner would only fail category-C
-	// acceptance_target_unreachable — the #1928 parity gap.
-	// Fail OPEN on a TRANSPORT error (network / 5xx): append a warning and proceed
-	// to record+spawn as today; a short_circuited:false result is the normal no-op
-	// and adds NO warning (the reconciliation binding condition). A 4xx admission
-	// REJECTION (401/403 cross_run_admission / 404 / 422) is NOT a fail-open
-	// condition — it halts with a tool error so a runner never spawns after the
-	// backend rejected the request on authorization grounds (#1928).
-	if in.Stage == "acceptance" {
-		admission, warn, admitErr := r.maybeShortCircuitAcceptance(ctx, runUUID, stageUUID)
-		if admitErr != nil {
-			return nil, DispatchStageOutput{}, admitErr
-		}
-		if warn != "" {
-			warnings = append(warnings, warn)
-		}
-		if admission != nil && admission.ShortCircuited {
-			// The stage settled server-side; record NO spawn evidence and spawn
-			// NO runner. Compose the output from the freshly-settled (terminal)
-			// stage — a fetch failure omits the wait status with a warning.
-			var stageWaitStatus *StageWaitStatus
-			if fetchErr := func() error {
-				fetchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				stages, ferr := r.api.ListRunStages(fetchCtx, runUUID)
-				if ferr != nil {
-					return ferr
-				}
-				// The run row is not in hand at this spawn-path call site, so the
-				// predicted-runtime input is 0 and the derivation takes its
-				// elapsed-based branch (E48.62 / #2489). Deliberate, not an
-				// omission: a freshly dispatched stage has ~0 elapsed, so this
-				// resolves to the floor exactly as it did pre-#2489, and the
-				// operator's NEXT get_run_status poll — which does hold the run
-				// row — carries the derived value. An extra GetRun round-trip
-				// here would buy nothing that poll does not already deliver.
-				stageWaitStatus = stageWaitStatusFor(stages, in.Stage, "", 0, time.Now().UTC())
-				if stageWaitStatus == nil {
-					return fmt.Errorf("stage %s not found in run %s stage list", resolvedStageID, runUUID)
-				}
-				return nil
-			}(); fetchErr != nil {
-				warnings = append(warnings,
-					fmt.Sprintf("post-short-circuit stage fetch failed (stage_wait_status omitted): %v", fetchErr))
-			}
-			warnings = append(warnings, acceptanceShortCircuitWarning(admission, true))
-			return nil, DispatchStageOutput{
-				RunID:           runUUID.String(),
-				StageID:         resolvedStageID,
-				StageWaitStatus: stageWaitStatus,
-				RunURL:          r.api.baseURL + "/runs/" + runUUID.String(),
-				Warnings:        warnings,
-			}, nil
-		}
-
-		// (5b') Acceptance target-identity gate (#1953): a needs_target admission
-		// means the runner would validate against a live target — probe it FROM
-		// THIS HOST BEFORE recording any spawn evidence. Unreachable/stale refuses
-		// here, ahead of the (5a) record-act AND the (5c) host-dispatch marker, so
-		// nothing is recorded and the stage stays awaiting_host_dispatch/pending
-		// for a clean re-dispatch. An UNRESOLVED expected head refuses here too
-		// (#3091, acceptance_expected_head_unresolved) — it used to fall through
-		// with a warning, which let the stage record a verdict bound to no tree.
-		// Every proceed outcome (verified / unverifiable / no hosts /
-		// preview-cmd-set) returns nil and falls through.
-		if refusal, gwarn := r.checkAcceptanceTarget(ctx, admission, acceptanceTargetOpts{
-			workingDir: workingDir, provisioning: spawnPlan.provisioning, autoPreview: spawnPlan.autoPreview,
-		}); refusal != nil {
-			var stageWaitStatus *StageWaitStatus
-			if fetchErr := func() error {
-				fetchCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				stages, ferr := r.api.ListRunStages(fetchCtx, runUUID)
-				if ferr != nil {
-					return ferr
-				}
-				// The run row is not in hand at this spawn-path call site, so the
-				// predicted-runtime input is 0 and the derivation takes its
-				// elapsed-based branch (E48.62 / #2489). Deliberate, not an
-				// omission: a freshly dispatched stage has ~0 elapsed, so this
-				// resolves to the floor exactly as it did pre-#2489, and the
-				// operator's NEXT get_run_status poll — which does hold the run
-				// row — carries the derived value. An extra GetRun round-trip
-				// here would buy nothing that poll does not already deliver.
-				stageWaitStatus = stageWaitStatusFor(stages, in.Stage, "", 0, time.Now().UTC())
-				return nil
-			}(); fetchErr != nil {
-				warnings = append(warnings,
-					fmt.Sprintf("post-needs-target stage fetch failed (stage_wait_status omitted): %v", fetchErr))
-			}
-			warnings = append(warnings, fmt.Sprintf(
-				"acceptance target %q not ready for the merge candidate (%s); NOT recording spawn evidence or spawning a runner that would fail category-C acceptance_target_unreachable. %s",
-				refusal.TargetHost, refusal.Detail, refusal.Remediation))
-			return nil, DispatchStageOutput{
-				RunID:           runUUID.String(),
-				StageID:         resolvedStageID,
-				StageWaitStatus: stageWaitStatus,
-				RunURL:          r.api.baseURL + "/runs/" + runUUID.String(),
-				Warnings:        warnings,
-				NeedsTarget:     refusal,
-			}, nil
-		} else if gwarn != "" {
-			warnings = append(warnings, gwarn)
-		}
-	}
 
 	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
 		_, rerr := r.api.ReportStageFailure(ctx, runUUID, stageUUID, category, reason, detail, exitCode)
@@ -619,7 +541,7 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	// A 409 concurrency_slot_queued (#3964 / ADR-087) is NOT a failure here:
 	// the stage was queued for this host's local concurrency slot and left at
 	// awaiting_host_dispatch. Spawn nothing; hand the dispatch to this
-	// process's slot waiter, which spawns on admission.
+	// process's slot waiter, which checks launch inputs again on admission.
 	hdRes, hderr := r.api.HostDispatchStage(ctx, runUUID, stageUUID)
 	probe := r.stageStateProbe(runUUID, resolvedStageID)
 	if q, queued := asConcurrencySlotQueued(hderr); queued {
@@ -632,9 +554,14 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		// composed base. The waiter has no output channel, so the override
 		// warning is dropped (the runner log is the trace). A prepareSpawn
 		// error is returned unchanged.
+		facts := queuedTargetFacts(admission)
 		return r.queueDispatchForSlot(in, runUUID, stageUUID, workingDir, q, warnings,
 			newQueuedSlotSpec(runUUID, stageUUID, q, r.api, func(admit *HostDispatchResult) (slotSpawnInputs, error) {
-				p, perr := prepareSpawn()
+				env := r.interactiveRunnerEnv()
+				if err := r.recheckQueuedSpec(runUUID, resolvedStage, forgeTarget.Repo, workingDir, facts, env); err != nil {
+					return slotSpawnInputs{}, err
+				}
+				p, perr := prepareSpawn(env)
 				if perr != nil {
 					return p.slotSpawnInputs, perr
 				}
@@ -709,13 +636,32 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	}, nil
 }
 
-// dispatchSpawnPlan is prepareSpawn's result: the spawn inputs plus the
-// warnings and acceptance provisioning resolution the dispatch call reports.
+func (r *runResolver) dispatchNeedsTarget(runID uuid.UUID, stageID string, warnings []string, refusal *AcceptanceNeedsTarget) DispatchStageOutput {
+	out := DispatchStageOutput{
+		RunID: runID.String(), StageID: stageID, RunURL: r.api.baseURL + "/runs/" + runID.String(),
+		NeedsTarget: refusal,
+	}
+	if stageID != "" {
+		status, err := r.postDispatchStageWaitStatus(runID, "acceptance", stageID)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("post-needs-target stage fetch failed (stage_wait_status omitted): %v", err))
+		}
+		out.StageWaitStatus = status
+	}
+	if isSpecProvisionRefusal(refusal.Code) {
+		out.Warnings = append(warnings, refusal.Detail+" "+refusal.Remediation)
+	} else {
+		out.Warnings = append(warnings, fmt.Sprintf(
+			"acceptance target %q not ready for the merge candidate (%s); NOT recording spawn evidence or spawning a runner that would fail category-C acceptance_target_unreachable. %s",
+			refusal.TargetHost, refusal.Detail, refusal.Remediation))
+	}
+	return out
+}
+
+// dispatchSpawnPlan includes any repository detection warnings.
 type dispatchSpawnPlan struct {
 	slotSpawnInputs
-	warnings     []string
-	provisioning acceptanceProvisioning
-	autoPreview  bool
+	warnings []string
 }
 
 // queueDispatchForSlot is the queued arm of fishhawk_dispatch_stage (#3964 /
@@ -770,11 +716,11 @@ func (r *runResolver) postDispatchStageWaitStatus(runUUID uuid.UUID, stage, stag
 
 // queuedAwaitStageNextStep is awaitStageNextStep for a QUEUED dispatch: the
 // same pre-filled fishhawk_await_stage call, whose precondition names the
-// queue and the slot waiter that spawns the runner on admission. Every
+// queue and the slot waiter that prepares the launch on admission. Every
 // host-spawn verb's queued arm returns it (#3969).
 func queuedAwaitStageNextStep(runID, stageID, stage string) *SuggestedAction {
 	next := awaitStageNextStep(runID, stageID, stage)
-	next.Precondition = "the stage is QUEUED for a local concurrency slot (awaiting_concurrency_slot); this session's slot waiter spawns its runner on admission"
+	next.Precondition = "the stage is QUEUED for a local concurrency slot (awaiting_concurrency_slot); this session's slot waiter spawns its runner on admission if launch checks pass"
 	return next
 }
 
