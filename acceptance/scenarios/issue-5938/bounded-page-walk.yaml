@@ -1,0 +1,14 @@
+id: scenario:issue-5938/bounded-page-walk
+statement: An over-budget page of ordinary requests returns more than one item when several fit. Each fishhawk_captain_request list call uses at most two reads and following the returned cursors yields every supported item exactly once in order on stable data.
+verify_hint: Compare list tool results and recorded HTTP requests in the repository-local TestCaptainRequestBudget in backend/internal/mcpserver/captain_request_client_test.go. Check the measured limit on the second GET, its continuation and metadata, and all returned IDs and sequences against the stable collection.
+steps: In the designated read-only candidate 5176d8321 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(Budget)$' ./internal/mcpserver. Require the named checks to run and pass. Check Multiple fitting records, at most two reads per page and exact ordered traversal without duplicates.
+assertions:
+    expected: Multiple fitting records, at most two reads per page and exact ordered traversal without duplicates.
+    observed_at_record: Budget passed including list, walk, changed_mixed_page and cursor_reserve.
+    repro_handle: go test -count=1 -v -run '^TestCaptainRequest(Budget)$' ./internal/mcpserver
+origin:
+    issue: 5938
+    pr: 6670
+    run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
+    head_sha: 5176d8321feb64b7a23774640cb30a9f3f9737f1
+    recorded_at: 2026-12-30T00:33:08Z
