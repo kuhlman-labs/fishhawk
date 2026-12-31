@@ -293,22 +293,44 @@ inventories unrevoked `api_tokens` excluding `mcp:%` subjects, with profile
 exclusions from promotion. It cannot measure `mcp_tokens` or confer
 reporting. Existing `fhm_` credentials keep their ordinary access.
 
-**`enforceAccount` — two checks.** (1) OWNERSHIP (all tiers): a tenanted run
-(`AccountID != ""`) whose account disagrees with the caller's → `403
-account_forbidden`; an untenanted run (`AccountID == ""`) is
-allowed — the NULL-allow window #1830 closes once every row is populated. (2)
-COOKIE ROLE-BOUNDING (write tiers only, resolved OAuth cookie only:
-`SessionID != "" && TokenID == ""`): an empty `AccountID` on a write → `403
-account_unresolved`; with a role provider wired (`Config.AccountRoles`,
-`account.Store.MemberRole`), an `adminWrite` tier requires the `admin` role
-(else `403 insufficient_role`) while `memberWrite` admits `member`/`admin`/
-NULL-role (least privilege). Bearer and mcp identities carry a `TokenID`, so
-role-bounding never fires for them — ownership alone bounds them. A nil
-`AccountRoles` (no database wired) is the untenanted-allow posture:
-role-bounding is skipped, ownership still applies. The role lookup is
-**forge-agnostic** — it strips the `<provider>:` prefix from the identity
-subject generically (`github:`, `gitlab:`, any future forge), never a hard-coded
-literal.
+**Ownership and cookie roles.** `enforceAccount` rejects a tenanted run
+whose account differs from the caller's (403 `account_forbidden`). A run
+without an account still passes ownership. For writes by a resolved cookie
+(`SessionID != "" && TokenID == ""`), a missing account is 403
+`account_unresolved`. An account-bound cookie suffices for `memberWrite`.
+`adminWrite` requires a positive `admin` decision or returns 403
+`insufficient_role`. A database-free server normally resolves no browser
+session. If a custom server resolves one but omits `Config.AccountRoles`,
+it grants neither admin writes nor the admin visibility bypass. Bearer and
+MCP identities remain subject to ownership and their own scope checks.
+
+After credential selection, `bearerAuth` supplies `account.CookieEvidence`
+only for the same authenticated cookie identity. It carries the session and
+user UUIDs, original `cookieAccount` and the value from
+`Session.VerifiedForgeUser`. Bearer, MCP, anonymous and substituted
+principals receive none. Invalid, zero or deleted accounts supply none.
+
+Both `enforceAccount` and `repoFilterFor` pass that context to
+`Config.AccountRoles.MemberRole`. In production `account.Store` checks the
+tenant and joins the exact session, user, account and `admitted_grant_id`.
+The session must be unrevoked, within both expiries and issued at or after
+the active grant's `updated_at`. Provider and current qualified login must
+match. Automatic grants must still satisfy the local policy, including the
+configured role. This check makes no live forge request. A bound grant also
+requires agreement between its holder, the stored session observation and
+verified cookie evidence. An unbound grant still needs its exact link and
+current login.
+
+Only an explicit `admin` on that row qualifies. Missing, orphaned, stale,
+revoked or retired grants and NULL or unknown roles confer no admin access.
+Tenant or storage faults reach either consumer as 503 `service_unavailable`.
+Every otherwise valid pre-deploy cookie keeps member-level access until
+expiry or revocation, even with an exact sign-in observation. Sign in again
+to use admin after deployment, enrollment or promotion. With the mirror
+enabled, losing the bypass can hide runs, campaigns, audit, Captain and
+all-stop reads. Authority to release a stop is separate. See
+[rollout and the required status read](../../../../docs/deploy/self-hosted.md#rolling-out-migration-0144)
+and `TestSessionGrantRole_Postgres`.
 
 **List / export account scoping (filter, not 403).** `GET /v0/runs` bounds its
 page to the caller's account via `ListRunsFilter.AccountID` (SQL `account_id = $
@@ -367,9 +389,8 @@ tests assert filtering under the ordinary test role for exactly that reason.
 **Where the permission comes from.** `Config.RepoVisibility` (the
 `RepoVisibility` interface — `*repoacl.Mirror` in production) mirrors, per
 `(provider, subject, repo)`, the tier `identity.IdentityProvider.PermissionLevel`
-resolved, TTL-gated. The server package does NOT import `repoacl`, the same
-convention `AccountRoles` follows. See `backend/internal/repoacl/README.md` for
-the mirror contract.
+resolved, TTL-gated. See `backend/internal/repoacl/README.md` for the
+mirror contract.
 
 **Resolution, once per request** (`repoFilterFor`). Filtering resolves to a
 `*repoFilter`, or to nil meaning "not applicable" — and nil is nil-safe, so a
@@ -512,7 +533,7 @@ One classifier, two tiers. `approvalCredentialKind(IdentityFrom(ctx))` (`approva
 
 The records on the forge-verified tier keep it; ADR-143 adds the stricter tier and changes none of them. The `session`-only tier sits BEHIND each action's existing subject and `delegated` refusals, which run first and unchanged, so it adds a refusal and never admits what they refuse: an `mcp_run` credential always carries an `mcp:run:` subject and is refused by the agent arm before the kind is read. The closed list of D2 actions and its recorded exclusions are `human_only_actions.go`; the registry has two entries, `server_check_clear` (enforced) and `watch_seat_attach` (`Enforced` false), and the enforced mark is the switch, pinned by `TestHumanOnlyActions_EnforcedSetPinned`. `TestHumanOnlyActions_CompletenessOverAgentRefusals` parses `server`, `captain` and `delegationconfirm` and fails when a function refusing a caller on `isAgentSubject`, `operatorrole.IsTokenSubject` or `captainActorIsAgent`, or on a delegated flag, is in no D2 entry and no exclusion. Concern-side contract: `backend/internal/concern/README.md` § "Server-check provenance slice".
 
-**The four properties the `session` tier rests on** (ADR-143 D1, `human_only_properties_test.go`): (a) a session cookie on `/mcp` reaches no D2 action, because the route refuses an identity without a `TokenID` (`TestHumanOnlyProperty_MCPRefusesSessionCookie`); (b) `auth.Repository.SignIn` has exactly one production caller, `handleForgeCallback` (`TestHumanOnlyProperty_SingleSignInCaller`, an AST scan of `backend/`); (c) no route mints a session from a bearer (`TestHumanOnlyProperty_SessionMintedOnlyByCallback`); (d) neither MCP transport forwards a session cookie (`TestHumanOnlyProperty_MCPRedialForwardsNoCookie`); and (e) a session request for a D2 route without `X-CSRF-Token` is refused by the CSRF middleware, none of the four routes being `csrfExemptPath`, with the same request plus the token as the positive control (`TestHumanOnlyProperty_CSRFGuardsClearRoutes`). A second `SignIn` caller, a bearer-to-session exchange, an MCP transport that forwards cookies or a CSRF exemption for a D2 route breaks the tier and must fail one of these tests.
+**Properties of the `session` tier** (ADR-143 D1, `human_only_properties_test.go`): (a) a session cookie on `/mcp` reaches no D2 action, because the route refuses an identity without a `TokenID` (`TestHumanOnlyProperty_MCPRefusesSessionCookie`); (b) only `handleForgeCallback` calls `AdmissionIssuer.SignIn` in production and only `postgresRepo.SignIn` calls `CreateSession` (`TestHumanOnlyProperty_SingleSignInCaller`, an AST scan of `backend/`); (c) no route mints a session from a bearer (`TestHumanOnlyProperty_SessionMintedOnlyByCallback`); (d) neither MCP transport forwards a session cookie (`TestHumanOnlyProperty_MCPRedialForwardsNoCookie`); and (e) a session request for a D2 route without `X-CSRF-Token` is refused by the CSRF middleware, none of the four routes being `csrfExemptPath`, with the same request plus the token as the positive control (`TestHumanOnlyProperty_CSRFGuardsClearRoutes`). A second `SignIn` caller, a bearer-to-session exchange, an MCP transport that forwards cookies or a CSRF exemption for a D2 route breaks the tier and must fail one of these tests.
 
 **Residual.** A session cookie proves the session's forge identity, not human presence. It is a bearer secret: a process that can read the browser's cookie store, or drive the browser, sends a `session` request with its CSRF token and acts as that human. The tier does not claim to prevent that. A human without a Web UI session, and a deployment with no forge sign-in configured, has no path to a D2 action; ADR-143 accepts both.
 
@@ -2017,20 +2038,29 @@ a `github:`-prefixed subject the GitLab provider could never resolve. An EMPTY
 `Provider` falls back to `github`: rows predating the column read as `""`, and
 that fallback is what keeps a GitHub-only deployment byte-identical.
 
-Consumers were enumerated rather than assumed, and none hard-fails: the
-`repoacl` mirror's cache key takes a MISS that re-resolves live;
-`account.Store.MemberRole` is REPAIRED (a GitLab user currently keys their
-grant under `provider="github"`); `actorKindForSubject` keys only on the
-operator-agent prefix; the approval snapshot identity is likewise repaired; the
-`mcp:run:` prefix branches are unaffected; and no migration constrains a
-subject column's format. Two consequences are named rather than glossed:
-`repoacl.Mirror` holds a SINGLE resolver and uses provider only as a cache key,
-so GitLab-owned rows now reach a GitHub resolver, error, and are absorbed into
-`(false, nil)` plus a WARN — fail-closed, a visibility gap not a security one,
-and provider-ROUTING the mirror is follow-on work; and `ApproverSubject` is a
-dedup JOIN key, so on a deployment that already had GitLab sign-in live a
-user's pre-change `github:` vote and post-change `gitlab:` vote occupy two
-approver slots.
+The mirror keys its cache by provider, login and repository. The role
+store checks the qualified subject against the grant linked at sign-in.
+Changing the user's login cannot select another grant. `ApproverSubject`
+remains a vote deduplication key, so historical `github:` and corrected
+`gitlab:` subjects occupy distinct slots.
+
+**Callback admission (#6656).** After state validation and the paired
+exchange and profile read, a nil resolver takes the denial redirect below.
+Otherwise `handleForgeCallback` requires both `auth.AdmissionResolver` and
+`auth.AdmissionRepository` before resolution can create an automatic grant.
+`ResolveAdmissions` applies the [holder and policy checks](../../auth/README.md)
+and returns eligible invitations first, otherwise automatic matches. A
+resolver error returns 502 `membership_resolution_failed`. An empty result
+logs the denial and redirects with only the reason.
+
+The callback selects the first account in UUID order. It requires nonzero
+account and grant IDs and prepares a request-local issuer with `ForAdmission`.
+After `SignIn`, `StoredAdmission` must match the returned session, its user,
+the selected account and the exact grant. Missing capabilities, an incomplete
+selection, preparation or issuance failure, nil results, blank plaintext or
+a missing or inconsistent receipt return 500 `internal_error`. Refusal may
+clear transient OAuth cookies. Only verified success attempts the nonfatal
+mirror purge and sets session and CSRF cookies (`TestCallbackAdmission`).
 
 ### Captain event identity
 
@@ -2038,8 +2068,8 @@ After cookie authentication, `bearerAuth` carries the parsed, nonzero workspace
 UUID and a value copy of `Session.VerifiedForgeUser` on the request identity.
 A missing, deleted, malformed or zero account yields no observation. Neither
 a provider prefix nor a later sign-in fills a legacy session's missing data.
-Cookie precedence, roles, CSRF and scopes are unchanged. Static, device and
-OAuth AS bearer credentials never supply this observation. The separate
+The observation alone confers no role and changes neither CSRF nor scopes.
+Static, device and OAuth AS bearer credentials never supply it. The separate
 `adr:ratify` binding grants no Captain write scope.
 
 The [Captain handler](crew.md) passes the observation to the same partition.
@@ -2073,9 +2103,12 @@ on a bare `ServeMux` 404 with no explanation. (The companion `GET /favicon.ico
 | `reason` | Branch | What the page says |
 |---|---|---|
 | `no_membership_resolver` | `Config.AuthMembership == nil` | The login gate has no membership resolver wired, so EVERY sign-in is denied. A **deployment-configuration** fault, not a per-user one; the remedy is wiring the database and the workspace profile. |
-| `no_admitting_account` | `len(accountIDs) == 0` | No workspace account admits this login — no invited membership, no auto-join match. Remedies: `FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY`, or an admin invite. |
+| `no_admitting_account` | `len(admissions) == 0` | No eligible grant or automatic match. The page suggests checking `FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY` or asking an admin for an invitation. |
 
-On the `no_admitting_account` branch the callback ALSO logs
+A matching policy alone cannot admit a revoked or conflicting holder.
+Inspect the grant before changing policy.
+
+On the `no_admitting_account` branch the callback also logs
 `oauth sign-in denied: no admitting account` at Info naming, beside the
 authenticated `login`, the **configured** single-tenant profile
 (`configured_provider` / `configured_account_key` / `configured_granularity`),
@@ -2091,6 +2124,8 @@ profile logs a single `single_tenant_profile=unconfigured` marker with no empty
 placeholders. This makes the two first-boot foot-guns (a byte-exact account-key
 casing mismatch; a personal-namespace install left on the default `enterprise`
 granularity) diagnosable from one server-side log line.
+`TestServe_SingleTenantProfileReachesDenialLog` checks the record and the
+reason-only redirect together.
 
 Absent or unrecognized → the generic body naming both remedies. `reason` is
 matched by `parseAccessDeniedReason`, a **closed allow-list, not a
