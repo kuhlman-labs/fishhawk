@@ -1,0 +1,18 @@
+id: scenario:issue-6613/first-check-visible
+statement: For the noisy top-level and nested fixtures with ten logs before the first check, two messages after it and room for three messages per body, the hermetic driver’s CLI output shows each check before its cleanup error and the exact omitted-line count in both the 8192-byte merge-candidate excerpt and the 4096-byte gate-evidence excerpt.
+verify_hint: Inspect the verbose CLI output of the local TestMergeCandidateVerify_OutputLifecycle and TestComposeGateEvidence_NoisyFailure drivers. Compare the stage’s merge_candidate_verify_failure_signal on stderr and the printed gate_evidence.verify_runs[].failures with fixture d. Check names, ten omitted lines per body, message order, redaction and decoded byte lengths.
+steps: |-
+    From the designated read-only candidate root export GOPROXY=off GOFLAGS=-buildvcs=false and tmp=$(mktemp -d). Run cd runner && go test -count=1 -v -run '^TestComposeGateEvidence_NoisyFailure$' ./cmd/fishhawk-runner && (cd .. && cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputLifecycle$' ./cmd/fishhawk-runner)
+    Decode verify_runs[0].failures from synthetic evidence and failures from noisy merge_candidate_verify_failure_signal. Count UTF-8 bytes and compare test names, omission markers, E/A/C order and redaction. Match first merge line to output_saved.path. Check that Both excerpts retain each check before cleanup with ten omitted lines per body and redaction, within 8192 and 4096 bytes respectively.
+assertions:
+    expected: Both excerpts retain each check before cleanup with ten omitted lines per body and redaction, within 8192 and 4096 bytes respectively.
+    observed_at_record: Merge signal 8117 bytes including intact saved path. Gate evidence 4021 bytes without path. Identical failure bodies for TestCutoverInstall, TestReceiptCutoverLocks/down-tight and TestUniqueSites, each with 10 lines omitted and E assertion, A, C in order. PAT redaction marker present. Lifecycle evidence sha256:cdb33c24adc2316efd2f59f2d4a14ae9bed5ac8728577723a1acdbfc3c3dba12. Evidence sha256:4859c6a620d9047b3f169dd4ca1c7114e3da812469946371fff5aca08d7cdd71
+    repro_handle: |-
+        From the designated read-only candidate root export GOPROXY=off GOFLAGS=-buildvcs=false and tmp=$(mktemp -d). Run cd runner && go test -count=1 -v -run '^TestComposeGateEvidence_NoisyFailure$' ./cmd/fishhawk-runner && (cd .. && cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputLifecycle$' ./cmd/fishhawk-runner)
+        Decode verify_runs[0].failures from synthetic evidence and failures from noisy merge_candidate_verify_failure_signal. Count UTF-8 bytes and compare test names, omission markers, E/A/C order and redaction. Match first merge line to output_saved.path.
+origin:
+    issue: 6613
+    pr: 6722
+    run_id: e5031498-f3ea-46d4-b0e3-ef048b43088f
+    head_sha: 660db7fcfb9a9d513f7666a71590b4f14ecd1320
+    recorded_at: 2026-12-31T09:58:52Z

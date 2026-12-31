@@ -1,0 +1,18 @@
+id: scenario:issue-6613/storage-errors-preserve-verdict
+statement: On a write or cleanup error the hermetic stage driver’s stderr shows the corresponding warning. The runner still delivers exactly one failed verify for the same head and exits as it did with a healthy store.
+verify_hint: Compare the verbose TestMergeCandidateVerify_OutputErrors CLI output to the healthy arm. Require merge_candidate_verify_output_write_failed or merge_candidate_verify_output_cleanup_failed on stderr before one merge_candidate_verify_reported with the same head, failed result and verify_failed reason. Compare printed report count and stage exit code.
+steps: |-
+    From the designated read-only candidate root export GOPROXY=off GOFLAGS=-buildvcs=false and tmp=$(mktemp -d). Run cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputLifecycle$' ./cmd/fishhawk-runner && (cd .. && cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputErrors$' ./cmd/fishhawk-runner)
+    In OutputErrors compare the healthy arm with every injected arm. Inspect merge_candidate_verify_output_write_failed or merge_candidate_verify_output_cleanup_failed before merge_candidate_verify_reported, head_sha, result, reason, reports count and stage exit. Compare failure text with save status. Check that Write and cleanup warnings precede exactly one failed verify_failed report for the healthy head with unchanged stage exit.
+assertions:
+    expected: Write and cleanup warnings precede exactly one failed verify_failed report for the healthy head with unchanged stage exit.
+    observed_at_record: Healthy and all ten injected arms used 723372ed7e96a677489340ff3d3e797260f0e942. Seven arms warned output_write_failed and four output_cleanup_failed including one overlap. Each delivered one failed verify_failed report and exited 0. Write failures retained only the normal assertion excerpt. Evidence sha256:2ff030b3f5219b7a60abd06a08b3bac88086823f51aa869722879e774b8ee35e
+    repro_handle: |-
+        From the designated read-only candidate root export GOPROXY=off GOFLAGS=-buildvcs=false and tmp=$(mktemp -d). Run cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputLifecycle$' ./cmd/fishhawk-runner && (cd .. && cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputErrors$' ./cmd/fishhawk-runner)
+        In OutputErrors compare the healthy arm with every injected arm. Inspect merge_candidate_verify_output_write_failed or merge_candidate_verify_output_cleanup_failed before merge_candidate_verify_reported, head_sha, result, reason, reports count and stage exit. Compare failure text with save status.
+origin:
+    issue: 6613
+    pr: 6722
+    run_id: e5031498-f3ea-46d4-b0e3-ef048b43088f
+    head_sha: 660db7fcfb9a9d513f7666a71590b4f14ecd1320
+    recorded_at: 2026-12-31T09:58:52Z
