@@ -32,7 +32,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -193,11 +192,11 @@ func nextAgentKillIndex(ctx context.Context, repoDir, prefix string) (int, error
 	return maxN + 1, nil
 }
 
-// akGit runs `git -C repoDir <args>` with extraEnv layered on the process env
+// akGit runs `git -C repoDir <args>` with extraEnv layered on the filtered Git env
 // and returns trimmed stdout.
 func akGit(ctx context.Context, repoDir string, extraEnv []string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoDir}, args...)...)
-	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Env: extraEnv},
+		append([]string{"-C", repoDir}, args...)...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

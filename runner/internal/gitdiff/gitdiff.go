@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/constraint"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 )
 
 // maxPatchBytes caps the unified-diff hunk text captured by RunPatch
@@ -64,18 +65,7 @@ func (r *Runner) Run(ctx context.Context, baseRef, repoDir string) (constraint.D
 		return constraint.Diff{}, fmt.Errorf("gitdiff: repoDir required")
 	}
 
-	binary := r.Binary
-	if binary == "" {
-		binary = "git"
-	}
-	cmdFn := r.Cmd
-	if cmdFn == nil {
-		cmdFn = exec.CommandContext
-	}
-
-	args := []string{"diff", "--cached", "--name-status", "-z", baseRef}
-	cmd := cmdFn(ctx, binary, args...)
-	cmd.Dir = repoDir
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Dir: repoDir, Binary: r.Binary, Cmd: r.Cmd}, "diff", "--cached", "--name-status", "-z", baseRef)
 
 	out, err := cmd.Output()
 	if err != nil {
@@ -121,18 +111,7 @@ func (r *Runner) MergeBase(ctx context.Context, baseRef, repoDir string) (string
 		return "", fmt.Errorf("gitdiff: repoDir required")
 	}
 
-	binary := r.Binary
-	if binary == "" {
-		binary = "git"
-	}
-	cmdFn := r.Cmd
-	if cmdFn == nil {
-		cmdFn = exec.CommandContext
-	}
-
-	args := []string{"merge-base", baseRef, "HEAD"}
-	cmd := cmdFn(ctx, binary, args...)
-	cmd.Dir = repoDir
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Dir: repoDir, Binary: r.Binary, Cmd: r.Cmd}, "merge-base", baseRef, "HEAD")
 
 	out, err := cmd.Output()
 	if err != nil {
@@ -174,18 +153,7 @@ func (r *Runner) RunPatch(ctx context.Context, baseRef, repoDir string) (patch s
 		return "", false, fmt.Errorf("gitdiff: repoDir required")
 	}
 
-	binary := r.Binary
-	if binary == "" {
-		binary = "git"
-	}
-	cmdFn := r.Cmd
-	if cmdFn == nil {
-		cmdFn = exec.CommandContext
-	}
-
-	args := []string{"diff", "--cached", baseRef}
-	cmd := cmdFn(ctx, binary, args...)
-	cmd.Dir = repoDir
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Dir: repoDir, Binary: r.Binary, Cmd: r.Cmd}, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--cached", baseRef)
 
 	out, err := cmd.Output()
 	if err != nil {

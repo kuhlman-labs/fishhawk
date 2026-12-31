@@ -32,6 +32,7 @@ func newSignerRun(t *testing.T) *signerRun {
 	r.repo, r.bare, _ = verifiedTreeRepo(t)
 	r.dir = installTestSigner(t, r.repo, `
 echo call >> "$dir/calls"
+if test -n "${UNLISTED_SIGNER_TEST-}${GH_TOKEN-}"; then echo leaked >> "$dir/leaks"; fi
 if test ! -e "$dir/unlocked"; then
   echo private-signer-diagnostic >&2
   exit 1
@@ -141,6 +142,36 @@ func (r *signerRun) unpublished(t *testing.T, hooks int) {
 
 func TestRun_SignerRecovery(t *testing.T) {
 	r := newSignerRun(t)
+	// The host signing choice lives in the fixture global config. Accidentally
+	// applying the gate's /dev/null config pins here would disable it.
+	t.Setenv("GIT_CONFIG_GLOBAL", r.dir+"/global")
+	tgit(t, r.repo, "config", "--global", "maintenance.auto", "false")
+	tgit(t, r.repo, "config", "--global", "commit.gpgsign", "true")
+	tgit(t, r.repo, "config", "--unset", "commit.gpgsign")
+	t.Setenv("UNLISTED_SIGNER_TEST", "canary")
+	t.Setenv("GH_TOKEN", "synthetic")
+	t.Setenv("GOBIN", r.dir)
+	t.Setenv("CC", "fixture-cc")
+	t.Setenv("CXX", "fixture-cxx")
+	t.Setenv("CGO_CFLAGS", "-DFIXTURE")
+	t.Setenv("GOFLAGS", "-trimpath")
+	t.Setenv("GOPROXY", "https://fixture:secret@proxy.invalid/modules,direct")
+	signerScript(t, r.dir+"/tool", `printf '%s|%s|%s|%s|%s\n' "$CC" "$CXX" "$CGO_CFLAGS" "$GOFLAGS" "$GOPROXY"`)
+	signerScript(t, r.repo+"/.git/hooks/pre-commit", fmt.Sprintf(`
+dir=%q
+echo hook >> "$dir/hooks"
+if test -n "${UNLISTED_SIGNER_TEST-}${GH_TOKEN-}" || git config --get-regexp '^http.*extraheader$' >/dev/null; then
+ echo leaked >> "$dir/leaks"
+fi
+"$GOBIN/tool" >> "$dir/tools"`, r.dir))
+	installGitRecorder(t, r.dir, `
+case " $* " in
+ *" config --type=bool "*|*" commit-tree -S "*|*" mktree "*|*" status --porcelain "*)
+  if test -n "${CC-}${CXX-}${CGO_CFLAGS-}${GOBIN-}${GOFLAGS-}${GOPROXY-}"; then echo tools >> "$dir/leaks"; fi
+  echo "$*" >> "$dir/commands" ;;
+ *" commit --signoff "*|*" commit --no-verify "*|*" reset --soft "*|*" checkout -"*|*" push "*)
+  echo "$*" >> "$dir/commands" ;;
+esac`)
 	r.onSleep = func(d time.Duration) {
 		if d >= 2*time.Minute {
 			mustWrite(t, r.dir+"/unlocked", "")
@@ -153,6 +184,30 @@ func TestRun_SignerRecovery(t *testing.T) {
 		}
 	}
 	r.run(t, exitOK)
+	if n := r.count(t, "hooks"); n != 1 {
+		t.Fatalf("pre-commit calls = %d, want 1", n)
+	}
+	remote := tgit(t, r.bare, "rev-list", "--all", "^main")
+	if len(strings.Fields(remote)) != 1 || tgit(t, r.bare, "rev-parse", remote+"^{tree}") != strings.TrimSpace(signerFile(t, r.dir+"/gates")) ||
+		!strings.Contains(tgit(t, r.bare, "log", "-1", "--format=%B", remote), "Signed-off-by: "+gitops.DefaultAuthorName) {
+		t.Fatal("remote is not the single signed-off verified change")
+	}
+	allowed := r.dir + "/allowed"
+	mustWrite(t, allowed, gitops.DefaultAuthorEmail+" "+signerFile(t, r.dir+"/key.pub"))
+	if !strings.Contains(tgit(t, r.bare, "cat-file", "commit", remote), "gpgsig -----BEGIN SSH SIGNATURE-----") {
+		t.Fatal("published commit missing SSH signature")
+	}
+	tgit(t, r.bare, "-c", "gpg.ssh.allowedSignersFile="+allowed, "verify-commit", remote)
+	if r.count(t, "leaks") != 0 {
+		t.Fatal("signer or hook saw a secret, or other Git children received hook tools")
+	}
+	if got := signerFile(t, r.dir+"/tools"); got != "fixture-cc|fixture-cxx|-DFIXTURE|-trimpath|https://proxy.invalid/modules,direct\n" {
+		t.Fatalf("hook tool output = %q", got)
+	}
+	commands := signerFile(t, r.dir+"/commands")
+	for _, op := range []string{"config --type=bool", "commit-tree -S", "mktree", "status --porcelain", "commit --signoff", "commit --no-verify", "reset --soft", "checkout -", "push "} {
+		assertRecordedGitPolicy(t, commands, op, op == "commit --signoff" || op == "push ", op == "commit --signoff" || op == "config --type=bool" || op == "commit-tree -S")
+	}
 	if mintedWhileLocked || r.agent.callIdx != 1 || r.count(t, "gates") != 1 || r.count(t, "hooks") != 1 || r.count(t, "calls") != 5 || len(r.fu.gotPRCalls) != 1 || r.fu.gotPRArgs.Outcome != "" {
 		t.Fatalf("minted locked %v, agents %d gates %d hooks %d signatures %d reports %d\n%s", mintedWhileLocked, r.agent.callIdx, r.count(t, "gates"), r.count(t, "hooks"), r.count(t, "calls"), len(r.fu.gotPRCalls), r.log.String())
 	}
@@ -171,14 +226,6 @@ func TestRun_SignerRecovery(t *testing.T) {
 	if !cleared || strings.Contains(r.log.String(), "private-signer-diagnostic") {
 		t.Fatalf("missing progress or leaked diagnostics:\n%s", r.log.String())
 	}
-	remote := tgit(t, r.bare, "rev-list", "--all", "^main")
-	if len(strings.Fields(remote)) != 1 || tgit(t, r.bare, "rev-parse", remote+"^{tree}") != strings.TrimSpace(signerFile(t, r.dir+"/gates")) ||
-		!strings.Contains(tgit(t, r.bare, "log", "-1", "--format=%B", remote), "Signed-off-by: "+gitops.DefaultAuthorName) {
-		t.Fatal("remote is not the single signed-off verified change")
-	}
-	allowed := r.dir + "/allowed"
-	mustWrite(t, allowed, gitops.DefaultAuthorEmail+" "+signerFile(t, r.dir+"/key.pub"))
-	tgit(t, r.bare, "-c", "gpg.ssh.allowedSignersFile="+allowed, "verify-commit", remote)
 }
 
 func TestRun_SignerFastPaths(t *testing.T) {

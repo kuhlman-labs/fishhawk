@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -28,11 +29,148 @@ var maintenancePins = [][2]string{{"maintenance.auto", "false"}, {"gc.auto", "0"
 // gitConfigCountVar is git's command-scope config entry count (git >= 2.31).
 const gitConfigCountVar = "GIT_CONFIG_COUNT"
 
-// ConfigEnv returns GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n
-// entries carrying maintenancePins followed by extra, indexed from 0. Appended
-// after an environ, the set REPLACES any inherited command-scope config (the
-// child sees only these entries), which is what an authenticated remote op
-// wants: its extraheader reset+set must not be shadowed by an inherited set.
+// CommandPolicy selects exceptions at the owning operation. Ordinary Git
+// (including partial-clone reads, filters and authenticated transports) keeps
+// credential helpers. Only previously protected operations reset them.
+type CommandPolicy uint8
+
+// Ordinary, Materialize and Transport share the same seven settings.
+// Distinct names keep the intent explicit at each call site.
+const (
+	Ordinary    CommandPolicy = iota
+	Materialize               // checkout, hard reset, apply and worktree add
+	Transport                 // fetch and network ls-remote
+	SignerProbe               // signing configuration and signed commit-tree
+	FinalCommit
+	OrdinaryPush
+	Strict // conflict resolution, acceptance commit and guarded publication
+)
+
+// CommandOptions describes one Git invocation. Env contains only explicit
+// runner additions (identity, private index, locale, hook tools or auth).
+type CommandOptions struct {
+	Dir, Binary string
+	Cmd         func(context.Context, string, ...string) *exec.Cmd
+	Policy      CommandPolicy
+	Env         []string
+}
+
+// NewCommand builds a single-use Git child. The zero value runs ordinary
+// hardened Git from PATH. Inherited GIT_CONFIG_PARAMETERS is never selected,
+// since Git applies it after counted settings, including auth and maintenance.
+// Construction failures surface through Run or Output without invoking
+// even an injected command factory.
+func NewCommand(ctx context.Context, opts CommandOptions, args ...string) *exec.Cmd {
+	env, err := commandEnv(os.Environ(), opts.Env)
+	if err != nil {
+		return &exec.Cmd{Err: err, Env: []string{}}
+	}
+	factory := opts.Cmd
+	if factory == nil {
+		factory = exec.CommandContext
+	}
+	cmd := factory(ctx, orDefault(opts.Binary, "git"), append(commandPrefix(opts.Policy), args...)...)
+	cmd.Dir, cmd.Env = opts.Dir, env
+	return cmd
+}
+
+func commandPrefix(policy CommandPolicy) []string {
+	pairs := HardeningArgs()
+	prefix := pairs[:0]
+	for len(pairs) > 0 {
+		key, _, _ := strings.Cut(pairs[1], "=")
+		omit := key == "credential.helper" && policy != Strict ||
+			key == "core.hooksPath" && (policy == FinalCommit || policy == OrdinaryPush) ||
+			key == "commit.gpgsign" && (policy == FinalCommit || policy == SignerProbe)
+		if !omit {
+			prefix = append(prefix, pairs[:2]...)
+		}
+		pairs = pairs[2:]
+	}
+	return prefix
+}
+
+// configSlot recognizes only canonical, active Git command-scope slots.
+func configSlot(key string, count int) (string, int, bool) {
+	for _, prefix := range []string{"GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"} {
+		if raw, ok := strings.CutPrefix(key, prefix); ok {
+			n, err := strconv.Atoi(raw)
+			return prefix, n, err == nil && n >= 0 && n < count && strconv.Itoa(n) == raw
+		}
+	}
+	return "", 0, false
+}
+
+func gitEnvAllowed(key string, count int) bool {
+	switch key {
+	case "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "TERM", "TZ", "LANG",
+		"SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "SSH_SK_PROVIDER",
+		"GNUPGHOME", "GPG_TTY", "GPG_AGENT_INFO", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+		"DBUS_SESSION_BUS_ADDRESS", "KRB5CCNAME", "KRB5_CONFIG",
+		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", gitConfigCountVar,
+		"GIT_SSH_COMMAND", "GIT_SSH", "GIT_SSH_VARIANT", "GIT_ALLOW_PROTOCOL", "GIT_PROTOCOL_FROM_USER",
+		"GIT_LFS_SKIP_SMUDGE", "GIT_PROXY_COMMAND", "GIT_HTTP_PROXY_AUTHMETHOD",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+		"GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_CERT", "GIT_SSL_KEY",
+		"GIT_SSL_CERT_PASSWORD_PROTECTED", "GIT_PROXY_SSL_CAINFO", "GIT_PROXY_SSL_CERT", "GIT_PROXY_SSL_KEY":
+		return true
+	}
+	_, _, active := configSlot(key, count)
+	return active || strings.HasPrefix(key, "LC_") || strings.HasPrefix(key, "XDG_")
+}
+
+func commandEnv(parent, extra []string) ([]string, error) {
+	count, err := inheritedConfigCount(parent)
+	if err != nil {
+		return nil, err
+	}
+	base := make([]string, 0, len(parent))
+	for _, entry := range parent {
+		key, _, _ := strings.Cut(entry, "=")
+		if gitEnvAllowed(key, count) {
+			base = append(base, entry)
+		}
+	}
+	env, err := AppendConfigEnv(base)
+	if err != nil {
+		return nil, err
+	}
+
+	// ConfigEnv is a standalone set starting at zero. Append its active
+	// entries after the operator's set, skipping just its maintenance prefix.
+	n, err := inheritedConfigCount(extra)
+	if err != nil {
+		return nil, err
+	}
+	offset := 0
+	if n >= len(maintenancePins) && maintenancePinsTrailing(extra, len(maintenancePins)) {
+		offset = len(maintenancePins)
+	}
+	if !maintenancePinsTrailing(base, count) {
+		count += len(maintenancePins)
+	}
+	for _, entry := range extra {
+		key, value, _ := strings.Cut(entry, "=")
+		switch {
+		case key == gitConfigCountVar || key == "GIT_CONFIG_PARAMETERS":
+			continue
+		case strings.HasPrefix(key, "GIT_CONFIG_KEY_"), strings.HasPrefix(key, "GIT_CONFIG_VALUE_"):
+			if prefix, i, ok := configSlot(key, n); ok && i >= offset {
+				env = append(env, prefix+strconv.Itoa(count+i-offset)+"="+value)
+			}
+		default:
+			env = append(env, entry)
+		}
+	}
+	if n > offset {
+		env = append(env, gitConfigCountVar+"="+strconv.Itoa(count+n-offset))
+	}
+	return append(env, NonInteractiveEnv()...), nil
+}
+
+// ConfigEnv returns a standalone command-scope set starting at zero.
+// NewCommand composes it with inherited settings before execution.
 func ConfigEnv(extra ...[2]string) []string {
 	entries := make([][2]string, 0, len(maintenancePins)+len(extra))
 	entries = append(append(entries, maintenancePins...), extra...)

@@ -251,7 +251,7 @@ func (p *Pusher) revertSnapshotted(ctx context.Context, repoDir string, paths []
 		if err := p.run(ctx, repoDir, "clean", "--force", "--quiet", "-d"); err != nil {
 			return err
 		}
-		return p.run(ctx, repoDir, "reset", "--hard", "-q")
+		return p.withPolicy(Materialize).run(ctx, repoDir, "reset", "--hard", "-q")
 	}
 	pathspec := append([]string{"--"}, paths...)
 	if err := p.run(ctx, repoDir, append([]string{"reset", "-q"}, pathspec...)...); err != nil {
@@ -267,7 +267,7 @@ func (p *Pusher) revertSnapshotted(ctx context.Context, repoDir string, paths []
 	if modified == "" {
 		return nil
 	}
-	_, err = p.runStdinEnv(ctx, repoDir, nil, modified, "checkout-index", "-z", "--force", "--stdin")
+	_, err = p.withPolicy(Materialize).runStdinEnv(ctx, repoDir, nil, modified, "checkout-index", "-z", "--force", "--stdin")
 	return err
 }
 
@@ -290,13 +290,13 @@ func (p *Pusher) RestoreSnapshot(ctx context.Context, repoDir string, snap Snaps
 	if snap.SHA == "" {
 		return errors.New("gitops: restore snapshot: empty snapshot SHA")
 	}
-	applyErr := p.run(ctx, repoDir, "stash", "apply", snap.SHA)
+	applyErr := p.withPolicy(Materialize).run(ctx, repoDir, "stash", "apply", snap.SHA)
 	if applyErr == nil {
 		return nil
 	}
 	unmerged, lsErr := p.runOut(ctx, repoDir, "ls-files", "--unmerged")
 	if lsErr != nil {
-		if resetErr := p.run(ctx, repoDir, "reset", "--hard"); resetErr != nil {
+		if resetErr := p.withPolicy(Materialize).run(ctx, repoDir, "reset", "--hard"); resetErr != nil {
 			return fmt.Errorf("gitops: restore snapshot %s (conflict detection via ls-files failed: %v; best-effort reset --hard also failed: %v): %w", snap.SHA, lsErr, resetErr, applyErr)
 		}
 		return fmt.Errorf("gitops: restore snapshot %s (conflict detection via ls-files failed: %v; working tree reset to HEAD): %w", snap.SHA, lsErr, applyErr)
@@ -306,14 +306,14 @@ func (p *Pusher) RestoreSnapshot(ctx context.Context, repoDir string, snap Snaps
 	}
 	conflictPaths := unmergedConflictPaths(unmerged)
 	var conflictHunks string
-	if d, derr := p.runOut(ctx, repoDir, "diff"); derr == nil {
+	if d, derr := p.runOut(ctx, repoDir, "diff", "--no-color", "--no-ext-diff", "--no-textconv"); derr == nil {
 		conflictHunks = truncateCapture(d)
 	}
-	if err := p.run(ctx, repoDir, "reset", "--hard"); err != nil {
+	if err := p.withPolicy(Materialize).run(ctx, repoDir, "reset", "--hard"); err != nil {
 		return fmt.Errorf("gitops: reset --hard after conflicted snapshot restore %s: %w", snap.SHA, err)
 	}
 	var stashPatch string
-	if sp, serr := p.runOut(ctx, repoDir, "stash", "show", "-p", snap.SHA); serr == nil {
+	if sp, serr := p.runOut(ctx, repoDir, "stash", "show", "-p", "--no-color", "--no-ext-diff", "--no-textconv", snap.SHA); serr == nil {
 		stashPatch = truncateCapture(sp)
 	}
 	return &BaseRebaseConflictError{
@@ -373,21 +373,7 @@ func (p *Pusher) refOp(ctx context.Context, repoDir string, gitArgs ...string) e
 // of update-index and checkout-index. It carries the same non-interactive and
 // maintenance pins and goes through the same p.Cmd seam.
 func (p *Pusher) runStdinEnv(ctx context.Context, dir string, env []string, stdin string, gitArgs ...string) (string, error) {
-	base, err := AppendConfigEnv(append(os.Environ(), NonInteractiveEnv()...))
-	if err != nil {
-		return "", fmt.Errorf("git %s: %w", strings.Join(gitArgs, " "), err)
-	}
-	binary := p.Binary
-	if binary == "" {
-		binary = "git"
-	}
-	cmdFn := p.Cmd
-	if cmdFn == nil {
-		cmdFn = exec.CommandContext
-	}
-	cmd := cmdFn(ctx, binary, gitArgs...)
-	cmd.Dir = dir
-	cmd.Env = append(base, env...)
+	cmd := p.command(ctx, dir, env, gitArgs...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
