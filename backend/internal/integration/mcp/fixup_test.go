@@ -943,6 +943,7 @@ func TestE2E_Fixup_AllowCreateFoldsIntoEffectiveScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateStage plan: %v", err)
 	}
+	finishPlan(t, ctx, fx.runRepo, planStage.ID)
 	planContent, err := json.Marshal(map[string]any{
 		"plan_version": "standard_v1",
 		"summary":      "scoped plan",

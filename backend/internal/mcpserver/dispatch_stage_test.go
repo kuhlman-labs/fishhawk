@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +24,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // The dispatch tests reuse the shared withFakeRunner / captureArgv /
@@ -2503,8 +2509,8 @@ func TestDispatchStage_AutoPreviewTextIsToolNeutral(t *testing.T) {
 		if strings.Contains(txt, "scripts/dev preview") {
 			t.Errorf("text names scripts/dev preview: %q", txt)
 		}
-		if !strings.Contains(txt, "target.provisioner") || !strings.Contains(txt, "preview_unconfigured") {
-			t.Errorf("text does not name target.provisioner and preview_unconfigured: %q", txt)
+		if !strings.Contains(txt, "target.provision takes precedence") || !strings.Contains(txt, "target.provisioner") || !strings.Contains(txt, "preview_unconfigured") {
+			t.Errorf("update dispatch_stage.go AutoPreview and tool description for spec precedence and legacy preview refusals: %q", txt)
 		}
 	}
 }
@@ -3421,5 +3427,652 @@ func TestDispatchStage_LegacyShadowWarns(t *testing.T) {
 	}
 	if strings.Contains(joined, "SENTINEL") {
 		t.Errorf("warnings carry command text: %q", joined)
+	}
+}
+
+// Use the same accepting backend and recording spawner for both detached
+// verbs. Supply the acts route the general fake lacks, and let the next
+// drive poll observe completion after a launch or server settlement.
+type detachedSpecCase struct {
+	fb     *fakeBackend
+	srv    *httptest.Server
+	in     RunStageInput
+	health *int64
+	acts   atomic.Int32
+	rec    *queuedSpawnLog
+}
+
+func newDetachedSpecCase(t *testing.T) *detachedSpecCase {
+	t.Helper()
+	fb, srv, in, hits := seedSpecDispatch(t, "enabled")
+	in.BaseBranch = "main"
+	id := uuid.MustParse(in.RunID)
+	rec, _ := queuedRunStageSeams(t)
+	c := &detachedSpecCase{fb: fb, in: in, health: hits, rec: rec}
+	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && req.URL.Path == "/v0/runs/"+in.RunID+"/auto-drive/acts" {
+			c.acts.Add(1)
+			_ = json.NewEncoder(w).Encode(RecordAutoDriveActResult{})
+			return
+		}
+		if req.URL.Path == "/v0/runs/"+in.RunID {
+			fb.mu.Lock()
+			st := fb.stagesByRun[id][1]
+			if st.State == "succeeded" || len(rec.snapshot()) != 0 && st.State == "dispatched" {
+				run := fb.getRunByID[id]
+				run.State = "succeeded"
+				fb.getRunByID[id] = run
+			}
+			fb.mu.Unlock()
+		}
+		srv.Config.Handler.ServeHTTP(w, req)
+	}))
+	t.Cleanup(c.srv.Close)
+	return c
+}
+
+func (c *detachedSpecCase) dispatch(ctx context.Context, r *runResolver, auto bool) (DispatchStageOutput, error) {
+	in := c.in
+	_, out, err := r.dispatchStage(ctx, nil, DispatchStageInput{
+		RunID: in.RunID, StageID: in.StageID, Stage: in.Stage, Workflow: in.Workflow, WorkingDir: in.WorkingDir,
+		GitHubRepo: in.GitHubRepo, BaseBranch: in.BaseBranch, AutoPreview: auto,
+	})
+	return out, err
+}
+
+func TestDispatchStage_SpecProvision(t *testing.T) {
+	detachedSpecChecks(t, false)
+}
+
+type detachedSpecScenario struct {
+	name, code string
+}
+
+type detachedSpecDirs struct {
+	dir, link, wrong string
+}
+
+func detachedSpecChecks(t *testing.T, drive bool) {
+	t.Helper()
+	const (
+		off      = "spec_provisioner_capability_missing"
+		denied   = "acceptance_provisioner_not_enabled"
+		mismatch = "acceptance_provisioner_checkout_mismatch"
+		host     = "acceptance_target_unverifiable"
+		head     = "acceptance_expected_head_unresolved"
+	)
+	dir := specProvisionCheckout(t, specDispatchRepo)
+	wrong := specProvisionCheckout(t, "Other/ORIGIN_CANARY")
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []detachedSpecScenario{
+		{"denied", denied}, {"supply_off", off}, {"wrong_origin", mismatch}, {"unusable", mismatch},
+		{"missing_host", host}, {"unresolved_head", head}, {"success", ""}, {"inherited", ""},
+		{"order_off", off}, {"order_denied", denied}, {"order_host", host}, {"order_head", head}, {"order_checkout", mismatch},
+		{"fresh_denied", denied}, {"fresh_enabled", ""}, {"connection_fresh_denied", denied},
+		{"connection_off", off}, {"connection_denied", denied}, {"connection_wrong_origin", mismatch}, {"connection_success", ""},
+		{"connection_running", ""}, {"connection_succeeded", ""}, {"connection_failed", ""}, {"connection_legacy_park", ""},
+		{"noop_off", off}, {"noop_denied", denied}, {"noop_wrong_origin", mismatch}, {"noop_success", ""},
+		{"hard_4xx", ""}, {"unbound_matching_cwd", mismatch}, {"unbound_denied", denied}, {"unbound_head", head},
+		{"short_circuit_no_working_dir", ""}, {"short_circuit_no_binary", ""}, {"short_circuit_bound_http", ""},
+		{"http_omitted", mismatch}, {"child", mismatch}, {"redacted_child", mismatch}, {"http_denied", denied}, {"http_off", off},
+		{"conflict", ""}, {"outside", ""}, {"relative", ""}, {"unreadable", ""}, {"nonlocal", ""},
+		{"wrong_stage", ""}, {"earlier_stage", ""}, {"http_auto_id", mismatch}, {"symlink", ""}, {"unsupported_executor", ""}, {"no_binary", ""},
+	} {
+		if drive && (tc.name == "wrong_stage" || tc.name == "unsupported_executor") || !drive && tc.name == "earlier_stage" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := detachedSpecDirs{dir: dir, link: link, wrong: wrong}
+			if drive {
+				tc.check(t, dirs, true, false)
+				return
+			}
+			for _, auto := range []bool{false, true} {
+				t.Run(fmt.Sprintf("auto_preview=%t", auto), func(t *testing.T) { tc.check(t, dirs, false, auto) })
+			}
+		})
+	}
+}
+
+func (tc detachedSpecScenario) check(t *testing.T, dirs detachedSpecDirs, drive, auto bool) {
+	dir, link, wrong := dirs.dir, dirs.link, dirs.wrong
+	t.Helper()
+	t.Setenv(specProvisionersEnv, "1")
+	t.Setenv(acceptancePreviewCmdEnv, "true # HOOK_CANARY")
+	t.Setenv("FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD", "true # REGISTRY_CANARY")
+	c := newDetachedSpecCase(t)
+	fb, in := c.fb, &c.in
+	id, sid := uuid.MustParse(in.RunID), uuid.MustParse(in.StageID)
+	run := fb.getRunByID[id]
+	st := &fb.stagesByRun[id][1]
+	st.AcceptanceProvisioner = "sandbox"
+	r := newResolver(c.srv, nil)
+	in.WorkingDir = link
+	if strings.HasSuffix(tc.name, "off") {
+		t.Setenv(specProvisionersEnv, "0")
+	}
+	if strings.HasSuffix(tc.name, "denied") {
+		st.AcceptanceProvisionEntitlement = "not_enabled"
+	}
+	if strings.HasSuffix(tc.name, "wrong_origin") {
+		in.WorkingDir, in.GitHubRepo = wrong, "Other/ORIGIN_CANARY"
+	}
+	if strings.HasPrefix(tc.name, "order_") {
+		in.WorkingDir = wrong
+		if tc.name == "order_off" {
+			st.AcceptanceProvisionEntitlement = "not_enabled"
+		}
+		if tc.name != "order_checkout" {
+			fb.admissionExpectedHeadSHA = ""
+		}
+		if tc.name != "order_checkout" && tc.name != "order_head" {
+			fb.admissionTargetHosts = nil
+		}
+	}
+	settle := strings.HasPrefix(tc.name, "short_circuit")
+	if settle {
+		fb.admissionShortCircuit = true
+		st.AcceptanceProvisionEntitlement = "not_enabled"
+		t.Setenv(specProvisionersEnv, "0")
+	}
+	if strings.HasPrefix(tc.name, "unbound") || tc.name == "short_circuit_no_working_dir" {
+		in.WorkingDir = ""
+		t.Chdir(dir)
+	}
+	if strings.HasPrefix(tc.name, "noop_") {
+		fb.admissionNeedsTarget = false
+	}
+	connection := strings.HasPrefix(tc.name, "connection_")
+	noPost := false
+	wantErr := ""
+	wantState := "awaiting_host_dispatch"
+	switch tc.name {
+	case "fresh_denied", "fresh_enabled":
+		verdict := st.AcceptanceProvisionEntitlement
+		st.AcceptanceProvisionEntitlement, st.AcceptanceProvisioner = "", ""
+		// Only the last same-ID read sees the verdict. The earlier
+		// sibling and self-host reads must not drive this case.
+		before := 3
+		if drive {
+			before = 1
+		}
+		fb.stagesFlip = func(_ uuid.UUID, n int) {
+			if n == before {
+				st.AcceptanceProvisionEntitlement = verdict
+			}
+		}
+	case "connection_fresh_denied", "connection_legacy_park":
+		st.AcceptanceProvisionEntitlement, st.AcceptanceProvisioner = "", ""
+		if tc.name == "connection_legacy_park" {
+			wantErr = "not dispatchable"
+		}
+	case "connection_running", "connection_succeeded", "connection_failed":
+		t.Setenv(specProvisionersEnv, "0")
+		wantState = strings.TrimPrefix(tc.name, "connection_")
+		wantErr = "not dispatchable"
+	case "unusable":
+		in.WorkingDir = t.TempDir()
+	case "missing_host":
+		fb.admissionTargetHosts = nil
+	case "unresolved_head", "unbound_head":
+		fb.admissionExpectedHeadSHA = ""
+	case "inherited", "short_circuit_bound_http":
+		run.WorkingDir, in.WorkingDir = link, ""
+		r.httpTransport, r.allowedRoots = true, []string{dir}
+	case "http_omitted", "child", "redacted_child", "http_off", "http_denied", "wrong_stage", "earlier_stage", "nonlocal", "unreadable", "http_auto_id":
+		in.WorkingDir, fb.admissionShortCircuit, noPost = "", true, true
+		r.httpTransport = true
+		switch tc.name {
+		case "child", "redacted_child":
+			r.httpTransport = false
+			parent := uuid.NewString()
+			if tc.name == "child" {
+				run.DecomposedFrom = &parent
+			} else {
+				run.DecomposedFromRedacted = true
+			}
+		case "nonlocal":
+			run.RunnerKind, wantErr = "github_actions", "working_dir is required"
+		case "unreadable":
+			fb.getStatus, wantErr = 500, "cannot read run"
+		case "http_auto_id":
+			in.StageID = ""
+		case "wrong_stage":
+			in.StageID, wantErr = uuid.NewString(), "working_dir is required"
+		case "earlier_stage":
+			fb.stagesByRun[id][0].State, wantErr = "pending", "working_dir is required"
+		}
+	case "conflict":
+		run.WorkingDir, noPost, wantErr = dir, true, "conflict"
+	case "relative", "outside", "symlink":
+		root := t.TempDir()
+		noPost, r.httpTransport, r.allowedRoots, wantErr = true, true, []string{root}, "path_outside_allowed_roots"
+		in.WorkingDir = dir
+		if tc.name == "symlink" {
+			in.WorkingDir = filepath.Join(root, "escape")
+			if err := os.Symlink(dir, in.WorkingDir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.name == "relative" {
+			in.WorkingDir = "relative"
+		}
+	case "hard_4xx":
+		fb.admissionStatus, wantErr = 403, "acceptance-admission rejected"
+	case "unsupported_executor":
+		st.Executor = StageExecutor{Kind: "agent", Ref: "unsupported"}
+		noPost, wantErr = true, "unsupported_executor_agent"
+	case "no_binary":
+		wantErr = "fishhawk-runner not on PATH"
+	}
+	fb.getRunByID[id] = run
+	attempts := 0
+	if connection {
+		failSpecAdmission(r, func() {
+			attempts++
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
+			st.State = wantState
+			if tc.name == "connection_fresh_denied" {
+				st.AcceptanceProvisionEntitlement = "not_enabled"
+			}
+		})
+	}
+	seedMarkerBase(fb, sid, "parent/base")
+	waiters := captureSlotWaiterStarts(t)
+	oldExe, oldLook, oldDetect, oldGit := runStageExecutable, runStageLookPath, runStageGitRemoteOriginURL, checkoutGit
+	t.Cleanup(func() {
+		runStageExecutable, runStageLookPath, runStageGitRemoteOriginURL, checkoutGit = oldExe, oldLook, oldDetect, oldGit
+	})
+	hooks, cwd, detect, git, lookup := 0, 0, 0, 0, 0
+	r.getwd = func() (string, error) { cwd++; return dir, nil }
+	r.getenv = func(key string) string {
+		if key == acceptancePreviewCmdEnv || strings.HasPrefix(key, acceptanceProvisionerVarPrefix) {
+			hooks++
+			return "true # HOOK_CANARY"
+		}
+		return ""
+	}
+	noBinary := settle || tc.name == "no_binary"
+	runStageExecutable = func() (string, error) { lookup++; return "", os.ErrNotExist }
+	runStageLookPath = func(string) (string, error) {
+		lookup++
+		if noBinary {
+			return "", os.ErrNotExist
+		}
+		return "/fake/runner", nil
+	}
+	runStageGitRemoteOriginURL = func(string) (string, error) { detect++; return "https://github.com/Other/Auto", nil }
+	checkoutGit = func(ctx context.Context, path string, args ...string) (string, error) {
+		git++
+		t.Setenv(specProvisionersEnv, "0")
+		return oldGit(ctx, path, args...)
+	}
+	wantEnv := append(os.Environ(), "FISHHAWK_API_TOKEN=tok-test")
+	var warnings []string
+	var err error
+	launch := !settle && wantErr == "" && tc.code == ""
+	if drive {
+		out, e := c.drive(t.Context(), r, noBinary)
+		err, warnings = e, out.Warnings
+		if e == nil && wantErr == "" {
+			checkDriveSpecResult(t, out, tc.code, settle, link, in.WorkingDir == "")
+		}
+	} else {
+		out, e := c.dispatch(t.Context(), r, auto)
+		err, warnings = e, out.Warnings
+		if !launch && (out.LogPath != "" || out.NextStep != nil || out.ConcurrencySlot != nil || out.ResolvedWorkingDir != "") {
+			t.Errorf("refusal or settlement returned launch handle: %+v", out)
+		}
+		if settle && (out.StageWaitStatus == nil || out.StageWaitStatus.Status != "succeeded" || out.NeedsTarget != nil) {
+			t.Errorf("settlement=%+v", out)
+		}
+		if tc.name == "http_auto_id" && (out.StageID != sid.String() || out.StageWaitStatus == nil || out.StageWaitStatus.Status != "pending") {
+			t.Errorf("unbound refusal stage_id=%q wait=%+v, want %s pending", out.StageID, out.StageWaitStatus, sid)
+		}
+		if launch && (out.ResolvedWorkingDir != dir || out.LogPath == "" || out.StageID != in.StageID) {
+			t.Errorf("dispatch handle=%+v", out)
+		}
+		if tc.code != "" {
+			n := out.NeedsTarget
+			if n == nil || n.Code != tc.code || !strings.HasPrefix(n.Detail, tc.code+":") || !slices.Contains(warnings, n.Detail+" "+n.Remediation) ||
+				n.PreviewAction == nil || n.PreviewAction.Params["provisioner_source"] != "spec_argv" {
+				t.Errorf("want %s, got %+v, warnings=%v", tc.code, n, warnings)
+			} else {
+				assertSpecProvisionSetup(t, n.Remediation, specDispatchRepo)
+				if in.WorkingDir == "" && n.PreviewAction.Params["working_dir"] != "" {
+					t.Error("implicit checkout advertised")
+				}
+			}
+		}
+	}
+	if (err == nil) != (wantErr == "") || err != nil && !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("want error %q, got %v", wantErr, err)
+	}
+	calls := c.rec.snapshot()
+	if hooks+cwd+detect != 0 || atomic.LoadInt64(c.health) != 0 || len(*waiters) != 0 {
+		t.Errorf("hooks=%d cwd=%d detect=%d health=%d waiters=%d", hooks, cwd, detect, atomic.LoadInt64(c.health), len(*waiters))
+	}
+	if (noPost || settle || tc.code != "acceptance_provisioner_checkout_mismatch" && tc.code != "" || in.WorkingDir == "" && tc.name != "inherited") && git != 0 {
+		t.Errorf("unexpected git probes=%d", git)
+	}
+	if settle && ((!drive && lookup != 0) || (drive && lookup != 2)) {
+		t.Errorf("runner lookup during settlement: drive=%t calls=%d", drive, lookup)
+	}
+	joined := strings.Join(warnings, " ")
+	if strings.Contains(joined, "CANARY") || settle && (strings.Contains(joined, "working_dir") || strings.Contains(joined, "target.provision")) {
+		t.Errorf("unexpected warning %q", joined)
+	}
+	if connection && wantErr == "" && (!strings.Contains(joined, "pre-check failed") || strings.Contains(joined, "proceeding to spawn")) {
+		t.Errorf("connection warning %q", joined)
+	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	wantAdmissions := 1
+	if noPost {
+		wantAdmissions = 0
+	}
+	if got := fb.admissionCalledByID[sid] + attempts; got != wantAdmissions {
+		t.Errorf("admissions=%d, want %d", got, wantAdmissions)
+	}
+	if launch {
+		if len(calls) != 1 || c.acts.Load() != 1 || fb.hostDispatchCalledByID[sid] != 1 || st.State != "dispatched" || git != 2 {
+			t.Fatalf("launches=%d acts=%d markers=%d state=%s git=%d", len(calls), c.acts.Load(), fb.hostDispatchCalledByID[sid], st.State, git)
+		}
+		call := calls[0]
+		if call.stg != in.StageID || call.runID != in.RunID || !argvHasPair(call.argv, "--working-dir", dir) || !argvHasPair(call.argv, "--base-branch", "parent/base") ||
+			!argvHasPair(call.argv, "--github-repo", specDispatchRepo) || !argvHasPair(call.argv, "--stage-id", in.StageID) {
+			t.Errorf("wrong spawn argv %v", call.argv)
+		}
+		if !slices.Equal(call.env, wantEnv) {
+			t.Error("runner did not receive the original launch environment and token")
+		}
+	} else {
+		if settle {
+			wantState = "succeeded"
+		}
+		if len(calls) != 0 || c.acts.Load() != 0 || len(fb.hostDispatchCalledByID) != 0 || st.State != wantState {
+			t.Errorf("launches=%d acts=%d markers=%d state=%s, want zero effects and %s", len(calls), c.acts.Load(), fb.hostDispatchCalledByID[sid], st.State, wantState)
+		}
+	}
+}
+
+func TestDispatchStage_SpecProvisionQueuedPrepare(t *testing.T) {
+	detachedSpecQueuedChecks(t, false)
+}
+
+// Exercise the callback actually handed to the slot waiter. End the
+// initiating request before changing one prerequisite and granting a slot.
+func detachedSpecQueuedChecks(t *testing.T, drive bool) {
+	t.Helper()
+	const (
+		prefix   = "concurrency slot waiter: spawn failed after admission: "
+		settings = ` For target.provision, include "Acme/Widgets" in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS on fishhawkd and set FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 in the runner launcher configuration.`
+		off      = "spec_provisioner_capability_missing: Use a compatible runner and enable its launch switch." + settings
+		mismatch = "acceptance_provisioner_checkout_mismatch: Set working_dir to an allowed checkout whose origin matches the run repository." + settings
+		denied   = "acceptance_provisioner_not_enabled: Enable the run repository on fishhawkd." + settings
+		unknown  = "cannot confirm the queued acceptance stage's target.provision declaration"
+	)
+	for _, tc := range []struct{ name, reason string }{
+		{"off", off}, {"origin", mismatch}, {"redirect", mismatch}, {"http_escape", mismatch},
+		{"denied", denied}, {"undeclared", unknown}, {"wrong_kind", unknown},
+		{"missing", unknown}, {"read_error", unknown}, {"timeout", unknown}, {"advanced", denied}, {"unchanged", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(specProvisionersEnv, "1")
+			t.Setenv("FISHHAWK_QUEUE_SENTINEL", "before")
+			dir := specProvisionCheckout(t, specDispatchRepo)
+			c := newDetachedSpecCase(t)
+			fb, srv, in, hits := c.fb, c.srv, &c.in, c.health
+			id, sid := uuid.MustParse(in.RunID), uuid.MustParse(in.StageID)
+			in.WorkingDir, in.GitHubRepo = dir, "Override/Unused"
+			// Model the server's expected_state CAS including a stale report
+			// that loses to advancement. Track the occupied slot independently.
+			var held atomic.Bool
+			var reports []reapFailureRequest
+			wrapped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/host-dispatch"):
+					held.Store(true)
+				case strings.HasSuffix(req.URL.Path, "/reap-failure"):
+					var report reapFailureRequest
+					if err := json.NewDecoder(req.Body).Decode(&report); err != nil {
+						t.Error(err)
+					}
+					fb.mu.Lock()
+					defer fb.mu.Unlock()
+					reports = append(reports, report)
+					st := &fb.stagesByRun[id][1]
+					if tc.name == "advanced" {
+						st.State = "running"
+					}
+					match := report.ExpectedState != nil && *report.ExpectedState == st.State
+					if match {
+						held.Store(false)
+						st.State = "failed"
+					}
+					_ = json.NewEncoder(w).Encode(ReapFailureResult{Transitioned: match, StageState: st.State})
+					return
+				}
+				srv.Config.Handler.ServeHTTP(w, req)
+			}))
+			t.Cleanup(wrapped.Close)
+			sc, r := newQueuedMarkerResolver(t, wrapped)
+			if tc.name == "http_escape" {
+				dir = queuedSpecCheckout(t, r, dir)
+				in.WorkingDir = dir
+			}
+			rec := c.rec
+			waiters := captureSlotWaiterStarts(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			var queued bool
+			var err error
+			if drive {
+				var out DriveRunOutput
+				out, err = c.drive(ctx, r, false)
+				queued = out.StoppedReason == "awaiting_concurrency_slot"
+			} else {
+				var out DispatchStageOutput
+				out, err = c.dispatch(ctx, r, true)
+				queued = out.ConcurrencySlot != nil && out.ConcurrencySlot.Status == "awaiting_concurrency_slot" && out.LogPath == ""
+			}
+			cancel()
+			if err != nil || !queued || len(*waiters) != 1 || len(rec.snapshot()) != 0 || held.Load() || sc.queuedAnswers() != 1 || c.acts.Load() != 1 {
+				t.Fatalf("queued=%t, %v waiters=%d acts=%d", queued, err, len(*waiters), c.acts.Load())
+			}
+			t.Setenv("FISHHAWK_QUEUE_SENTINEL", "after")
+			r.api.token = "rotated"
+			seedMarkerBase(fb, sid, "parent/admitting")
+			switch tc.name {
+			case "off":
+				t.Setenv(specProvisionersEnv, "0")
+			case "origin":
+				realGit(t, dir, "remote", "set-url", "origin", "https://secret@forge.invalid/Other/CHECKOUT_CANARY.git")
+			case "redirect", "http_escape":
+				if tc.name == "http_escape" {
+					forbidCheckoutGit(t)
+				}
+				other := specProvisionCheckout(t, specDispatchRepo)
+				if err := os.Rename(dir, dir+"-saved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(other, dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reads := 0
+			r.api.http.Transport = crTransport(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, "/stages") {
+					return http.DefaultTransport.RoundTrip(req)
+				}
+				reads++
+				if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > 5*time.Second || req.Context().Err() != nil {
+					t.Error("queued reread has no independent five-second bound")
+				}
+				fb.mu.Lock()
+				st := fb.stagesByRun[id][1]
+				fb.mu.Unlock()
+				if st.State != "dispatched" {
+					t.Errorf("reread preceded admission: %s", st.State)
+				}
+				switch tc.name {
+				case "unchanged":
+					// Preparation has already checked the rebuilt environment.
+					// A second os.Environ at spawn would see different inputs.
+					t.Setenv("FISHHAWK_QUEUE_SENTINEL", "later")
+					t.Setenv(specProvisionersEnv, "0")
+				case "read_error":
+					return nil, errors.New("READ_CANARY")
+				case "timeout":
+					return nil, context.DeadlineExceeded
+				case "denied", "advanced":
+					st.AcceptanceProvisionEntitlement = "not_enabled"
+				case "undeclared":
+					st.AcceptanceProvisionEntitlement = ""
+				case "wrong_kind":
+					st.Type = "implement"
+				case "missing":
+					st.ID = uuid.NewString()
+				}
+				body, _ := json.Marshal(listStagesResult{Items: []Stage{st}})
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body))), Header: make(http.Header)}, nil
+			})
+			sc.admit()
+			spec := (*waiters)[0]
+			spec.jitter = func(time.Duration) time.Duration { return 0 }
+			var logs strings.Builder
+			spec.logf = func(format string, args ...any) { fmt.Fprintf(&logs, format, args...) }
+			wait, stop := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
+			defer stop()
+			runSlotWaiter(wait, spec)
+			calls := rec.snapshot()
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
+			state := fb.stagesByRun[id][1].State
+			if c.acts.Load() != 1 || fb.admissionCalledByID[sid] != 1 || fb.hostDispatchCalledByID[sid] != 1 || atomic.LoadInt64(hits) != 0 {
+				t.Fatalf("acts=%d admission=%d marker=%d health=%d", c.acts.Load(), fb.admissionCalledByID[sid], fb.hostDispatchCalledByID[sid], atomic.LoadInt64(hits))
+			}
+			if tc.reason == "" {
+				if len(calls) != 1 || len(reports) != 0 || !held.Load() || state != "dispatched" || !argvHasPair(calls[0].argv, "--base-branch", "parent/admitting") ||
+					!argvHasPair(calls[0].argv, "--working-dir", dir) || !argvHasPair(calls[0].argv, "--github-repo", "Override/Unused") || !strings.Contains(strings.Join(calls[0].env, "\n"), "FISHHAWK_QUEUE_SENTINEL=after") ||
+					!strings.Contains(strings.Join(calls[0].env, "\n"), "FISHHAWK_API_TOKEN=rotated") ||
+					!strings.Contains(strings.Join(calls[0].env, "\n"), specProvisionersEnv+"=1") {
+					t.Fatalf("spawns=%d reports=%d held=%t state=%s, want fresh inputs and admitting base", len(calls), len(reports), held.Load(), state)
+				}
+			} else {
+				wantState := "failed"
+				if tc.name == "advanced" {
+					wantState = "running"
+				}
+				if len(calls) != 0 || len(reports) != 1 || state != wantState || held.Load() != (tc.name == "advanced") {
+					t.Fatalf("spawns=%d reports=%d held=%t state=%s, want conditional release or safe no-op", len(calls), len(reports), held.Load(), state)
+				}
+				got := reports[0]
+				if got.Category != "C" || got.ExpectedState == nil || *got.ExpectedState != "dispatched" || got.Reason != prefix+tc.reason || got.Detail != "" || strings.Contains(logs.String(), "CANARY") || strings.Contains(logs.String(), dir) {
+					t.Errorf("unsafe or wrong report %+v logs=%q", got, logs.String())
+				}
+			}
+			wantReads := 1
+			if tc.name == "off" {
+				wantReads = 0
+			}
+			if reads != wantReads {
+				t.Errorf("reads=%d want %d", reads, wantReads)
+			}
+		})
+	}
+}
+
+func TestDispatchStage_SpecProvisionSafeDetail(t *testing.T) {
+	detachedSpecSafeDetail(t, false)
+}
+
+func detachedSpecSafeDetail(t *testing.T, drive bool) {
+	t.Helper()
+	t.Setenv(specProvisionersEnv, "1")
+	dir := specProvisionCheckout(t, "Other/Project")
+	prefix := "Group/" + strings.Repeat("a", 74)
+	const mismatch = "acceptance_provisioner_checkout_mismatch: the checkout's origin does not match the run repository "
+	const invalid = "acceptance_provisioner_checkout_mismatch: the checkout's origin is unusable"
+	for _, tc := range []struct{ name, repo, origin, want string }{
+		{"bounded_origin", prefix + "Expected", "https://example.invalid/" + prefix + "Actual.git", mismatch + `"` + prefix[:77] + `..."`},
+		{"credentials", specDispatchRepo, "https://U_CANARY:P_CANARY@h.invalid/FirstCanary/Group/Other.git", mismatch + `"Acme/Widgets"`},
+		{"control", specDispatchRepo, "https://h.invalid/FirstCanary/%0aOther.git", invalid},
+		{"invalid", specDispatchRepo, "file:///FirstCanary/Other.git", invalid},
+		{"formatting", "Acme/\u202e\nWidgets", "git@h.invalid:FirstCanary/Other.git", mismatch + `"Acme/Widgets"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			realGit(t, dir, "config", "remote.origin.url", tc.origin)
+			c := newDetachedSpecCase(t)
+			id := uuid.MustParse(c.in.RunID)
+			run := c.fb.getRunByID[id]
+			run.Repo = tc.repo
+			c.fb.getRunByID[id] = run
+			c.in.WorkingDir = dir
+			r := newResolver(c.srv, nil)
+			var raw string
+			if drive {
+				out, err := c.drive(t.Context(), r, false)
+				if err != nil || out.StoppedReason != "acceptance_needs_target" || len(out.StepsTaken) != 1 || !strings.HasPrefix(out.StepsTaken[0].Note, tc.want+" acceptance_provisioner_checkout_mismatch:") {
+					t.Fatalf("want %q, got %+v, %v", tc.want, out, err)
+				}
+				raw = string(mustMarshal(t, out))
+			} else {
+				out, err := c.dispatch(t.Context(), r, false)
+				if err != nil || out.NeedsTarget == nil || out.NeedsTarget.Detail != tc.want {
+					t.Fatalf("want %q, got %+v, %v", tc.want, out.NeedsTarget, err)
+				}
+				raw = string(mustMarshal(t, out))
+			}
+			for _, bad := range []string{"CANARY", "FirstCanary", "Actual", "Expected", "Other.git", "h.invalid", "%0a", "\u202e", `\u202e`, `\n`} {
+				if strings.Contains(raw, bad) {
+					t.Errorf("leaked %q in %s", bad, raw)
+				}
+			}
+			if len(c.rec.snapshot()) != 0 || c.acts.Load() != 0 || len(c.fb.hostDispatchCalledByID) != 0 {
+				t.Error("mismatch allowed dispatch")
+			}
+		})
+	}
+}
+
+// The optional status read must not turn a known refusal into a tool error.
+func TestDispatchStage_SpecProvisionRefusalReadback(t *testing.T) {
+	t.Setenv(specProvisionersEnv, "1")
+	c := newDetachedSpecCase(t)
+	id := uuid.MustParse(c.in.RunID)
+	c.fb.stagesByRun[id][1].AcceptanceProvisionEntitlement = "not_enabled"
+	// Resolution, sibling guard, self-host advisory, then status.
+	c.fb.stagesFailOnCall = 4
+	out, err := c.dispatch(t.Context(), newResolver(c.srv, nil), false)
+	if err != nil || out.NeedsTarget == nil || out.NeedsTarget.Code != "acceptance_provisioner_not_enabled" ||
+		out.StageWaitStatus != nil || !strings.Contains(strings.Join(out.Warnings, " "), "post-needs-target stage fetch failed") ||
+		len(c.rec.snapshot()) != 0 || c.acts.Load() != 0 || len(c.fb.hostDispatchCalledByID) != 0 {
+		t.Fatalf("refusal or readback warning lost: %+v, %v", out, err)
+	}
+}
+
+func TestDetachedAcceptance_OrdinaryCwdFailure(t *testing.T) {
+	for _, drive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drive=%t", drive), func(t *testing.T) {
+			c := newDetachedSpecCase(t)
+			c.fb.stagesByRun[uuid.MustParse(c.in.RunID)][1].AcceptanceProvisionEntitlement = ""
+			r := newResolver(c.srv, nil)
+			r.getwd = func() (string, error) { return "", errors.New("cwd unavailable") }
+			var err error
+			if drive {
+				_, err = c.drive(t.Context(), r, false)
+			} else {
+				_, err = c.dispatch(t.Context(), r, false)
+			}
+			if err == nil || !strings.Contains(err.Error(), "resolve working_dir from process cwd: cwd unavailable") ||
+				c.fb.admissionCalledByID[uuid.MustParse(c.in.StageID)] != 1 || c.acts.Load() != 0 ||
+				len(c.fb.hostDispatchCalledByID) != 0 || len(c.rec.snapshot()) != 0 {
+				t.Fatalf("expected cwd error after admission without launch effects, got %v", err)
+			}
+		})
 	}
 }

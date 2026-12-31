@@ -15,10 +15,24 @@ FAIL=0
 pass() { print "PASS: $1"; PASS=$(( PASS + 1 )) }
 fail() { print "FAIL: $1"; FAIL=$(( FAIL + 1 )) }
 
+# No row may depend on the settings of whoever runs this file: a verify gate
+# exports some FISHHAWK_* names, a developer's shell has others, and scripts/dev
+# reads or names them (#6717). Names that a .zshenv sets without an export count
+# as well. Before the library is loaded, because it keeps what it was launched
+# with. The two invented names are the control: without the loop, the rows that
+# compare a reload's warnings exactly fail on every host.
+export FISHHAWK_TEST_CALLER_SETTING=1 AWS_TEST_CALLER_SETTING=1
+for caller_name in ${(k)parameters}; do
+  case "$caller_name" in FISHHAWK*|AWS_*) unset "$caller_name" ;; esac
+done
+
 # Source the library. scripts/dev enables `set -e`; turn it back off so the
 # assertions below (which run commands expected to fail) don't abort the test.
 DEV_LIB_ONLY=1 source "${REPO_ROOT}/scripts/dev"
 set +e
+
+# A git env inherited from a hook would point the fixtures at another repository.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 
 # grep_q: `grep -q` for the read end of a PIPE (#4233). `grep -q` exits on its
 # first match and closes the pipe; a writer with bytes still unwritten then gets
@@ -74,10 +88,6 @@ HD_STATE_DIR="${hd_global_dir}/state"
 HD_BIN="${hd_global_dir}/bin/fishhawk-mcp"
 HD_SHARE_NOTICE_FILE="${hd_global_dir}/host-dispatch-share-default-notice"
 export FISHHAWK_DEV_HOST_DISPATCH=0
-# A developer shell's dispatcher sizing (#5530), host declaration (ADR-104 A3)
-# and fishhawkd host-capacity default (ADR-094 A5) must not change any row's
-# argv or env assertions.
-unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY FISHHAWK_HOST_IMPLEMENT_LIMIT FISHHAWKD_DEFAULT_HOST_CAPACITY FISHHAWK_HOST_GROUP_LIMITS FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS
 
 # A high port with no LISTEN socket, for the port-preflight fixtures (#965,
 # E69.6 / #2917). Prints nothing when it cannot find one in eight draws, so
@@ -8264,6 +8274,33 @@ else
 fi
 rm -rf "$gc_tmp"
 
+# n a library load or a root without go.work never trims a cache outside the temp
+# directory (here: TMPDIR points elsewhere); a real checkout does. Counterfactual:
+# without _gocache_trim_allowed the first two arms trim -> RED.
+gc_why=""
+for gc_arm in library no-go-work checkout; do
+  _gc_reset; _gc_fixture
+  mkdir -p "${gc_tmp}/elsewhere"
+  gc_out="$(
+    REPO_ROOT="$gc_root" TMPDIR="${gc_tmp}/elsewhere"
+    if [[ "$gc_arm" != library ]]; then _DEV_AS_LIB=0; fi
+    if [[ "$gc_arm" != no-go-work ]]; then : > "${gc_root}/go.work"; fi
+    _gocache_trim "$gc_dir" 6 0 2>&1
+  )" && gc_rc=0 || gc_rc=$?
+  gc_state="$(_gc_state)"
+  if [[ "$gc_arm" == checkout ]]; then
+    if (( gc_rc != 0 )) || [[ "$gc_state" == "$GC_UNTOUCHED" ]]; then gc_why+=" [${gc_arm}: ${gc_rc} ${gc_out}]"; fi
+  elif (( gc_rc != 1 )) || [[ "$gc_state" != "$GC_UNTOUCHED" || "$gc_out" != *"below the temp directory"* ]]; then
+    gc_why+=" [${gc_arm}: ${gc_rc} ${gc_state} ${gc_out}]"
+  fi
+  rm -rf "$gc_tmp"
+done
+if [[ -z "$gc_why" ]]; then
+  pass "GC-n a sourced scripts/dev or a throwaway repository never trims the host's cache"
+else
+  fail "GC-n trim outside the temp directory:${gc_why}"
+fi
+
 # m3 a live runner whose --run-id is unreadable is still reported (by pid).
 _gc_reset; _gc_fixture
 gc_out="$(
@@ -10511,8 +10548,8 @@ _rlp_end
 
 # BEGIN ROW RLP-f
 # A plain `exit 3` also ends real cmd_up's own unguarded source (the pre-existing
-# #5046 hazard), which would hide a re-probe, so the last arm exits on the first
-# source only.
+# #5046 hazard), which would hide a re-probe, so the last arm exits on the second
+# source only: _child_env_snapshot (#6682) is the first, the precompute the second.
 _rlp_new
 _srp_stub_hang
 print -r -- 'exit 3' > "${rlp_root}/.env"
@@ -10535,7 +10572,7 @@ fi
 _rlp_end
 _rlp_new
 _srp_stub_hang
-print -r -- 'if [ ! -f "$SRP_D/env-once" ]; then : > "$SRP_D/env-once"; exit 3; fi' > "${rlp_root}/.env"
+print -r -- 'echo x >> "$SRP_D/env-loads"; if [ "$(grep -c x "$SRP_D/env-loads")" = 2 ]; then exit 3; fi' > "${rlp_root}/.env"
 _rlp_reload real
 if (( rlp_rc == 0 )) && [[ "$(_rlp_count probe)" == 0 && "$(_rlp_seq)" == "live-guard restart-guard down" && "$rlp_out" == *"undetermined (#4875)"* ]]; then
   pass "RLP-f a fixture .env exiting on the precompute only, real cmd_up: no probe after down, undetermined banner"
@@ -10951,8 +10988,8 @@ if [[ -n "$hd_dn_q" && -n "$hd_dn_tls" ]] && (( hd_dn_q < hd_dn_tls )); then
 else
   fail "HD-o cmd_down ordering (quiesce=${hd_dn_q} tls=${hd_dn_tls})"
 fi
-if (( $(print -r -- "$hd_rl_body" | grep -c '_host_dispatch_restore') == 2 \
-   && $(print -r -- "$hd_pm_body" | grep -c '_host_dispatch_restore') == 2 )); then
+if (( $(print -r -- "$hd_rl_body" | grep -A2 'if ! _refuse_on_' | grep -c '_host_dispatch_restore') == 2 \
+   && $(print -r -- "$hd_pm_body" | grep -A2 'if ! _refuse_on_' | grep -c '_host_dispatch_restore') == 2 )); then
   pass "HD-o both guard refusals in cmd_reload and in cmd_post_merge restore the dispatcher"
 else
   fail "HD-o each of the two guard refusals in cmd_reload and cmd_post_merge must call _host_dispatch_restore"
@@ -12197,6 +12234,266 @@ fi  # HD ps + go gate
 rm -rf "$hd_global_dir"
 
 # ---------------------------------------------------------------------------
+# The environment of fishhawkd, the TLS proxy and the relay (#6682) — CE
+#
+# Every row runs a FRESH zsh under `env -i` with a fixed shell environment,
+# sources scripts/dev and drives the REAL cmd_up or cmd_reload in a throwaway
+# REPO_ROOT. Stub children write the environment they really received, so the
+# rows test the effect, not the list. The dispatcher stub also names its pid, so
+# the real identity proof passes. Values are invented and carry the text
+# "secretvalue", which no output may contain.
+#
+# Counterfactuals, each run by mutating scripts/dev, observing RED, restoring:
+#   CE1  start serve without _child_env_exec -> RED (CLAUDECODE arrives); pass
+#        PG* as a family, or drop the _ce_ prefix of a local -> RED
+#   CE2  drop the .env load in _child_env_snapshot -> RED (CI gone); take the
+#        snapshot after the real load -> RED (CE_COND arrives, CE_DEFAULT gone)
+#   CE3  drop the _CHILD_ENV_NEVER test -> RED
+#   CE4  start the relay or the proxy without _child_env_exec -> RED
+#   CE5  drop the _child_env_log call -> RED; print values -> RED
+#   CE6  run migrate without _child_env_exec -> RED (CLAUDECODE arrives)
+#   CE7  take the switch from the environment instead of the snapshot -> RED (b)
+#   CE8  move _child_env_preview behind cmd_down, or behind the guards -> RED
+#   CE9  drop the FISHHAWKD_REVIEWER_ENV_PASSTHROUGH names -> RED; remove inner
+#        spaces from them -> RED
+#   CE10 treat the consent as an ordinary listed name -> RED
+#   CE11 drop AGY_PROJECT, CONTAINERS_CONF_OVERRIDE, AWS_CA_BUNDLE or GONOSUMDB
+#        from the lists -> RED
+# ---------------------------------------------------------------------------
+ce_tmp="$(mktemp -d "${TMPDIR:-/tmp}/fishhawk-ce.XXXXXX")"
+cat > "${ce_tmp}/driver" <<'DRIVER'
+#!/usr/bin/env zsh
+# Args: <row dir> <scripts/dev> <up|reload>
+ce_d="$1"
+export DEV_LIB_ONLY=1
+source "$2"
+unset DEV_LIB_ONLY
+REPO_ROOT="$ce_d" LOG_DIR="${ce_d}/logs" LOG_FILE="${ce_d}/logs/fishhawkd.log" BIN="${ce_d}/bin/fishhawkd"
+PID_FILE="${ce_d}/.fishhawk/dev.pid" NONCE_FILE="${ce_d}/.fishhawk/dev.nonce"
+RELAY_PID_FILE="${ce_d}/.fishhawk/relay.pid" RELAY_LOG_FILE="${ce_d}/logs/relay.log"
+TLS_PID_FILE="${ce_d}/.fishhawk/tls.pid" TLS_LOG_FILE="${ce_d}/logs/tls.log" TLS_DIR="${ce_d}/tls"
+HD_PID_FILE="${ce_d}/.fishhawk/hd.pid" HD_LOG_FILE="${ce_d}/logs/hd.log" HD_STATE_DIR="${ce_d}/hd"
+HD_BIN="${ce_d}/bin/fishhawk-mcp" HD_SHARE_NOTICE_FILE="${ce_d}/.fishhawk/hd-notice"
+cd "$ce_d"
+mkdir -p "$TLS_DIR"
+docker() { if [[ "$1" == ps ]]; then print up; fi; return 0 }
+_warn_stale_worktrees() { return 0 }
+_warn_stale_shim() { return 0 }
+_warn_gocache_size() { return 0 }
+_preflight_port_free() { return 0 }
+_port_listeners() { return 1 }
+_detect_rebuild_set() { : }
+_build_binary() { return 1 }
+_wire_web_ui() { return 0 }
+_detect_shim_registered() { print 0 }
+_scan_live_runs() { return 0 }
+_refuse_on_restart_blockers() { return 0 }
+_ce_wait() { local i=0; while [[ ! -f "$1" ]] && (( i < 200 )); do sleep 0.05; (( ++i )); done; [[ -f "$1" ]] }
+_await_healthz() { _ce_wait "${ce_d}/fishhawkd.env" }
+_verify_healthz_nonce() { return 0 }
+_tls_resolve_proxy_bin() { print -r -- "${ce_d}/bin/caddy" }
+_tls_require_openssl() { return 0 }
+_tls_ensure_certs() { return 0 }
+_await_tls_healthz() { _ce_wait "${ce_d}/caddy.env" }
+_signal_mcp_activation() { : }
+cmd_down() { print "ce: teardown"; rm -f "$PID_FILE"; return 0 }
+_refuse_on_live_runs() { print "ce: guard"; return 0 }
+if [[ "$3" == reload ]]; then
+  mkdir -p "${PID_FILE:h}"; print 1 > "$PID_FILE"
+  cmd_reload
+else
+  cmd_up
+fi
+DRIVER
+# Args: <up|reload> <.env text> [NAME=value ...]. Sets ce_d ce_rc ce_out ce_err.
+_ce_run() {
+  local mode="$1" envtext="$2" n; shift 2
+  ce_d="$(mktemp -d "${ce_tmp}/row.XXXXXX")"
+  mkdir -p "${ce_d}/bin" "${ce_d}/hd"
+  : > "${ce_d}/README.md"
+  print -r -- "$envtext" > "${ce_d}/.env"
+  cat > "${ce_d}/bin/fishhawkd" <<STUB
+#!/bin/sh
+if [ "\$1" = migrate ]; then env > "${ce_d}/migrate.env"; exit 0; fi
+env > "${ce_d}/fishhawkd.tmp" && mv "${ce_d}/fishhawkd.tmp" "${ce_d}/fishhawkd.env"
+exec sleep 30
+STUB
+  for n in caddy smee; do
+    cat > "${ce_d}/bin/${n}" <<STUB
+#!/bin/sh
+env > "${ce_d}/${n}.tmp" && mv "${ce_d}/${n}.tmp" "${ce_d}/${n}.env"
+exec sleep 30
+STUB
+  done
+  cat > "${ce_d}/bin/fishhawk-mcp" <<STUB
+#!/bin/sh
+env > "${ce_d}/dispatcher.env"
+echo "{\"pid\": \$\$, \"paused\": false}" > "${ce_d}/hd/status.json"
+exec sleep 30
+STUB
+  chmod +x "${ce_d}/bin/"*
+  env -i PATH="$PATH" HOME="${ce_d}" TMPDIR="${TMPDIR:-/tmp}" "$@" \
+    zsh -f "${ce_tmp}/driver" "$ce_d" "${orig_repo_root}/scripts/dev" "$mode" > "${ce_d}/out" 2> "${ce_d}/err"
+  ce_rc=$?
+  ce_out="$(<"${ce_d}/out")" ce_err="$(<"${ce_d}/err")"
+  for n in dev.pid relay.pid tls.pid hd.pid; do
+    if [[ -s "${ce_d}/.fishhawk/${n}" ]] && [[ "$(<"${ce_d}/.fishhawk/${n}")" == <2-> ]]; then
+      kill "$(<"${ce_d}/.fishhawk/${n}")" 2>/dev/null
+    fi
+  done
+}
+# _ce_has <child> <NAME=value>, _ce_name <child> <NAME>
+_ce_has() { grep -qxF -- "$2" "${ce_d}/$1.env" 2>/dev/null }
+_ce_name() { grep -q "^$2=" "${ce_d}/$1.env" 2>/dev/null }
+_ce_show() { print -r -- "rc=${ce_rc} out=${ce_out} err=${ce_err} fishhawkd=$(cut -d= -f1 "${ce_d}/fishhawkd.env" 2>/dev/null | tr '\n' ' ')" }
+
+ce_dotenv='FISHHAWKD_DATABASE_URL=postgres://dotenv/secretvalue
+FISHHAWK_HUMAN_TOKEN=human-secretvalue
+FISHHAWK_DEV_HOST_DISPATCH_TOKEN=dispatch-secretvalue
+CI=from-dotenv
+CUSTOM_X="${CLAUDECODE}-custom"
+if [[ "${CE_MODE:-}" == on ]]; then CE_COND=from-dotenv; fi
+CE_MODE=on
+: ${CE_DEFAULT:=from-dotenv}
+: ${CE_KEPT:=from-dotenv}
+FISHHAWK_RUNNER_SPEC_PROVISIONERS=dotenv-value
+if [[ -n "$(printenv HOME)" ]]; then CE_TOOL=from-dotenv; fi
+profile=from-dotenv
+FISHHAWK_DEV_TLS=1
+FISHHAWK_DEV_WEBHOOK_RELAY=1
+FISHHAWK_DEV_WEBHOOK_CHANNEL=https://smee.io/cetoken'
+_ce_run up "${ce_dotenv}
+FISHHAWK_DEV_SMEE_BIN=\"\${REPO_ROOT}/bin/smee\"" \
+  CLAUDECODE=1 CLAUDE_CODE_MESSAGING_TOKEN=shell-secretvalue CI=true GITHUB_ACTIONS=true GITLAB_CI=true \
+  FISHHAWK_API_TOKEN=api-secretvalue FISHHAWK_RUN_ID=run-secretvalue AWS_ROLE_ARN=role-secretvalue \
+  FISHHAWK_RUNNER_SPEC_PROVISIONERS=launch-value PGPORT=5499 PGP_PRIVATE_KEY=pgp-secretvalue out=out-secretvalue launched=l-secretvalue n=n-secretvalue CE_TOOL=tool-secretvalue CE_COND=cond-secretvalue CE_KEPT=kept-secretvalue \
+  FISHHAWKD_DATABASE_URL=postgres://shell/x FISHHAWKD_ADDR=:18099 ANTHROPIC_API_KEY=model-key \
+  FISHHAWK_GATE_IMAGE=gate-image FISHHAWK_AGENT_ENV_CE=agent-extra HTTPS_PROXY=http://proxy.invalid:1 \
+  FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1
+
+# CE1: nothing of the session's or CI's own variables; the listed names arrive.
+if (( ce_rc == 0 )) && [[ -f "${ce_d}/fishhawkd.env" ]] \
+   && ! _ce_name fishhawkd out && ! _ce_name fishhawkd launched && ! _ce_name fishhawkd n && ! _ce_name fishhawkd PGP_PRIVATE_KEY \
+   && ! _ce_name fishhawkd CLAUDECODE && ! _ce_name fishhawkd CLAUDE_CODE_MESSAGING_TOKEN \
+   && ! _ce_name fishhawkd GITHUB_ACTIONS && ! _ce_name fishhawkd GITLAB_CI \
+   && ! _ce_name fishhawkd FISHHAWK_API_TOKEN && ! _ce_name fishhawkd FISHHAWK_RUN_ID && ! _ce_name fishhawkd AWS_ROLE_ARN \
+   && _ce_name fishhawkd PATH && _ce_name fishhawkd FISHHAWKD_START_NONCE && _ce_has fishhawkd FISHHAWKD_ADDR=:18099 \
+   && _ce_has fishhawkd ANTHROPIC_API_KEY=model-key && _ce_has fishhawkd FISHHAWK_GATE_IMAGE=gate-image \
+   && _ce_has fishhawkd FISHHAWK_AGENT_ENV_CE=agent-extra && _ce_has fishhawkd HTTPS_PROXY=http://proxy.invalid:1; then
+  pass "CE1 fishhawkd gets the listed names and none of the agent session's or CI's variables"
+else
+  fail "CE1 fishhawkd environment ($(_ce_show))"
+fi
+# CE2: what .env assigns arrives, also under a CI name and over the shell's value.
+if _ce_has fishhawkd CI=from-dotenv && _ce_has fishhawkd CUSTOM_X=1-custom \
+   && _ce_has fishhawkd FISHHAWKD_DATABASE_URL=postgres://dotenv/secretvalue \
+   && _ce_has fishhawkd CE_DEFAULT=from-dotenv && _ce_has fishhawkd CE_MODE=on && _ce_has fishhawkd CE_TOOL=from-dotenv && _ce_has fishhawkd profile=from-dotenv \
+   && ! _ce_name fishhawkd CE_COND && ! _ce_name fishhawkd CE_KEPT; then
+  pass "CE2 every name that .env assigns reaches fishhawkd, with .env before the shell"
+else
+  fail "CE2 .env names ($(_ce_show))"
+fi
+# CE3: two credentials of other parties stay out, although .env assigns them.
+if [[ -f "${ce_d}/fishhawkd.env" ]] && ! _ce_name fishhawkd FISHHAWK_HUMAN_TOKEN \
+   && ! _ce_name fishhawkd FISHHAWK_DEV_HOST_DISPATCH_TOKEN \
+   && ! _ce_name migrate FISHHAWK_HUMAN_TOKEN && ! _ce_name migrate FISHHAWK_DEV_HOST_DISPATCH_TOKEN && _ce_has dispatcher FISHHAWK_API_TOKEN=dispatch-secretvalue; then
+  pass "CE3 the human's and the dispatcher's token stay out of fishhawkd; the dispatcher still gets its own"
+else
+  fail "CE3 tokens ($(_ce_show))"
+fi
+# CE4: the proxy and the relay get the basics and no secret.
+ce_ok=1
+for ce_n in caddy smee; do
+  if ! _ce_name "$ce_n" PATH || ! _ce_has "$ce_n" HTTPS_PROXY=http://proxy.invalid:1 \
+     || grep -q 'secretvalue\|model-key\|^CLAUDECODE=\|^FISHHAWK' "${ce_d}/${ce_n}.env"; then ce_ok=0; fi
+done
+if (( ce_ok )); then
+  pass "CE4 the TLS proxy and the webhook relay get the basics only: no secret from .env or the shell"
+else
+  fail "CE4 proxy=$(cut -d= -f1 "${ce_d}/caddy.env" 2>/dev/null | tr '\n' ' ') relay=$(cut -d= -f1 "${ce_d}/smee.env" 2>/dev/null | tr '\n' ' ') $(_ce_show)"
+fi
+# CE5: the names are printed and logged, never a value; settings get a warning.
+ce_log="$(<"${ce_d}/logs/fishhawkd-env.log")"
+if [[ "$ce_out" == *"names only"*CLAUDECODE* && "$ce_log" == *"left out:"*AWS_ROLE_ARN*CLAUDECODE*GITHUB_ACTIONS* ]] \
+   && [[ "$ce_log" != *" CI "* && "$ce_log" != *CUSTOM_X* ]] \
+   && [[ "$ce_err" == *"does not get these settings"*AWS_ROLE_ARN*FISHHAWK_API_TOKEN* ]] \
+   && [[ "${ce_out}${ce_err}" != *HUMAN_TOKEN* && "$ce_log" == *HUMAN_TOKEN* ]] \
+   && [[ "${ce_out}${ce_err}${ce_log}" != *secretvalue* ]]; then
+  pass "CE5 the names left out are printed and logged, settings among them with a warning; no value appears"
+else
+  fail "CE5 report (log=${ce_log} $(_ce_show))"
+fi
+# CE6: migrate up reads its database address as before (.env before the shell)
+# and runs in the server's environment.
+if _ce_has migrate FISHHAWKD_DATABASE_URL=postgres://dotenv/secretvalue && ! _ce_name migrate CLAUDECODE \
+   && _ce_has migrate PGPORT=5499; then
+  pass "CE6 migrate up takes the database address from .env over the shell's, in fishhawkd's environment"
+else
+  fail "CE6 migrate environment ($(cut -d= -f1 "${ce_d}/migrate.env" 2>/dev/null | tr '\n' ' '))"
+fi
+# CE10: ADR-161 D4: this consent keeps its launch value, whatever .env says.
+ce_p="$(grep '^FISHHAWK_RUNNER_SPEC_PROVISIONERS=' "${ce_d}/fishhawkd.env")"
+# CE7: the ADR-172 switch. (a) CI markers were set above: no grant. (b) Set only
+# in the shell of a reload: the dispatcher gets it. (c) Only .env: no grant.
+ce_a=0
+if ! _ce_name dispatcher FISHHAWK_ACCEPTANCE_CODEX_CHATGPT && ! _ce_name fishhawkd FISHHAWK_ACCEPTANCE_CODEX_CHATGPT; then ce_a=1; fi
+_ce_run reload 'FISHHAWK_DEV_HOST_DISPATCH_TOKEN=dispatch-secretvalue' \
+  FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1 CLAUDECODE=1 FISHHAWKD_DATABASE_URL=postgres://shell/x \
+  FISHHAWKD_REVIEWER_ENV_PASSTHROUGH=' CE_REVIEWER , CE_OTHER, CE_ SPACE' CE_REVIEWER=r CE_UNNAMED=u CE_SPACE=s
+ce_b=0
+if (( ce_rc == 0 )) && _ce_has dispatcher FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1 && _ce_has fishhawkd FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1; then ce_b=1; fi
+ce_b_show="$(_ce_show)"
+# CE8: a reload says it before the teardown, and once.
+ce_before="${ce_out%%ce: guard*}"
+if [[ "$ce_out" == *"ce: guard"*"ce: teardown"* && "$ce_before" == *"names only"*CLAUDECODE* ]] \
+   && (( $(print -r -- "$ce_out" | grep -c 'names only') == 1 )) && [[ -s "${ce_d}/logs/fishhawkd-env.log" ]]; then
+  pass "CE8 a reload reports the names once, before it stops the old fishhawkd"
+else
+  fail "CE8 reload report (${ce_b_show})"
+fi
+# CE9: a name in FISHHAWKD_REVIEWER_ENV_PASSTHROUGH reaches fishhawkd from the
+# shell, or the reviewers could never get it; a shell-only database address too.
+if _ce_has fishhawkd CE_REVIEWER=r && ! _ce_name fishhawkd CE_UNNAMED && ! _ce_name fishhawkd CE_SPACE && _ce_has migrate FISHHAWKD_DATABASE_URL=postgres://shell/x; then
+  pass "CE9 names in FISHHAWKD_REVIEWER_ENV_PASSTHROUGH and a FISHHAWKD_* setting given only in the shell arrive"
+else
+  fail "CE9 shell-only names (${ce_b_show})"
+fi
+_ce_run up 'FISHHAWK_DEV_HOST_DISPATCH_TOKEN=dispatch-secretvalue
+FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1
+FISHHAWK_RUNNER_SPEC_PROVISIONERS=1'
+if [[ "$ce_p" == FISHHAWK_RUNNER_SPEC_PROVISIONERS=launch-value ]] && (( ce_rc == 0 )) \
+   && [[ -f "${ce_d}/fishhawkd.env" ]] && ! _ce_name fishhawkd FISHHAWK_RUNNER_SPEC_PROVISIONERS \
+   && [[ "$ce_err" == *"FISHHAWK_ACCEPTANCE_CODEX_CHATGPT FISHHAWK_RUNNER_SPEC_PROVISIONERS has no effect here"* ]] \
+   && [[ "$ce_err" != *"does not get these settings"* ]]; then
+  pass "CE10 the consent to spec-declared provisioners keeps its launch value; .env alone grants nothing and the warning says so"
+else
+  fail "CE10 provisioners (launch=${ce_p} $(_ce_show))"
+fi
+if (( ce_a && ce_b && ce_rc == 0 )) && [[ -f "${ce_d}/dispatcher.env" ]] && ! _ce_name dispatcher FISHHAWK_ACCEPTANCE_CODEX_CHATGPT \
+   && ! _ce_name fishhawkd FISHHAWK_ACCEPTANCE_CODEX_CHATGPT; then
+  pass "CE7 FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1 in the shell of a reload reaches the dispatcher; .env alone or a CI marker grants nothing"
+else
+  fail "CE7 switch (ci=${ce_a} shell=${ce_b} [${ce_b_show}] dotenv: $(_ce_show))"
+fi
+# CE11: every name that the reviewers' own lists pass on (reviewsandbox/env.go)
+# gets as far as fishhawkd, and so does every one that the doctor's gate check
+# reads (mcpserver/doctor_gate_runtime.go), plus the Go and AWS settings.
+ce_names="$(sed -n '/^var [A-Za-z]*Allow = /,/^[})]/p' "${orig_repo_root}/backend/internal/reviewsandbox/env.go" | grep -oE '"[A-Za-z_]+"' | tr -d '"' | sort -u)"
+ce_doctor="$(sed -n '/^func doctorGateEnv()/,/^}/p' "${orig_repo_root}/backend/internal/mcpserver/doctor_gate_runtime.go" | grep -oE '"[A-Z][A-Z_]+"' | tr -d '"' | sort -u)"
+ce_names+=$'\n'"${ce_doctor}"$'\n'"${(F)${=:-GOFLAGS GOENV GOAUTH GOINSECURE GOPROXY GOPRIVATE GOSUMDB GONOPROXY GONOSUMDB GOMAXPROCS GOMEMLIMIT AWS_PROFILE AWS_DEFAULT_PROFILE AWS_CA_BUNDLE AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_SESSION_TOKEN}}"
+ce_missing="$(
+  export DEV_LIB_ONLY=1; source "${orig_repo_root}/scripts/dev"
+  _CHILD_ENV_AMBIENT=(${(f)ce_names})
+  for ce_n in ${(f)ce_names}; do if ! _child_env_listed server "$ce_n"; then print -r -- "$ce_n"; fi; done
+)"
+if (( ${#${(f)ce_names}} >= 20 )) && [[ "$ce_names" == *AGY_PROJECT*CLAUDE_CONFIG_DIR*CODEX_HOME* && "$ce_doctor" == *CONTAINERS_CONF_OVERRIDE*DOCKER_HOST* && -z "$ce_missing" ]]; then
+  pass "CE11 every name in the reviewers' allowlists and the doctor's gate check, and the Go and AWS settings, reach fishhawkd from the shell"
+else
+  fail "CE11 reviewer names (count=${#${(f)ce_names}} missing=${ce_missing})"
+fi
+rm -rf "$ce_tmp"
+
+# ---------------------------------------------------------------------------
 # Post-merge re-exec and dependency refresh (E106.37 / #5224) — PM-RX, PM-E2E, FD
 #
 # Exported knobs these rows rely on (set at the top of this file, approval
@@ -12287,7 +12584,7 @@ _pm_run() {
   pm_execenv="${pm_case}/exec.env" pm_restore="${pm_case}/restore.marker"
   pm_refresh="${pm_case}/refresh.arg"
   print -r -- '#!/bin/sh' > "${pm_case}/scripts/cleanup-merged"
-  print -r -- "echo ran >> '${pm_clean}'" >> "${pm_case}/scripts/cleanup-merged"
+  print -r -- "echo ran \$* >> '${pm_clean}'" >> "${pm_case}/scripts/cleanup-merged"
   chmod +x "${pm_case}/scripts/cleanup-merged"
   case "$pm_target" in
     exec)  print -r -- '#!/bin/sh' > "${pm_case}/scripts/dev"; chmod +x "${pm_case}/scripts/dev" ;;
@@ -12335,6 +12632,7 @@ _pm_run() {
     fi
     cmd_reload() {
       { print -r -- "reload $* base=${_PM_RANGE_BASE} reexecd=${_PM_REEXECD}"
+        print -r -- "expect=${_PM_EXPECT}"
         print -r -- "leak=$(env | grep -c '^FISHHAWK_DEV_POST_MERGE_\(REEXEC_PID\|BASE\|HD_RESTORE\)=' || true)"; } >> "$pm_reload"
     }
     cmd_post_merge "$@" 2>"${pm_case}/err"
@@ -12470,7 +12768,7 @@ rm -f "$pm_rx7_out"
 # Args: <dir>. Leaves the clone at A with origin/main at B; sets pm_fx_a/pm_fx_b.
 _pm_fixture() {
   local d="$1"
-  git init -q --bare "${d}/origin.git"
+  git init -q --bare -b main "${d}/origin.git"
   git init -q -b main "${d}/clone"
   (
     set -e
@@ -12589,6 +12887,236 @@ else
   fail "PM-E2E3 dispatcher carry (rc=${pm_e_rc} restore=$(cat "${pm_e}/log/restore" 2>/dev/null | tr '\n' ';') reload=$(_pm_has "${pm_e}/log/reload") err=${pm_e_err})"
 fi
 rm -rf "$pm_e"
+
+# PM-X: post-merge --expect (#6683), with a real git and a real exec, as above.
+# Counterfactuals, each observed RED:
+#   PM-X1 pass the original arguments on to reload -> RED
+#   PM-X2 drop the tip comparison -> RED; compare after the quiesce -> RED
+#   PM-X3 drop the --is-ancestor test -> RED (the dispatcher was stopped)
+#   PM-X4 `git pull` instead of the merge of the expected commit -> RED
+#   PM-X5 drop _post_merge_expect_head in the re-executed walk -> RED
+#   PM-X6 accept unknown arguments -> RED
+#   PM-X7 ignore a failed fetch -> RED; PM-X8 drop the restore -> RED
+#   PM-X9 drop the local-changes test or the checkout test -> RED
+#   PM-X10 drop the check in cmd_reload -> RED; PM-X11 drop --no-fetch, or the
+#   hand-over of _PM_EXPECT -> RED
+# Args: <hook> [post-merge args...]. In the args, @A and @B stand for the
+# clone's and the origin's commit. <hook> is evaluated in the clone's parent
+# before the walk; pm_x_race is evaluated there after the comparison, during the
+# guards. The clone's walk logs quiesce, restore and reload.
+pm_x_race=""
+_pm_x() {
+  local hook="$1"; shift
+  pm_e="$(mktemp -d "${pm_tmp}/x.XXXXXX")"
+  _pm_fixture "$pm_e"
+  mkdir -p "${pm_e}/log"
+  local -a args
+  args=("${@//@B/$pm_fx_b}"); args=("${args[@]//@A/$pm_fx_a}")
+  (
+    pm_x_dir=clone
+    cd "$pm_e"; eval "$hook" >/dev/null 2>&1; cd "${pm_e}/${pm_x_dir}"
+    REPO_ROOT="${pm_e}/clone"
+    HD_PID_FILE="${pm_e}/no-host-dispatch.pid"
+    PATH="${pm_fakebin}:${PATH}"
+    export PM_E2E_LOG="${pm_e}/log" PM_E2E_MODE=clean
+    _scan_live_runs() { return 0 }
+    _refuse_on_restart_blockers() { ( cd "$pm_e"; eval "$pm_x_race" ) >/dev/null 2>&1; return 0 }
+    _host_dispatch_quiesce() { print -r -- quiesce >> "${PM_E2E_LOG}/quiesce"; _HD_RESTORE=1; return 0 }
+    _host_dispatch_up() { print -r -- restore-old >> "${PM_E2E_LOG}/restore"; return 0 }
+    cmd_reload() { print -r -- "in-process argv=$*" >> "${PM_E2E_LOG}/reload" }
+    cmd_post_merge "${args[@]}"
+  ) >"${pm_e}/out" 2>"${pm_e}/err"
+  pm_e_rc=$?
+  pm_e_err="$(cat "${pm_e}/err" 2>/dev/null)"
+  pm_e_head="$(git -C "${pm_e}/clone" rev-parse HEAD)"
+}
+_pm_x_show() { print -r -- "rc=${pm_e_rc} head=${pm_e_head} a=${pm_fx_a} b=${pm_fx_b} quiesce=$(_pm_has "${pm_e}/log/quiesce") restore=$(cat "${pm_e}/log/restore" 2>/dev/null) starts=$(cat "${pm_e}/log/starts" 2>/dev/null) reload=$(cat "${pm_e}/log/reload" 2>/dev/null | tr '\n' ';') err=${pm_e_err}" }
+# 0 when the walk refused with <rc> and left everything as it was.
+_pm_x_untouched() {
+  (( pm_e_rc == $1 )) && [[ "$pm_e_head" == "$pm_fx_a" ]] \
+    && [[ ! -e "${pm_e}/log/quiesce" && ! -e "${pm_e}/log/restore" && ! -e "${pm_e}/log/reload" && ! -e "${pm_e}/log/starts" ]]
+}
+# Another merge lands on origin/main.
+pm_x_land='git clone -q origin.git other && cd other && print c > c && "${pm_git_c[@]}" add c && "${pm_git_c[@]}" commit -qm C && git push -q origin HEAD:main'
+
+# PM-X1: a match. The clone reaches B, the pulled copy starts once with the
+# original arguments, and reload does not see --expect.
+_pm_x : 5224 --expect @B --start-deps
+if (( pm_e_rc == 0 )) && [[ "$pm_e_head" == "$pm_fx_b" ]] \
+   && [[ "$(cat "${pm_e}/log/starts" 2>/dev/null)" == "start post-merge 5224 --expect ${pm_fx_b} --start-deps" ]] \
+   && grep -qx 'argv=--start-deps' "${pm_e}/log/reload"; then
+  pass "PM-X1 --expect with origin/main's commit: updated to it, carried through the re-exec, not passed to reload"
+else
+  fail "PM-X1 match ($(_pm_x_show))"
+fi
+rm -rf "$pm_e"
+
+# PM-X2: origin/main is another commit.
+_pm_x : 5224 --expect @A
+if _pm_x_untouched 1 && [[ "$pm_e_err" == *"origin/main is ${pm_fx_b}, not the expected ${pm_fx_a}"* ]]; then
+  pass "PM-X2 --expect another commit: refused naming both, checkout unmoved, dispatcher never paused"
+else
+  fail "PM-X2 mismatch ($(_pm_x_show))"
+fi
+rm -rf "$pm_e"
+
+# PM-X3: the right tip, but local main has a commit of its own.
+_pm_x 'cd clone && print d > d && "${pm_git_c[@]}" add d && "${pm_git_c[@]}" commit -qm D' --expect @B
+if (( pm_e_rc == 1 )) && [[ "$pm_e_head" != "$pm_fx_b" && ! -e "${pm_e}/log/quiesce" && ! -e "${pm_e}/log/reload" ]] \
+   && [[ "$pm_e_err" == *"cannot be fast-forwarded to the expected ${pm_fx_b}"* ]]; then
+  pass "PM-X3 --expect with a diverged local main: refused before the dispatcher is paused"
+else
+  fail "PM-X3 diverged ($(_pm_x_show))"
+fi
+rm -rf "$pm_e"
+
+# PM-X4: another merge lands after the comparison. The clone still gets B.
+pm_x_race="${pm_x_land}; git -C \"\${pm_e}/clone\" fetch -q origin"
+_pm_x : --expect @B
+if (( pm_e_rc == 0 )) && [[ "$pm_e_head" == "$pm_fx_b" && "$(git -C "${pm_e}/clone" rev-parse origin/main)" != "$pm_fx_b" && "$(git -C "${pm_e}/origin.git" rev-parse main)" != "$pm_fx_b" ]] \
+   && [[ -e "${pm_e}/log/reload" ]]; then
+  pass "PM-X4 a merge that lands after the comparison does not get in"
+else
+  fail "PM-X4 race ($(_pm_x_show))"
+fi
+rm -rf "$pm_e"
+
+# PM-X4 control: without --expect the walk takes whatever the tip is by then.
+_pm_x :
+if (( pm_e_rc == 0 )) && [[ "$pm_e_head" == "$(git -C "${pm_e}/origin.git" rev-parse main)" && "$pm_e_head" != "$pm_fx_b" ]]; then
+  pass "PM-X4 control: without --expect the walk pulls the tip, as before"
+else
+  fail "PM-X4 control ($(_pm_x_show))"
+fi
+rm -rf "$pm_e"
+pm_x_race=""
+
+# PM-X5: the re-executed walk checks HEAD too, and restarts the dispatcher that
+# the old process stopped. The hand-off is honoured (this process's own pid).
+_pm_reset_knobs; pm_marker=self; pmk_base="$pm_case_head"; pm_hd=1
+_pm_run --expect "$pm_sha_a"
+pm_x_same="${pm_rc}/$(_pm_has "$pm_reload")/$(_pm_has "$pm_restore")"
+_pm_run --expect "${pm_sha_a//1/2}"
+if [[ "$pm_x_same" == 0/present/absent ]] && (( pm_rc == 1 )) \
+   && [[ "$(_pm_has "$pm_reload")/$(_pm_has "$pm_clean")/$(_pm_has "$pm_restore")" == absent/absent/present ]] \
+   && [[ "$pm_err" == *"the checkout is at ${pm_sha_a}, not the expected"* ]]; then
+  pass "PM-X5 the re-executed walk goes on only at the expected commit, else restores the dispatcher and stops before the reload"
+else
+  fail "PM-X5 re-executed walk (same=${pm_x_same} rc=${pm_rc} reload=$(_pm_has "$pm_reload") restore=$(_pm_has "$pm_restore") err=${pm_err})"
+fi
+
+# PM-X6: arguments that cannot be honoured are refused, not ignored.
+pm_x_why=""
+for pm_x_args in '--expcet @B' '--expect' '--expect origin/main' '--expect 1234567' '--expect --force' '--expect=@B' '--expect @B --expect @B' '1 2' 'stray' '--expect @B --force --when-quiet'; do
+  _pm_x : ${=pm_x_args}
+  if ! _pm_x_untouched 2 || [[ "$pm_e_err" != *"usage: scripts/dev post-merge"* ]]; then pm_x_why+=" [${pm_x_args}: $(_pm_x_show)]"; fi
+  rm -rf "$pm_e"
+done
+if [[ -z "$pm_x_why" ]]; then
+  pass "PM-X6 a misspelt, short, repeated or missing --expect and any unknown argument: exit 2, nothing touched"
+else
+  fail "PM-X6 arguments:${pm_x_why}"
+fi
+
+# PM-X7: origin cannot be reached, though the stale tracking ref would match.
+_pm_x 'git -C clone fetch -q origin && mv origin.git gone.git' --expect @B
+if _pm_x_untouched 1 && [[ "$pm_e_err" == *"origin/main could not be fetched"* ]]; then
+  pass "PM-X7 a failed fetch refuses, even when the last known tip matches"
+else
+  fail "PM-X7 failed fetch ($(_pm_x_show))"
+fi
+rm -rf "$pm_e"
+
+# PM-X8: the checkout cannot take the commit (a file appears in the way after the
+# comparison): the dispatcher, stopped by then, is started again.
+pm_x_race='print mine > clone/scripts/cleanup-merged'
+_pm_x : --expect @B
+pm_x_race=""
+if (( pm_e_rc == 1 )) && [[ "$pm_e_head" == "$pm_fx_a" && "$(cat "${pm_e}/log/restore" 2>/dev/null)" == restore-old && ! -e "${pm_e}/log/reload" ]]; then
+  pass "PM-X8 a merge that git refuses restarts the dispatcher and stops"
+else
+  fail "PM-X8 refused merge ($(_pm_x_show))"
+fi
+rm -rf "$pm_e"
+
+# PM-X9: local changes would be built with the commit, and git would work on
+# another checkout than the one that is built: both refused at the start.
+pm_x_why=""
+for pm_x_hook in 'print x >> clone/f' 'print "package x" > clone/new.go; git -C clone config status.showUntrackedFiles no' 'export GIT_COMMON_DIR="${pm_e}/clone/.git"' 'export GIT_DIR="${pm_e}/clone/.git"'; do
+  _pm_x "$pm_x_hook" --expect @B
+  if ! _pm_x_untouched 1 || [[ "$pm_e_err" != *"error: post-merge --expect: "*"nothing was changed"* ]]; then pm_x_why+=" [${pm_x_hook}: $(_pm_x_show)]"; fi
+  rm -rf "$pm_e"
+done
+pm_x_cd='git clone -q origin.git elsewhere'
+_pm_x "$pm_x_cd; pm_x_dir=elsewhere" --expect @B
+if ! _pm_x_untouched 1 || [[ "$pm_e_err" != *"run it inside the checkout it updates"* ]]; then pm_x_why+=" [elsewhere: $(_pm_x_show)]"; fi
+rm -rf "$pm_e"
+if [[ -z "$pm_x_why" ]]; then
+  pass "PM-X9 --expect with local changes, a new file, GIT_DIR or from another checkout: refused, nothing touched"
+else
+  fail "PM-X9 checkout:${pm_x_why}"
+fi
+
+# PM-X10: the real cmd_reload checks once more right before the teardown.
+pm_x_why=""
+for pm_x_hook in : 'print x >> clone/f' '_child_env_preview() { "${pm_git_c[@]}" commit -q --allow-empty -m late }' 'print x > clone/new.go; git -C clone config status.showUntrackedFiles no' 'git -C clone checkout -q -b other' 'cd clone && "${pm_git_c[@]}" commit -q --allow-empty -m moved'; do
+  pm_e="$(mktemp -d "${pm_tmp}/x.XXXXXX")"
+  _pm_fixture "$pm_e"
+  (
+    cd "$pm_e"; eval "$pm_x_hook" >/dev/null 2>&1; cd "${pm_e}/clone"
+    REPO_ROOT="${pm_e}/clone" PID_FILE="${pm_e}/dev.pid" HD_PID_FILE="${pm_e}/no-hd.pid"
+    print 1 > "$PID_FILE"
+    _detect_shim_registered_with_env() { print 0 }
+    _scan_live_runs() { return 0 }
+    _refuse_on_restart_blockers() { return 0 }
+    _host_dispatch_quiesce() { _HD_RESTORE=1; return 0 }
+    _host_dispatch_up() { print restored >> "${pm_e}/marks"; return 0 }
+    cmd_down() { print down >> "${pm_e}/marks" }
+    cmd_up() { print up >> "${pm_e}/marks" }
+    _PM_EXPECT="$pm_fx_a"
+    cmd_reload
+  ) > "${pm_e}/out" 2> "${pm_e}/err"
+  pm_e_rc=$?
+  pm_x_marks="$(tr '\n' ' ' < "${pm_e}/marks" 2>/dev/null)"
+  if [[ "$pm_x_hook" == : ]]; then pm_x_want="0 down up "; else pm_x_want="1 restored "; fi
+  if [[ "${pm_e_rc} ${pm_x_marks}" != "$pm_x_want" ]]; then pm_x_why+=" [${pm_x_hook}: ${pm_e_rc} ${pm_x_marks} $(<"${pm_e}/err")]"; fi
+  rm -rf "$pm_e"
+done
+if [[ -z "$pm_x_why" ]]; then
+  pass "PM-X10 a checkout that moved or changed since the merge: reload restarts the dispatcher and tears nothing down"
+else
+  fail "PM-X10 before the teardown:${pm_x_why}"
+fi
+
+# PM-X12: reload refuses a quiet setting that .env brought in after post-merge's
+# own check: the dispatcher that post-merge stopped is started again.
+# Counterfactual: without the restore in cmd_reload -> RED.
+pm_e="$(mktemp -d "${pm_tmp}/x.XXXXXX")"
+(
+  REPO_ROOT="$pm_e" PID_FILE="${pm_e}/dev.pid" HD_PID_FILE="${pm_e}/no-hd.pid"
+  _host_dispatch_up() { print restored >> "${pm_e}/marks"; return 0 }
+  cmd_down() { print down >> "${pm_e}/marks" }
+  cmd_up() { print up >> "${pm_e}/marks" }
+  _HD_RESTORE=1 FISHHAWK_RELOAD_QUIET_TIMEOUT=0
+  cmd_reload --when-quiet
+) > "${pm_e}/out" 2> "${pm_e}/err"
+pm_e_rc=$?
+if (( pm_e_rc == 2 )) && [[ "$(cat "${pm_e}/marks" 2>/dev/null)" == restored ]]; then
+  pass "PM-X12 a quiet setting that reload refuses restarts the dispatcher that post-merge stopped"
+else
+  fail "PM-X12 quiet setting (rc=${pm_e_rc} marks=$(cat "${pm_e}/marks" 2>/dev/null) err=$(<"${pm_e}/err"))"
+fi
+rm -rf "$pm_e"
+
+# PM-X11: with --expect cleanup-merged does not fetch again, and cmd_reload is told
+# the commit that PM-X10 checks.
+_pm_reset_knobs; pm_marker=self; pmk_base="$pm_case_head"; pm_hd=1
+_pm_run --expect "$pm_sha_a"
+if (( pm_rc == 0 )) && [[ "$(cat "$pm_clean")" == "ran --no-fetch" ]] && grep -qx "expect=${pm_sha_a}" "$pm_reload"; then
+  pass "PM-X11 with --expect cleanup-merged gets --no-fetch and reload gets the commit"
+else
+  fail "PM-X11 cleanup (rc=${pm_rc} clean=$(cat "$pm_clean" 2>/dev/null) err=${pm_err})"
+fi
 
 # FD: _frontend_deps_refresh against a fixture repo with a fake pnpm that logs
 # its cwd and argv. Commit A, then B changes the lockfile(s) named by <which>.

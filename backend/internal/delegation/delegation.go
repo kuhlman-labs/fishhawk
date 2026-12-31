@@ -876,6 +876,10 @@ func (e *Evaluator) reviewRound(ctx context.Context, runRow *run.Run, wf *spec.W
 		if en.Sequence <= latest.Sequence {
 			continue
 		}
+		// A verdict on an earlier plan that landed late is not of this round.
+		if planreview.PlanArtifactID(en.Payload) != planreview.PlanArtifactID(latest.Payload) {
+			continue
+		}
 		// PlanReviewedPayload and ImplementReviewedPayload share the
 		// verdict field; either decodes the slice this read needs.
 		var p planreview.ImplementReviewedPayload

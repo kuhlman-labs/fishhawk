@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,7 +64,7 @@ const (
 // satisfies it; the unit tests use an in-file sequenced fake.
 type slotMarker interface {
 	HostDispatchStageWithNonce(ctx context.Context, runID, stageID uuid.UUID, nonce string) (*HostDispatchResult, error)
-	ReportStageFailureFrom(ctx context.Context, runID, stageID uuid.UUID, expectedState, category, reason, detail string, exitCode int) (*ReapFailureResult, error)
+	ReportStageFailureFrom(ctx context.Context, runID, stageID uuid.UUID, expectedState string, expectedExecution int, category, reason, detail string, exitCode int) (*ReapFailureResult, error)
 	GetRunStageWait(ctx context.Context, runID, stageID uuid.UUID, waitSeconds int) (*RunStageWait, error)
 }
 
@@ -72,6 +74,26 @@ type slotSpawnInputs struct {
 	binary string
 	argv   []string
 	env    []string
+}
+
+// stageExecutionEnv tells the runner which attempt it was started for. The
+// runner's name for it is the same (runner/cmd/fishhawk-runner/main.go).
+const stageExecutionEnv = "FISHHAWK_STAGE_EXECUTION"
+
+// withStageExecution is env naming admit's attempt. An inherited entry is always
+// removed: it names whatever started this process. An admission without a number
+// (older backend) adds none.
+func withStageExecution(env []string, admit *HostDispatchResult) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if name, _, _ := strings.Cut(kv, "="); name != stageExecutionEnv {
+			out = append(out, kv)
+		}
+	}
+	if n := admit.execution(); n > 0 {
+		out = append(out, stageExecutionEnv+"="+strconv.Itoa(n))
+	}
+	return out
 }
 
 // detachedSpawnFunc is the dispatchSpawnDetached signature.
@@ -99,10 +121,12 @@ type slotWaiterSpec struct {
 	// ADMITTING response's per-wave re-base (#2363), not its queue-time one.
 	prepare func(admit *HostDispatchResult) (slotSpawnInputs, error)
 	spawn   detachedSpawnFunc
-	report  detachedFailureReporter
-	probe   detachedStageStateProbe
-	cap     time.Duration
-	poll    time.Duration
+	// report builds the failure reporter for the attempt admit admitted; nil
+	// disables reporting.
+	report func(admit *HostDispatchResult) detachedFailureReporter
+	probe  detachedStageStateProbe
+	cap    time.Duration
+	poll   time.Duration
 	// jitter maps poll onto one wait (randomJitteredPoll when nil).
 	jitter func(time.Duration) time.Duration
 	// logf writes the waiter's one-line diagnostics (stderr in production).
@@ -132,7 +156,7 @@ func (spec slotWaiterSpec) recoveryVerb() string {
 // immediate retry. prepare runs at admission with the admitting response.
 func newQueuedSlotSpec(runID, stageID uuid.UUID, q *concurrencySlotQueuedError, marker slotMarker,
 	prepare func(admit *HostDispatchResult) (slotSpawnInputs, error), spawn detachedSpawnFunc,
-	report detachedFailureReporter, probe detachedStageStateProbe) slotWaiterSpec {
+	report func(admit *HostDispatchResult) detachedFailureReporter, probe detachedStageStateProbe) slotWaiterSpec {
 	return slotWaiterSpec{
 		runID:     runID,
 		stageID:   stageID,
@@ -432,12 +456,16 @@ func ownLostAdmission(ctx context.Context, spec slotWaiterSpec) bool {
 func spawnOrRelease(ctx context.Context, spec slotWaiterSpec, admit *HostDispatchResult) {
 	in, err := spec.prepare(admit)
 	if err == nil {
-		_, err = spec.spawn(in.binary, in.argv, in.env, spec.runID.String(), spec.stageID.String(), spec.report, spec.probe)
+		var report detachedFailureReporter
+		if spec.report != nil {
+			report = spec.report(admit)
+		}
+		_, err = spec.spawn(in.binary, in.argv, withStageExecution(in.env, admit), spec.runID.String(), spec.stageID.String(), report, spec.probe)
 	}
 	if err == nil {
 		return
 	}
-	if rerr := releaseSlotAfterSpawnFailure(ctx, spec.marker, spec.runID, spec.stageID, "concurrency slot waiter", err); rerr != nil {
+	if rerr := releaseSlotAfterSpawnFailure(ctx, spec.marker, spec.runID, spec.stageID, admit.execution(), "concurrency slot waiter", err); rerr != nil {
 		spec.logf("fishhawk: concurrency slot waiter for run %s stage %s: spawn failed after admission (%v) and the conditional category C report failed: %v. Check fishhawk_get_run_status and the slot\n",
 			spec.runID, spec.stageID, err, rerr)
 		return
@@ -448,8 +476,8 @@ func spawnOrRelease(ctx context.Context, spec slotWaiterSpec, admit *HostDispatc
 
 // releaseSlotAfterSpawnFailure submits a report pinned to dispatched. A
 // successful HTTP reply can also be a no-op, so callers must verify state.
-func releaseSlotAfterSpawnFailure(ctx context.Context, marker slotMarker, runID, stageID uuid.UUID, source string, spawnErr error) error {
-	_, err := marker.ReportStageFailureFrom(ctx, runID, stageID, "dispatched", "C",
+func releaseSlotAfterSpawnFailure(ctx context.Context, marker slotMarker, runID, stageID uuid.UUID, execution int, source string, spawnErr error) error {
+	_, err := marker.ReportStageFailureFrom(ctx, runID, stageID, "dispatched", execution, "C",
 		source+": spawn failed after admission: "+spawnErr.Error(), "", 0)
 	return err
 }

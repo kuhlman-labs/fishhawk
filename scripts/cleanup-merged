@@ -3,13 +3,14 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-usage: scripts/cleanup-merged [--dry-run] [-h|--help]
+usage: scripts/cleanup-merged [--dry-run] [--no-fetch] [-h|--help]
 
 Fetch origin/main, then delete every local branch already merged into it.
 A merged branch still checked out by a worktree is skipped with a warning;
 remove it with scripts/dev sweep. main is never deleted.
 
   --dry-run   fetch and list the branches that would be deleted; delete nothing
+  --no-fetch  use origin/main as last fetched
   -h, --help  print this help and exit; no fetch, no deletion
 USAGE
 }
@@ -17,6 +18,7 @@ USAGE
 # Parse every argument BEFORE the fetch (#5224 G1): --help used to fall
 # through to the deletion, because nothing read the arguments at all.
 dry_run=0
+fetch=1
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
@@ -26,6 +28,9 @@ for arg in "$@"; do
     --dry-run)
       dry_run=1
       ;;
+    --no-fetch)
+      fetch=0
+      ;;
     *)
       usage >&2
       echo "unknown argument: $arg" >&2
@@ -34,7 +39,9 @@ for arg in "$@"; do
   esac
 done
 
-git fetch origin main --quiet
+if [ "$fetch" -eq 1 ]; then
+  git fetch origin main --quiet
+fi
 
 # Snapshot the worktree map ONCE before the loop. A git failure yields an empty
 # string, so no branch is ever treated as held and the prior delete behavior is

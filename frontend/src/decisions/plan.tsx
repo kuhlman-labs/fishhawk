@@ -17,7 +17,7 @@ import {
   TextArea,
   WorkLink,
 } from './parts';
-import { beforeSending, OutdatedError, useAnswer } from './use-answer';
+import { useAnswer } from './use-answer';
 
 /** The plan being decided is the newest one; earlier rounds stay listed. */
 function newestPlan(artifacts: Artifact[]): Artifact | undefined {
@@ -100,7 +100,10 @@ function PlanQuestion({
 }: Props & { stageId: string; planId: string; plan: StandardV1Plan }) {
   const [message, setMessage] = useState('');
   const [earlier, setEarlier] = useState<string | null>(null);
-  const { submitting, failure, send, returnToQueue } = useAnswer();
+  const { submitting, failure, send, returnToQueue } = useAnswer({
+    plan_changed:
+      'The plan was revised while this page was open. Reload the page to read the new one.',
+  });
 
   const verdicts = latestVerdicts(item.context.review_verdicts ?? []);
   const rejections = verdicts.filter((v) => v.verdict === 'reject').length;
@@ -110,17 +113,12 @@ function PlanQuestion({
 
   const answer = (decision: 'approve' | 'reject') =>
     send(
-      async () => {
-        // An answer names the step, not the plan, and a revision keeps the step.
-        // This narrows the gap; only the server can close it (#6529).
-        const { items } = await beforeSending(() => api.listStageArtifacts(stageId));
-        if (newestPlan(items)?.id !== planId) {
-          throw new OutdatedError(
-            'The plan was revised while this page was open. Reload the page to read the new one.',
-          );
-        }
-        return api.submitApproval(stageId, { decision, comment: text || undefined });
-      },
+      () =>
+        api.submitApproval(stageId, {
+          decision,
+          comment: text || undefined,
+          plan_artifact_id: planId,
+        }),
       (result) => {
         // The server kept the earlier answer and dropped this one.
         if (result.duplicate_submission) {

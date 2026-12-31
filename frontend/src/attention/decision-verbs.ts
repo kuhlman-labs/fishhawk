@@ -27,6 +27,8 @@ export const DECISION_VERBS: Record<AttentionItemKind, readonly string[]> = {
   split_verdict: ['Waive', 'Defer'],
   paged_concern: ['Waive', 'Defer'],
   attend_human_led_campaign: [],
+  captain_request: ['Send answer', 'I did this', 'Decline', 'Dismiss'],
+  crew_escalation: [],
 };
 
 /*

@@ -399,11 +399,11 @@ func TestDoctorHostChecksSchema(t *testing.T) {
 		checks := props["group_checks"].Items
 		governing := props["governing"].Properties
 		bound := props["gate_container_bound"].Properties
-		if len(schema.Properties) != 8 || checks == nil || checks.Properties["local_source"].Type != "string" || checks.Properties["local_limit"].Type != "integer" ||
+		if len(schema.Properties) != 9 || checks == nil || checks.Properties["local_source"].Type != "string" || checks.Properties["local_limit"].Type != "integer" ||
 			governing["implement_ceiling"].Properties["configured"].Type != "boolean" || governing["ignored_declaration"].Properties["reason"].Type != "string" ||
 			governing["ignored_declaration"].Properties["limit"].Type != "integer" ||
 			bound["suggested_memory"].Type != "string" || bound["suggested_cpus"].Type != "string" {
-			t.Fatalf("doctor schema lost host evidence or changed its seven rungs: %+v", props)
+			t.Fatalf("doctor schema lost host evidence or changed its eight rungs: %+v", props)
 		}
 		return
 	}

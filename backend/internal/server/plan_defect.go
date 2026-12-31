@@ -345,7 +345,8 @@ func defectDecision(payload []byte) ([]acceptanceCriteriaAmendment, []defectReti
 			"approver_github_login", "comment", "add_scope_files", "add_scope_files_to_slice", "move_scope_files_to_slice",
 			"move_scope_files_resolved", "remove_scope_files", "scope_files_before", "scope_files_after", "binding_assertions",
 			"amend_acceptance_criteria", "retired_scenarios", "claims_concern_ids", "claims_all_open_plan_concerns",
-			"claims_all_open_plan_concerns_expanded", "delegated", "on_behalf_of", "on_behalf_of_basis", "captain_subject":
+			"claims_all_open_plan_concerns_expanded", "delegated", "on_behalf_of", "on_behalf_of_basis", "captain_subject",
+			"plan_artifact_id":
 		default:
 			return nil, nil, false
 		}

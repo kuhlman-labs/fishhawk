@@ -51,8 +51,10 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spendalert"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/unpricedmodel"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/wavecoverage"
 	"github.com/kuhlman-labs/fishhawk/pricing"
 )
 
@@ -166,6 +168,9 @@ func (s *Server) writeTraceAccepted(w http.ResponseWriter, r *http.Request, runI
 	}
 	if s.cfg.RunRepo != nil {
 		if stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID); err == nil && stage != nil && stage.RunID == runID {
+			// The state of another attempt would tell this runner to push: recorded in the
+			// pin, so that attemptWriter answers 409 instead.
+			_ = stagepin.Check(r.Context(), stageID, stage.Attempt())
 			resp.StageState = string(stage.State)
 			resp.StageFailureKind = traceStageFailureKind(stage)
 		}
@@ -188,8 +193,13 @@ func (s *Server) writeTraceRefused(w http.ResponseWriter, r *http.Request, runID
 		StageState:       string(run.StageStateFailed),
 		StageFailureKind: traceFailureKindTraceRejected,
 	}
-	if stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID); err == nil && stage != nil && stage.RunID != runID {
-		resp.StageState, resp.StageFailureKind = "", ""
+	if stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID); err == nil && stage != nil {
+		if stage.RunID != runID {
+			resp.StageState, resp.StageFailureKind = "", ""
+		}
+		// As in writeTraceAccepted: after this answer the runner may still report a
+		// failure, which must not reach the next attempt.
+		_ = stagepin.Check(r.Context(), stageID, stage.Attempt())
 	}
 	s.writeJSON(w, r, http.StatusAccepted, resp)
 }
@@ -309,6 +319,14 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 				map[string]any{"stage_id": stageID.String(), "run_id": runID.String()})
 			return
 		}
+		// A runner that was given up for lost can still send its trace after the
+		// stage was reopened. It must not start, fail or finish the new attempt.
+		pinned, pr, ok := s.pinTraceUpload(w, r, runID, stage, variant, body)
+		if !ok {
+			return
+		}
+		defer pinned.finish()
+		w, r = pinned, pr
 	}
 
 	contentHash := sha256Hex(body)
@@ -380,19 +398,13 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Audit: append a chained entry tying the upload to this run's
-	// prior history. AppendChained holds a row-lock on runs so two
-	// concurrent uploads can't fork the chain.
-	auditPayload, _ := json.Marshal(auditFields)
-	systemKind := audit.ActorKind("system")
-	upload, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
-		RunID:     runID,
-		StageID:   &stageID,
-		Timestamp: time.Now().UTC(),
-		Category:  "trace_uploaded",
-		ActorKind: &systemKind,
-		Payload:   auditPayload,
-	})
+	// prior history, with the plan hold decided under the row-lock on runs.
+	// Refused like the check above when the stage was reopened since.
+	upload, heldByPlan, err := s.appendTraceUploaded(r.Context(), runID, stageID, variant, tracePass(body, contentHash), auditFields)
 	if err != nil {
+		if planUploadOvertaken(r.Context(), stageID) {
+			s.recordRefusedTraceCost(r.Context(), runID, stageID, variant, body)
+		}
 		// Bundle is already stored; failing here would leave us
 		// with a stored bundle and no audit record. We surface
 		// 500 so the runner retries (idempotent at the storage
@@ -400,6 +412,14 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"append audit entry failed", map[string]any{"error": err.Error()})
 		return
+	}
+
+	if heldByPlan {
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+			"trace upload: pass is held until the plan stage has succeeded; the trace is stored and the stage does not start",
+			slog.String("run_id", runID.String()),
+			slog.String("stage_id", stageID.String()),
+			slog.String("variant", string(variant)))
 	}
 
 	if child && variant == tracestore.VariantRedacted {
@@ -501,6 +521,14 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 	// trace is already stored + audited; a stuck stage is
 	// surface-able via GET /v0/runs/{id}/stages and recoverable
 	// via a follow-up call once the orchestrator wraps this.
+
+	// Plan hold: a stage that waits behind an unfinished plan stage does not
+	// start. The bundle, its cost and its evidence are recorded above.
+	if heldByPlan {
+		s.writeTraceRefused(w, r, runID, stageID, variant, contentHash)
+		return
+	}
+
 	// Re-evaluate policy on the diff carried in the bundle. The
 	// runner already evaluated client-side; the backend's verdict
 	// is the auditable source of truth (per MVP_SPEC §4.4 +
@@ -653,6 +681,107 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
+}
+
+// recordRefusedTraceCost counts what the runner of a refused trace has spent. The
+// money is gone whatever becomes of the trace, and the run's budget must see it.
+func (s *Server) recordRefusedTraceCost(ctx context.Context, runID, stageID uuid.UUID, variant tracestore.Variant, body []byte) {
+	if variant == tracestore.VariantRaw {
+		s.recordCost(context.WithoutCancel(ctx), runID, stageID, body)
+	}
+}
+
+// tracePass identifies the pass a bundle belongs to: the time in its manifest,
+// which the runner sets once for the raw and the redacted variant. A manifest
+// without a time is recognised by its content only, so just a repeat matches.
+func tracePass(body []byte, contentHash string) string {
+	if manifest, err := bundle.PeekManifest(body); err == nil && manifest.GeneratedAt != "" {
+		return manifest.GeneratedAt
+	}
+	return contentHash
+}
+
+// appendTraceUploaded records the upload and decides, once for each pass, whether
+// the plan hold refuses it: the first entry of a pass decides for all its
+// uploads, also when the plan stage succeeds in between. Without that the
+// redacted trace would finish a stage whose review is only started by the raw
+// one. On a stage with a refused pass, a redacted trace that matches no earlier
+// upload is refused as well: its raw trace was not accepted.
+//
+// The entries are read under the row-lock on runs that the append takes, so two
+// overlapping uploads of a pass get one decision and can't fork the chain.
+// Repositories without that capability (in-memory fakes) read first.
+func (s *Server) appendTraceUploaded(ctx context.Context, runID, stageID uuid.UUID, variant tracestore.Variant, pass string, fields map[string]any) (*audit.Entry, bool, error) {
+	held, decided := false, false
+	if s.cfg.RunRepo != nil {
+		held, decided = s.traceHeldByPlan(ctx, runID, stageID)
+	}
+	stamp := func(ctx context.Context, read audit.ChainReader) (json.RawMessage, error) {
+		entries, err := read.ListForRunByCategory(ctx, runID, "trace_uploaded")
+		if err != nil {
+			return nil, err
+		}
+		known, anyHeld := false, false
+		for _, e := range entries {
+			var p struct {
+				HeldByPlan bool   `json:"held_by_plan"`
+				Pass       string `json:"pass"`
+			}
+			if e.StageID == nil || *e.StageID != stageID || json.Unmarshal(e.Payload, &p) != nil {
+				continue
+			}
+			anyHeld = anyHeld || p.HeldByPlan
+			if p.Pass == pass && !known {
+				known, held = true, p.HeldByPlan
+			}
+		}
+		if !known && anyHeld && variant == tracestore.VariantRedacted {
+			held = true
+		}
+		// A pass that could not be decided is not recorded as one, so that its next
+		// upload is decided anew.
+		if known || held || decided {
+			fields["pass"] = pass
+		}
+		if held {
+			fields["held_by_plan"] = true
+		}
+		return json.Marshal(fields)
+	}
+	systemKind := audit.ActorKind("system")
+	p := forCurrentAttempt(ctx, audit.ChainAppendParams{RunID: runID, StageID: &stageID, Timestamp: time.Now().UTC(), Category: "trace_uploaded", ActorKind: &systemKind})
+	if atomic, ok := s.cfg.AuditRepo.(audit.GuardedStampAppender); ok {
+		e, err := atomic.AppendChainedGuardedStamped(ctx, p, stamp)
+		return e, held, err
+	}
+	var err error
+	if p.Payload, err = stamp(ctx, s.cfg.AuditRepo); err != nil {
+		return nil, false, err
+	}
+	e, err := s.cfg.AuditRepo.AppendChained(ctx, p)
+	return e, held, err
+}
+
+// traceHeldByPlan reports whether the stage has not started and a plan stage
+// before it has not succeeded. Only a plan that has succeeded, which is final, or
+// a stage without one clears a pass for good. Every other answer reports decided
+// false: a failed read, where the repository refuses the start on its own
+// (run.PlanNotSucceededError), and a stage that has ended or moved on although its
+// plan is unfinished, which a retry can put back to waiting.
+func (s *Server) traceHeldByPlan(ctx context.Context, runID, stageID uuid.UUID) (held, decided bool) {
+	stage, err := s.cfg.RunRepo.GetStage(ctx, stageID)
+	if err != nil || stage == nil {
+		return false, false
+	}
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+	if err != nil {
+		return false, false
+	}
+	if orchestrator.PlanAheadNotSucceeded(stages, stage) == nil {
+		return false, true
+	}
+	held = stage.State == run.StageStatePending || stage.State == run.StageStateAwaitingHostDispatch
+	return held, held
 }
 
 // agentFailureCategoryC is the signed manifest's agent_failure_category value
@@ -1059,7 +1188,11 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	// ArtifactRepo is nil (minimal config) planArtifactExists returns
 	// true so this gate is a no-op and the prior trace-driven behavior is
 	// preserved.
-	if stage.Type == run.StageTypePlan && !s.planArtifactExists(r.Context(), stageID) {
+	//
+	// Only a plan of this attempt counts: an earlier one was given up, and would
+	// open the gate, or without a gate start the next stage, before the runner has
+	// sent its own.
+	if stage.Type == run.StageTypePlan && !s.planArtifactExists(r.Context(), stage) {
 		return false
 	}
 
@@ -1122,8 +1255,7 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	if !stage.RequiresApproval {
 		terminal = run.StageStateSucceeded
 	}
-	if _, err := s.cfg.RunRepo.TransitionStage(r.Context(), stageID,
-		terminal, nil); err != nil {
+	if _, err := s.settleStage(r.Context(), stageID, terminal); err != nil {
 		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
 			"trace upload: transition to terminal failed",
 			slog.String("run_id", runID.String()),
@@ -1142,7 +1274,7 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	// next dispatch — fire the orchestrator ourselves so the next
 	// stage (typically a human-led review) gets picked up. Best-
 	// effort: a failure here logs but doesn't unwind the upload.
-	if !stage.RequiresApproval && s.cfg.Orchestrator != nil {
+	if !stage.RequiresApproval && s.cfg.Orchestrator != nil && !s.stageReopened(r.Context(), stageID) {
 		if _, err := s.cfg.Orchestrator.Advance(r.Context(), runID); err != nil {
 			s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
 				"trace upload: orchestrator advance after gateless stage failed",
@@ -1173,7 +1305,10 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 }
 
 // planArtifactExists reports whether a valid standard_v1 plan artifact
-// has been stored for the stage (#603). It mirrors the Kind == plan +
+// has been stored in the stage's current attempt (#603). A plan without an
+// attempt number is not known to be of it. A stored plan and its number never
+// change, and the caller's transition compares the attempt under the stage lock.
+// It mirrors the Kind == plan +
 // SchemaVersion == standard_v1 filter in prompt.go::tryLoadPlanForRun so
 // the trace handler's plan-stage advancement gate and the prompt builder
 // agree on what counts as a usable plan.
@@ -1184,15 +1319,15 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 // than advancing it past a human gate with no plan — because the
 // plan-upload handler is the authoritative driver of the terminal
 // transition and will advance the stage once a valid plan lands.
-func (s *Server) planArtifactExists(ctx context.Context, stageID uuid.UUID) bool {
+func (s *Server) planArtifactExists(ctx context.Context, stage *run.Stage) bool {
 	if s.cfg.ArtifactRepo == nil {
 		return true
 	}
-	arts, err := s.cfg.ArtifactRepo.ListForStage(ctx, stageID)
+	arts, err := s.cfg.ArtifactRepo.ListForStage(ctx, stage.ID)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"plan-stage gate: list artifacts failed — leaving stage in running",
-			slog.String("stage_id", stageID.String()),
+			slog.String("stage_id", stage.ID.String()),
 			slog.String("error", err.Error()),
 		)
 		return false
@@ -1202,6 +1337,9 @@ func (s *Server) planArtifactExists(ctx context.Context, stageID uuid.UUID) bool
 			continue
 		}
 		if a.SchemaVersion == nil || *a.SchemaVersion != "standard_v1" {
+			continue
+		}
+		if a.Execution == nil || *a.Execution != stage.Attempt() {
 			continue
 		}
 		return true
@@ -1298,9 +1436,7 @@ func (*Server) fixupPushGated(bundleBytes []byte) bool {
 //
 //   - The notifier isn't wired (no GitHub client / no ExternalURL).
 //   - No standard_v1 plan artifact is attached to the run yet — the
-//     runner may have transitioned the stage before posting the
-//     plan body. (Today the trace upload happens after the plan
-//     POST, but defensive against that ordering changing.)
+//     runner sends the trace before the plan body.
 //   - The notifier itself decides to skip (non-issue-triggered run,
 //     dedup hit).
 func (s *Server) notifyPlanReady(ctx context.Context, runID uuid.UUID, stage *run.Stage) {
@@ -2471,6 +2607,12 @@ func (s *Server) advanceAfterFailure(r *http.Request, runID, stageID uuid.UUID) 
 	// here — this chokepoint carries a cat-A/B/C stage failure — so the stage's
 	// own recorded failure category and reason are passed through instead,
 	// which is what the stage_conflict_resolution_failed entry records.
+	//
+	// The stage is in another attempt: this failure decides nothing about the run
+	// any more, and Advance would start what comes after the stage.
+	if s.stageReopened(r.Context(), stageID) {
+		return
+	}
 	if s.maybeRecoverConflictResolutionFailure(r.Context(), runID, stageID,
 		s.stageFailureReason(r.Context(), stageID)) {
 		return
@@ -4293,8 +4435,8 @@ type operatorScopeUndeliveredPayload struct {
 	// field existed and older rows decode to false.
 	Indeterminate bool `json:"indeterminate,omitempty"`
 	// EvaluatedAgainst names the file set the undelivered decision was made
-	// against (#3029): "stage-cumulative" (every commit this implement stage has
-	// pushed, CumulativeBaseSHA..HeadSHA) or "this-pass" (this pass's committed
+	// against: "stage-cumulative" (ordinary stage span or net consolidated
+	// change including slices) or "this-pass" (this pass's committed
 	// diff only). HistoryComplete is its boolean twin and IncompleteReason names
 	// the machine reason the cumulative state could not be established. Older
 	// rows decode with EvaluatedAgainst "" and HistoryComplete false, which is
@@ -4302,9 +4444,8 @@ type operatorScopeUndeliveredPayload struct {
 	EvaluatedAgainst string `json:"evaluated_against"`
 	HistoryComplete  bool   `json:"history_complete"`
 	IncompleteReason string `json:"incomplete_reason,omitempty"`
-	// CumulativeBaseSHA is the stage base the cumulative compare spanned; HeadSHA
-	// is the head it spanned to. Both omitted when unset so a degrade path adds
-	// no empty keys.
+	// CumulativeBaseSHA is the ordinary stage base. Parent comparisons supply
+	// no merge-base SHA. HeadSHA identifies the review even on a history gap.
 	CumulativeBaseSHA string `json:"cumulative_base_sha,omitempty"`
 	HeadSHA           string `json:"head_sha,omitempty"`
 }
@@ -4838,7 +4979,7 @@ func (s *Server) runConsolidatedReviewRound(ctx context.Context, runRow *run.Run
 	//
 	// The first-round compare pins a capped commit list to the actual ref.
 	// Other rounds retain ADR-117 A1.7 head_unknown on an unresolved listing.
-	src := reviewRoundSource{Origin: reviewRoundOriginConsolidated, BaseSHA: base}
+	src := reviewRoundSource{Origin: reviewRoundOriginConsolidated, BaseSHA: base, FilesComplete: cmp.FilesComplete}
 	switch {
 	case cmp.HeadSHA == "":
 		src.HeadUnresolvedReason = reviewedHeadReasonCompareNoCommits
@@ -5681,14 +5822,14 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// #3029: the DELIVERY question is "has this implement STAGE committed the
 	// path", not "did THIS PASS touch it" — a fix-up re-review's diff is the
 	// fix-up DELTA, so a path delivered by an earlier pass reads as untouched.
-	// Resolve the stage's CUMULATIVE committed state (stageBase..head) ONCE here
+	// Resolve the net delivery (including integrated slices on a parent) ONCE here
 	// and classify both this signal and the sibling scope-provenance surface
 	// against the SAME set, so the two can never contradict each other. Every
 	// degrade returns the current pass diff with a named machine reason, and the
 	// audit payload + reviewer wording downgrade to the this-pass hedge with it.
 	// The reviewed DIFF (reviewedDiff, the #1725 delta framing) is deliberately
 	// untouched: this moves the evaluation set only, never what the reviewer reads.
-	eval := s.resolveStageCumulativeEval(ctx, runRow, runID, stageID, headSHA, diff)
+	eval := s.resolveReviewCumulativeEval(ctx, runRow, runID, stageID, headSHA, diff)
 	evalDiff := eval.Diff
 	operatorAdded := append([]string(nil), approvalScopeAdds...)
 	operatorAdded = append(operatorAdded, s.approvedAmendmentScopePaths(ctx, runID)...)
@@ -6050,6 +6191,15 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// operator-scope-undelivered signal used, so the two surfaces can never
 	// contradict each other, and carry the set label onto the block so the
 	// reviewer is told which set the labels were derived from.
+	if eval.ParentScope {
+		if gateEvidence == nil && approvedPlan != nil && len(approvedPlan.Scope.Files) > 0 {
+			gateEvidence = &prompt.GateEvidence{}
+			trig.GateEvidence = gateEvidence
+		}
+		if gateEvidence != nil {
+			gateEvidence.ParentScope = true
+		}
+	}
 	if prov := s.scopeProvenanceForReview(ctx, runID, stageID, approvedPlan, trig, parentFanOut, evalDiff, gateEvidence); prov != nil {
 		if gateEvidence == nil {
 			gateEvidence = &prompt.GateEvidence{}
@@ -6262,16 +6412,16 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	//
 	// Escalation-attached personas (E55.9 / #3754) join the reviewed stage's
 	// static set, matched against the APPROVED plan's scope union UNION every
-	// path the change touched: the pass diff AND the stage-cumulative evalDiff
-	// (so a fix-up delta cannot hide a sensitive path an earlier pass
-	// committed), rename/copy sources included. The diff half is what attaches
+	// path the change touched: the pass, delivery and supplemental reviewer
+	// paths, including rename/copy sources. The diff half is what attaches
 	// the persona when the implementation drifted into a sensitive path the
 	// plan never named.
 	personaInvs := s.resolveReviewPersonaInvocations(ctx, runRow, stageID, "implement_review", reviewPaths{
-		plan:    planGateScopePaths(approvedPlan),
-		diff:    diffReviewPaths(diff, evalDiff),
-		source:  escalationPathSourceApprovedAndDiff,
-		headSHA: headSHA,
+		plan:         planGateScopePaths(approvedPlan),
+		diff:         diffReviewPaths(diff, evalDiff),
+		supplemental: eval.ReviewerPaths,
+		source:       escalationPathSourceApprovedAndDiff,
+		headSHA:      headSHA,
 	})
 	s.buildPersonaPrompts(ctx, runRow, stageID, "implement_review", trig, injected, treeDir, personaInvs)
 	invocations = append(invocations, personaInvs...)
@@ -6295,6 +6445,12 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// produces exactly one terminal entry, so the round settles at this count.
 	roundSeq, recorded := s.emitReviewStarted(ctx, runID, stageID, "implement_review_started", authority, reviewersCfg.AgentCount()+len(personaInvs), personaNames(personaInvs), headSHA, treeSHA, changeID, reviewedHead)
 	reviewDispatchMu.Unlock()
+	// The stage was reopened: a review of the earlier attempt's change is one
+	// nobody decides on (see runPlanReviews).
+	if planUploadOvertaken(ctx, stageID) {
+		treeCleanup()
+		return reviewDispatchOutcome{}
+	}
 	if recorded && roundSeq > 0 && first != nil && first.wake {
 		s.wakeFirstFanInAcceptance(context.WithoutCancel(ctx), runID, first.acceptance)
 	}
@@ -6331,7 +6487,8 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 			defer s.bgReviews.Done()
 			defer treeCleanup()
 			// Advisory: nothing reads this outcome. An interrupted round is the boot sweep's.
-			_ = s.runImplementReviewLoopOutcome(reviewCtx, runID, stageID, invocations, authority, promptText, authorModel, "", "", "", stageBudget, treeDir, roundSeq, conventionRound)
+			// Verdicts and costs stay recordable after the stage is reopened.
+			_ = s.runImplementReviewLoopOutcome(stagepin.Without(reviewCtx), runID, stageID, invocations, authority, promptText, authorModel, "", "", "", stageBudget, treeDir, roundSeq, conventionRound)
 		}()
 		return reviewDispatchOutcome{}
 	}
@@ -6561,9 +6718,8 @@ func (s *Server) approvedAmendmentScopePaths(ctx context.Context, runID uuid.UUI
 //
 // Best-effort throughout: any channel lookup WARN-logs inside its resolver and
 // contributes nothing; the construction never blocks review dispatch. Returns
-// nil when there is nothing to report (no folds, no untouched plan path, no
-// unexplained residual, and not a fix-up pass), keeping the prompt
-// byte-identical for the common plain-plan-scope case.
+// nil for an ordinary all-match with no other evidence to report. Parent
+// scope keeps the history label even if all declared paths match.
 func (s *Server) scopeProvenanceForReview(ctx context.Context, runID, stageID uuid.UUID, approvedPlan *plan.Plan, trig prompt.Trigger, fanOut []parentFanOutScopePath, diff policy.Diff, ev *prompt.GateEvidence) *prompt.GateScopeProvenance {
 	if approvedPlan == nil || len(approvedPlan.Scope.Files) == 0 {
 		return nil
@@ -6747,7 +6903,7 @@ func (s *Server) scopeProvenanceForReview(ctx context.Context, runID, stageID uu
 	// plain-plan-scope case (no folds, every plan file touched, no residual, no
 	// declared-path rename, and a determinable diff mode).
 	if len(folds) == 0 && len(planUntouched) == 0 && unexplained == 0 && !fixupPass &&
-		len(scopeRenames) == 0 && !renameIndeterminate {
+		len(scopeRenames) == 0 && !renameIndeterminate && (ev == nil || !ev.ParentScope) {
 		return nil
 	}
 
@@ -8056,10 +8212,10 @@ const (
 	// cumulativeReasonForgeUnavailable: no GitHub client, no installation, no
 	// current head, or an unparseable repo (the CLI/dev posture).
 	cumulativeReasonForgeUnavailable = "forge_compare_unavailable"
-	// cumulativeReasonCompareFailed: ComparePatch returned an error.
+	// cumulativeReasonCompareFailed: failed result or unconfirmed parent fix-up head.
 	cumulativeReasonCompareFailed = "cumulative_compare_failed"
-	// cumulativeReasonCompareTruncated: the forge capped the compare's file
-	// inventory, so a delivered path can be MISSING from the response.
+	// cumulativeReasonCompareTruncated: ordinary patch truncation, unproven
+	// parent inventory, or capped commit list on a later parent fix-up.
 	cumulativeReasonCompareTruncated = "cumulative_compare_truncated"
 )
 
@@ -8078,10 +8234,12 @@ const (
 // Diff is ALWAYS usable: on every degrade it is the caller's current-pass diff,
 // so the signal keeps working — only the claim it licenses weakens.
 // StageCumulative is true ONLY when the cumulative state was actually
-// established by a forge compare over stageBase..head; otherwise
+// established by a stage or consolidated comparison. Otherwise
 // IncompleteReason names the machine reason and both the audit payload and the
 // reviewer wording downgrade to the this-pass hedge.
 type stageCumulativeEval struct {
+	ParentScope      bool     // Includes uncertain parentage. Never infer it from plan declarations.
+	ReviewerPaths    []string // Additional paths for personas and governing records only.
 	Diff             policy.Diff
 	StageBaseSHA     string
 	HeadSHA          string
@@ -8097,6 +8255,131 @@ func (e stageCumulativeEval) evaluatedAgainst() string {
 	return evaluatedAgainstThisPass
 }
 
+// resolveReviewCumulativeEval keeps #3029 for ordinary stages. A parent's
+// first push can already be based on all the slices, so that ledger cannot
+// establish delivery. Keep it independently for reviewer coverage (#6044).
+func (s *Server) resolveReviewCumulativeEval(ctx context.Context, row *run.Run, runID, stageID uuid.UUID, head string, pass policy.Diff) stageCumulativeEval {
+	ordinary := func() stageCumulativeEval {
+		return s.resolveStageCumulativeEval(ctx, row, runID, stageID, head, pass)
+	}
+	if row.DecomposedFrom != nil {
+		return ordinary()
+	}
+	children, err := s.listAllDecomposedChildren(ctx, runID)
+	src, _ := reviewRoundSourceFrom(ctx)
+	if err == nil && len(children) == 0 && src.Origin != reviewRoundOriginConsolidated {
+		return ordinary()
+	}
+
+	ev := stageCumulativeEval{ParentScope: true, HeadSHA: head, Diff: pass, IncompleteReason: "parentage_unavailable"}
+	if err == nil && len(children) > 0 {
+		ev = s.parentDelivery(ctx, row, children, src, head, pass)
+	}
+	wf, _, _, _ := resolveSpecStageForRun(row, run.StageTypeImplement)
+	keepStagePaths := escalationsDeclareReviewers(wf.Escalations)
+	if !keepStagePaths && workflowAttachesPersonas(wf) {
+		// Match staticReviewerPersonas by type ordinal. A plan-only attachment
+		// needs no comparison. On lookup failure preserve coverage for a retry.
+		rows, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+		stage, ok := specStageForRunStage(wf, rows, &run.Stage{ID: stageID, Type: run.StageTypeImplement})
+		keepStagePaths = err != nil || !ok || (stage.Reviewers != nil && len(stage.Reviewers.Personas) > 0)
+	}
+	if keepStagePaths {
+		ev.ReviewerPaths = unionPaths(ev.ReviewerPaths, diffReviewPaths(ordinary().Diff))
+	}
+	return ev
+}
+
+// parentDelivery never replaces the pass with a partial result. A full
+// round already carries firstFanInCompare's tip proof where applicable.
+// For a later push compare the integration target to the exact pushed SHA.
+// The forge does not supply a merge-base SHA for either span.
+func (s *Server) parentDelivery(ctx context.Context, row *run.Run, children []*run.Run, src reviewRoundSource, head string, pass policy.Diff) stageCumulativeEval {
+	ev := stageCumulativeEval{ParentScope: true, HeadSHA: head, Diff: pass}
+	gap := func(reason string) stageCumulativeEval {
+		ev.IncompleteReason = reason
+		return ev
+	}
+	if strings.TrimSpace(head) == "" || src.HeadUnresolvedReason != "" {
+		return gap("parent_round_unresolved")
+	}
+	net, complete := pass, src.FilesComplete
+	switch src.Origin {
+	case reviewRoundOriginConsolidated:
+		if strings.TrimSpace(src.BaseSHA) == "" {
+			return gap("parent_round_unresolved")
+		}
+	case reviewRoundOriginFixupPush:
+		target := s.parentIntegrationTarget(ctx, row.ID, children)
+		if target == "" {
+			return gap("parent_integration_unavailable")
+		}
+		comparer, scope, repo, reason := s.forgeCompareFor(row)
+		if reason != "" {
+			return gap(cumulativeReasonForgeUnavailable)
+		}
+		cmp, err := comparer.ComparePatch(ctx, scope, repo, target, head)
+		if cmp != nil {
+			net, complete = consolidatedReviewDiff(cmp), cmp.FilesComplete
+			ev.ReviewerPaths = diffReviewPaths(net)
+		}
+		switch {
+		case err != nil || cmp == nil:
+			return gap(cumulativeReasonCompareFailed)
+		case cmp.CommitsTruncated:
+			return gap(cumulativeReasonCompareTruncated)
+		case cmp.HeadSHA != head:
+			return gap(cumulativeReasonCompareFailed)
+		}
+	default:
+		return gap("parent_round_unresolved")
+	}
+	if !complete {
+		return gap(cumulativeReasonCompareTruncated)
+	}
+	if len(net.ChangedFiles) == 0 {
+		return gap("parent_compare_empty")
+	}
+	ev.Diff, ev.StageCumulative, ev.ReviewerPaths = net, true, nil
+	return ev
+}
+
+// Read all three facts from one run-level record. An unusable newest
+// integration must never resurrect an older target or child set.
+func (s *Server) parentIntegrationTarget(ctx context.Context, id uuid.UUID, children []*run.Run) string {
+	if s.cfg.AuditRepo == nil {
+		return ""
+	}
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, id, lineageIntegrationLedgerCategory)
+	if err != nil {
+		return ""
+	}
+	var rows []*audit.Entry
+	for _, e := range entries {
+		if e != nil && e.StageID == nil {
+			rows = append(rows, e)
+		}
+	}
+	newest := latestBySequence(rows)
+	var integration struct {
+		BaseRef  string   `json:"base_ref"`
+		Branch   string   `json:"consolidated_branch"`
+		Children []string `json:"child_run_ids"`
+	}
+	if newest == nil || json.Unmarshal(newest.Payload, &integration) != nil ||
+		integration.Branch != orchestrator.ConsolidatedBranch(id) {
+		return ""
+	}
+	ids := make([]string, len(children))
+	for i, child := range children {
+		ids[i] = child.ID.String()
+	}
+	if len(wavecoverage.Uncovered(ids, integration.Children)) != 0 {
+		return ""
+	}
+	return strings.TrimSpace(integration.BaseRef)
+}
+
 // resolveStageCumulativeEval resolves the implement stage's CUMULATIVE committed
 // state — every commit the stage has pushed, stageBase..head — for the
 // operator-scope-undelivered (#1407) and scope-provenance (#1914) surfaces
@@ -8104,10 +8387,10 @@ func (e stageCumulativeEval) evaluatedAgainst() string {
 //
 // WHY it exists. Since #2884 a post-fix-up re-review is dispatched from
 // maybeBackstopFixupReReview, whose diff is ComparePatch(fixupBase, head) — the
-// fix-up DELTA — and runImplementReviews feeds that delta straight into
-// committedPathSet. Both surfaces then ask "did THIS PASS touch the path" while
-// their evidence text asserts "absent from the committed file set", so every
-// operator-granted path delivered by an EARLIER pass of the same stage is
+// fix-up DELTA. Feeding that delta straight into committedPathSet made
+// both surfaces ask "did THIS PASS touch the path" while
+// their evidence text asserted "absent from the committed file set", so every
+// operator-granted path delivered by an EARLIER pass of the same stage was
 // reported undelivered (#3029: six occurrences, three reject verdicts on correct
 // work).
 //
@@ -8127,14 +8410,10 @@ func (e stageCumulativeEval) evaluatedAgainst() string {
 // whose StageID does not match are indistinguishable to this read, so an empty
 // stage-scoped set does not establish that the pass diff spans the stage base.
 //
-// SCOPE BOUNDARY: stage-scoped. The ledger is filtered to THIS stage, so a grant
-// delivered in a DIFFERENT implement stage of the same run (a decomposition
-// child, a re-run stage) still reports undelivered. That is the operator-ratified
-// boundary, recorded in backend/internal/server/README.md.
-//
-// ASSUMPTION (verified in-repo): the base_sha on the OLDEST stage-scoped push
-// ledger entry is the commit the implement stage started from. The pull-request
-// report handler requires base_sha on every pushed / fixup_pushed outcome
+// The oldest push anchors an ordinary stage. A parent ledger can start
+// after all the slices landed, so resolveReviewCumulativeEval uses this
+// span only for additional reviewer paths on parents (#6044).
+// The pull-request report requires base_sha on every pushed / fixup_pushed outcome
 // (pullrequest.go, the Outcome validation block) and stamps the entry with the
 // stage id, and maybeBackstopFixupReReview is already called with that value as
 // the fix-up base.
@@ -8227,14 +8506,14 @@ func (s *Server) resolveStageCumulativeEval(ctx context.Context, runRow *run.Run
 	}
 	// (f) Compare error.
 	cmp, err := comparer.ComparePatch(ctx, scope, repo, stageBase, headSHA)
-	if err != nil {
+	if err != nil || cmp == nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"implement review: cumulative compare failed — evaluating against this pass only",
 			slog.String("run_id", runID.String()),
 			slog.String("stage_id", stageID.String()),
 			slog.String("stage_base", stageBase),
 			slog.String("head", headSHA),
-			slog.String("error", err.Error()),
+			slog.Any("error", err),
 		)
 		return incomplete(cumulativeReasonCompareFailed)
 	}

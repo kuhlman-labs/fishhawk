@@ -971,6 +971,11 @@ type Config struct {
 	// point refuses on it and the status reads carry no all_stop block.
 	AllStopStore AllStopStore
 
+	// CharterLeases gates watch release only. Until ADR-101 lease storage
+	// ships, nil skips the locked lease read. Before enabling publication, require an
+	// authoritative reader on every replica and fail closed if absent.
+	CharterLeases CharterLeaseReader
+
 	// WatchSeatRepo is the officer-of-the-watch seat store (ADR-151 D1/D2,
 	// E116.2 / #5711; watch_seat_identity.go). Wired from serve.go; nil
 	// refuses every watch token 503 watch_seat_unverifiable.
@@ -2201,10 +2206,7 @@ func (s *Server) resolveRepoScope(ctx context.Context, owner, name string) (forg
 // csrf-exempt because it is a non-cookie, non-browser JSON-RPC transport
 // whose handler independently refuses any cookie-session identity.
 func (s *Server) buildHandler() http.Handler {
-	mux := http.NewServeMux()
-	s.registerRoutes(mux)
-
-	var h http.Handler = mux
+	h := s.routeHandler()
 	h = s.csrf(h)
 	h = s.bearerAuth(s.cfg.APITokenRepo, s.cfg.MCPTokenRepo, s.cfg.AuthRepo)(h)
 	h = s.webUI(h)
@@ -2212,6 +2214,14 @@ func (s *Server) buildHandler() http.Handler {
 	h = requestID(h)
 	h = recovery(s.cfg.Logger)(h)
 	return h
+}
+
+// routeHandler applies the watch act budget after authentication, before
+// entering either verb (including body decoding and target resolution).
+func (s *Server) routeHandler() http.Handler {
+	mux := http.NewServeMux()
+	s.registerRoutes(mux)
+	return watchAllStopDeadline(mux)
 }
 
 // ObserveParkedReviewForDrive evaluates one parked review stage of a

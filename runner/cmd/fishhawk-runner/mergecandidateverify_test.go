@@ -359,6 +359,12 @@ func TestMergeCandidateEvidence_RedactsBeforeTheCut(t *testing.T) {
 // TestMergeCandidateVerify_NotExecutedArms: every path that never judged the
 // tree reports not_executed — never failed — and ships exactly once.
 func TestMergeCandidateVerify_NotExecutedArms(t *testing.T) {
+	original := saveVerifyOutput
+	saveVerifyOutput = func(_, _ string) (string, verifyOutputPruned, error, error) {
+		t.Error("not_executed touched the verify output store")
+		return "", verifyOutputPruned{}, nil, nil
+	}
+	t.Cleanup(func() { saveVerifyOutput = original })
 	dispatch, tipA, _, _ := mcvRepo(t)
 
 	t.Run("no_verify_command", func(t *testing.T) {
@@ -422,7 +428,7 @@ func TestMergeCandidateVerify_NotExecutedArms(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			orig := mergeCandidateVerifyFn
 			mergeCandidateVerifyFn = func(context.Context, string, string, string, time.Duration, []string, ...string) (agent.Event, string, string, gateDisposition) {
-				return agent.Event{}, tc.out, tc.outcome, tc.disp
+				return verifyRunEvent("verify", "h", "t", 1, tc.out, tc.outcome), tc.out, tc.outcome, tc.disp
 			}
 			t.Cleanup(func() { mergeCandidateVerifyFn = orig })
 			_, ship := runMCV(t, mcvCfg(dispatch, mcvVerifyCmd),
@@ -641,7 +647,7 @@ func TestMergeCandidateVerify_BuildFailedKeepsCompilerError(t *testing.T) {
 
 // TestMergeCandidateVerify_FailuresPerMode: a passed pass ships no failure
 // evidence even when its output carries a FAIL-shaped line; a failed pass
-// whose output has no signal line ships none either, with the tail unchanged.
+// without a signal or a confirmed exit ships only its unchanged tail.
 func TestMergeCandidateVerify_FailuresPerMode(t *testing.T) {
 	dispatch, tipA, _, _ := mcvRepo(t)
 	req := mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tipA, Cause: "base_advance"}
@@ -656,7 +662,7 @@ func TestMergeCandidateVerify_FailuresPerMode(t *testing.T) {
 			t.Errorf("a passed pass shipped failure evidence: %q / %+v", ship.MergeCandidateFailures, ship.MergeCandidateFailureSummary)
 		}
 	})
-	t.Run("failed without a signal line ships none", func(t *testing.T) {
+	t.Run("failed without a signal or confirmed exit ships none", func(t *testing.T) {
 		out := "scripts/test: schema-sync drift: backend/internal/spec/schemas/workflow-v2.schema.json differs\n"
 		withMCVVerifyOutput(t, out, "failed")
 		_, ship := runMCV(t, mcvCfg(dispatch, mcvVerifyCmd), req)
@@ -722,10 +728,10 @@ func TestMergeCandidateEvidence_SummarySurvivesTheBudget(t *testing.T) {
 	b.WriteString("FAIL\tgithub.com/x/backend/internal/bulk\t0.5s\n")
 	b.WriteString("FAIL\tgithub.com/x/runner/internal/late\t0.2s\n")
 	ev := mergeCandidateEvidence(b.String(), mergeCandidateFailed)
-	if strings.Contains(ev.failures, "internal/late") {
+	if strings.Contains(ev.failures(""), "internal/late") {
 		t.Fatalf("precondition: the late package must be past the excerpt budget")
 	}
-	if !strings.Contains(ev.failures, "omitted over the") {
+	if !strings.Contains(ev.failures(""), "omitted over the") {
 		t.Errorf("an overrun excerpt must end with the omitted marker")
 	}
 	if ev.summary == nil || !reflect.DeepEqual(ev.summary.Packages,
@@ -833,6 +839,10 @@ func mcvWireGolden(t *testing.T, name string) map[string]any {
 // TestShipPullRequest_MergeCandidateVerified_ContainerLaunchGoldens posts
 // through the real /pull-request handler.
 func TestMergeCandidateVerify_ContainerLaunchMarker(t *testing.T) {
+	// The fixed wire goldens represent a runner without local storage.
+	original := saveVerifyOutput
+	saveVerifyOutput = verifyOutputUnavailable
+	t.Cleanup(func() { saveVerifyOutput = original })
 	dispatch, tipA, _, _ := mcvRepo(t)
 	for _, tc := range []struct {
 		name       string
@@ -1822,5 +1832,14 @@ func TestRun_MergeCandidateVerifyShipsPatchCoverage(t *testing.T) {
 				t.Errorf("patch_coverage_outcome = %q, want %q; tail:\n%s", ship.PatchCoverageOutcome, want, ship.MergeCandidateOutputTail)
 			}
 		})
+	}
+}
+
+func TestMergeCandidateEvidence_PathBudget(t *testing.T) {
+	const path = "/var/tmp/fishhawk-verify-output-500/verify-v1-0123456789abcdef0123456789abcdef.log"
+	ev := mergeCandidateEvidence(strings.Repeat("FAIL\n", 3000), mergeCandidateFailed)
+	got := ev.failures(path)
+	if !strings.HasPrefix(got, path+"\nFAIL\n") || len(got) > 8192 || !strings.Contains(got, "over the 8109-byte budget") {
+		t.Fatalf("path line or charged excerpt budget changed (update runner README and docs/api/v0.md, v0.openapi.yaml): %d bytes; tail %.120q", len(got), got[max(0, len(got)-120):])
 	}
 }

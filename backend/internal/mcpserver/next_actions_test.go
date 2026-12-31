@@ -10044,7 +10044,7 @@ func TestNextActions_ImplementReviewNotStarted(t *testing.T) {
 	t.Run("non_decomposed_offers_dispatch_without_auto_preview", func(t *testing.T) {
 		run := naRun("running")
 		run.RunnerKind = "local"
-		na := implementReviewNotStartedNextActions(run, implementReviewShapeNotDecomposed)
+		na := implementReviewNotStartedNextActions(run, implementReviewShapeNotDecomposed, Stage{})
 		names := actionNames(na)
 		if slices.Contains(names, "fishhawk_rerun_review") {
 			t.Fatalf("actions = %v; fishhawk_rerun_review refuses no_review_round on a non-decomposed run", names)
@@ -10071,7 +10071,7 @@ func TestNextActions_ImplementReviewNotStarted(t *testing.T) {
 	t.Run("non_decomposed_github_actions_polls_only", func(t *testing.T) {
 		run := naRun("running")
 		run.RunnerKind = "github_actions"
-		na := implementReviewNotStartedNextActions(run, implementReviewShapeNotDecomposed)
+		na := implementReviewNotStartedNextActions(run, implementReviewShapeNotDecomposed, Stage{})
 		if na.State != "implement_review_not_started" {
 			t.Fatalf("state = %q; want implement_review_not_started", na.State)
 		}
@@ -10325,7 +10325,7 @@ func TestNextActions_FirstFanIn(t *testing.T) {
 			}
 			na := nextActionsFor(r, stages, nil, naReviewStatus("implement", "none"), nil, nil, false, false, false, "", "", releaseSignals{})
 			if name == "ordinary_verdict" || name == "ordinary_rerun" || name == "ordinary_gitlab" {
-				na = implementReviewNotStartedNextActions(r, implementReviewShapeNotDecomposed)
+				na = implementReviewNotStartedNextActions(r, implementReviewShapeNotDecomposed, Stage{})
 				foldMergeCandidateRerunAlternative(r, na)
 			}
 			if name == "run_stage" {
@@ -10400,6 +10400,82 @@ func TestGetRunStatus_FirstFanInRemedies(t *testing.T) {
 			defer fb.mu.Unlock()
 			if fb.getRunCalledByID[id] != 1 || fb.stagesCalledByID[id] != 1 || fb.auditCalledByID[id] != 1 || fb.perRunAuditCategoryReads["plan_decomposed"] != 2 || fb.perRunAuditCategoryReads[categoryMergeCandidateVerified] != 0 {
 				t.Errorf("reads run=%d stages=%d audit=%d categories=%v", fb.getRunCalledByID[id], fb.stagesCalledByID[id], fb.auditCalledByID[id], fb.perRunAuditCategoryReads)
+			}
+		})
+	}
+}
+
+// Future dispatch has no observed launcher. The deadline and status
+// classifier must retain the same review warning and repository guidance.
+func TestSpecProvisionHeldActions(t *testing.T) {
+	for _, name := range []string{"manual", "enabled", "unknown", "re_resolved", "parent", "ci", "pending"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(specProvisionersEnv, "1")
+			fb, srv, in, _ := seedSpecDispatch(t, "not_enabled")
+			id := uuid.MustParse(in.RunID)
+			run := fb.getRunByID[id]
+			stages := fb.stagesByRun[id]
+			impl, acc := &stages[0], &stages[1]
+			impl.ReviewAgentsConfigured = driveIntPtr(1)
+			at := time.Now()
+			impl.DispatchedAt = &at
+			parent := uuid.NewString()
+			switch name {
+			case "manual", "enabled", "ci":
+				run.DecomposedFrom = &parent
+				if name == "enabled" {
+					acc.AcceptanceProvisionEntitlement = "enabled"
+				}
+				if name == "ci" {
+					run.RunnerKind = "github_actions"
+				}
+			case "parent":
+				impl.DispatchedAt = nil
+			case "pending":
+				actions := dispatchOrPollActions(&run, "acceptance", acc)
+				if len(actions) != 2 {
+					t.Fatalf("actions=%v", actions)
+				}
+				for _, action := range actions {
+					assertSpecProvisionSetup(t, action.Precondition, run.Repo)
+				}
+				return
+			}
+			review := naReviewStatus("implement", "none")
+			for _, na := range []*NextActions{
+				nextActionsFor(&run, stages, nil, review, nil, nil, false, false, false, "", "", releaseSignals{}),
+				roundHoldNextActions(&run, stages, hdRefuseImplementReviewNotStarted, review),
+			} {
+				if na == nil || na.State != "implement_review_not_started" {
+					t.Fatalf("lost hold: %+v", na)
+				}
+				if name == "re_resolved" {
+					newResolver(srv, nil).resolveImplementReviewNotStartedShape(t.Context(), id, &run, stages, na)
+				}
+				switch name {
+				case "unknown", "parent":
+					if !slices.Equal(actionNames(na), []string{"fishhawk_get_run_status", "fishhawk_rerun_review"}) {
+						t.Errorf("unsafe actions: %+v", na)
+					}
+				case "ci":
+					if !slices.Equal(actionNames(na), []string{"fishhawk_get_run_status"}) {
+						t.Errorf("CI dispatch: %+v", na)
+					}
+				default:
+					if !slices.Equal(actionNames(na), []string{"fishhawk_get_run_status", "fishhawk_dispatch_stage"}) {
+						t.Fatalf("lost poll or dispatch: %+v", na)
+					}
+					dispatch := na.Actions[1]
+					if !strings.Contains(dispatch.Precondition, "no implement agent review") || dispatch.Params["stage"] != "acceptance" {
+						t.Errorf("lost review warning: %+v", dispatch)
+					}
+					for _, text := range []string{dispatch.Precondition, dispatch.Reason} {
+						assertSpecProvisionSetup(t, text, run.Repo)
+						if strings.Contains(text, "acceptance_provisioner_not_enabled") != (name != "enabled") || strings.Contains(text, "_CMD") || strings.Contains(text, "target.provisioner") || strings.Contains(text, "preview_unconfigured") {
+							t.Errorf("wrong advice: %s", text)
+						}
+					}
+				}
 			}
 		})
 	}

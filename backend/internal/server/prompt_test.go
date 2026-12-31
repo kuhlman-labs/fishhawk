@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -488,6 +489,18 @@ func promptRequest(t *testing.T, s *Server, runID, stageID uuid.UUID, priv ed255
 		req.Header.Set("X-Fishhawk-Signature", hex.EncodeToString(sig))
 	}
 	_ = runID
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	return w
+}
+
+// promptRequestForAttempt is promptRequest from a runner that was started for the
+// stage's current attempt.
+func promptRequestForAttempt(t *testing.T, s *Server, stage *run.Stage, priv ed25519.PrivateKey) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v0/stages/%s/prompt", stage.ID), nil)
+	req.Header.Set("X-Fishhawk-Signature", hex.EncodeToString(ed25519.Sign(priv, PromptCanonicalMessage(stage.ID))))
+	req.Header.Set(stageExecutionHeader, strconv.Itoa(stage.Attempt()))
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	return w
@@ -4813,6 +4826,7 @@ func TestGetStagePrompt_Implement_RetryShowsApprovedAmendment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create plan stage: %v", err)
 	}
+	finishPlan(t, runRepo, planStage.ID)
 	implStage, err := runRepo.CreateStage(ctx, run.CreateStageParams{
 		RunID:        realRun.ID,
 		Sequence:     1,
@@ -16042,7 +16056,7 @@ func TestGetStagePrompt_RetriedPlanCarriesAnsweredConsult(t *testing.T) {
 	}
 
 	for name, w := range map[string]*httptest.ResponseRecorder{
-		"prompt":        promptRequest(t, s, runID, retried.ID, priv, ""),
+		"prompt":        promptRequestForAttempt(t, s, retried, priv),
 		"prompt-render": promptRenderRequest(t, s, retried.ID),
 	} {
 		t.Run(name, func(t *testing.T) {

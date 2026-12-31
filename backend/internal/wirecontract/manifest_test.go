@@ -676,3 +676,26 @@ func TestSeedManifest_Inbox(t *testing.T) {
 		})
 	}
 }
+
+func TestSeedManifest_StageReadEntitlement(t *testing.T) {
+	for _, p := range SeedManifest().Pairs {
+		if p.Name != "stage_read_api" {
+			continue
+		}
+		if p.Emitter != (Endpoint{"backend/internal/server/reads.go", "stageResponse"}) ||
+			p.Consumer != (Endpoint{"backend/internal/mcpserver/client.go", "Stage"}) ||
+			p.Mode != ModeSubset || p.EmitterOnlyUnchecked {
+			t.Fatalf("wrong stage_read_api pair: %+v", p)
+		}
+		var names []string
+		for _, a := range p.AllowedEmitterOnly {
+			names = append(names, a.JSONName)
+		}
+		slices.Sort(names)
+		if !slices.Equal(names, []string{"gate", "resolved_model"}) {
+			t.Fatalf("stage_read_api emitter-only = %v, want gate and resolved_model only (update wirecontract/README.md if changed)", names)
+		}
+		return
+	}
+	t.Fatal("missing stage_read_api pair")
+}

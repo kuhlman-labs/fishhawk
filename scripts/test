@@ -2801,7 +2801,7 @@ _verify_patch_coverage() {
 # gate, so it needs python3 — already a verify dependency via check-coverage.py.
 # test-is-run-agent (#3938) pins scripts/is-run-agent, the one shared
 # definition of a Fishhawk run agent that the operator-only agent skills
-# (.agents/skills/{deploy-local,teardown-local,dev-clean,sync-main,token-migrate})
+# (.agents/skills/{deploy-local,teardown-local,dev-clean,sync-main,token-migrate,human-led-pr})
 # run before they change anything: each runner agent tree shape, a
 # subdirectory of one, operator checkouts merely NAMED like one, and the
 # FISHHAWK_RUN_ID signal. Bash, temp-dir git fixtures, no network/Docker.

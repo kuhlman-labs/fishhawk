@@ -68,6 +68,7 @@ function open(
     artifacts = [planArtifact()] as unknown[],
     gate = undefined as Promise<void> | undefined,
     degraded = [] as unknown[],
+    captain_inbox = undefined as AttentionList['captain_inbox'],
   } = {},
 ) {
   const send = (r: Reply) => {
@@ -89,7 +90,7 @@ function open(
     if (url.startsWith('/v0/stages/')) return send(stageReply);
     return send({
       status: 200,
-      body: { items: [item], truncated: false, degraded, scanned_runs: 1 },
+      body: { items: [item], truncated: false, degraded, scanned_runs: 1, captain_inbox },
     });
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -442,29 +443,24 @@ describe('plan', () => {
     expect(screen.getByText(`Approved the plan for "${item.title}".`)).toBeVisible();
     expect(posts()).toHaveLength(1);
     expect(posts()[0][0]).toBe(`/v0/stages/${item.stage_id}/approvals`);
-    expect(sent()).toEqual({ decision: 'approve' });
+    expect(sent()).toEqual({ decision: 'approve', plan_artifact_id: planArtifact().id });
   });
 
-  it('does not approve a plan that was revised while the page was open', async () => {
+  it('names the plan that was shown, and stops when the server has a newer one', async () => {
     const artifacts = [planArtifact()] as { id: string }[];
-    const { posts } = open(cleanPlan(), { artifacts });
+    const shown = artifacts[0].id;
+    const { sent } = open(cleanPlan(), {
+      artifacts,
+      reply: { status: 409, body: { error: 'plan_changed', message: 'replaced' } },
+    });
     await screen.findByRole('button', { name: approve });
     artifacts[0] = { ...artifacts[0], id: 'a-newer-plan' };
     press(approve);
-    expect(await screen.findByRole('alert')).toHaveTextContent('The plan was revised');
-    expect(posts()).toHaveLength(0);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The plan was revised');
+    expect(alert).toHaveTextContent('Your answer was not recorded.');
+    expect(sent()).toMatchObject({ plan_artifact_id: shown });
     expect(verbs()).toEqual([]);
-  });
-
-  it('says that nothing was sent when the last check before sending fails', async () => {
-    open(itemOf('plan_gate'));
-    const button = await screen.findByRole('button', { name: /^Approve/ });
-    vi.stubGlobal('fetch', async () => {
-      throw new TypeError('network');
-    });
-    fireEvent.click(button);
-    expect(await screen.findByText(/your answer was not sent/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /^Approve/ })).toBeEnabled();
   });
 
   it("doesn't blame a gap in campaigns or other work on this plan", async () => {
@@ -486,12 +482,30 @@ describe('plan', () => {
     expect(screen.getByText(/opus \(architect\) rejected it/)).toBeInTheDocument();
   });
 
+  it('keeps the plan actionable beside an inbox-only gap', async () => {
+    const { sent } = open(cleanPlan(), {
+      captain_inbox: { unavailable: true, page_cut: false, escalations_truncated: false },
+      reply: { status: 200, body: { ...stage, state: 'succeeded' } },
+    });
+    expect(await screen.findByText('No review is recorded.')).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(button(approve)).toBeEnabled();
+    press(approve);
+    await onQueue();
+    expect(sent()).toEqual({ decision: 'approve', plan_artifact_id: planArtifact().id });
+  });
+
   it('says that reviews may be missing when their read failed', async () => {
     const item = itemOf('plan_gate');
     item.context.review_verdicts = [];
     open(item, { degraded: [{ reason: 'plan_reviews_unavailable', run_id: item.run_id }] });
     expect(await screen.findByText(/Unknown whether there are more/)).toBeInTheDocument();
     expect(screen.queryByText('No review is recorded.')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      "couldn't read everything about this decision",
+    );
+    expect(button('Reject plan')).toBeDisabled();
+    expect(button(approve)).toBeEnabled();
   });
 
   it('says on the button that the text becomes a condition', async () => {
@@ -503,7 +517,11 @@ describe('plan', () => {
     press('Approve with this condition');
     await onQueue();
     expect(screen.getByText(/with your condition\.$/)).toBeVisible();
-    expect(sent()).toEqual({ decision: 'approve', comment: 'Keep the old name.' });
+    expect(sent()).toEqual({
+      plan_artifact_id: planArtifact().id,
+      decision: 'approve',
+      comment: 'Keep the old name.',
+    });
   });
 
   it('rejects only when told what should change', async () => {
@@ -517,7 +535,11 @@ describe('plan', () => {
     type('Condition or change', 'Split it.');
     press('Reject plan');
     await onQueue();
-    expect(sent()).toEqual({ decision: 'reject', comment: 'Split it.' });
+    expect(sent()).toEqual({
+      plan_artifact_id: planArtifact().id,
+      decision: 'reject',
+      comment: 'Split it.',
+    });
   });
 
   it("doesn't call a plan approved while it needs more approvals", async () => {

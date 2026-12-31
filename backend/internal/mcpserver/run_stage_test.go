@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2506,7 +2507,7 @@ func TestSpawnRunnerStageDetached_ReaperReportsOverHTTP(t *testing.T) {
 	api := newAPIClient(config{backendURL: srv.URL, apiToken: "tok-test"})
 	runID, stageID := uuid.New(), uuid.New()
 	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
-		_, err := api.ReportStageFailure(ctx, runID, stageID, category, reason, detail, exitCode)
+		_, err := api.ReportStageFailure(ctx, runID, stageID, 0, category, reason, detail, exitCode)
 		return err
 	}
 
@@ -3070,7 +3071,8 @@ func TestRunStage_AcceptanceAdmissionError_StageLeftRunning_FailsClosed(t *testi
 func TestRunStage_AcceptanceShortCircuit_PostFetchFailure(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	fb.admissionShortCircuit = true
-	// resolveStageID(1), sibling guard(2), post-short-circuit fetch(3). Unlike the
+	// A known verdict needs no extra refresh. Resolution, sibling guard and
+	// self-host advisory precede the post-short-circuit fetch. Unlike the
 	// dispatch post-fetch test this path is NOT exposed to the #2687 reaper hazard:
 	// the acceptance short-circuit spawns NO runner (spawned stays 0 below), so
 	// there is no detached reaper issuing a concurrent GET /stages probe and the
@@ -3093,7 +3095,7 @@ func TestRunStage_AcceptanceShortCircuit_PostFetchFailure(t *testing.T) {
 	seedStages(fb, runID,
 		Stage{ID: uuid.NewString(), RunID: runID.String(), Type: "plan", State: "succeeded"},
 		Stage{ID: uuid.NewString(), RunID: runID.String(), Type: "implement", State: "succeeded"},
-		Stage{ID: acceptanceID, RunID: runID.String(), Type: "acceptance", State: "pending"},
+		Stage{ID: acceptanceID, RunID: runID.String(), Type: "acceptance", State: "pending", AcceptanceProvisionEntitlement: "enabled"},
 	)
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
@@ -5483,7 +5485,7 @@ func TestRunStage_Description_QueuedDispatch(t *testing.T) {
 		"next_step fishhawk_await_stage",
 		"read the event stream from the audit log or the signed trace",
 		"plan, implement, acceptance and review stages alike",
-		"ran at queue time and are not re-run at admission",
+		"rechecks target.provision supply, entitlement and checkout at admission",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_run_stage description missing %q", want)
@@ -5655,4 +5657,555 @@ func TestRunStage_StartFailureAfterAdmission(t *testing.T) {
 	if got := fb.stagesByRun[run][0].State; got != "dispatched" {
 		t.Errorf("stored stage %s", got)
 	}
+}
+
+// A permissive command seam lets a missing guard reach a real marker and a
+// recorded launch. Keep the command handle to inspect the actual child Env.
+func TestRunStage_SpecProvision(t *testing.T) {
+	const (
+		off      = "spec_provisioner_capability_missing"
+		denied   = "acceptance_provisioner_not_enabled"
+		mismatch = "acceptance_provisioner_checkout_mismatch"
+	)
+	dir := specProvisionCheckout(t, specDispatchRepo)
+	wrong := specProvisionCheckout(t, "Other/ORIGIN_CANARY")
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, code string }{
+		{"denied", denied}, {"supply_off", off}, {"wrong_origin", mismatch}, {"unusable", mismatch},
+		{"unbound_matching_cwd", mismatch}, {"unbound_denied", denied}, {"unbound_off", off},
+		{"unbound_head", "acceptance_expected_head_unresolved"},
+		{"missing_host", "acceptance_target_unverifiable"}, {"unresolved_head", "acceptance_expected_head_unresolved"},
+		{"fresh_denied", denied}, {"fresh_enabled", ""}, {"success", ""}, {"inherited", ""},
+		{"short_circuit_no_working_dir", ""}, {"short_circuit_no_binary", ""}, {"short_circuit_bound_http", ""},
+		{"http_omitted", mismatch}, {"child", mismatch}, {"redacted_child", mismatch},
+		{"http_relative", ""}, {"conflict", ""}, {"outside", ""}, {"hard_4xx", ""},
+		{"connection_off", off}, {"connection_denied", denied}, {"connection_wrong_origin", mismatch}, {"connection_success", ""},
+		{"noop_off", off}, {"noop_denied", denied}, {"noop_wrong_origin", mismatch}, {"noop_success", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(specProvisionersEnv, "1")
+			t.Setenv(acceptancePreviewCmdEnv, "true # HOOK_CANARY")
+			fb, srv, in, hits := seedSpecDispatch(t, "enabled")
+			tr := new(hostToolTrace)
+			r := newResolver(tr.wrap(t, srv.Config.Handler), nil)
+			runID, stageID := uuid.MustParse(in.RunID), uuid.MustParse(in.StageID)
+			run := fb.getRunByID[runID]
+			st := &fb.stagesByRun[runID][1]
+			in.WorkingDir = link
+			in.GitHubRepo = specDispatchRepo
+			if strings.HasSuffix(tc.name, "denied") {
+				st.AcceptanceProvisionEntitlement = "not_enabled"
+			}
+			if strings.HasSuffix(tc.name, "off") {
+				t.Setenv(specProvisionersEnv, "0")
+			}
+			if strings.HasSuffix(tc.name, "wrong_origin") {
+				in.WorkingDir, in.GitHubRepo = wrong, "Other/ORIGIN_CANARY"
+			}
+			if strings.HasPrefix(tc.name, "unbound") || tc.name == "short_circuit_no_working_dir" {
+				in.WorkingDir = ""
+				t.Chdir(dir)
+			}
+			if strings.HasPrefix(tc.name, "noop_") {
+				fb.admissionNeedsTarget = false
+			}
+			connection := strings.HasPrefix(tc.name, "connection_")
+			attempts := 0
+			if connection {
+				failSpecAdmission(r, func() { attempts++ })
+			}
+			settle := strings.HasPrefix(tc.name, "short_circuit")
+			if settle {
+				fb.admissionShortCircuit = true
+				t.Setenv(specProvisionersEnv, "0")
+				st.AcceptanceProvisionEntitlement = "not_enabled"
+			}
+			wantErr := ""
+			noPost := false
+			switch tc.name {
+			case "success":
+				in.GitHubRepo = ""
+			case "fresh_denied", "fresh_enabled":
+				verdict := st.AcceptanceProvisionEntitlement
+				st.AcceptanceProvisionEntitlement = ""
+				// The first three reads (including sibling and self-host)
+				// contain no verdict. Only the fresh selection sees it.
+				fb.stagesFlip = func(_ uuid.UUID, n int) {
+					if n == 3 {
+						st.AcceptanceProvisionEntitlement = verdict
+					}
+				}
+			case "inherited":
+				run.WorkingDir, in.WorkingDir = link, ""
+			case "unusable":
+				in.WorkingDir = t.TempDir()
+			case "missing_host":
+				fb.admissionTargetHosts = nil
+			case "unresolved_head", "unbound_head":
+				fb.admissionExpectedHeadSHA = ""
+			case "short_circuit_bound_http":
+				r.httpTransport, r.allowedRoots, run.WorkingDir, in.WorkingDir = true, []string{dir}, dir, ""
+			case "http_omitted", "child", "redacted_child":
+				noPost, fb.admissionShortCircuit, in.WorkingDir = true, true, ""
+				r.httpTransport = tc.name == "http_omitted"
+				if tc.name == "child" {
+					parent := uuid.NewString()
+					run.DecomposedFrom = &parent
+				}
+				run.DecomposedFromRedacted = tc.name == "redacted_child"
+			case "http_relative", "outside":
+				noPost, r.httpTransport, r.allowedRoots, wantErr = true, true, []string{wrong}, "path_outside_allowed_roots"
+				if tc.name == "http_relative" {
+					in.WorkingDir = "relative"
+				}
+			case "conflict":
+				noPost, run.WorkingDir, wantErr = true, dir, "conflict"
+			case "hard_4xx":
+				fb.admissionStatus, wantErr = 403, "acceptance-admission rejected"
+			}
+			fb.getRunByID[runID] = run
+			oldCmd, oldGit, oldDetect := runStageCommand, checkoutGit, runStageGitRemoteOriginURL
+			oldLook, oldExe := runStageLookPath, runStageExecutable
+			t.Cleanup(func() {
+				runStageCommand, checkoutGit, runStageGitRemoteOriginURL = oldCmd, oldGit, oldDetect
+				runStageLookPath, runStageExecutable = oldLook, oldExe
+			})
+			var cmd *exec.Cmd
+			var argv []string
+			launches, hooks, probes, detects, cwd, lookups := 0, 0, 0, 0, 0, 0
+			r.getwd = func() (string, error) { cwd++; return dir, nil }
+			r.getenv = func(key string) string {
+				if key == acceptancePreviewCmdEnv || strings.HasPrefix(key, acceptanceProvisionerVarPrefix) {
+					hooks++
+					return "true # HOOK_CANARY"
+				}
+				return ""
+			}
+			runStageExecutable = func() (string, error) { lookups++; return "", os.ErrNotExist }
+			runStageLookPath = func(string) (string, error) {
+				lookups++
+				if settle {
+					return "", os.ErrNotExist
+				}
+				return "/fake/runner", nil
+			}
+			runStageGitRemoteOriginURL = func(string) (string, error) { detects++; return "https://github.com/Other/Auto", nil }
+			checkoutGit = func(ctx context.Context, path string, args ...string) (string, error) {
+				probes++
+				// A later os.Environ would supply the opposite value.
+				t.Setenv(specProvisionersEnv, "0")
+				return oldGit(ctx, path, args...)
+			}
+			runStageCommand = func(_ string, args ...string) *exec.Cmd {
+				launches++
+				argv = args
+				cmd = exec.Command("sh", "-c", "exit 0")
+				return cmd
+			}
+			waiters := captureSlotWaiterStarts(t)
+			seedMarkerBase(fb, stageID, "parent/base")
+			_, out, err := r.runStage(t.Context(), nil, in)
+			if (err == nil) != (wantErr == "") || err != nil && !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("error %v, want %q", err, wantErr)
+			}
+			if hooks+detects+cwd != 0 || atomic.LoadInt64(hits) != 0 || len(*waiters) != 0 {
+				t.Errorf("hooks=%d autodetect=%d cwd=%d health=%d waiters=%d", hooks, detects, cwd, atomic.LoadInt64(hits), len(*waiters))
+			}
+			if (settle || noPost || strings.HasPrefix(tc.name, "unbound")) && probes != 0 {
+				t.Errorf("unexpected git calls: %d", probes)
+			}
+			var posts []string
+			if !noPost && !connection {
+				posts = append(posts, "/v0/stages/"+in.StageID+"/acceptance-admission")
+			}
+			if connection && attempts != 1 {
+				t.Fatalf("admission attempts=%d", attempts)
+			}
+			if tc.code == "" && wantErr == "" && !settle {
+				posts = append(posts, "/v0/runs/"+in.RunID+"/stages/"+in.StageID+"/host-dispatch")
+				if launches != 1 || st.State != "dispatched" || probes != 2 || out.ResolvedWorkingDir != dir ||
+					!argvHasPair(argv, "--stage-id", in.StageID) || !argvHasPair(argv, "--working-dir", dir) ||
+					!argvHasPair(argv, "--base-branch", "parent/base") || !argvHasPair(argv, "--github-repo", specDispatchRepo) {
+					t.Fatalf("launches=%d state=%s git=%d argv=%v", launches, st.State, probes, argv)
+				}
+				env := strings.Join(cmd.Env, "\n")
+				for _, want := range []string{specProvisionersEnv + "=1", acceptancePreviewCmdEnv + "=true # HOOK_CANARY", "FISHHAWK_API_TOKEN=tok-test"} {
+					if !strings.Contains(env, want) {
+						t.Errorf("child env lost %s", strings.SplitN(want, "=", 2)[0])
+					}
+				}
+			} else {
+				if launches != 0 || fb.hostDispatchCalledByID[stageID] != 0 || out.ResolvedWorkingDir != "" {
+					t.Errorf("launches=%d markers=%d state=%s, want no launch effects", launches, fb.hostDispatchCalledByID[stageID], st.State)
+				}
+				if settle {
+					if lookups != 0 || out.Outcome != "short_circuited" || out.StageState != "succeeded" || st.State != "succeeded" || out.NeedsTarget != nil {
+						t.Errorf("settlement=%+v lookups=%d", out, lookups)
+					}
+				} else if st.State != "awaiting_host_dispatch" {
+					t.Errorf("changed state %s", st.State)
+				}
+			}
+			tr.check(t, -1, posts...)
+			warnings := strings.Join(out.Warnings, " ")
+			if settle && (strings.Contains(warnings, "working_dir") || strings.Contains(warnings, "target.provision")) {
+				t.Errorf("launch advice on settled stage: %s", warnings)
+			}
+			if connection && (!strings.Contains(warnings, "pre-check failed") || strings.Contains(warnings, "proceeding to spawn")) {
+				t.Errorf("transport warning %q", warnings)
+			}
+			if tc.code != "" {
+				n := out.NeedsTarget
+				if out.Outcome != "needs_target" || n == nil || n.Code != tc.code || !strings.HasPrefix(n.Detail, tc.code+":") ||
+					!strings.Contains(warnings, n.Detail+" "+n.Remediation) || n.PreviewAction == nil || n.PreviewAction.Params["provisioner_source"] != "spec_argv" {
+					t.Fatalf("want %s, got outcome=%q refusal=%+v warnings=%q", tc.code, out.Outcome, n, warnings)
+				}
+				assertSpecProvisionSetup(t, n.Remediation, specDispatchRepo)
+				if in.WorkingDir == "" && n.PreviewAction.Params["working_dir"] != "" {
+					t.Error("advertised implicit cwd")
+				}
+				raw, _ := json.Marshal(out)
+				if strings.Contains(string(raw), "ORIGIN_CANARY") || strings.Contains(string(raw), "HOOK_CANARY") ||
+					(strings.HasSuffix(tc.name, "wrong_origin") && !strings.Contains(n.Detail, specDispatchRepo)) {
+					t.Errorf("unsafe or incomplete diagnosis: %s", raw)
+				}
+			}
+		})
+	}
+}
+
+// #6648 also covers a verdict seen only by the self-host advisory. It
+// does not select the stage or supply a verdict to dispatch.
+func TestRunStage_SpecProvisionAdvisoryOnly(t *testing.T) {
+	fb, srv, in, _ := seedSpecDispatch(t, "")
+	id := uuid.MustParse(in.RunID)
+	in.WorkingDir, in.GitHubRepo = t.TempDir(), specDispatchRepo
+	st := &fb.stagesByRun[id][1]
+	fb.stagesFlip = func(_ uuid.UUID, n int) {
+		switch n {
+		case 2:
+			st.AcceptanceProvisionEntitlement = "not_enabled"
+		case 3:
+			st.AcceptanceProvisionEntitlement = ""
+		}
+	}
+	r := newResolver(srv, nil)
+	hooks := 0
+	r.getenv = func(key string) string {
+		if key == acceptancePreviewCmdEnv {
+			hooks++
+			return "true"
+		}
+		return ""
+	}
+	argv := captureArgv(t)
+	_, out, err := r.runStage(t.Context(), nil, in)
+	if err != nil || out.NeedsTarget != nil || hooks == 0 || len(*argv) == 0 || fb.stagesCalledByID[id] < 4 {
+		t.Fatalf("advisory-only verdict: err=%v refusal=%+v hooks=%d argv=%v reads=%d", err, out.NeedsTarget, hooks, *argv, fb.stagesCalledByID[id])
+	}
+}
+
+func TestRunStage_SpecProvisionAdmissionReread(t *testing.T) {
+	const park = "awaiting_host_dispatch"
+	for _, tc := range []struct {
+		name, state string
+		status      int
+		want        string
+	}{
+		{"pending", "pending", 500, "off"},
+		{"awaiting_host_dispatch", park, 500, "off"},
+		{"dispatched", "dispatched", 500, "off"},
+		{"running", "running", 500, "halt"},
+		{"failed", "failed", 500, "halt"},
+		{"succeeded", "succeeded", 500, "halt"},
+		{"other_park", "awaiting_approval", 500, "halt"},
+		{"missing_row", park, 500, "off"},
+		{"failed_read", park, 500, "off"},
+		{"bare_404", park, 404, "off"},
+		{"decoded_404", park, 404, "reject"},
+		{"401", park, 401, "reject"}, {"403", park, 403, "reject"},
+		{"409", park, 409, "reject"}, {"422", park, 422, "reject"},
+		{"legacy_park", park, 500, "halt"},
+		{"lost_verdict_park", park, 500, "halt"},
+		{"lost_verdict_pending", "pending", 500, "denied"},
+		{"lost_verdict_dispatched", "dispatched", 500, "denied"},
+		{"connection_running", "running", 0, "halt"},
+		{"connection_terminal", "succeeded", 0, "halt"},
+		{"reread_denied", park, 0, "denied"},
+		{"late_denial", "pending", 500, "denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(specProvisionersEnv, "0")
+			dir := specProvisionCheckout(t, specDispatchRepo)
+			fb, srv, in, _ := seedSpecDispatch(t, "enabled")
+			runID, stageID := uuid.MustParse(in.RunID), uuid.MustParse(in.StageID)
+			in.WorkingDir, in.GitHubRepo = dir, specDispatchRepo
+			st := &fb.stagesByRun[runID][1]
+			if tc.name == "legacy_park" || tc.name == "reread_denied" {
+				st.AcceptanceProvisionEntitlement = ""
+			}
+			if tc.name == "lost_verdict_pending" || tc.name == "lost_verdict_dispatched" {
+				st.AcceptanceProvisionEntitlement = "not_enabled"
+			}
+			if tc.want == "denied" {
+				t.Setenv(specProvisionersEnv, "1")
+			}
+			fb.admissionStatus = tc.status
+			if tc.name == "bare_404" {
+				fb.admissionErrBody = "404 page not found\n"
+			}
+			if tc.name == "decoded_404" {
+				fb.admissionErrBody = `{"error":{"code":"stage_not_found","message":"no stage"}}`
+			}
+			posts := 0
+			after := func() {
+				fb.mu.Lock()
+				defer fb.mu.Unlock()
+				posts++
+				st.State = tc.state
+				switch tc.name {
+				case "missing_row":
+					fb.stagesByRun[runID] = fb.stagesByRun[runID][:1]
+				case "failed_read":
+					fb.stagesStatus = http.StatusInternalServerError
+				case "lost_verdict_park", "lost_verdict_pending", "lost_verdict_dispatched":
+					st.AcceptanceProvisionEntitlement = ""
+				case "late_denial", "reread_denied":
+					st.AcceptanceProvisionEntitlement = "not_enabled"
+				}
+			}
+			r := newResolver(srv, nil)
+			if tc.status == 0 {
+				failSpecAdmission(r, after)
+			} else {
+				r.api.http.Transport = crTransport(func(req *http.Request) (*http.Response, error) {
+					resp, err := http.DefaultTransport.RoundTrip(req)
+					if strings.HasSuffix(req.URL.Path, "/acceptance-admission") {
+						after()
+					}
+					return resp, err
+				})
+			}
+			hooks := 0
+			r.getenv = func(k string) string {
+				if k == acceptancePreviewCmdEnv {
+					hooks++
+					return "true"
+				}
+				return ""
+			}
+			argv := captureArgv(t)
+			_, out, err := r.runStage(t.Context(), nil, in)
+			if posts != 1 || hooks != 0 || len(*argv) != 0 || fb.hostDispatchCalledByID[stageID] != 0 {
+				t.Fatalf("posts=%d hooks=%d argv=%v markers=%d", posts, hooks, *argv, fb.hostDispatchCalledByID[stageID])
+			}
+			switch tc.want {
+			case "halt":
+				if err == nil || !strings.Contains(err.Error(), "acceptance-admission failed") || !strings.Contains(err.Error(), strconv.Quote(tc.state)) {
+					t.Fatalf("want admission halt on %s, got %v, %+v", tc.state, err, out.NeedsTarget)
+				}
+			case "reject":
+				if err == nil || !strings.Contains(err.Error(), "acceptance-admission rejected") || fb.stagesCalledByID[runID] != 3 {
+					t.Fatalf("want hard rejection without reread, got %v, reads=%d", err, fb.stagesCalledByID[runID])
+				}
+			default:
+				// Three guard reads, the error reread and the refusal refresh.
+				// An initially absent verdict adds exactly one more read.
+				wantReads := 5
+				if tc.name == "reread_denied" {
+					wantReads++
+				}
+				if fb.stagesCalledByID[runID] != wantReads {
+					t.Fatalf("stage reads=%d want %d including the error reread", fb.stagesCalledByID[runID], wantReads)
+				}
+				code := specProvisionCapabilityMissing
+				if tc.want == "denied" {
+					code = specProvisionNotEnabled
+				}
+				warn := strings.Join(out.Warnings, " ")
+				if err != nil || out.NeedsTarget == nil || out.NeedsTarget.Code != code || !strings.Contains(warn, "fail-open") || strings.Contains(warn, "proceeding to spawn") ||
+					(tc.name == "bare_404") != strings.Contains(warn, "version skew") {
+					t.Fatalf("want %s after reread, got %v %+v %s", code, err, out.NeedsTarget, warn)
+				}
+			}
+		})
+	}
+}
+
+// Capture the actual waiter and run it synchronously after the request ends.
+// The admitting marker is real. Only the stage projection changes for missing
+// and malformed rows, leaving the server's dispatched slot available to reap.
+func TestRunStage_SpecProvisionQueuedPrepare(t *testing.T) {
+	const (
+		prefix   = "concurrency slot waiter: spawn failed after admission: "
+		settings = ` For target.provision, include "Acme/Widgets" in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS on fishhawkd and set FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 in the runner launcher configuration.`
+		off      = "spec_provisioner_capability_missing: Use a compatible runner and enable its launch switch." + settings
+		mismatch = "acceptance_provisioner_checkout_mismatch: Set working_dir to an allowed checkout whose origin matches the run repository." + settings
+		denied   = "acceptance_provisioner_not_enabled: Enable the run repository on fishhawkd." + settings
+		unknown  = "cannot confirm the queued acceptance stage's target.provision declaration"
+	)
+	for _, tc := range []struct{ name, reason string }{
+		{"off", off}, {"origin", mismatch}, {"redirect", mismatch}, {"http_escape", mismatch},
+		{"denied", denied}, {"undeclared", unknown}, {"wrong_kind", unknown},
+		{"missing", unknown}, {"read_error", unknown}, {"timeout", unknown}, {"advanced", denied}, {"unchanged", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(specProvisionersEnv, "1")
+			t.Setenv("FISHHAWK_QUEUE_SENTINEL", "before")
+			dir := specProvisionCheckout(t, specDispatchRepo)
+			fb, srv, in, hits := seedSpecDispatch(t, "enabled")
+			id, sid := uuid.MustParse(in.RunID), uuid.MustParse(in.StageID)
+			in.WorkingDir, in.GitHubRepo = dir, "Override/Unused"
+			// Model the server's expected_state CAS including a stale report
+			// that loses to advancement. Track the occupied slot independently.
+			var held atomic.Bool
+			var reports []reapFailureRequest
+			wrapped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/host-dispatch"):
+					held.Store(true)
+				case strings.HasSuffix(req.URL.Path, "/reap-failure"):
+					var report reapFailureRequest
+					if err := json.NewDecoder(req.Body).Decode(&report); err != nil {
+						t.Error(err)
+					}
+					fb.mu.Lock()
+					defer fb.mu.Unlock()
+					reports = append(reports, report)
+					st := &fb.stagesByRun[id][1]
+					if tc.name == "advanced" {
+						st.State = "running"
+					}
+					match := report.ExpectedState != nil && *report.ExpectedState == st.State
+					if match {
+						held.Store(false)
+						st.State = "failed"
+					}
+					_ = json.NewEncoder(w).Encode(ReapFailureResult{Transitioned: match, StageState: st.State})
+					return
+				}
+				srv.Config.Handler.ServeHTTP(w, req)
+			}))
+			t.Cleanup(wrapped.Close)
+			sc, r := newQueuedMarkerResolver(t, wrapped)
+			if tc.name == "http_escape" {
+				dir = queuedSpecCheckout(t, r, dir)
+				in.WorkingDir = dir
+			}
+			rec, blocking := queuedRunStageSeams(t)
+			waiters := captureSlotWaiterStarts(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			_, out, err := r.runStage(ctx, nil, in)
+			cancel()
+			if err != nil || out.Outcome != "awaiting_concurrency_slot" || len(*waiters) != 1 || len(rec.snapshot()) != 0 || held.Load() || sc.queuedAnswers() != 1 {
+				t.Fatalf("queue=%+v, %v waiters=%d", out, err, len(*waiters))
+			}
+			t.Setenv("FISHHAWK_QUEUE_SENTINEL", "after")
+			r.api.token = "rotated"
+			seedMarkerBase(fb, sid, "parent/admitting")
+			switch tc.name {
+			case "off":
+				t.Setenv(specProvisionersEnv, "0")
+			case "origin":
+				realGit(t, dir, "remote", "set-url", "origin", "https://secret@forge.invalid/Other/CHECKOUT_CANARY.git")
+			case "redirect", "http_escape":
+				if tc.name == "http_escape" {
+					forbidCheckoutGit(t)
+				}
+				other := specProvisionCheckout(t, specDispatchRepo)
+				if err := os.Rename(dir, dir+"-saved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(other, dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reads := 0
+			r.api.http.Transport = crTransport(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, "/stages") {
+					return http.DefaultTransport.RoundTrip(req)
+				}
+				reads++
+				if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > 5*time.Second || req.Context().Err() != nil {
+					t.Error("queued reread has no independent five-second bound")
+				}
+				fb.mu.Lock()
+				st := fb.stagesByRun[id][1]
+				fb.mu.Unlock()
+				if st.State != "dispatched" {
+					t.Errorf("reread preceded admission: %s", st.State)
+				}
+				switch tc.name {
+				case "unchanged":
+					// Preparation has already checked the rebuilt environment.
+					// A second os.Environ at spawn would see different inputs.
+					t.Setenv("FISHHAWK_QUEUE_SENTINEL", "later")
+					t.Setenv(specProvisionersEnv, "0")
+				case "read_error":
+					return nil, errors.New("READ_CANARY")
+				case "timeout":
+					return nil, context.DeadlineExceeded
+				case "denied", "advanced":
+					st.AcceptanceProvisionEntitlement = "not_enabled"
+				case "undeclared":
+					st.AcceptanceProvisionEntitlement = ""
+				case "wrong_kind":
+					st.Type = "implement"
+				case "missing":
+					st.ID = uuid.NewString()
+				}
+				body, _ := json.Marshal(listStagesResult{Items: []Stage{st}})
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body))), Header: make(http.Header)}, nil
+			})
+			sc.admit()
+			spec := (*waiters)[0]
+			spec.jitter = func(time.Duration) time.Duration { return 0 }
+			var logs strings.Builder
+			spec.logf = func(format string, args ...any) { fmt.Fprintf(&logs, format, args...) }
+			wait, stop := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
+			defer stop()
+			runSlotWaiter(wait, spec)
+			calls := rec.snapshot()
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
+			state := fb.stagesByRun[id][1].State
+			if blocking.Load() != 0 || fb.admissionCalledByID[sid] != 1 || fb.hostDispatchCalledByID[sid] != 1 || atomic.LoadInt64(hits) != 0 {
+				t.Fatalf("blocking=%d admission=%d marker=%d health=%d", blocking.Load(), fb.admissionCalledByID[sid], fb.hostDispatchCalledByID[sid], atomic.LoadInt64(hits))
+			}
+			if tc.reason == "" {
+				if len(calls) != 1 || len(reports) != 0 || !held.Load() || state != "dispatched" || !argvHasPair(calls[0].argv, "--base-branch", "parent/admitting") ||
+					!argvHasPair(calls[0].argv, "--working-dir", dir) || !strings.Contains(strings.Join(calls[0].env, "\n"), "FISHHAWK_QUEUE_SENTINEL=after") ||
+					!strings.Contains(strings.Join(calls[0].env, "\n"), "FISHHAWK_API_TOKEN=rotated") ||
+					!strings.Contains(strings.Join(calls[0].env, "\n"), specProvisionersEnv+"=1") {
+					t.Fatalf("spawns=%d reports=%d held=%t state=%s, want fresh inputs and admitting base", len(calls), len(reports), held.Load(), state)
+				}
+			} else {
+				wantState := "failed"
+				if tc.name == "advanced" {
+					wantState = "running"
+				}
+				if len(calls) != 0 || len(reports) != 1 || state != wantState || held.Load() != (tc.name == "advanced") {
+					t.Fatalf("spawns=%d reports=%d held=%t state=%s, want conditional release or safe no-op", len(calls), len(reports), held.Load(), state)
+				}
+				got := reports[0]
+				if got.Category != "C" || got.ExpectedState == nil || *got.ExpectedState != "dispatched" || got.Reason != prefix+tc.reason || got.Detail != "" || strings.Contains(logs.String(), "CANARY") || strings.Contains(logs.String(), dir) {
+					t.Errorf("unsafe or wrong report %+v logs=%q", got, logs.String())
+				}
+			}
+			wantReads := 1
+			if tc.name == "off" {
+				wantReads = 0
+			}
+			if reads != wantReads {
+				t.Errorf("reads=%d want %d", reads, wantReads)
+			}
+		})
+	}
+}
+
+func TestRunStage_SpecProvisionAdvisory(t *testing.T) {
+	checkSpecAdvisory(t, true)
 }

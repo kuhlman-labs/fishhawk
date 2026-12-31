@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 const testRepo = "acme/widgets"
@@ -1430,5 +1432,851 @@ func TestApplyInTx_StalledRollbackBounded(t *testing.T) {
 	}
 	if !sp.rollbackCtxOK || !sp.rollbackDL {
 		t.Fatalf("rollback context live on entry = %v, deadline set = %v; want a detached context with its own deadline", sp.rollbackCtxOK, sp.rollbackDL)
+	}
+}
+
+// ---- Record lock order and acquisition budget ----
+
+func recordTx(t *testing.T, ctx context.Context, pool *pgxpool.Pool, account *uuid.UUID) pgx.Tx {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if err := postgres.SetTenant(ctx, tx, tenantString(account)); err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+func holdRecord(t *testing.T, ctx context.Context, pool *pgxpool.Pool, key int64) pgx.Tx {
+	t.Helper()
+	tx := recordTx(t, ctx, pool, nil)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", key); err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+// Probe in a fresh transaction so the backend cannot reacquire its own lock.
+func probeRecord(t *testing.T, ctx context.Context, pool *pgxpool.Pool, key int64, shared, want bool) {
+	t.Helper()
+	sql := "SELECT pg_try_advisory_xact_lock($1)"
+	if shared {
+		sql = "SELECT pg_try_advisory_xact_lock_shared($1)"
+	}
+	var got bool
+	if err := pool.QueryRow(ctx, sql, key).Scan(&got); err != nil || got != want {
+		t.Fatalf("probe key %d shared=%t: got %t, %v, want %t", key, shared, got, err, want)
+	}
+}
+
+// Include both halves of a bigint key, the current database and the exact
+// backend. An empty mode means that backend must have no lock on the key.
+func checkRecordMode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, pid uint32, key int64, mode string, granted bool) {
+	t.Helper()
+	var n int
+	var matches bool
+	err := pool.QueryRow(ctx, `SELECT count(*), coalesce(bool_and(mode = $4 AND granted = $5), false)
+		FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND pid = $1
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		AND classid::bigint = $2 AND objid::bigint = $3`,
+		pid, int64(uint64(key)>>32), int64(uint64(key)&0xffffffff), mode, granted).Scan(&n, &matches)
+	if err != nil || (mode == "" && n != 0) || (mode != "" && (n != 1 || !matches)) {
+		t.Fatalf("pid %d key %d: want mode %q granted=%t, got %d locks match=%t err=%v", pid, key, mode, granted, n, matches, err)
+	}
+}
+
+func waitRecord(t *testing.T, ctx context.Context, pool *pgxpool.Pool, key int64, finished <-chan error) {
+	t.Helper()
+	for {
+		n, err := recordLockWaiters(ctx, pool, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key == charterOrderKey(testRepo) {
+			if n == 1 {
+				return
+			}
+		} else {
+			if n != 0 {
+				t.Fatalf("watch writer queued on record %d", key)
+			}
+			var polling bool
+			err := pool.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction' AND query LIKE 'SELECT 1 WHERE pg_try_advisory_xact_lock%')").Scan(&polling)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if polling {
+				return
+			}
+		}
+		select {
+		case err := <-finished:
+			t.Fatalf("operation returned without waiting on %d: %v", key, err)
+		case <-ctx.Done():
+			t.Fatalf("no waiter on %d: %v", key, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+type recordCall struct {
+	key    int64
+	shared bool
+	ctx    context.Context
+}
+
+// Trace the real savepoint because pg_locks coalesces repeated acquisitions.
+type recordTrace struct {
+	pgx.Tx
+	calls *[]recordCall
+}
+
+func (r recordTrace) Begin(ctx context.Context) (pgx.Tx, error) {
+	sp, err := r.Tx.Begin(ctx)
+	return recordTrace{sp, r.calls}, err
+}
+
+func (r recordTrace) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(sql, "advisory_xact_lock") {
+		*r.calls = append(*r.calls, recordCall{args[0].(int64), strings.Contains(sql, "_shared"), ctx})
+	}
+	return r.Tx.Exec(ctx, sql, args...)
+}
+
+func seedRecord(t *testing.T, pool *pgxpool.Pool, ev Event) *audit.Entry {
+	t.Helper()
+	e, err := audit.NewPostgresRepository(pool).AppendGlobalChained(t.Context(), audit.GlobalChainAppendParams{
+		Timestamp: t0, Category: ev.Kind, AccountID: ev.Partition, Payload: entry(t, 1, ev.Partition, ev).Payload,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// Seed releases independently of the lock path under test.
+func recordAct(t *testing.T, pool *pgxpool.Pool, partition *uuid.UUID, watch, release bool) (ApplyParams, func(State) (Event, error)) {
+	t.Helper()
+	p := ApplyParams{Partition: partition, Repo: testRepo, Actor: "github:o", ActorKind: audit.ActorUser, Timestamp: t0}
+	if watch {
+		p.Actor, p.ActorKind, p.OrderWithCharter = watchSubject, audit.ActorAgent, release
+	}
+	if !release {
+		if !watch {
+			return p, humanEngage(partition)
+		}
+		return p, func(s State) (Event, error) {
+			return Engage(s, watchEngageIn(partition, tp(t0.Add(time.Hour)), 2*time.Hour))
+		}
+	}
+	id := uuid.NewString()
+	if watch {
+		seedRecord(t, pool, watchEngageEv(id, partition, 1, t0.Add(time.Hour)))
+		return p, func(s State) (Event, error) { return Release(s, watchReleaseIn(id, partition, 1)) }
+	}
+	seedRecord(t, pool, engageEv(id, partition, p.Actor, "maintenance"))
+	return p, func(s State) (Event, error) { return Release(s, releaseIn(id, p.Actor, partition, AuthorityNone)) }
+}
+
+func TestLockRecord_RepositoryAndPartition(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	st := NewStore(pool)
+	a, b := makeAccount(t, pool), makeAccount(t, pool)
+	ordering, own := charterOrderKey(testRepo), allStopLockKey(a, testRepo)
+	for _, tc := range []struct {
+		name                     string
+		part                     *uuid.UUID
+		watch, release, rollback bool
+	}{
+		{"human engage", a, false, false, false},
+		{"human release", a, false, true, false},
+		{"human NULL engage", nil, false, false, false},
+		{"captain releases NULL", nil, false, true, false},
+		{"watch engage", a, true, false, false},
+		{"watch NULL engage", nil, true, false, true},
+		{"watch release", a, true, true, false},
+		{"watch release rollback", a, true, true, true},
+		{"watch NULL release", nil, true, true, false},
+		{"watch NULL release rollback", nil, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), timescale.D(5*time.Second))
+			defer cancel()
+			p, decide := recordAct(t, pool, tc.part, tc.watch, tc.release)
+			if !tc.watch && tc.release && tc.part == nil {
+				id := uuid.NewString()
+				seedRecord(t, pool, engageEv(id, nil, "github:other", "maintenance"))
+				decide = func(s State) (Event, error) {
+					return Release(s, releaseIn(id, p.Actor, a, AuthoritySittingCaptain))
+				}
+			}
+			var calls []recordCall
+			if tc.watch {
+				p.Tx = recordTrace{recordTx(t, ctx, pool, tc.part), &calls}
+			}
+			ordered := tc.watch && tc.release
+			check := func(pid uint32) {
+				orderingMode, ownMode, nullMode := "", "ExclusiveLock", ""
+				if tc.part == nil {
+					nullMode, ownMode = "ExclusiveLock", ""
+				}
+				if ordered {
+					orderingMode = "ShareLock"
+					if tc.part == nil {
+						orderingMode = "ExclusiveLock"
+					}
+				}
+				checkRecordMode(t, ctx, pool, pid, ordering, orderingMode, true)
+				checkRecordMode(t, ctx, pool, pid, allStopLockKey(nil, testRepo), nullMode, true)
+				checkRecordMode(t, ctx, pool, pid, own, ownMode, true)
+				probeRecord(t, ctx, pool, ordering, false, !ordered)
+				probeRecord(t, ctx, pool, ordering, true, orderingMode != "ExclusiveLock")
+				probeRecord(t, ctx, pool, own, false, tc.part == nil)
+				probeRecord(t, ctx, pool, own, true, tc.part == nil)
+				probeRecord(t, ctx, pool, allStopLockKey(tc.part, "Acme/widgets"), false, true)
+				if ordered && tc.part != nil {
+					peer := recordTx(t, ctx, pool, b)
+					if err := LockRecord(ctx, peer, b, testRepo); err != nil {
+						t.Fatalf("compatible B: %v", err)
+					}
+					_ = peer.Rollback(ctx)
+				}
+			}
+			checked := false
+			p.InLock = func(_ context.Context, tx pgx.Tx) error {
+				check(tx.Conn().PgConn().PID())
+				if tc.watch {
+					locks := calls
+					if ordered {
+						if len(locks) != 2 || locks[0].shared != (tc.part != nil) || locks[0].key != ordering {
+							t.Fatalf("want ordering key first, then record: %+v", locks)
+						}
+						locks = locks[1:]
+					}
+					if len(locks) != 1 || locks[0].shared || locks[0].key != allStopLockKey(tc.part, testRepo) {
+						t.Fatalf("want exactly one exclusive target lock: %+v", locks)
+					}
+				}
+				checked = true
+				return nil
+			}
+			if _, err := st.Apply(ctx, p, decide); err != nil || !checked {
+				t.Fatalf("Apply checked=%t: %v", checked, err)
+			}
+			if tc.watch {
+				check(p.Tx.Conn().PgConn().PID())
+				end := p.Tx.Commit
+				if tc.rollback {
+					end = p.Tx.Rollback
+				}
+				if err := end(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probeRecord(t, ctx, pool, ordering, false, true)
+			probeRecord(t, ctx, pool, own, false, true)
+		})
+	}
+
+	t.Run("order blocked on tenant", func(t *testing.T) { checkOrderedWait(t, pool, a, own) })
+	t.Run("order blocked on ordering", func(t *testing.T) { checkOrderedWait(t, pool, a, ordering) })
+}
+
+// Observe the partial lock set while the ordered path waits. Delaying the
+// first lock also separates the two Exec calls for the absolute deadline check.
+func checkOrderedWait(t *testing.T, pool *pgxpool.Pool, a *uuid.UUID, blocked int64) {
+	t.Helper()
+	ordering, own := charterOrderKey(testRepo), allStopLockKey(a, testRepo)
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(5*time.Second))
+	p, decide := recordAct(t, pool, a, true, true)
+	holder := holdRecord(t, ctx, pool, blocked)
+	var calls []recordCall
+	p.Tx = recordTrace{recordTx(t, ctx, pool, a), &calls}
+	pid := p.Tx.Conn().PgConn().PID()
+	p.InLock = func(parent context.Context, _ pgx.Tx) error {
+		if parent != ctx || len(calls) < 2 {
+			return fmt.Errorf("want original parent and both lock calls, got %d", len(calls))
+		}
+		first, ok := calls[0].ctx.Deadline()
+		second, _ := calls[len(calls)-1].ctx.Deadline()
+		if !ok || !first.Equal(second) || calls[0].ctx.Err() != context.Canceled || calls[len(calls)-1].ctx.Err() != context.Canceled {
+			return fmt.Errorf("want one acquisition deadline canceled before InLock, got %v, %v", first, second)
+		}
+		return nil
+	}
+	store := NewStore(pool)
+	store.lockWait = timescale.D(2 * time.Second)
+	done := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, err := store.Apply(ctx, p, decide)
+		done <- err
+	})
+	defer func() { cancel(); wg.Wait() }()
+	waitRecord(t, ctx, pool, blocked, done)
+	if blocked == own {
+		checkRecordMode(t, ctx, pool, pid, ordering, "ShareLock", true)
+		checkRecordMode(t, ctx, pool, pid, own, "", false)
+	} else {
+		checkRecordMode(t, ctx, pool, pid, ordering, "ShareLock", false)
+		checkRecordMode(t, ctx, pool, pid, own, "", false)
+		probeRecord(t, ctx, pool, own, false, true)
+	}
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreApply_StandaloneLockBudget(t *testing.T) { checkApplyBudget(t, false) }
+func TestStoreApply_WatchLockBudget(t *testing.T)      { checkApplyBudget(t, true) }
+
+func checkApplyBudget(t *testing.T, watch bool) {
+	t.Helper()
+	pool := pgtest.NewPool(t)
+	a := makeAccount(t, pool)
+	st := NewStore(pool)
+	if st.lockWait != 15*time.Second || WatchRecordHold != 12*time.Second || WatchRecordHold >= st.lockWait {
+		t.Fatalf("Apply lock budget = %s, want 15s. hold must be 12s and shorter. Update watch audience comments, allstop and fishhawkd READMEs, API and self-hosted.md together", st.lockWait)
+	}
+	if watch {
+		t.Run("single deadline across both waits", func(t *testing.T) {
+			checkOrderedWait(t, pool, a, charterOrderKey(testRepo))
+		})
+	}
+	short := timescale.D(200 * time.Millisecond)
+	for _, tc := range []struct {
+		name                                  string
+		part                                  *uuid.UUID
+		release, blockOrdering, earlier, free bool
+	}{
+		{"engage", a, false, false, false, false},
+		{"release", a, true, false, false, false},
+		{"NULL engage", nil, false, false, false, false},
+		{"NULL release", nil, true, false, false, false},
+		{"release ordering", a, true, true, false, false},
+		{"earlier caller", a, true, false, true, false},
+		{"unblocked", a, true, false, false, true},
+	} {
+		if tc.blockOrdering && !watch {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			safety, stop := context.WithTimeout(t.Context(), timescale.D(6*time.Second))
+			defer stop()
+			p, decide := recordAct(t, pool, tc.part, watch, tc.release)
+			if watch {
+				p.Tx = recordTx(t, safety, pool, tc.part)
+			}
+			key := allStopLockKey(tc.part, testRepo)
+			if tc.blockOrdering {
+				key = charterOrderKey(testRepo)
+			}
+			var holder pgx.Tx
+			if !tc.free {
+				holder = holdRecord(t, safety, pool, key)
+			}
+			category := CategoryEngaged
+			if tc.release {
+				category = CategoryReleased
+			}
+			before := countCategory(t, pool, category)
+			st.lockWait = short
+			caller := timescale.D(4 * time.Second)
+			if tc.earlier {
+				st.lockWait, caller = caller, short
+			}
+			ctx, cancel := context.WithTimeout(safety, caller)
+			defer cancel()
+			inLock, decided := false, false
+			p.InLock = func(parent context.Context, _ pgx.Tx) error {
+				inLock = true
+				if parent != ctx || parent.Err() != nil {
+					return errors.New("InLock did not get the live parent context")
+				}
+				return nil
+			}
+			// A missing acquisition deadline must allow a real write well
+			// before the safety deadline. Join the late unblock before probing.
+			var unblock func()
+			if holder != nil {
+				done := make(chan struct{})
+				timer := time.AfterFunc(4*short, func() {
+					_ = holder.Rollback(safety)
+					close(done)
+				})
+				unblock = func() {
+					if timer.Stop() {
+						_ = holder.Rollback(safety)
+					} else {
+						<-done
+					}
+				}
+			}
+			applied, err := st.Apply(ctx, p, func(state State) (Event, error) {
+				decided = true
+				return decide(state)
+			})
+			if unblock != nil {
+				unblock()
+			}
+			if watch {
+				if applied != nil {
+					// Expose a spurious success to the independent reader too.
+					if err := p.Tx.Commit(safety); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					_ = p.Tx.Rollback(safety)
+				}
+			}
+			delta := countCategory(t, pool, category) - before
+			if tc.free {
+				if err != nil || applied == nil || !inLock || !decided || delta != 1 {
+					t.Fatalf("unblocked Apply: %v, inLock=%t decided=%t writes=%d", err, inLock, decided, delta)
+				}
+			} else {
+				if delta != 0 {
+					t.Errorf("committed %d acts after the lock deadline", delta)
+				}
+				if applied != nil || inLock || decided || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "record lock") {
+					t.Fatalf("want record lock deadline before InLock and decide, got %v, inLock=%t decided=%t", err, inLock, decided)
+				}
+				if (ctx.Err() != nil) != tc.earlier {
+					t.Fatalf("caller error %v, earlier=%t", ctx.Err(), tc.earlier)
+				}
+			}
+			// pgx can close a timed-out socket before Postgres processes
+			// cancellation. Queue independent exclusive probes behind that
+			// cleanup, bounded by the safety deadline.
+			for _, part := range []*uuid.UUID{nil, a} {
+				if _, err := pool.Exec(safety, "SELECT pg_advisory_xact_lock($1)", allStopLockKey(part, testRepo)); err != nil {
+					t.Fatalf("record lock not released: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// ---- Page decisions on the global chain ----
+
+func pageBody(repo, id, phase string) json.RawMessage {
+	return json.RawMessage(fmt.Sprintf(`{"repo":%q,"stop_id":%q,"phase":%q}`, repo, id, phase))
+}
+
+func TestStoreAppendWatchPage_Validation(t *testing.T) {
+	st := NewStore(nil)
+	st.pageDB = pageFaultDB{fault: "begin", cause: errors.New("unexpected transaction")}
+	valid := func(State, []ChainEntry) (json.RawMessage, error) { return pageBody(testRepo, "id", "sent"), nil }
+	for _, tc := range []struct {
+		repo, stop string
+		want       error
+	}{
+		{"", "id", ErrRepoRequired}, {testRepo, "", ErrStopIDRequired}, {testRepo, "id", ErrDecideRequired},
+	} {
+		decide := valid
+		if tc.want == ErrDecideRequired {
+			decide = nil
+		}
+		if _, err := st.AppendWatchPage(t.Context(), nil, tc.repo, tc.stop, t0, decide); !errors.Is(err, tc.want) {
+			t.Errorf("want %v before BEGIN, got %v", tc.want, err)
+		}
+	}
+	pool := pgtest.NewPool(t)
+	st = NewStore(pool)
+	for _, body := range []json.RawMessage{pageBody("other/repo", "id", "sent"), pageBody(testRepo, "other", "sent"), json.RawMessage("{")} {
+		row, err := st.AppendWatchPage(t.Context(), nil, testRepo, "id", t0, func(State, []ChainEntry) (json.RawMessage, error) { return body, nil })
+		if n := countCategory(t, pool, CategoryWatchPage); n != 0 || row != nil || err == nil || !strings.Contains(err.Error(), "does not name") {
+			t.Errorf("mismatched page %s committed rows=%d err=%v", body, n, err)
+		}
+	}
+}
+
+func TestStoreAppendWatchPage_Pinned(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	st := NewStore(pool)
+	body := pageBody(testRepo, "id", "sent")
+	st.pageDB = pageFaultDB{Pool: pool, reuse: body}
+	row, err := st.AppendWatchPage(t.Context(), nil, testRepo, "id", t0, func(State, []ChainEntry) (json.RawMessage, error) { return body, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	err = pool.QueryRow(t.Context(), "SELECT payload->>'stop_id' FROM audit_entries WHERE sequence=$1", row.Sequence).Scan(&id)
+	if err != nil || id != "id" || string(body) != string(pageBody(testRepo, "xx", "sent")) {
+		t.Fatalf("page stop=%q after callback buffer reuse: %s %v", id, body, err)
+	}
+}
+
+func TestWatchRecordHold(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	tx := recordTx(t, t.Context(), pool, nil)
+	outer, cancel := context.WithTimeout(t.Context(), timescale.D(3*time.Second))
+	defer cancel()
+	ctx, done := WithWatchBudget(outer, timescale.D(150*time.Millisecond))
+	defer done()
+	if err := tryPartition(ctx, tx, nil, testRepo); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+		if outer.Err() != nil {
+			t.Fatal("record hold ran to the outer deadline")
+		}
+	case <-time.After(timescale.D(time.Second)):
+		t.Fatal("record hold did not cancel the transaction")
+	}
+	cleanup, stop := WatchCleanup(ctx, WatchCleanupLimit)
+	defer stop()
+	if cleanup.Err() == nil {
+		t.Fatal("rollback extended the record hold")
+	}
+}
+
+func TestWatchCleanup_SharedCutoff(t *testing.T) {
+	// Both savepoints are already past the same act deadline.
+	end := time.Now().Add(-time.Second)
+	parent, cancel := context.WithDeadline(t.Context(), end)
+	defer cancel()
+	ctx, done := WithWatchBudget(parent, WatchRecordHold)
+	defer done()
+	for range 2 {
+		cleanup, stop := WatchCleanup(ctx, WatchCleanupLimit)
+		d, _ := cleanup.Deadline()
+		stop()
+		if !d.Equal(end.Add(WatchCleanupLimit)) {
+			t.Fatalf("rollback renewed cleanup beyond %v: %v", end.Add(WatchCleanupLimit), d)
+		}
+	}
+}
+
+func TestStoreAppendWatchPage_Atomic(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	a, b := makeAccount(t, pool), makeAccount(t, pool)
+	st := NewStore(pool)
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(15*time.Second))
+	defer cancel()
+	id := uuid.NewString()
+	source := seedRecord(t, pool, watchEngageEv(id, a, 1, t0.Add(time.Hour)))
+	chain := audit.NewPostgresRepository(pool)
+	// Each decoy differs on just one predicate. Give it both an act and
+	// a page so either an overbroad fold or overbroad history is visible.
+	for _, other := range []struct {
+		part       *uuid.UUID
+		repo, stop string
+	}{
+		{b, testRepo, id}, {nil, testRepo, id}, {a, "Acme/widgets", id}, {a, testRepo, uuid.NewString()},
+	} {
+		ev := watchEngageEv(other.stop, other.part, 1, t0.Add(time.Hour))
+		ev.Repo = other.repo
+		seedRecord(t, pool, ev)
+		if _, err := chain.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+			Timestamp: t0, Category: CategoryWatchPage, AccountID: other.part, Payload: pageBody(other.repo, other.stop, "decoy"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runID := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, account_id)
+		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'pending', 'local', $3)`, runID, testRepo, a); err != nil {
+		t.Fatal(err)
+	}
+	for _, category := range []string{CategoryEngaged, CategoryWatchPage} {
+		if _, err := chain.AppendChained(ctx, audit.ChainAppendParams{
+			RunID: runID, Timestamp: t0, Category: category, Payload: pageBody(testRepo, id, "anchored"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := st.Read(ctx, a, testRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, nullRecord := allStopLockKey(a, testRepo), allStopLockKey(nil, testRepo)
+	var history []int64
+	t.Run("claim and outcome skip NULL record and ordering key", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), timescale.D(4*time.Second))
+		defer cancel()
+		observer := holdRecord(t, ctx, pool, nullRecord)
+		holdRecord(t, ctx, pool, charterOrderKey(testRepo))
+		for _, phase := range []string{"claimed", "sent"} {
+			// Mutating the caller's pointer must not redirect the append.
+			part := *a
+			stamp := t0.Add(time.Duration(len(history)+1) * time.Minute)
+			row, err := st.AppendWatchPage(ctx, &part, testRepo, id, stamp, func(state State, pages []ChainEntry) (json.RawMessage, error) {
+				if len(state.Engaged) != 1 || state.Engaged[0].Sequence != source.Sequence || len(state.Released) != 0 || state.SkippedEntries != 0 {
+					t.Fatalf("wrong act fold: %+v", state)
+				}
+				checkPageHistory(t, pages, history)
+				probeRecord(t, ctx, pool, own, true, false)
+				probeRecord(t, ctx, pool, allStopLockKey(b, testRepo), false, true)
+				part = *b
+				return pageBody(testRepo, id, phase), nil
+			})
+			if err != nil || row == nil || row.Category != CategoryWatchPage || row.RunID != nil ||
+				row.ActorKind == nil || *row.ActorKind != audit.ActorSystem || !row.Timestamp.Equal(stamp) ||
+				!SamePartition(row.AccountID, a) || row.PrevHash == nil || row.EntryHash == "" {
+				t.Fatalf("%s page while NULL record and ordering key held: %+v, %v", phase, row, err)
+			}
+			var persisted bool
+			err = observer.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM audit_entries e
+				WHERE sequence=$1 AND run_id IS NULL AND account_id=$2 AND category=$3 AND ts=$4
+				AND actor_kind='system' AND payload->>'phase'=$5 AND entry_hash=$6
+				AND prev_hash=(SELECT entry_hash FROM audit_entries WHERE account_id=$2 AND run_id IS NULL
+					AND sequence < e.sequence ORDER BY sequence DESC LIMIT 1))`,
+				row.Sequence, a, CategoryWatchPage, stamp, phase, row.EntryHash).Scan(&persisted)
+			if err != nil || !persisted {
+				t.Fatalf("missing chained %s on A: %v", phase, err)
+			}
+			history = append(history, row.Sequence)
+			probeRecord(t, ctx, pool, own, false, true)
+		}
+	})
+	after, err := st.Read(ctx, a, testRepo)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("page changed the act fold: %+v -> %+v, %v", before, after, err)
+	}
+	t.Run("NULL page", func(t *testing.T) {
+		row, err := st.AppendWatchPage(ctx, nil, testRepo, id, t0, func(state State, pages []ChainEntry) (json.RawMessage, error) {
+			if len(state.Engaged) != 1 || state.Engaged[0].Partition != nil || len(pages) != 1 || pages[0].AccountID != nil {
+				t.Fatalf("wrong NULL history: %+v, %+v", state, pages)
+			}
+			probeRecord(t, ctx, pool, nullRecord, true, false)
+			probeRecord(t, ctx, pool, own, false, true)
+			return pageBody(testRepo, id, "claimed"), nil
+		})
+		if err != nil || row == nil || row.AccountID != nil || row.RunID != nil {
+			t.Fatalf("NULL page: %+v, %v", row, err)
+		}
+	})
+	t.Run("release waits behind page", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), timescale.D(5*time.Second))
+		done := make(chan error, 1)
+		var wg sync.WaitGroup
+		defer func() { cancel(); wg.Wait() }()
+		// This independent, otherwise valid release stops in InLock.
+		// It must not get there until the page decision finishes.
+		row, err := st.AppendWatchPage(ctx, a, testRepo, id, t0, func(_ State, pages []ChainEntry) (json.RawMessage, error) {
+			checkPageHistory(t, pages, history)
+			wg.Go(func() {
+				p := ApplyParams{Partition: a, Repo: testRepo, Actor: watchSubject, ActorKind: audit.ActorAgent, Timestamp: t0,
+					OrderWithCharter: true, InLock: func(context.Context, pgx.Tx) error { return errInLockTest }}
+				_, err := st.Apply(ctx, p, func(s State) (Event, error) { return Release(s, watchReleaseIn(id, a, 1)) })
+				done <- err
+			})
+			waitRecord(t, ctx, pool, own, done)
+			return pageBody(testRepo, id, "claimed"), nil
+		})
+		if err != nil || row == nil || row.RunID != nil {
+			t.Fatalf("page: %+v, %v", row, err)
+		}
+		if err := <-done; !errors.Is(err, errInLockTest) {
+			t.Fatalf("release did not reach InLock after page: %v", err)
+		}
+	})
+	t.Run("page sees winning release", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), timescale.D(5*time.Second))
+		var wg sync.WaitGroup
+		defer func() { cancel(); wg.Wait() }()
+		tx := recordTx(t, ctx, pool, a)
+		p := ApplyParams{Partition: a, Repo: testRepo, Actor: watchSubject, ActorKind: audit.ActorAgent, Timestamp: t0, Tx: tx, OrderWithCharter: true}
+		act, err := st.Apply(ctx, p, func(s State) (Event, error) { return Release(s, watchReleaseIn(id, a, 1)) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		wg.Go(func() {
+			row, err := st.AppendWatchPage(ctx, a, testRepo, id, t0, func(state State, pages []ChainEntry) (json.RawMessage, error) {
+				if state.Frozen() || len(state.Released) != 1 || state.Released[0].Sequence != act.Entry.Sequence || state.SkippedEntries != 0 {
+					return nil, fmt.Errorf("stale release fold: %+v", state)
+				}
+				return pageBody(testRepo, id, "sent"), nil
+			})
+			if err == nil && (row == nil || row.RunID != nil || row.PrevHash == nil || *row.PrevHash != act.Entry.EntryHash) {
+				err = fmt.Errorf("page did not chain after release: %+v", row)
+			}
+			done <- err
+		})
+		waitRecord(t, ctx, pool, own, done)
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("faults", checkPageFaults)
+}
+
+func checkPageHistory(t *testing.T, pages []ChainEntry, want []int64) {
+	t.Helper()
+	if len(pages) != len(want) {
+		t.Fatalf("page history: got %d, want %v", len(pages), want)
+	}
+	for i, p := range pages {
+		if p.Sequence != want[i] || p.Category != CategoryWatchPage {
+			t.Fatalf("page %d: %+v, want sequence %d", i, p, want[i])
+		}
+	}
+}
+
+// Wrap a real page transaction. Except for lost reply, leave every fault
+// recoverable so ignoring the error can commit a perfectly valid row.
+type pageFaultDB struct {
+	*pgxpool.Pool
+	fault string
+	cause error
+	reuse json.RawMessage
+}
+
+func (db pageFaultDB) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	if opts.IsoLevel != pgx.ReadCommitted {
+		return nil, fmt.Errorf("page isolation %q", opts.IsoLevel)
+	}
+	if db.fault == "begin" {
+		return nil, db.cause
+	}
+	tx, err := db.Pool.BeginTx(ctx, opts)
+	return &pageFaultTx{Tx: tx, db: db}, err
+}
+
+type pageFaultTx struct {
+	pgx.Tx
+	db    pageFaultDB
+	locks int
+}
+
+func (tx *pageFaultTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(sql, "advisory_xact_lock") {
+		tx.locks++
+		if tx.locks == 2 && tx.db.reuse != nil {
+			copy(tx.db.reuse, pageBody(testRepo, "xx", "sent"))
+		}
+	}
+	switch {
+	case tx.db.fault == "row security" && strings.Contains(sql, "row_security"),
+		tx.db.fault == "lock" && tx.locks == 1,
+		tx.db.fault == "append" && tx.locks == 2:
+		return pgconn.CommandTag{}, tx.db.cause
+	}
+	return tx.Tx.Exec(ctx, sql, args...)
+}
+
+func (tx *pageFaultTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	kinds := args[0].([]string)
+	if tx.db.fault == "acts" && kinds[0] == CategoryEngaged || tx.db.fault == "pages" && kinds[0] == CategoryWatchPage {
+		return nil, tx.db.cause
+	}
+	return tx.Tx.Query(ctx, sql, args...)
+}
+
+func (tx *pageFaultTx) Commit(ctx context.Context) error {
+	if tx.db.reuse != nil {
+		cleanup, cancel := WatchCleanup(ctx, time.Hour)
+		defer cancel()
+		end, _ := cleanup.Deadline()
+		if end.IsZero() || time.Until(end) > WatchRecordHold {
+			return errors.New("page commit outside record hold")
+		}
+	}
+	if tx.db.fault == "reject" {
+		return tx.db.cause
+	}
+	if err := tx.Tx.Commit(ctx); err != nil {
+		return err
+	}
+	if tx.db.fault == "lost reply" {
+		return tx.db.cause
+	}
+	return nil
+}
+
+func checkPageFaults(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	st := NewStore(pool)
+	a := makeAccount(t, pool)
+	for _, fault := range []string{"begin", "row security", "lock", "acts", "pages", "refusal", "append", "reject", "lost reply"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), timescale.D(5*time.Second))
+			defer cancel()
+			id := uuid.NewString()
+			seedRecord(t, pool, watchEngageEv(id, a, 1, t0.Add(time.Hour)))
+			observer := recordTx(t, ctx, pool, nil)
+			cause := errors.New(fault)
+			st.pageDB = pageFaultDB{Pool: pool, fault: fault, cause: cause}
+			called := false
+			row, err := st.AppendWatchPage(ctx, a, testRepo, id, t0, func(State, []ChainEntry) (json.RawMessage, error) {
+				called = true
+				body := pageBody(testRepo, id, "claimed")
+				if fault == "refusal" {
+					return body, cause
+				}
+				return body, nil
+			})
+			wantCall := fault == "refusal" || fault == "append" || fault == "reject" || fault == "lost reply"
+			if row != nil || !errors.Is(err, cause) || called != wantCall {
+				t.Errorf("%s: result %+v, error %v, callback=%t, want no send authorization, injected cause and callback=%t", fault, row, err, called, wantCall)
+			}
+			var n int
+			if err := observer.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE payload->>'stop_id'=$1 AND category=$2 AND run_id IS NULL AND account_id=$3`, id, CategoryWatchPage, a).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if fault == "lost reply" {
+				want = 1
+			}
+			if n != want {
+				t.Fatalf("%s committed %d pages, want %d", fault, n, want)
+			}
+			probeRecord(t, ctx, pool, allStopLockKey(a, testRepo), false, true)
+			st.pageDB = pool
+			row, err = st.AppendWatchPage(ctx, a, testRepo, id, t0, func(_ State, pages []ChainEntry) (json.RawMessage, error) {
+				if len(pages) != want {
+					t.Fatalf("replay saw %d pages, want %d", len(pages), want)
+				}
+				if want == 1 {
+					return pageBody(testRepo, id, "sent"), nil
+				}
+				return pageBody(testRepo, id, "claimed"), nil
+			})
+			if err != nil || row == nil || row.RunID != nil {
+				t.Fatalf("retry after %s: %+v, %v", fault, row, err)
+			}
+		})
+	}
+}
+
+func TestStoreAppendWatchPage_Probe(t *testing.T) {
+	url := pgtest.NewURL(t)
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
+	defer cancel()
+	admin, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	id := uuid.NewString()
+	source := seedRecord(t, admin, watchEngageEv(id, nil, 1, t0.Add(time.Hour)))
+	probe := newProbePool(ctx, t, admin, url)
+	var seq int64
+	if err := probe.QueryRow(ctx, "SELECT sequence FROM audit_entries WHERE sequence=$1", source.Sequence).Scan(&seq); err != nil || seq != source.Sequence {
+		t.Fatalf("ordinary NULL read: %d, %v", seq, err)
+	}
+	called := false
+	row, err := NewStore(probe).AppendWatchPage(ctx, nil, testRepo, id, t0, func(State, []ChainEntry) (json.RawMessage, error) {
+		called = true
+		return pageBody(testRepo, id, "claimed"), nil
+	})
+	var pgErr *pgconn.PgError
+	if row != nil || called || !errors.As(err, &pgErr) || pgErr.Code != "42501" || !strings.Contains(pgErr.Message, "row-level security") {
+		t.Fatalf("want RLS policy failure before callback, got row=%+v callback=%t err=%v", row, called, err)
+	}
+	if n := countCategory(t, admin, CategoryWatchPage); n != 0 {
+		t.Fatalf("probe wrote %d pages", n)
 	}
 }

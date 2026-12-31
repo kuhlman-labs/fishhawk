@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -42,7 +43,7 @@ type DoctorInput struct {
 // is the fifth; since #5615 it also carries the served governing block, kept
 // in the rung (not in `report`) beside this process's own value.
 // HostDispatchBudget (#5473) is the sixth, and DeprecatedConfig (#5996) the
-// seventh.
+// seventh. AcceptanceProvisioning (#5991) is the eighth.
 type DoctorOutput struct {
 	Report            OnboardingReadinessReport `json:"report"`
 	RunnerCredentials *runnerCredentialsRung    `json:"runner_credentials,omitempty" jsonschema:"computed LOCALLY by this MCP server about its OWN process environment (NOT served by fishhawkd): whether the RUNNER-held GitLab push credential a local runner would inherit is present; reports PRESENCE only and says nothing about a gitlab_ci runner"`
@@ -61,7 +62,82 @@ type DoctorOutput struct {
 	// DeprecatedConfig (ADR-161 D6 / #5996) is the seventh locally-computed
 	// sibling, under the same provenance rule and the same HOST-LOCAL posture
 	// as Credential.
-	DeprecatedConfig *deprecatedConfigRung `json:"deprecated_config,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd), covering ONLY this MCP process's own environment (not fishhawkd's or a runner's): which registered deprecated configuration variables (ADR-161 D6) it sets, by name with each one's replacement spec field, never a value. A variable another rung in this result advises setting is not listed"`
+	DeprecatedConfig       *deprecatedConfigRung    `json:"deprecated_config,omitempty" jsonschema:"computed LOCALLY by this MCP server (NOT served by fishhawkd), covering ONLY this MCP process's own environment (not fishhawkd's or a runner's): which registered deprecated configuration variables (ADR-161 D6) it sets, by name with each one's replacement spec field, never a value. A variable another rung in this result advises setting is not listed"`
+	AcceptanceProvisioning *acceptanceProvisionRung `json:"acceptance_provisioning,omitempty" jsonschema:"target.provision setup guidance and separate local launcher observations, never a server entitlement verdict"`
+}
+
+type acceptanceProvisionRung struct {
+	Status                 string              `json:"status" jsonschema:"ok or not_applicable"`
+	Reason                 string              `json:"reason,omitempty" jsonschema:"not_local_stdio_process or run_bound_token"`
+	EntitlementVariable    string              `json:"entitlement_variable"`
+	EntitlementEntry       string              `json:"entitlement_entry,omitempty" jsonschema:"owner/name to configure on fishhawkd, not evidence of a grant"`
+	EntitlementEntryReason string              `json:"entitlement_entry_reason,omitempty" jsonschema:"owner_name_required for nested paths"`
+	RunnerVariable         string              `json:"runner_variable" jsonschema:"set to exactly 1 in each compatible runner launcher"`
+	ReplacementField       string              `json:"replacement_field"`
+	Interactive            *acceptanceLauncher `json:"interactive,omitempty" jsonschema:"this MCP process's launch environment"`
+	Dispatcher             *acceptanceLauncher `json:"dispatcher,omitempty" jsonschema:"filtered runner environment at the last trusted dispatcher tick, or unknown with a reason"`
+}
+
+type acceptanceLauncher struct {
+	Host                string                         `json:"host,omitempty" jsonschema:"observed dispatcher only"`
+	Supply              string                         `json:"supply" jsonschema:"on, off or unknown, independent of binary support"`
+	Reason              string                         `json:"reason,omitempty" jsonschema:"no_trusted_status, unreadable_status, future_status, stale_status or observation_unavailable"`
+	DeprecatedVariables *acceptanceDeprecatedVariables `json:"deprecated_variables,omitempty"`
+	Warnings            []string                       `json:"warnings,omitzero" jsonschema:"one migration warning for each present family, including omitted names"`
+}
+
+// observedLauncher only receives a local scan or a validated status member.
+func observedLauncher(obs *acceptanceProvisionObservation, host string) *acceptanceLauncher {
+	v := &obs.DeprecatedVariables
+	out := &acceptanceLauncher{Host: host, Supply: "off", DeprecatedVariables: v, Warnings: []string{}}
+	if *obs.RunnerSwitchOn {
+		out.Supply = "on"
+	}
+	if len(v.Preview.Names) > 0 || v.Preview.Omitted > 0 {
+		out.Warnings = append(out.Warnings, "FISHHAWK_ACCEPTANCE_PREVIEW_* is deprecated. Use target.provision.")
+	}
+	if len(v.Provisioner.Names) > 0 || v.Provisioner.Omitted > 0 {
+		out.Warnings = append(out.Warnings, "FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_* is deprecated. Use target.provision.")
+	}
+	return out
+}
+
+func (*runResolver) acceptanceProvisioningRung(repo string, hd doctorHostDispatch) *acceptanceProvisionRung {
+	out := &acceptanceProvisionRung{
+		Status: "ok", EntitlementVariable: "FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS",
+		RunnerVariable: specProvisionersEnv, ReplacementField: "target.provision",
+	}
+	if owner, name, ok := strings.Cut(repo, "/"); ok && owner != "" && name != "" && !strings.Contains(name, "/") {
+		out.EntitlementEntry = repo
+	} else {
+		out.EntitlementEntryReason = "owner_name_required"
+	}
+	// doctorHostDispatchProbe applied hostRungNotApplicableReason before
+	// walking the ladder. Apply that same decision before reading our env.
+	if hd.notApplicable != "" {
+		out.Status, out.Reason = "not_applicable", hd.notApplicable
+		return out
+	}
+	out.Interactive = observedLauncher(new(scanAcceptanceProvisioning(os.Environ())), "")
+	st := hd.found.st
+	host := boundHostDispatchText(st.Host)
+	d := &acceptanceLauncher{Supply: "unknown"}
+	switch {
+	case !hd.found.found:
+		d.Reason = "no_trusted_status"
+	case hd.found.readErr != "":
+		d.Reason = "unreadable_status"
+	case st.FutureDated(hd.now):
+		d.Reason = "future_status"
+	case st.State(hd.now) == hostDispatchStateStale:
+		d.Reason = "stale_status"
+	case strings.TrimSpace(host) == "" || st.AcceptanceProvisioning == nil:
+		d.Reason = "observation_unavailable"
+	default:
+		d = observedLauncher(st.AcceptanceProvisioning, host)
+	}
+	out.Dispatcher = d
+	return out
 }
 
 // deprecated_config rung statuses (#5996).
@@ -192,9 +268,8 @@ type hostDispatchBudgetRefusal struct {
 
 // doctorHostDispatch is ONE read of the host dispatcher's state-dir ladder,
 // shared by every doctor rung that reports on the dispatcher (#5592 C7):
-// host_dispatch_budget and host_label's dispatcher check render the same
-// status.json read, so the two can never disagree about which file, or which
-// version of it, they saw.
+// host_dispatch_budget, host_label and acceptance_provisioning all render
+// the same version of the same status.json.
 type doctorHostDispatch struct {
 	// notApplicable is the host-local posture refusal (not_local_stdio_process
 	// or run_bound_token); when set, nothing was read.
@@ -1146,10 +1221,10 @@ work_item_provider rung (see below):
               fishhawkd; absence means the backend cannot answer, which is
               NOT the same claim as unregistered.
 
-Alongside the report key the output carries seven rungs, each a SIBLING key,
+Alongside the report key the output carries eight rungs, each a SIBLING key,
 never a field inside it: runner_credentials, host_label, host_capacity,
-credential, model_credential, host_dispatch_budget and deprecated_config,
-computed LOCALLY by this MCP server about its own process and NOT served by
+credential, model_credential, host_dispatch_budget, deprecated_config and
+acceptance_provisioning, computed LOCALLY by this MCP server and NOT served by
 fishhawkd. host_capacity
 also carries the served governing block, read from fishhawkd:
 
@@ -1320,6 +1395,18 @@ also carries the served governing block, read from fishhawkd:
               is non-empty after trimming whitespace. Presence only: never a
               value. A variable another rung in this result advises setting
               (host_capacity's FISHHAWK_GATE_IMAGE advice) is not listed.
+  - acceptance_provisioning — setup guidance for target.provision. Include
+              the owner/name entry in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS
+              on fishhawkd (nested paths report owner_name_required). Set
+              FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 in each compatible launcher.
+              This verifies neither entitlement nor binary support. On ok,
+              interactive and dispatcher report supply separately (on | off,
+              or unknown with a reason for missing or unusable tick evidence).
+              The dispatcher shares the host_label and budget status read.
+              Deprecated preview and named provisioner variables are listed
+              by bounded name only, with one warning per family. On
+              not_applicable (same posture as credential), both launchers
+              are omitted.
 
 The report's forge field names the family that answered (github|gitlab). repo
 is owner/name on GitHub, or a namespace/project path on GitLab — nested groups
@@ -1472,7 +1559,7 @@ func (r *runResolver) doctor(ctx context.Context, _ *mcp.CallToolRequest, in Doc
 	hostLabel := r.api.hostLabelResolution()
 	out.HostLabel = newHostLabelRung(hostLabel)
 	// One read of the host dispatcher's state-dir ladder, shared by the
-	// host_label dispatcher check and host_dispatch_budget (#5592 C7).
+	// host_label dispatcher check, host_dispatch_budget and acceptance_provisioning.
 	// Host-local, with no run read.
 	r.checkHostLabelAgainstDispatcher(out.HostLabel, hostLabel, hostDispatch)
 	// The fifth rung (#4241, #5615): the server's governing host capacity
@@ -1493,6 +1580,7 @@ func (r *runResolver) doctor(ctx context.Context, _ *mcp.CallToolRequest, in Doc
 	// variables this process sets, omitting any variable a rung above
 	// advises setting. Host-local, by name only.
 	out.DeprecatedConfig = r.deprecatedConfigRungFrom(configsource.Default(), doctorAdvisedVariables(&out))
+	out.AcceptanceProvisioning = r.acceptanceProvisioningRung(repo, hostDispatch)
 	return nil, out, nil
 }
 

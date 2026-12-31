@@ -692,9 +692,11 @@ never has to push to a branch ADR-035 declares runner-owned.
   fallback). The first two order by (timestamp, sequence) and can now see the
   conflict push, avoiding a stale pre-pass lease when it is the newest row.
   `resolveStageCumulativeEval` takes the
-  OLDEST stage-scoped entry, which is still the PR-open one, and gains the pass as
-  evidence a push happened on that stage; and the #1725 fallback's "prior head" is
-  genuinely the pre-merge head. This is the collateral the #3091 note below warns
+  oldest stage-scoped entry, normally the PR open. A decomposed parent may
+  have no such push or start with a repair based on integrated slices. Parent
+  delivery uses the consolidated comparison or the integration target ref
+  through the pushed head instead (#6044, see [review](review.md#operator-scope-undelivered-pre-review-signal-1407)).
+  The #1725 fallback's "prior head" remains the pre-merge head. This is the collateral the #3091 note below warns
   about, checked rather than assumed.
 - **The failure marker is appended BEFORE the restore, and a persistence
   failure REFUSES the recovery.** Consumption lives only in the audit chain, so

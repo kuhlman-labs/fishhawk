@@ -2194,3 +2194,19 @@ func TestComposeGateEvidence_DemandSourcesCapped(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeGateEvidence_NoisyFailure(t *testing.T) {
+	out := noisyVerifyOutput(4096)
+	events := []agent.Event{verifyRunEvent("verify", "h1", "t1", 1, out, "failed"), verifyRunEvent("verify", "h2", "t2", 0, "ok", "passed")}
+	before := bytes.Clone(events[0].Payload)
+	ev := composeGateEvidence(events, 1)
+	runs := decodeEvidence(t, ev).VerifyRuns
+	t.Logf("synthetic evidence %s", ev.Payload)
+	if len(runs) != 2 || !runs[0].Superseded || runs[1].Failures != "" || !bytes.Equal(before, events[0].Payload) {
+		t.Fatal("superseded red, green or input changed")
+	}
+	f := runs[0].Failures
+	if len(f) > 4096 || !strings.HasPrefix(f, "p.go:") || strings.Count(f, "-E assertion") != 3 || !strings.Contains(f, "[REDACTED:github-pat-classic]") || strings.Contains(runs[0].OutputTail, "assertion") || bytes.Contains(ev.Payload, []byte(noisyToken)) || bytes.Contains(ev.Payload, []byte(noisySentinel)) {
+		t.Fatalf("unexpected evidence: %s", ev.Payload)
+	}
+}

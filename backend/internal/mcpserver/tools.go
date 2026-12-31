@@ -224,76 +224,67 @@ func (r *runResolver) resolveWorkingDir(in string) (string, error) {
 	return abs, nil
 }
 
-// resolveWorkingDirForRun is the run-aware working_dir resolver the four
-// runner-spawning verbs (dispatch_stage, run_stage, run_children, drive_run)
-// call in place of the bare resolveWorkingDir (E66.42 / #2482). It layers the
-// run's start_run-bound checkout onto the #2479 transport-conditional gate so a
-// driving loop passes the path ONCE and every later verb inherits it. The
-// precedence ladder:
-//
-//   - Explicit non-empty input: validate it through resolveWorkingDir exactly
-//     as #2479 does, then REFUSE when the run carries a non-empty binding that
-//     differs after filepath.Clean on both sides — executing a run's later
-//     stage against a different checkout is the #1866 contamination shape and
-//     the run branch lineage is already anchored to the original tree. The
-//     refusal names both paths, both remedies, and the symlink caveat.
-//   - Empty input with a non-empty binding: feed the BINDING through
-//     resolveWorkingDir so the absolute check, the cleaning and the error text
-//     are byte-identical to the explicit path — inheritance cannot bypass the
-//     gate (a relative or empty binding is refused just like an explicit one).
-//   - Empty input AND empty binding: REFUSE when the run is a decomposition
-//     child whose runner_kind is local (E48.100 / #2547) — the shape that
-//     otherwise silently resolves to the calling process's cwd (#1866), since
-//     a child minted before this change carries no binding to inherit. Unlike
-//     #2479's admission this refusal is transport-INDEPENDENT: the stdio
-//     cwd fall-through is precisely the hole being closed, so refusing only
-//     over HTTP would leave it open where it actually bites. Otherwise fall
-//     through to resolveWorkingDir(""), which refuses over HTTP per #2479 and
-//     resolves the process cwd on stdio.
-//
-// The run read FAILS CLOSED over the HTTP transport (Condition 1 / #2482): a
-// GetRun failure there means the binding — the property the conflict and
-// inheritance checks depend on — is UNKNOWN, so a conflicting or omitted value
-// must be refused rather than executed, regardless of whether an explicit input
-// was supplied. On stdio a read failure degrades to today's behavior: an
-// explicit value is self-validating and an omitted value resolves to the
-// process cwd.
-func (r *runResolver) resolveWorkingDirForRun(ctx context.Context, runUUID uuid.UUID, in string) (string, error) {
-	runObj, readErr := r.runForWorkingDir(ctx, runUUID)
-	if readErr != nil {
-		if r.httpTransport {
-			return "", fmt.Errorf(
-				"cannot read run %s to resolve its bound working_dir; refusing over the HTTP MCP transport rather than risk executing against the wrong checkout (Condition 1 / #2482): %w", runUUID, readErr)
-		}
-		// stdio degrade: an unreadable run leaves the binding empty, so an
-		// explicit input is used verbatim and an omitted input falls through
-		// to the process cwd below (today's behavior).
-		runObj = nil
-	}
-	var boundDir string
-	if runObj != nil {
-		boundDir = runObj.WorkingDir
-	}
+// dispatchDir retains provenance even if an ordinary stage later uses cwd.
+// A failed binding read on stdio leaves run nil, as before #5991.
+type dispatchDir struct {
+	path, source string
+	run          *Run
+}
 
-	if in != "" {
-		resolved, err := r.resolveWorkingDir(in)
-		if err != nil {
-			return "", err
-		}
-		if boundDir != "" && filepath.Clean(boundDir) != filepath.Clean(resolved) {
-			return "", conflictingWorkingDirError(boundDir, resolved)
-		}
-		return resolved, nil
-	}
-	if boundDir != "" {
-		// Inherit: run the binding through the SAME gate an explicit path
-		// takes, so a relative/empty binding is refused identically.
-		return r.resolveWorkingDir(boundDir)
-	}
-	if err := refuseUnboundLocalDecompositionChild(runUUID, runObj); err != nil {
-		return "", err
+func (d dispatchDir) provided() bool {
+	return d.source == "explicit" || d.source == "inherited"
+}
+
+// ordinaryPath is deliberately lazy. Admission may settle an acceptance
+// stage without any checkout, and target.provision never accepts implicit cwd.
+func (d dispatchDir) ordinaryPath(r *runResolver) (string, error) {
+	if d.provided() {
+		return d.path, nil
 	}
 	return r.resolveWorkingDir("")
+}
+
+func (r *runResolver) resolveWorkingDirForRun(ctx context.Context, runUUID uuid.UUID, in string) (string, error) {
+	d, err := r.resolveDispatchDir(ctx, runUUID, in)
+	if err != nil {
+		return "", err
+	}
+	return d.ordinaryPath(r)
+}
+
+// resolveDispatchDir applies the #2479 transport and #2482 binding guards
+// before any admission. Only an omitted, unbound directory gets the implicit
+// source, including the HTTP and local child errors eligible for a read-only
+// spec diagnosis. Never specialize another error (including a conflict).
+func (r *runResolver) resolveDispatchDir(ctx context.Context, runUUID uuid.UUID, in string) (dispatchDir, error) {
+	run, err := r.runForWorkingDir(ctx, runUUID)
+	if err != nil && r.httpTransport {
+		return dispatchDir{}, fmt.Errorf(
+			"cannot read run %s to resolve its bound working_dir; refusing over the HTTP MCP transport rather than risk executing against the wrong checkout (Condition 1 / #2482): %w", runUUID, err)
+	}
+	d := dispatchDir{run: run}
+	var bound string
+	if run != nil {
+		bound = run.WorkingDir
+	}
+	switch {
+	case in != "":
+		d.source = "explicit"
+		d.path, err = r.resolveWorkingDir(in)
+		if err == nil && bound != "" && filepath.Clean(bound) != filepath.Clean(d.path) {
+			return d, conflictingWorkingDirError(bound, d.path)
+		}
+	case bound != "":
+		d.source = "inherited"
+		d.path, err = r.resolveWorkingDir(bound)
+	default:
+		d.source = "implicit"
+		err = refuseUnboundLocalDecompositionChild(runUUID, run)
+		if err == nil && r.httpTransport {
+			_, err = r.resolveWorkingDir("")
+		}
+	}
+	return d, err
 }
 
 // refuseUnboundLocalDecompositionChild is rung 3's transport-independent
@@ -652,6 +643,8 @@ type GetPlanInput struct {
 // Kept flat for jsonschema friendliness; the SDK turns the struct
 // into an output schema the MCP client can introspect.
 type PlanContent struct {
+	artifactID string // the artifact this was decoded from
+
 	PlanVersion                string             `json:"plan_version"`
 	TicketReference            PlanTicketRef      `json:"ticket_reference"`
 	GeneratedBy                PlanGeneratedBy    `json:"generated_by"`
@@ -858,12 +851,14 @@ type PlanReviewConcern struct {
 // of gating, advisory, or gateless per the stage's reviewers config.
 // Verdict is one of approve, approve_with_concerns, or reject.
 type PlanReview struct {
-	ReviewerKind  string              `json:"reviewer_kind"`
-	ReviewerModel string              `json:"reviewer_model,omitempty"`
-	Authority     string              `json:"authority"`
-	Verdict       string              `json:"verdict"`
-	Concerns      []PlanReviewConcern `json:"concerns,omitempty"`
-	FreeForm      string              `json:"free_form,omitempty"`
+	// planArtifactID is the plan a plan-review row is about; "" when it names none.
+	planArtifactID string
+	ReviewerKind   string              `json:"reviewer_kind"`
+	ReviewerModel  string              `json:"reviewer_model,omitempty"`
+	Authority      string              `json:"authority"`
+	Verdict        string              `json:"verdict"`
+	Concerns       []PlanReviewConcern `json:"concerns,omitempty"`
+	FreeForm       string              `json:"free_form,omitempty"`
 	// RejectWithoutConcern decodes the implement_reviewed payload's advisory
 	// #3319 marker: this `reject` named NO concern anywhere — no concerns[]
 	// entry and no concern_resolutions entry carrying a non-blank note.
@@ -883,11 +878,14 @@ type PlanReview struct {
 // why so an agent reading the response can branch on the state
 // without parsing prose.
 type GetPlanOutput struct {
-	Status      string       `json:"status" jsonschema:"either 'available' or 'no_plan_yet'"`
-	Message     string       `json:"message,omitempty" jsonschema:"human-readable explanation when status=no_plan_yet"`
-	Plan        *PlanContent `json:"plan,omitempty"`
-	ResolvedVia string       `json:"resolved_via,omitempty" jsonschema:"'self' when the plan came from the requested run; 'parent:<run_id>' when the parent-walk resolved it for a CI-retry chain"`
-	Reviews     []PlanReview `json:"reviews,omitempty" jsonschema:"plan-review agent verdicts; populated when reviewers.agent>0 is configured on the stage (ADR-027). A verdict of 'skipped' with a reason marks an agent layer that was configured but not wired on the backend"`
+	Status  string       `json:"status" jsonschema:"either 'available' or 'no_plan_yet'"`
+	Message string       `json:"message,omitempty" jsonschema:"human-readable explanation when status=no_plan_yet"`
+	Plan    *PlanContent `json:"plan,omitempty"`
+	// PlanArtifactID is set only for the requested run's own plan: a parent's
+	// plan is not the one its gate decides on.
+	PlanArtifactID string       `json:"plan_artifact_id,omitempty" jsonschema:"id of the plan artifact shown here; pass it to fishhawk_approve_plan or fishhawk_reject_plan so the decision applies to this plan and no other. Absent when the plan came from a parent run"`
+	ResolvedVia    string       `json:"resolved_via,omitempty" jsonschema:"'self' when the plan came from the requested run; 'parent:<run_id>' when the parent-walk resolved it for a CI-retry chain"`
+	Reviews        []PlanReview `json:"reviews,omitempty" jsonschema:"plan-review agent verdicts; populated when reviewers.agent>0 is configured on the stage (ADR-027). A verdict of 'skipped' with a reason marks an agent layer that was configured but not wired on the backend"`
 	// PlanReviewStatus is the review lifecycle summary for the plan stage
 	// (#600): none|pending|complete|skipped|failed derived from the audit
 	// trail. Re-polling fishhawk_get_run_status is the authoritative path to
@@ -1229,14 +1227,16 @@ func (r *runResolver) getPlan(ctx context.Context, _ *mcp.CallToolRequest, in Ge
 			subjectPlanState = planState
 		}
 		if found {
-			resolvedVia := "self"
+			resolvedVia, artifactID := "self", p.artifactID
 			if current != runID {
+				artifactID = ""
 				resolvedVia = "parent:" + current.String()
 			}
 			reviews, err := r.loadPlanReviews(ctx, current)
 			if err != nil {
 				return nil, GetPlanOutput{}, fmt.Errorf("load plan reviews: %w", err)
 			}
+			reviews = reviewsOfPlan(reviews, p.artifactID)
 			reviewStatus, err := r.reviewStatusFor(ctx, current, "plan")
 			if err != nil {
 				return nil, GetPlanOutput{}, fmt.Errorf("plan review status: %w", err)
@@ -1274,6 +1274,7 @@ func (r *runResolver) getPlan(ctx context.Context, _ *mcp.CallToolRequest, in Ge
 			return nil, GetPlanOutput{
 				Status:           "available",
 				Plan:             p,
+				PlanArtifactID:   artifactID,
 				ResolvedVia:      resolvedVia,
 				Reviews:          reviews,
 				PlanReviewStatus: reviewStatus,
@@ -1454,6 +1455,7 @@ func (r *runResolver) tryGetPlanForRunStage(ctx context.Context, runID uuid.UUID
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, "", false, fmt.Errorf("decode plan artifact: %w", err)
 	}
+	p.artifactID = picked.ID
 	// split_proposal (#2055): the wire shape nests files under scope.files per
 	// phase; the gate-view PlanSplitPhase flattens that to Files + a derived
 	// FileCount. Decode the wire shape explicitly and overwrite the (flat, so
@@ -2053,7 +2055,7 @@ type GetRunStatusOutput struct {
 	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Every non-terminal run carries at least one action; terminal runs carry the state with no actions. Display-only — never gates the run"`
 
 	Run         Run          `json:"run"`
-	Stages      []Stage      `json:"stages" jsonschema:"ordered by sequence ascending"`
+	Stages      []Stage      `json:"stages" jsonschema:"ordered by sequence ascending. On acceptance, acceptance_provision_entitlement identifies target.provision. In run_preview, runner_supply is unknown for a future launcher"`
 	RecentAudit []AuditEntry `json:"recent_audit" jsonschema:"time-descending; item 0 is the most recent"`
 	// ImplementReviews surfaces implement-review agent verdicts (ADR-027
 	// impl 2/2) so the human reviewer sees the diff-review outcome before
@@ -2422,6 +2424,10 @@ criteria — mergeable, but say so in your merge verdict), acceptance_undecidabl
 mergeable with NO arbitration, but say which went undecided in your merge
 verdict), or acceptance_skipped_out_of_scope.
 
+On acceptance, stages[].acceptance_provision_entitlement identifies
+target.provision. A run_preview before a suggested local dispatch reports
+runner_supply unknown for a future launcher. Check its settings before launch.
+
 Also returns plan_review_status + implement_review_status — each a
 ReviewStatus whose status is one of none/pending/complete/skipped/failed.
 Re-polling this tool is the AUTHORITATIVE way to reach a terminal review
@@ -2712,12 +2718,12 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 	// the acceptance dispatch it is a precondition for, so the ritual stops
 	// living in operator memory. Off the SAME recent slice already fetched — no
 	// extra round-trip. The provisioning resolves from the acceptance stage
-	// row's declared provisioner (#3796); the fold is a no-op when the spawned
+	// row (#3796). A future launcher's spec supply is unknown. The fold skips when the
 	// runner provisions itself (a registered provisioner or the legacy
 	// variable). The SHA degrades to omitted when it has aged out of the
 	// bounded window. Wired at BOTH nextActionsFor call sites (here and
 	// run_stage.go) so the two snapshot surfaces cannot diverge.
-	foldAcceptancePreviewAdvisory(runRow, resolveAcceptanceProvisioning(r.getenv, acceptanceProvisionerOf(stages)), latestReportedHeadSHA(recent), nextActions)
+	foldAcceptancePreviewAdvisory(runRow, resolveStageProvisioning(firstAcceptanceStage(stages), runRow.Repo, nil, r.getenv), latestReportedHeadSHA(recent), nextActions)
 
 	// Best-effort decomposed-parent children status (#1147). Cost-gated so an
 	// ordinary run pays nothing: only a decomposed parent (no parent_run_id,
@@ -4963,8 +4969,9 @@ func (r *runResolver) retryStage(ctx context.Context, _ *mcp.CallToolRequest, in
 // <run-id> [--reason …]` — takes a run id, the resolver finds the
 // plan stage internally.
 type ApprovePlanInput struct {
-	RunID  string `json:"run_id" jsonschema:"the Fishhawk run UUID whose plan stage is being approved"`
-	Reason string `json:"reason,omitempty" jsonschema:"optional reviewer rationale; injected to the implement agent as binding approval conditions (#558), so use it to amend the plan — also recorded on the approval row as 'comment'. Capped at 12000 bytes (measured in bytes, not characters): an over-cap reason is refused 400 validation_failed at the approval gate (naming the byte count, cap, and overflow) rather than silently truncated, so split or tighten the text before a long implement pass. For a machine-checkable clause, prefer binding_assertions instead. Conditions are fixed at approval and plan reviewers never see them, so they may only REFINE the reviewed design: a new design dependency, state machine, external read or fail-closed gate needs a replan (fishhawk_revise_plan), not a condition. Only the NEWEST approval's reason is delivered and it is not checked against the plan, so a condition that overrides a plan step must say so explicitly. Carry every value the agent needs, or say how to derive it from the tree: no later verb takes a note. Conditions never rewrite acceptance criteria; change those with amend_acceptance_criteria. Do not word an approval as settling an architectural decision. When a plan step files a tracker issue, condition the agent not to and file it yourself"`
+	PlanArtifactID string `json:"plan_artifact_id,omitempty" jsonschema:"the plan_artifact_id that fishhawk_get_plan returned with the plan you read; always pass it. If the plan was replaced since, the call is refused 409 plan_changed and nothing is recorded: read the new plan and its reviews, then decide again. Never look the id up only to pass it"`
+	RunID          string `json:"run_id" jsonschema:"the Fishhawk run UUID whose plan stage is being approved"`
+	Reason         string `json:"reason,omitempty" jsonschema:"optional reviewer rationale; injected to the implement agent as binding approval conditions (#558), so use it to amend the plan — also recorded on the approval row as 'comment'. Capped at 12000 bytes (measured in bytes, not characters): an over-cap reason is refused 400 validation_failed at the approval gate (naming the byte count, cap, and overflow) rather than silently truncated, so split or tighten the text before a long implement pass. For a machine-checkable clause, prefer binding_assertions instead. Conditions are fixed at approval and plan reviewers never see them, so they may only REFINE the reviewed design: a new design dependency, state machine, external read or fail-closed gate needs a replan (fishhawk_revise_plan), not a condition. Only the NEWEST approval's reason is delivered and it is not checked against the plan, so a condition that overrides a plan step must say so explicitly. Carry every value the agent needs, or say how to derive it from the tree: no later verb takes a note. Conditions never rewrite acceptance criteria; change those with amend_acceptance_criteria. Do not word an approval as settling an architectural decision. When a plan step files a tracker issue, condition the agent not to and file it yourself"`
 	// AddScopeFiles is the structured, authoritative way to add files to the
 	// implement stage's scope at approval time (#824) — preferred over naming
 	// paths in the free-text reason, which is regex-scraped (#730) and silently
@@ -5080,8 +5087,9 @@ type ApprovePlanOutput struct {
 // …]`. Reason is recommended; the CLI emits a warning when missing
 // because reject without a rationale is poor practice.
 type RejectPlanInput struct {
-	RunID  string `json:"run_id" jsonschema:"the Fishhawk run UUID whose plan stage is being rejected"`
-	Reason string `json:"reason,omitempty" jsonschema:"reviewer rationale; recommended on rejects (the CLI warns when missing). Propagates to a fresh run's plan as prior-rejection feedback. Budget: 12000 bytes (measured in bytes, not characters) — a longer reason is NOT refused (unlike an over-cap approve condition), but its tail is elided from the replanning agent's prompt behind an explicit truncation marker, and this tool returns a warning naming the overflow. To keep long steering intact, split it or move it into the next approve's binding conditions"`
+	PlanArtifactID string `json:"plan_artifact_id,omitempty" jsonschema:"the plan_artifact_id that fishhawk_get_plan returned with the plan you read; always pass it. If the plan was replaced since, the call is refused 409 plan_changed and nothing is recorded: read the new plan and its reviews, then decide again. Never look the id up only to pass it"`
+	RunID          string `json:"run_id" jsonschema:"the Fishhawk run UUID whose plan stage is being rejected"`
+	Reason         string `json:"reason,omitempty" jsonschema:"reviewer rationale; recommended on rejects (the CLI warns when missing). Propagates to a fresh run's plan as prior-rejection feedback. Budget: 12000 bytes (measured in bytes, not characters) — a longer reason is NOT refused (unlike an over-cap approve condition), but its tail is elided from the replanning agent's prompt behind an explicit truncation marker, and this tool returns a warning naming the overflow. To keep long steering intact, split it or move it into the next approve's binding conditions"`
 	// RejectClass is the OPTIONAL structured classification of this rejection
 	// (E75.1 / #3729), recorded verbatim on the approval_submitted audit
 	// payload so a decision index can aggregate WHY plans get rejected. It is
@@ -5206,7 +5214,14 @@ Gate rules — check each before approving:
     instructions. Binding steering goes only through reason,
     add_scope_files, binding_assertions or amend_acceptance_criteria.
 
+Name the plan: pass the plan_artifact_id that fishhawk_get_plan returned
+with the plan you read. The approval then applies to that plan only.
+
 Common error shapes (surfaced as tool errors):
+  - 409 plan_changed: the plan was replaced after you read it. Read the
+    new plan and its reviews, then decide again.
+  - 409 plan_artifact_id_required: no id was given and the current
+    planning attempt holds more than one plan.
   - "no plan stage" — the run has no plan stage (a routine_change
     workflow, or a malformed run)
   - "plan stage not awaiting approval" — the stage is already
@@ -5342,7 +5357,9 @@ fishhawk_get_plan, once the plan is wrong and its plan stage is parked
 awaiting approval — the reject counterpart to fishhawk_approve_plan.
 
 Mirrors the CLI's "fishhawk plan reject <run-id> [--reason …]" verb.
-Takes a run id; the tool resolves the plan stage internally.
+Takes a run id; the tool resolves the plan stage internally. Pass the
+plan_artifact_id that fishhawk_get_plan returned: if a newer plan is there
+when the reject is recorded, the call is refused 409 plan_changed.
 
 Prefer fishhawk_revise_plan when the direction is sound and only a
 design constraint must change: a reject throws the plan away and the
@@ -5483,8 +5500,25 @@ func (r *runResolver) approvePlan(ctx context.Context, _ *mcp.CallToolRequest, i
 	// warning on the tool result and an empty login — never a blocked
 	// approval.
 	login, warn := resolveApproverGithubLogin()
-	updated, err := r.api.SubmitApproval(ctx, stageID, "approve", in.Reason, login, in.AddScopeFiles, in.RemoveScopeFiles, in.AddScopeFilesToSlice, in.MoveScopeFilesToSlice, in.BindingAssertions, in.ClaimsConcernIDs, in.ClaimsAllOpenPlanConcerns, in.AmendAcceptanceCriteria, in.ImplementModel, "")
+	updated, err := r.api.submitApproval(ctx, stageID, approvalRequest{
+		Decision:                  "approve",
+		Comment:                   in.Reason,
+		PlanArtifactID:            in.PlanArtifactID,
+		ApproverGithubLogin:       login,
+		AddScopeFiles:             in.AddScopeFiles,
+		RemoveScopeFiles:          in.RemoveScopeFiles,
+		AddScopeFilesToSlice:      in.AddScopeFilesToSlice,
+		MoveScopeFilesToSlice:     in.MoveScopeFilesToSlice,
+		BindingAssertions:         in.BindingAssertions,
+		ClaimsConcernIDs:          in.ClaimsConcernIDs,
+		ClaimsAllOpenPlanConcerns: in.ClaimsAllOpenPlanConcerns,
+		AmendAcceptanceCriteria:   in.AmendAcceptanceCriteria,
+		ImplementModel:            in.ImplementModel,
+	})
 	if err != nil {
+		if perr := planDecisionError(err, in.PlanArtifactID); perr != nil {
+			return nil, ApprovePlanOutput{}, perr
+		}
 		// ADR-036 (#875): the backend refuses the approve while a
 		// configured agent plan review is still in-flight. Surface this
 		// as a typed, operator-actionable poll-until-landed message
@@ -5527,6 +5561,25 @@ func (r *runResolver) approvePlan(ctx context.Context, _ *mcp.CallToolRequest, i
 		OnBehalfOf:          updated.OnBehalfOf,
 		CredentialSource:    r.credentialSource,
 	}, nil
+}
+
+// planDecisionError explains a refusal that concerns which plan was decided on,
+// or returns nil for any other error. It never retries: only the caller can say
+// which plan it read.
+func planDecisionError(err error, planArtifactID string) error {
+	var ae *apiError
+	if !errors.As(err, &ae) {
+		return nil
+	}
+	switch {
+	case ae.Code == "plan_changed":
+		return fmt.Errorf("%w. Nothing was recorded. Read the newest plan and its reviews with fishhawk_get_plan, then decide with its plan_artifact_id", err)
+	case ae.Code == "plan_artifact_id_required":
+		return fmt.Errorf("%w. Nothing was recorded. Read the plan with fishhawk_get_plan and pass the plan_artifact_id it returns", err)
+	case planArtifactID != "" && ae.StatusCode == http.StatusBadRequest && strings.Contains(fmt.Sprint(ae.Details["error"]), `unknown field "plan_artifact_id"`):
+		return fmt.Errorf("%w. Nothing was recorded. This fishhawkd is older than plan_artifact_id: update it, then decide again", err)
+	}
+	return nil
 }
 
 // approveForbiddenError wraps a SubmitApproval failure for
@@ -5587,8 +5640,17 @@ func (r *runResolver) rejectPlan(ctx context.Context, _ *mcp.CallToolRequest, in
 	// so this NEVER refuses the submit: warn-on-reject / refuse-on-approve is a
 	// deliberate asymmetry, not an inconsistency.
 	warn = mergeRejectWarnings(warn, rejectReasonOverBudgetWarning(in.Reason))
-	updated, err := r.api.SubmitApproval(ctx, stageID, "reject", in.Reason, login, nil, nil, nil, nil, nil, nil, false, nil, "", in.RejectClass)
+	updated, err := r.api.submitApproval(ctx, stageID, approvalRequest{
+		Decision:            "reject",
+		Comment:             in.Reason,
+		PlanArtifactID:      in.PlanArtifactID,
+		ApproverGithubLogin: login,
+		RejectClass:         in.RejectClass,
+	})
 	if err != nil {
+		if perr := planDecisionError(err, in.PlanArtifactID); perr != nil {
+			return nil, RejectPlanOutput{}, perr
+		}
 		return nil, RejectPlanOutput{}, fmt.Errorf("submit approval: %w", err)
 	}
 	return approvalSubmitResult(updated, warn), RejectPlanOutput{

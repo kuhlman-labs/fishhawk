@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/policy"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 )
 
@@ -407,7 +410,10 @@ func (s *Server) stageEntryAfter(ctx context.Context, runID uuid.UUID, category 
 // Returns false, having done nothing, when the audit append fails: without the
 // record a crash could re-dispatch the round on every boot, so the caller
 // closes it failed instead.
-func (s *Server) redispatchOrphanedRound(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, latest *audit.Entry, payload planreview.ReviewStartedPayload, landed int) bool {
+//
+// attempt is the plan stage's attempt the round was found eligible in (0 for an
+// implement round); the new round starts in that one only.
+func (s *Server) redispatchOrphanedRound(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, latest *audit.Entry, payload planreview.ReviewStartedPayload, landed, attempt int) bool {
 	stageID := *latest.StageID
 	body, _ := json.Marshal(reviewRoundRedispatchedPayload{
 		Stage:                 stage.label,
@@ -444,7 +450,7 @@ func (s *Server) redispatchOrphanedRound(ctx context.Context, runID uuid.UUID, s
 	go func() {
 		defer s.bgReviews.Done()
 		defer clearRedispatchPending(key)
-		s.runOrphanedRoundRedispatch(bgCtx, runID, stage, latest.Sequence, payload)
+		s.runOrphanedRoundRedispatch(bgCtx, runID, stageID, stage, latest.Sequence, payload, attempt)
 	}()
 	return true
 }
@@ -459,7 +465,7 @@ func (s *Server) redispatchOrphanedRound(ctx context.Context, runID uuid.UUID, s
 // the round keeps its review_round_redispatched record, the pending entry is
 // cleared on return, the on-demand reconcile verb can close it, and the next
 // boot closes it failed as already_redispatched — the cross-boot bound.
-func (s *Server) runOrphanedRoundRedispatch(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, orphanedSeq int64, payload planreview.ReviewStartedPayload) {
+func (s *Server) runOrphanedRoundRedispatch(ctx context.Context, runID, stageID uuid.UUID, stage orphanedReviewStageKind, orphanedSeq int64, payload planreview.ReviewStartedPayload, attempt int) {
 	if !s.orphanedRoundStillOpen(ctx, runID, stage, orphanedSeq, payload.ConfiguredAgents) {
 		return
 	}
@@ -469,6 +475,9 @@ func (s *Server) runOrphanedRoundRedispatch(ctx context.Context, runID uuid.UUID
 	if stage.isImplement {
 		slug = s.redispatchImplementRound(rctx, runID, orphanedSeq, payload)
 	} else {
+		if attempt > 0 {
+			rctx = stagepin.With(rctx, stageID, attempt)
+		}
 		slug = s.redispatchPlanRound(rctx, runID, orphanedSeq)
 	}
 	if slug == "" {
@@ -572,6 +581,7 @@ func (s *Server) closeUnstartedRedispatch(ctx context.Context, runID uuid.UUID, 
 		return
 	}
 	missing := payload.ConfiguredAgents - landed
+	ctx = withReviewedPlan(ctx, planreview.PlanArtifactID(latest.Payload))
 	reason := orphanedReviewRedispatchFallbackReason(slug)
 	for i := 0; i < missing; i++ {
 		s.emitReviewFailedLocked(ctx, runID, *latest.StageID, stage.failed, payload.Authority, "", reason, false)
@@ -592,9 +602,22 @@ func (s *Server) closeUnstartedRedispatch(ctx context.Context, runID uuid.UUID, 
 	}
 }
 
+// planAttempt returns the attempt a plan round's stage is in, and 0 for an
+// implement round.
+func (s *Server) planAttempt(ctx context.Context, stage orphanedReviewStageKind, stageID *uuid.UUID) (int, error) {
+	if stage.isImplement || stageID == nil || s.cfg.RunRepo == nil {
+		return 0, nil
+	}
+	st, err := s.cfg.RunRepo.GetStage(ctx, *stageID)
+	if err != nil {
+		return 0, fmt.Errorf("get plan stage %s: %w", *stageID, err)
+	}
+	return st.Attempt(), nil
+}
+
 // redispatchPlanRound rebuilds a plan round's inputs from the persisted record
 // and re-runs runPlanReviews under ctx (which carries the re-dispatch marker).
-// The plan is the artifact whose content_hash the latest plan_generated before
+// The plan is the artifact whose id the latest plan_generated before
 // the round names; the gate payloads are the latest of each kind recorded
 // between that plan_generated and the round. Returns "" when it dispatched,
 // else the failure slug.
@@ -611,17 +634,19 @@ func (s *Server) redispatchPlanRound(ctx context.Context, runID uuid.UUID, orpha
 	if err != nil {
 		return redispatchSlugPlanArtifactUnavail
 	}
+	if id := planreview.PlanArtifactID(orphaned.Payload); id != "" {
+		generated = slices.DeleteFunc(slices.Clone(generated), func(e *audit.Entry) bool { return payloadArtifactID(e) != id })
+	}
 	gen := newestStageEntryBefore(generated, stageID, 0, orphanedSeq)
 	if gen == nil {
 		return redispatchSlugPlanArtifactUnavail
 	}
-	var genPayload struct {
-		ContentHash string `json:"content_hash"`
-	}
-	if json.Unmarshal(gen.Payload, &genPayload) != nil || genPayload.ContentHash == "" {
+	// By id: two attempts of the stage can hold plans with the same bytes.
+	artifactID, err := uuid.Parse(payloadArtifactID(gen))
+	if err != nil {
 		return redispatchSlugPlanArtifactUnavail
 	}
-	art, err := s.cfg.ArtifactRepo.GetByHash(ctx, stageID, genPayload.ContentHash)
+	art, err := s.cfg.ArtifactRepo.Get(ctx, artifactID)
 	if err != nil || art == nil || len(art.Content) == 0 {
 		return redispatchSlugPlanArtifactUnavail
 	}
@@ -640,6 +665,12 @@ func (s *Server) redispatchPlanRound(ctx context.Context, runID uuid.UUID, orpha
 	loadPlanGatePayload(ctx, s, runID, categoryPlanAcceptancePrecheck, stageID, gen.Sequence, orphanedSeq, &acceptance)
 
 	// A re-dispatched round owns no stage edge; its outcome is not read.
+	ctx = withReviewedPlan(ctx, art.ID.String())
+	// The round starts only while the plan's own attempt is still current. A plan
+	// from before plans carried one keeps the caller's.
+	if art.Execution != nil {
+		ctx = stagepin.With(ctx, stageID, *art.Execution)
+	}
 	s.runPlanReviews(ctx, runID, stageID, []byte(art.Content), precheck, sweep, testSweep, regression, acceptance)
 	return ""
 }
@@ -760,6 +791,12 @@ func (s *Server) redispatchImplementRound(ctx context.Context, runID uuid.UUID, 
 		)
 		return redispatchSlugCompareFailed
 	}
+	if payload.RoundOrigin == reviewRoundOriginConsolidated {
+		ctx = withReviewRoundSource(ctx, reviewRoundSource{
+			Origin: payload.RoundOrigin, BaseSHA: payload.RoundBaseSHA, FilesComplete: cmp.FilesComplete,
+			HeadUnresolvedReason: consolidatedReplayHeadReason(payload, cmp.HeadSHA, cmp.CommitsTruncated),
+		})
+	}
 	diff := consolidatedReviewDiff(cmp)
 	var gateEvidence *prompt.GateEvidence
 	if payload.RoundOrigin == reviewRoundOriginFixupPush {
@@ -776,6 +813,29 @@ func (s *Server) redispatchImplementRound(ctx context.Context, runID uuid.UUID, 
 	// A re-dispatched round owns no stage edge; its outcome is not read.
 	s.runImplementReviews(ctx, runID, stageID, diff, nil, payload.HeadSHA, gateEvidence)
 	return ""
+}
+
+// A successful fetch by SHA cannot show that SHA was the original tip.
+// Keep historical uncertainty across successive replays, independently
+// of this fetch's file proof and the top-level dedup key.
+func consolidatedReplayHeadReason(p planreview.ReviewStartedPayload, fresh string, capped bool) string {
+	h := p.ReviewedHead
+	switch {
+	case h != nil && h.Status == planreview.ReviewedHeadUnknown && h.UnknownReason != "":
+		return h.UnknownReason
+	case h == nil || h.Status != planreview.ReviewedHeadRecorded || h.Kind != planreview.ReviewedHeadKindCompareHead ||
+		h.Origin != reviewRoundOriginConsolidated || h.UnknownReason != "" ||
+		strings.TrimSpace(h.SHA) == "" || h.SHA != p.HeadSHA || strings.TrimSpace(h.BaseSHA) == "" || h.BaseSHA != p.RoundBaseSHA:
+		return "replay_head_unproven"
+	case fresh == "":
+		return reviewedHeadReasonCompareNoCommits
+	case capped:
+		return reviewedHeadReasonCompareCommitsTruncated
+	case fresh != p.HeadSHA:
+		return "replay_head_unproven"
+	default:
+		return ""
+	}
 }
 
 // redactedBundleForHead loads the stage's newest REDACTED trace bundle whose

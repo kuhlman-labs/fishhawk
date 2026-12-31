@@ -148,6 +148,24 @@ The same migration creates `CREATE UNIQUE INDEX runs_retry_child_once_idx ON run
 
 **Recognizing the benign loser.** `run.IsRetryChildDuplicate(err)` mirrors `audit.IsDuplicateOnConstraint`'s idiom — it matches a SQLSTATE 23505 whose `ConstraintName` is `run.RetryChildOnceIndex`, or the `run.ErrRetryChildDuplicate` sentinel a fake `Repository` can return so a retry path's benign branch is exercisable without Postgres. It deliberately does NOT match a 23505 on any other constraint the same INSERT can trip (notably `runs_idempotency_key_repo_idx`); swallowing those would treat an unrelated integrity failure as a won race and silently drop a retry that never happened.
 
+## Stage attempts (`stages.execution`)
+
+`stages.execution` (migration `0144_stage_execution`) numbers a stage's attempts. A trigger adds one on every change
+INTO `pending`, which is what a retry, a revision, an answered clarification and a revive have in common. The number
+stays the same while the stage is dispatched, run, parked or settled, and a retried approval deadline, which returns
+straight to `awaiting_approval`, stays in its attempt. New stages start at 1. Stages from before the migration read 2,
+"not known to be the first attempt"; that comes from the column default, so no row was rewritten. Read it through
+`Stage.Attempt()`.
+
+It is not `StageAttemptToken`, the rendered `dispatched_at`: that one keeps the earlier value between the reopening and
+the next dispatch.
+
+A request about one attempt puts its number into the context (`internal/stagepin`). `transitionStageTx`, `RetryStage`,
+`artifact.Create` and audit appends with `CurrentAttemptOnly` compare it under the stage row lock and refuse the write
+with `stagepin.SupersededError` once the stage is in another attempt. A context without a number changes nothing.
+`PinnedStageReopener` spends a retry budget entry and reopens the stage in one such transaction. Lock order: the stage
+(`FOR NO KEY UPDATE`), then the run. Tests: `TestMigrate_StageExecution`, `TestPlanUpload_*`.
+
 ## Stage progress heartbeat store (`StageProgressStore`, E48.96 / #2541)
 
 `stages.progress` (migration `0070_stages_progress`, nullable `JSONB`) carries the runner's most recent mid-execution `stage_progress` heartbeat — `{last_event, turns_this_attempt, tokens_this_attempt, reported_at}`, plus the optional #4023 phase fields below — so an operator poll during a running stage returns real activity instead of a single `running` bit. `StageProgress` (`progress.go`) is the domain type; the counters are cumulative WITHIN THE CURRENT AGENT ATTEMPT and reset on an in-driver re-spawn (the per-attempt meaning is in the field names). Stage elapsed is deliberately NOT stored — the operator-facing `elapsed_seconds` is derived from `stages.started_at`, which makes it cumulative and monotonic across re-spawns.
@@ -534,7 +552,7 @@ Both name the already-shipped #1068/#1044 operator-vouched patch path (commit th
 
 The third plan-gate verdict alongside approve/reject — re-plan IN PLACE against a binding operator design constraint, instead of approving as-is or rejecting to a fresh-run replan. The plan-stage analogue of the implement-review fix-up (#762): a bounded, operator-gated re-open of a HEALTHY gate.
 
-`revise.go`'s `RevisePlanStage(ctx, repo, stageID, opts)` re-opens the plan stage parked at `awaiting_approval` via a dedicated `stageReviseTransitions` table in `transition.go` (`awaiting_approval → pending`, kept SEPARATE from `stageFixupTransitions`/`stageRetryTransitions` because a revise re-opens a PLAN stage — no failure to clear, no review/implement stage touched — and consulted by `TransitionStage` in addition to `ValidStageTransition`).
+`revise.go`'s `RevisePlanStage(ctx, repo, stageID, opts)` re-opens the plan stage parked at `awaiting_approval` via a dedicated `stageReviseTransitions` table in `transition.go` (`awaiting_approval → pending`, kept SEPARATE from `stageFixupTransitions`/`stageRetryTransitions` because a revise re-opens a PLAN stage — no failure to clear, no review/implement stage touched — and consulted by `TransitionStage` in addition to `ValidStageTransition`). A plan stage that has `succeeded` is never reopened: the repository refuses that with `ErrPlanStageSettled` under the row lock, so a later stage may rely on it. Every write that can start a stage (out of `pending`, `awaiting_host_dispatch` or `awaiting_deploy_approval`, and a retry into `awaiting_children`) goes through `refuseStartBehindPlan` in its own transaction and returns `PlanNotSucceededError` while a plan stage ahead has not succeeded; `TestPlanHold_NoOtherStageWriter` fails for a new writer without it. A stage that is held cannot be failed from `awaiting_host_dispatch` either; cancel the run. On postgres the `plan_revised` entry and the re-opening are one transaction (`PlanReviser`): a revision whose stage has left the gate, or is there with a later plan, returns `ErrReviseNotApplicable` and records nothing.
 
 Refusals:
 
@@ -544,7 +562,7 @@ Refusals:
 
 The bound is enforced by **counting prior `plan_revised` audit entries** for the stage (default 1 — no dedicated column, exactly as fix-up counts `stage_fixup_triggered`); `force_additional_pass: true` grants ONE pass beyond the budget (audited via a `forced` flag), hard-capped at 3.
 
-`POST /v0/stages/{stage_id}/revise` (`backend/internal/server/revise.go::handleRevisePlan`; `write:approvals` scope — the #558 gate-answer family; a run-bound MCP token may revise only its own run's stages → 403 `cross_run_revise`) writes a `plan_revised` audit entry whose `conditions` field carries the rendered operator constraint, then re-opens and hands off to `Orchestrator.Advance` (pending → dispatched → workflow_dispatch).
+`POST /v0/stages/{stage_id}/revise` (`backend/internal/server/revise.go::handleRevisePlan`; `write:approvals` scope — the #558 gate-answer family; a run-bound MCP token may revise only its own run's stages → 403 `cross_run_revise`) writes a `plan_revised` audit entry whose `conditions` field carries the rendered operator constraint and re-opens the stage, both in one transaction (`PlanReviser`), then hands off to `Orchestrator.Advance` (pending → dispatched → workflow_dispatch).
 
 On the re-dispatch, `server/prompt.go::loadRevisionConstraint` reads the newest `plan_revised` entry's `conditions` into `prompt.Trigger.RevisionConstraint` and `loadRevisionBasePlan` serializes the prior plan into `RevisionBasePlan`; `buildPlan` renders a DEDICATED `### Revision constraint (binding ...)` section (NOT under the Clarification-answers heading — a dedicated field, the constraint added to the #558 `trustedMarkers` anti-injection list) carrying the base plan + the binding constraint. First-pass plan dispatch leaves both Trigger fields nil so normal plans are byte-unchanged.
 

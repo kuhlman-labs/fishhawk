@@ -363,7 +363,9 @@ func (r *specialistJobRun) mergeSlices(ctx context.Context, clone string, slices
 // mergeOne merges one slice. It returns the slice outcome, the conflicting
 // paths, and whether the clone is left unusable for further merges.
 func (r *specialistJobRun) mergeOne(ctx context.Context, clone string, s sjFaninSlice) (string, []string, bool) {
-	_, code, err := r.git.Run(ctx, clone, "merge", "--no-ff", "--no-edit", "-m", "fishhawk fan-in: "+s.Name, s.HeadSHA)
+	// The flags also beat branch.<name>.mergeOptions, which -c can't. The job
+	// ignores the operator's config, so only the clone could ask for signatures.
+	_, code, err := r.git.Run(ctx, clone, "merge", "--no-ff", "--no-edit", "--no-verify-signatures", "--no-gpg-sign", "-m", "fishhawk fan-in: "+s.Name, s.HeadSHA)
 	if err != nil {
 		return faninSliceError, []string{}, true
 	}

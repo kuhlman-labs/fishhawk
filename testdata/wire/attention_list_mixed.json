@@ -1,0 +1,306 @@
+{
+  "items": [
+    {
+      "id": "00000000-0000-4000-8000-000000000011",
+      "kind": "plan_gate",
+      "priority": 1,
+      "run_id": "00000000-0000-4000-8000-000000000010",
+      "stage_id": "00000000-0000-4000-8000-000000000011",
+      "repo": "acme/app",
+      "title": "Add the attention queue",
+      "context": {
+        "plan_summary": "Add GET /v0/attention and make it the SPA home page.",
+        "review_verdicts": [
+          {
+            "reviewer_model": "claude-opus",
+            "verdict": "approve",
+            "concern_count": 1
+          },
+          {
+            "reviewer_model": "claude-opus",
+            "persona": "architect",
+            "verdict": "reject",
+            "concern_count": 0
+          }
+        ]
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000010/stages/00000000-0000-4000-8000-000000000011",
+      "since": "2026-09-01T21:00:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000081",
+      "kind": "clarification",
+      "priority": 2,
+      "run_id": "00000000-0000-4000-8000-000000000080",
+      "stage_id": "00000000-0000-4000-8000-000000000081",
+      "repo": "acme/app",
+      "title": "Clarification run",
+      "context": {
+        "questions": [
+          {
+            "id": "auth-backend",
+            "question": "Which auth backend should the new route use?",
+            "recommended_default": "the existing session store"
+          },
+          {
+            "id": "rollout",
+            "question": "Ship it behind a flag?",
+            "recommended_default": "no"
+          }
+        ]
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000080/stages/00000000-0000-4000-8000-000000000081",
+      "since": "2026-09-01T22:01:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000022",
+      "kind": "scope_amendment",
+      "priority": 3,
+      "run_id": "00000000-0000-4000-8000-000000000020",
+      "stage_id": "00000000-0000-4000-8000-000000000021",
+      "amendment_id": "00000000-0000-4000-8000-000000000022",
+      "repo": "acme/app",
+      "title": "Amendment run",
+      "context": {
+        "reason": "the registry must list the new audit category",
+        "requested_paths": [
+          {
+            "path": "backend/internal/audit/categories.go",
+            "operation": "modify"
+          }
+        ]
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000020/stages/00000000-0000-4000-8000-000000000021",
+      "since": "2026-09-01T19:00:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000083",
+      "kind": "scope_completeness",
+      "priority": 4,
+      "run_id": "00000000-0000-4000-8000-000000000082",
+      "stage_id": "00000000-0000-4000-8000-000000000083",
+      "repo": "acme/app",
+      "title": "Scope run",
+      "context": {
+        "missing_paths": [
+          "docs/api/v0.md"
+        ]
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000082/stages/00000000-0000-4000-8000-000000000083",
+      "since": "2026-09-01T23:01:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000085",
+      "kind": "deploy_approval",
+      "priority": 5,
+      "run_id": "00000000-0000-4000-8000-000000000084",
+      "stage_id": "00000000-0000-4000-8000-000000000085",
+      "repo": "acme/app",
+      "title": "Deploy run",
+      "context": {
+        "stage_kind": "deploy"
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000084/stages/00000000-0000-4000-8000-000000000085",
+      "since": "2026-09-02T00:01:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000031",
+      "kind": "acceptance_disposition",
+      "priority": 6,
+      "run_id": "00000000-0000-4000-8000-000000000030",
+      "stage_id": "00000000-0000-4000-8000-000000000031",
+      "repo": "acme/app",
+      "title": "Acceptance run",
+      "context": {
+        "verdict": "failed",
+        "criteria_failed": 2,
+        "criteria_skipped": 1,
+        "failed_criteria": [
+          {
+            "id": "health-probe",
+            "method": "GET",
+            "path": "/healthz",
+            "status": 503
+          },
+          {
+            "id": "widget-create",
+            "method": "POST",
+            "path": "/v0/widgets",
+            "status": 422
+          }
+        ]
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000030/stages/00000000-0000-4000-8000-000000000031",
+      "since": "2026-09-01T16:01:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000042",
+      "kind": "split_verdict",
+      "priority": 7,
+      "run_id": "00000000-0000-4000-8000-000000000040",
+      "stage_id": "00000000-0000-4000-8000-000000000041",
+      "concern_id": "00000000-0000-4000-8000-000000000042",
+      "repo": "acme/app",
+      "title": "Implement gate run",
+      "context": {
+        "stage_kind": "implement",
+        "severity": "high",
+        "category": "correctness",
+        "reviewer_model": "claude-opus",
+        "note": "The retry loop never re-reads the lease, so a stale holder is never displaced.",
+        "confirmation_note": "fixed by the lease re-read"
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000040/stages/00000000-0000-4000-8000-000000000041",
+      "since": "2026-09-01T14:00:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000043",
+      "kind": "paged_concern",
+      "priority": 8,
+      "run_id": "00000000-0000-4000-8000-000000000040",
+      "stage_id": "00000000-0000-4000-8000-000000000041",
+      "concern_id": "00000000-0000-4000-8000-000000000043",
+      "repo": "acme/app",
+      "title": "Implement gate run",
+      "context": {
+        "stage_kind": "implement",
+        "severity": "low",
+        "category": "test-coverage",
+        "reviewer_model": "claude-opus",
+        "note": "The degraded branch has no test asserting its reason string."
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000040/stages/00000000-0000-4000-8000-000000000041",
+      "since": "2026-09-01T13:30:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000024",
+      "kind": "paged_concern",
+      "priority": 8,
+      "run_id": "00000000-0000-4000-8000-000000000020",
+      "stage_id": "00000000-0000-4000-8000-000000000021",
+      "concern_id": "00000000-0000-4000-8000-000000000024",
+      "repo": "acme/app",
+      "title": "Amendment run",
+      "context": {
+        "stage_kind": "implement",
+        "severity": "high",
+        "category": "security",
+        "note": "The diff adds a string that matches a GitHub token pattern (backend/internal/x/fixture.go:12).",
+        "provenance": "server_check",
+        "waive_proposal": {
+          "proposal_sequence": 41,
+          "concern_id": "00000000-0000-4000-8000-000000000024",
+          "stage_id": "00000000-0000-4000-8000-000000000021",
+          "proposed_by": "operator-agent/1.0",
+          "proposed_by_actor_kind": "agent",
+          "proposed_at": "2026-09-01T18:45:00Z",
+          "judgement": "tradeoff",
+          "tradeoff_cost": "none: the fixture never reaches a forge",
+          "reason": "The matched string is the documented placeholder from the README, not a live token.",
+          "evidence": "fixture.go:12 assigns the README example token; the forge refuses it.",
+          "head_sha": "5229a5229a5229a5229a5229a5229a5229a5229a",
+          "check_key": "diff_secrets|github-pat-classic|backend/internal/x/fixture.go",
+          "category": "security",
+          "severity": "high",
+          "agent_authored": true
+        }
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000020/stages/00000000-0000-4000-8000-000000000021",
+      "since": "2026-09-01T18:30:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000087",
+      "kind": "review_gate",
+      "priority": 9,
+      "run_id": "00000000-0000-4000-8000-000000000086",
+      "stage_id": "00000000-0000-4000-8000-000000000087",
+      "repo": "acme/app",
+      "title": "Review gate run",
+      "context": {
+        "pull_request_url": "https://github.com/acme/app/pull/7",
+        "answered_on": "github",
+        "stage_kind": "review"
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000086/stages/00000000-0000-4000-8000-000000000087",
+      "since": "2026-09-02T01:01:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000060",
+      "kind": "attend_human_led_campaign",
+      "priority": 10,
+      "campaign_id": "00000000-0000-4000-8000-000000000060",
+      "repo": "acme/app",
+      "title": "campaign issue:900",
+      "context": {
+        "epic_ref": "issue:900",
+        "human_led_refs": [
+          "issue:901"
+        ],
+        "detail": "this item's dependencies are satisfied but it is autonomy:low (human-led); a human must lead it — do not dispatch an agent run. 1 human-led item remains: issue:901"
+      },
+      "detail_path": "/campaigns/00000000-0000-4000-8000-000000000060",
+      "since": "2026-09-01T12:00:00Z"
+    },
+    {
+      "id": "captain_request:D1",
+      "kind": "captain_request",
+      "priority": 11,
+      "repo": "acme/app",
+      "title": "Captain request D1",
+      "context": {
+        "captain_request": {
+          "reference": "acme/app D1",
+          "repository": "acme/app",
+          "id": "D1",
+          "kind": "decision",
+          "state": "open",
+          "stale": false,
+          "raised_by": "github:alice",
+          "raised_by_actor_kind": "user",
+          "raised_at": "2026-09-01T12:00:00Z",
+          "question": "Release the migration?",
+          "options": [
+            {
+              "key": "A",
+              "label": "Ship it",
+              "recommended": true
+            },
+            {
+              "key": "B",
+              "label": "Hold"
+            }
+          ],
+          "open_blocks": 0
+        }
+      },
+      "since": "2026-09-01T12:00:00Z"
+    },
+    {
+      "id": "crew_escalation:2",
+      "kind": "crew_escalation",
+      "priority": 11,
+      "repo": "",
+      "title": "Crew escalation 2",
+      "context": {
+        "crew_escalation": {
+          "sent_sequence": 2,
+          "sender_role": "planner",
+          "anchor": {
+            "issue_ref": "acme/app#17"
+          },
+          "age_seconds": 0
+        }
+      }
+    }
+  ],
+  "degraded": [],
+  "truncated": false,
+  "scanned_runs": 8,
+  "captain_inbox": {
+    "unavailable": false,
+    "page_cut": false,
+    "escalations_truncated": false,
+    "closed_escalation_count": 0,
+    "escalation_completeness_notice": "Escalations with decision_record_id, issue_ref outside owner/name#\u003cn\u003e, or run_id without a resolvable repository are omitted."
+  }
+}

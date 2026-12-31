@@ -236,6 +236,9 @@ func (s *Server) AutoDriveRunGate(ctx context.Context, runRow *run.Run, id Ident
 					Note:             reason,
 				}, nil
 			}
+			// Name the plan before the holds below read it. A hold that hands the
+			// gate to the operator still wins over an unbound plan.
+			planArtifactID, bound := s.autoDrivePlanBinding(ctx, runRow, gated, campaignOverride)
 			// First-officer hold (ADR-089 D4, E85.6 / #4148): the SAME
 			// predicate the approval endpoint refuses on. A hold is a
 			// decision for the captain; a read error is observe-only
@@ -264,11 +267,20 @@ func (s *Server) AutoDriveRunGate(ctx context.Context, runRow *run.Run, id Ident
 			if out, held := s.planCapAndBudgetAutoDriveHold(ctx, gated); held {
 				return out, nil
 			}
+			if !bound {
+				return observeOnly("the newest plan is not cleared by its own reviews yet (fail-closed); observe-only"), nil
+			}
 			result, aerr := s.approveStageAs(ctx, id, approveActionParams{
-				Stage:         gated,
-				Decision:      approval.DecisionApprove,
-				DelegatedRule: string(d.Condition),
+				Stage:          gated,
+				Decision:       approval.DecisionApprove,
+				DelegatedRule:  string(d.Condition),
+				PlanArtifactID: planArtifactID,
 			})
+			var changed *approval.PlanChangedError
+			var moved *approval.StageMovedError
+			if errors.As(aerr, &changed) || errors.As(aerr, &moved) {
+				return observeOnly("the gate moved while it was evaluated; observe-only"), nil
+			}
 			if aerr != nil {
 				return AutoDriveOutcome{Action: delegation.ActionApprove, Note: "approve dispatch failed"}, aerr
 			}
@@ -711,6 +723,37 @@ func (s *Server) gatedPlanArtifact(ctx context.Context, stageID uuid.UUID) (*pla
 		return nil, fmt.Errorf("decode gated plan artifact: %w", err)
 	}
 	return &p, nil
+}
+
+// autoDrivePlanBinding names the plan a delegated approve applies to. It reads
+// the newest plan first, then requires that plan's review round to be over, then
+// evaluates the delegation again. A verdict on an earlier plan therefore cannot
+// approve a later one, and a plan stored after the first read is refused by
+// Submit. ok is false when anything is open or unreadable. A gate without a plan
+// is unbound, as in bindPlanDecision.
+func (s *Server) autoDrivePlanBinding(ctx context.Context, runRow *run.Run, gated *run.Stage, campaignOverride []byte) (id *uuid.UUID, ok bool) {
+	if gated.Type != run.StageTypePlan || s.cfg.ArtifactRepo == nil {
+		return nil, true
+	}
+	plans, err := s.stagePlans(ctx, gated.ID)
+	if err != nil {
+		return nil, false
+	}
+	if len(plans) == 0 {
+		return nil, true
+	}
+	if !s.planReviewSettled(ctx, gated).delegable() {
+		return nil, false
+	}
+	res, _, evaluated := s.evaluateRunDelegation(ctx, runRow, campaignOverride)
+	if !evaluated || res == nil {
+		return nil, false
+	}
+	d, found := res.Decision(delegation.ActionApprove)
+	if !found || !d.Met {
+		return nil, false
+	}
+	return &plans[0].ID, true
 }
 
 // mergeOverlapAutoDriveHold applies the merge overlap guard (E83.61 / #4119)

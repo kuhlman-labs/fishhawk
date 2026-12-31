@@ -233,6 +233,18 @@ fi
 # so any fetch dies: an arm that exits as asserted proves it never fetched.
 git -C "$cm" remote set-url origin "$tmpdir3/no-such-origin"
 
+# CM-N: --no-fetch works without origin, on origin/main as last fetched. Without
+# the guard around the fetch, the fetch dies.
+set +e
+cm_out=$(cd "$cm" && bash "$REPO_ROOT/scripts/cleanup-merged" --no-fetch --dry-run 2>"$cm_err")
+cm_status=$?
+set -e
+if [ "$cm_status" -eq 0 ] && printf '%s\n' "$cm_out" | grep_q -Fx "would clean 2 branch(es)"; then
+  pass "CM-N: --no-fetch lists the merged branches without reaching origin"
+else
+  fail "CM-N: --no-fetch (status $cm_status; output: $cm_out; stderr: $(cat "$cm_err"))"
+fi
+
 # CM-H: --help and -h print usage to stdout and exit 0 with no fetch and no
 # deletion. Without the parse, the fetch dies (or, with a reachable origin,
 # the merged branches are deleted).

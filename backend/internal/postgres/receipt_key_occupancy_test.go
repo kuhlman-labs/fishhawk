@@ -23,8 +23,9 @@ type keySession struct {
 	notices int
 }
 
-// Reuse the same sessions across driver cycles. Verify their exit from
-// a separate connection after pg16Open's cleanups, before the clone drops.
+// Inputs, Matrix and Transactions each own this clone and its sessions.
+// Reuse the sessions across driver cycles. After pg16Open's cleanups, check
+// for exit by database, PID and login before dropping the clone.
 func keyFixture(t *testing.T) (string, func() *keySession) {
 	t.Helper()
 	dsn := pgtest.NewURL(t)
@@ -179,6 +180,7 @@ const keyRefuse = ` THEN
 const keyEdge = "OR pg_catalog.octet_length($2) <> pg_catalog.octet_length(pg_catalog.btrim($2, whitespace))"
 
 func TestReceiptKeyInputs(t *testing.T) {
+	t.Parallel()
 	dsn, connect := keyFixture(t)
 	s := connect()
 	db := s.Conn
@@ -404,6 +406,7 @@ func keyCollation(t *testing.T, s *keySession) {
 }
 
 func TestReceiptKeyMatrix(t *testing.T) {
+	t.Parallel()
 	dsn, connect := keyFixture(t)
 	s := connect()
 	data := seedKeyMatrix(t, s.Conn)
@@ -640,6 +643,7 @@ func keySameStatement(t *testing.T, a *keySession, fn, k string) string {
 }
 
 func TestReceiptKeyTransactions(t *testing.T) {
+	t.Parallel()
 	dsn, connect := keyFixture(t)
 	a, b := connect(), connect()
 	defer clockRollbackOpen(t, a.Conn)

@@ -41,6 +41,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -473,6 +474,8 @@ const (
 // overridable for tests so the helper can drive a fake git binary
 // without standing up a real working copy.
 type Pusher struct {
+	policy CommandPolicy
+
 	// Binary is the git executable. Empty defaults to "git".
 	Binary string
 
@@ -480,8 +483,21 @@ type Pusher struct {
 	Cmd func(ctx context.Context, name string, args ...string) *exec.Cmd
 }
 
+// withPolicy scopes a call class to one operation, including its retries.
+func (p Pusher) withPolicy(policy CommandPolicy) *Pusher {
+	p.policy = policy
+	return &p
+}
+
+func (p *Pusher) command(ctx context.Context, dir string, env []string, args ...string) *exec.Cmd {
+	return NewCommand(ctx, CommandOptions{Dir: dir, Binary: p.Binary, Cmd: p.Cmd, Policy: p.policy, Env: env}, args...)
+}
+
 // CommitAndPushArgs collects everything CommitAndPush needs.
 type CommitAndPushArgs struct {
+	// CommitToolchainEnv supplies sanitized hook tools to the final commit and ordinary push only.
+	CommitToolchainEnv []string
+
 	// RepoDir is the git working directory the agent edited.
 	RepoDir string
 
@@ -845,14 +861,14 @@ func (p *Pusher) CommitAndPush(ctx context.Context, args CommitAndPushArgs) (*Co
 		// Fetch the remote branch tip into FETCH_HEAD. A URL fetch does not
 		// create or update any refs/remotes/<name>/<branch> tracking ref, so
 		// the subsequent checkout references FETCH_HEAD explicitly.
-		if err := p.runEnvLockRetry(ctx, args.RepoDir, authEnv, "fetch", args.RemoteURL, args.Branch); err != nil {
+		if err := p.withPolicy(Transport).runEnvLockRetry(ctx, args.RepoDir, authEnv, "fetch", args.RemoteURL, args.Branch); err != nil {
 			return nil, &BaseFetchError{Ref: args.Branch, StashSHA: snap.SHA, Err: fmt.Errorf("gitops: fetch %s: %w", args.Branch, err)}
 		}
 		// Create/reset the local branch to the fetched remote tip. The agent's
 		// edits are snapshotted (uncommitted), so there are no local commits to
 		// rebase — this is equivalent to the prior fetch+checkout+pull --rebase
 		// with the branch fast-forwarded to the remote tip.
-		if err := p.runEnvLockRetry(ctx, args.RepoDir, nil, "checkout", "-B", args.Branch, "FETCH_HEAD"); err != nil {
+		if err := p.withPolicy(Materialize).runEnvLockRetry(ctx, args.RepoDir, nil, "checkout", "-B", args.Branch, "FETCH_HEAD"); err != nil {
 			return nil, &BaseFetchError{Ref: args.Branch, StashSHA: snap.SHA, Err: fmt.Errorf("gitops: checkout %s: %w", args.Branch, err)}
 		}
 		if err := p.restoreAgentEdits(ctx, args.RepoDir, snap, saved); err != nil {
@@ -879,7 +895,7 @@ func (p *Pusher) CommitAndPush(ctx context.Context, args CommitAndPushArgs) (*Co
 		// A failed checkout keeps #4079's contract exactly: the same typed
 		// error, Err text and un-restored snapshot the fetch arm returns, so
 		// ErrBaseFetchFailed matches and the runner pins and names it.
-		if err := p.runEnvLockRetry(ctx, args.RepoDir, nil, "checkout", "-B", args.Branch, pin); err != nil {
+		if err := p.withPolicy(Materialize).runEnvLockRetry(ctx, args.RepoDir, nil, "checkout", "-B", args.Branch, pin); err != nil {
 			return nil, &BaseFetchError{Ref: args.FreshFetchBase, StashSHA: snap.SHA, Err: fmt.Errorf("gitops: checkout %s: %w", args.Branch, err)}
 		}
 		// The pin is the commit the edits were made on, so the reapply lands
@@ -935,10 +951,10 @@ func (p *Pusher) CommitAndPush(ctx context.Context, args CommitAndPushArgs) (*Co
 		// A failure of either step below is a BaseFetchError (#4079): the edits
 		// are in the snapshot commit, HEAD has not moved, and the snapshot SHA
 		// is the recovery point the runner pins and names in the failure reason.
-		if err := p.runEnvLockRetry(ctx, args.RepoDir, authEnv, "fetch", args.RemoteURL, args.FreshFetchBase); err != nil {
+		if err := p.withPolicy(Transport).runEnvLockRetry(ctx, args.RepoDir, authEnv, "fetch", args.RemoteURL, args.FreshFetchBase); err != nil {
 			return nil, &BaseFetchError{Ref: args.FreshFetchBase, StashSHA: snap.SHA, Err: fmt.Errorf("gitops: fetch %s: %w", args.FreshFetchBase, err)}
 		}
-		if err := p.runEnvLockRetry(ctx, args.RepoDir, nil, "checkout", "-B", args.Branch, "FETCH_HEAD"); err != nil {
+		if err := p.withPolicy(Materialize).runEnvLockRetry(ctx, args.RepoDir, nil, "checkout", "-B", args.Branch, "FETCH_HEAD"); err != nil {
 			return nil, &BaseFetchError{Ref: args.FreshFetchBase, StashSHA: snap.SHA, Err: fmt.Errorf("gitops: checkout %s: %w", args.Branch, err)}
 		}
 		if err := p.restoreAgentEdits(ctx, args.RepoDir, snap, saved); err != nil {
@@ -955,7 +971,7 @@ func (p *Pusher) CommitAndPush(ctx context.Context, args CommitAndPushArgs) (*Co
 		}
 		baseSHA = strings.TrimSpace(fetchedBase)
 	} else {
-		if err := p.run(ctx, args.RepoDir, "checkout", "-b", args.Branch); err != nil {
+		if err := p.withPolicy(Materialize).run(ctx, args.RepoDir, "checkout", "-b", args.Branch); err != nil {
 			return nil, fmt.Errorf("gitops: checkout -b %s: %w", args.Branch, err)
 		}
 	}
@@ -985,7 +1001,8 @@ func (p *Pusher) CommitAndPush(ctx context.Context, args CommitAndPushArgs) (*Co
 	} else if err := p.run(ctx, args.RepoDir, "add", "-A"); err != nil {
 		return nil, fmt.Errorf("gitops: add: %w", err)
 	}
-	if err := p.runEnv(ctx, args.RepoDir, identEnv, "commit", "--signoff", "-m", args.CommitMessage); err != nil {
+	commitEnv := slices.Concat(args.CommitToolchainEnv, identEnv)
+	if err := p.withPolicy(FinalCommit).runEnv(ctx, args.RepoDir, commitEnv, "commit", "--signoff", "-m", args.CommitMessage); err != nil {
 		return nil, fmt.Errorf("gitops: commit: %w", err)
 	}
 
@@ -1119,7 +1136,7 @@ func (p *Pusher) CommitAndPush(ctx context.Context, args CommitAndPushArgs) (*Co
 		}
 	}
 	if err := p.authedRemoteOp(ctx, args, auth, func(env []string) error {
-		return p.runEnv(ctx, args.RepoDir, env, pushArgs...)
+		return p.withPolicy(OrdinaryPush).runEnv(ctx, args.RepoDir, slices.Concat(args.CommitToolchainEnv, env), pushArgs...)
 	}); err != nil {
 		// E45.86 / #3621: name the transport failure with ErrPushFailed so the
 		// caller can arm a push-resume checkpoint. The error STRING is unchanged
@@ -1620,7 +1637,7 @@ func CheckoutRemoteBranch(ctx context.Context, repoDir, remote, branch, pushToke
 	if err := pruneStrandedCreatedFiles(ctx, p, repoDir, trackingRef, createdPaths); err != nil {
 		return "", err
 	}
-	if err := p.runEnvLockRetry(ctx, repoDir, nil, "checkout", "-B", branch, trackingRef); err != nil {
+	if err := p.withPolicy(Materialize).runEnvLockRetry(ctx, repoDir, nil, "checkout", "-B", branch, trackingRef); err != nil {
 		return "", fmt.Errorf("gitops: checkout -B %s %s: %w", branch, trackingRef, err)
 	}
 	return tip, nil
@@ -1812,7 +1829,7 @@ func fetchRemoteBranchTip(ctx context.Context, p *Pusher, repoDir, remote, branc
 	trackingRef = fmt.Sprintf("refs/remotes/%s/%s", remote, branch)
 	privateRef := privateFetchRefPrefix + perCallSnapshotKey("tip")
 	defer dropPrivateFetchRef(ctx, p, repoDir, privateRef)
-	if err := p.runEnvLockRetry(ctx, repoDir, authEnv, "fetch", "--no-tags", "--refmap=", remote,
+	if err := p.withPolicy(Transport).runEnvLockRetry(ctx, repoDir, authEnv, "fetch", "--no-tags", "--refmap=", remote,
 		fmt.Sprintf("+refs/heads/%s:%s", branch, privateRef)); err != nil {
 		return "", "", fmt.Errorf("gitops: fetch %s from %s: %w", branch, remote, err)
 	}
@@ -1874,7 +1891,7 @@ func CheckoutRemoteBranchDetached(ctx context.Context, repoDir, remote, branch, 
 	if err != nil {
 		return "", err
 	}
-	if err := p.run(ctx, repoDir, "checkout", "--detach", tip); err != nil {
+	if err := p.withPolicy(Materialize).run(ctx, repoDir, "checkout", "--detach", tip); err != nil {
 		return "", fmt.Errorf("gitops: checkout --detach %s: %w", tip, err)
 	}
 	return tip, nil
@@ -1950,7 +1967,7 @@ func RemoteHasBranch(ctx context.Context, repoDir, remote, branch, pushToken str
 	}
 	remote = orDefault(remote, DefaultRemote)
 	authEnv := AuthEnvForRemote(ctx, repoDir, remote, pushToken)
-	out, err := (&Pusher{}).runOutEnv(ctx, repoDir, authEnv, "ls-remote", "--heads", remote, "refs/heads/"+branch)
+	out, err := (&Pusher{}).withPolicy(Transport).runOutEnv(ctx, repoDir, authEnv, "ls-remote", "--heads", remote, "refs/heads/"+branch)
 	if err != nil {
 		return false, fmt.Errorf("gitops: ls-remote %s %s: %w", remote, branch, err)
 	}
@@ -1981,7 +1998,7 @@ func RemoteBranchTip(ctx context.Context, repoDir, remote, branch, pushToken str
 	}
 	remote = orDefault(remote, DefaultRemote)
 	authEnv := AuthEnvForRemote(ctx, repoDir, remote, pushToken)
-	out, err := (&Pusher{}).runOutEnv(ctx, repoDir, authEnv, "ls-remote", "--heads", remote, "refs/heads/"+branch)
+	out, err := (&Pusher{}).withPolicy(Transport).runOutEnv(ctx, repoDir, authEnv, "ls-remote", "--heads", remote, "refs/heads/"+branch)
 	if err != nil {
 		return "", fmt.Errorf("gitops: ls-remote %s %s: %w", remote, branch, err)
 	}
@@ -2024,7 +2041,7 @@ func RemoteBranchTipURL(ctx context.Context, repoDir, remoteURL, branch, pushTok
 	if err != nil {
 		return "", fmt.Errorf("gitops: build auth env: %w", err)
 	}
-	out, err := (&Pusher{}).runOutEnv(ctx, repoDir, authEnv, "ls-remote", remoteURL, "refs/heads/"+branch)
+	out, err := (&Pusher{}).withPolicy(Transport).runOutEnv(ctx, repoDir, authEnv, "ls-remote", remoteURL, "refs/heads/"+branch)
 	if err != nil {
 		return "", fmt.Errorf("gitops: ls-remote %s %s: %w", remoteURL, branch, err)
 	}
@@ -2054,7 +2071,7 @@ func RemoteBranchTipURL(ctx context.Context, repoDir, remoteURL, branch, pushTok
 // entries) so the ls-remote authenticates per-invocation with the same fresh
 // credential the push uses (#1933) — a nil env falls back to ambient auth.
 func (p *Pusher) observeRemoteHead(ctx context.Context, repoDir, remoteURL, branch string, env []string) (string, error) {
-	out, err := p.runOutEnv(ctx, repoDir, env, "ls-remote", remoteURL, "refs/heads/"+branch)
+	out, err := p.withPolicy(Transport).runOutEnv(ctx, repoDir, env, "ls-remote", remoteURL, "refs/heads/"+branch)
 	if err != nil {
 		return "", fmt.Errorf("gitops: ls-remote %s %s: %w", remoteURL, branch, err)
 	}
@@ -2272,7 +2289,7 @@ func AuthEnvForRemote(ctx context.Context, repoDir, remote, pushToken string) []
 // files the run never touched. The caller invokes this best-effort and
 // log-only — a restore failure must never override the push's primary outcome.
 func RestoreHead(ctx context.Context, repoDir, ref string) error {
-	if err := (&Pusher{}).run(ctx, repoDir, "checkout", "--force", ref); err != nil {
+	if err := (&Pusher{}).withPolicy(Materialize).run(ctx, repoDir, "checkout", "--force", ref); err != nil {
 		return fmt.Errorf("gitops: restore HEAD to %s: %w", ref, err)
 	}
 	return nil
@@ -2356,7 +2373,7 @@ func RestoreHeadPreserving(ctx context.Context, repoDir, ref string, preserve []
 	if err != nil {
 		return fmt.Errorf("gitops: snapshot operator edits: %w", err)
 	}
-	if err := p.run(ctx, repoDir, "checkout", "--force", ref); err != nil {
+	if err := p.withPolicy(Materialize).run(ctx, repoDir, "checkout", "--force", ref); err != nil {
 		if saved {
 			return fmt.Errorf("gitops: restore HEAD to %s (operator edits kept in snapshot commit %s at %s; recover with `git stash apply %s`): %w", ref, snap.SHA, snap.Ref, snap.SHA, err)
 		}
@@ -2429,7 +2446,8 @@ func porcelainPath(line string) string {
 // installation token, WITHOUT writing anything to any config file. It returns
 // the GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n entries (git
 // >= 2.31) that set `http.<host>.extraheader` for the duration of the one git
-// invocation they are passed to via runEnv/runOutEnv:
+// invocation. NewCommand reindexes this standalone set after the operator's
+// entries and uses the maintenance pins only once:
 //
 //   - entries 0-1 are the maintenance pins (ConfigEnv: maintenance.auto=false,
 //     gc.auto=0), so an authenticated fetch/push starts no auto-maintenance
@@ -2492,10 +2510,7 @@ func (p *Pusher) run(ctx context.Context, dir string, gitArgs ...string) error {
 	return p.runEnv(ctx, dir, nil, gitArgs...)
 }
 
-// runEnv is run with extra process-environment entries (e.g. authConfigEnv's
-// GIT_CONFIG_* auth entries). A nil/empty env inherits the parent environment
-// unchanged; a non-empty env runs the git command with
-// cmd.Env = os.Environ() + env for that single invocation.
+// runEnv adds per-invocation settings to the filtered Git environment.
 func (p *Pusher) runEnv(ctx context.Context, dir string, env []string, gitArgs ...string) error {
 	_, err := p.runOutEnv(ctx, dir, env, gitArgs...)
 	return err
@@ -2560,46 +2575,50 @@ func NonInteractiveEnv() []string {
 	return []string{"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false"}
 }
 
-// runOutEnv is runOut with extra process-environment entries. The child ALWAYS
-// runs with cmd.Env = AppendConfigEnv(os.Environ() + NonInteractiveEnv()) + env:
-// the maintenance pins (maintenance.auto=false, gc.auto=0) ride as
-// command-scope config after any inherited GIT_CONFIG_* set, so no runner git
-// child starts an auto-maintenance pass under a sibling worktree (ADR-115 D2,
-// #4648; a malformed inherited GIT_CONFIG_COUNT is returned as the git error
-// without spawning — git would refuse it anyway); and the
-// non-interactive pin must not have holes, so it is applied unconditionally
-// rather than only when a caller env is present (a nil caller env used to
-// leave cmd.Env nil and the child inherited unpinned). A non-empty env scopes
-// the auth GIT_CONFIG_* entries to that single invocation and writes nothing
-// to any config file.
-//
-// Order is load-bearing: the pins sit AFTER os.Environ() so an inherited
-// GIT_TERMINAL_PROMPT=1 cannot win, and BEFORE the caller's env so
-// authedRemoteOp's own pins keep their exact-equality contract.
+// runOutEnv adds per-command settings without persisting them.
 func (p *Pusher) runOutEnv(ctx context.Context, dir string, env []string, gitArgs ...string) (string, error) {
-	binary := p.Binary
-	if binary == "" {
-		binary = "git"
-	}
-	cmdFn := p.Cmd
-	if cmdFn == nil {
-		cmdFn = exec.CommandContext
-	}
-	base, err := AppendConfigEnv(append(os.Environ(), NonInteractiveEnv()...))
-	if err != nil {
-		return "", fmt.Errorf("git %s: %w", strings.Join(gitArgs, " "), err)
-	}
-	cmd := cmdFn(ctx, binary, gitArgs...)
-	cmd.Dir = dir
-	cmd.Env = append(base, env...)
+	cmd := p.command(ctx, dir, env, gitArgs...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		// A push hook's output is part of stderr. Redact before shortening.
 		return "", fmt.Errorf("git %s: %w (stderr: %s)",
-			strings.Join(gitArgs, " "), err, strings.TrimSpace(stderr.String()))
+			strings.Join(gitArgs, " "), err, strings.TrimSpace(RedactAuthHeader(stderr.String(), env)))
 	}
 	return stdout.String(), nil
+}
+
+// RedactAuthHeader replaces the credential authConfigEnv put into env, in the
+// three forms a hook can print unchanged: the header, its base64 part and the
+// decoded token. A hook that alters the value isn't covered.
+func RedactAuthHeader(text string, env []string) string {
+	const minSecret = 8 // shorter values would hit ordinary words
+	for _, entry := range env {
+		name, header, _ := strings.Cut(entry, "=")
+		index, ok := strings.CutPrefix(name, "GIT_CONFIG_VALUE_")
+		if !ok {
+			continue
+		}
+		key, _ := lookupEnv(env, "GIT_CONFIG_KEY_"+index)
+		if !strings.HasSuffix(strings.ToLower(key), ".extraheader") {
+			continue
+		}
+		secrets := []string{header}
+		if i := strings.LastIndexByte(header, ' '); i >= 0 {
+			secrets = append(secrets, header[i+1:])
+			if raw, err := base64.StdEncoding.DecodeString(header[i+1:]); err == nil {
+				_, token, _ := strings.Cut(string(raw), ":")
+				secrets = append(secrets, string(raw), token)
+			}
+		}
+		for _, secret := range secrets { // longest first
+			if len(secret) >= minSecret {
+				text = strings.ReplaceAll(text, secret, "[REDACTED:push-credential]")
+			}
+		}
+	}
+	return text
 }
 
 func orDefault(v, fallback string) string {
@@ -2721,14 +2740,13 @@ func (p *Pusher) PushCommittedBranch(ctx context.Context, args PushCommittedBran
 		return nil, err
 	}
 
-	// The push is the one invocation in this call that runs with a live
-	// installation token in its environment, and `git push` runs the
+	// Like the confirmation read, the push can carry a live token. It runs the
 	// repository's `pre-push` hook — which the conflict-resolution agent could
 	// have written, since `.git/hooks` is outside the working tree its contract
 	// confines it to. HardeningArgs neutralizes that hook (and every other
-	// command-executing config key) for this invocation.
-	pushArgs := append(append(HardeningArgs(), urlPushNoTrackingArgs(args.RemoteURL)...), "push", args.RemoteURL, args.HeadSHA+":refs/heads/"+args.Branch)
-	if err := p.runEnv(ctx, args.RepoDir, authEnv, pushArgs...); err != nil {
+	// key in the fixed prefix) for this invocation.
+	pushArgs := append(urlPushNoTrackingArgs(args.RemoteURL), "push", args.RemoteURL, args.HeadSHA+":refs/heads/"+args.Branch)
+	if err := p.withPolicy(Strict).runEnv(ctx, args.RepoDir, authEnv, pushArgs...); err != nil {
 		return nil, fmt.Errorf("gitops: push committed branch %s: %w", args.Branch, err)
 	}
 
@@ -2771,6 +2789,8 @@ const InertHooksPath = "/dev/null"
 //     out-of-set edit from the observation itself.
 //   - core.editor / sequence.editor / core.pager — each spawns a process.
 //   - commit.gpgsign — signing spawns `gpg.program`.
+//   - log.showSignature — `log` and `show` spawn a signature program to check
+//     signed commits. The runner never reads that output.
 //   - credential.helper — an empty value RESETS the helper list (git-config(1)),
 //     so no agent-configured helper binary runs while a push token is in scope.
 //
@@ -2807,6 +2827,7 @@ func HardeningArgs() []string {
 		"-c", "commit.gpgsign=false",
 		"-c", "credential.helper=",
 		"-c", "core.commentChar=#",
+		"-c", "log.showSignature=false",
 	}
 }
 
@@ -2912,8 +2933,7 @@ func redactURLUserinfo(raw string) string {
 // continuation lines as key names. Under `-z` the record is NUL-terminated and
 // the key ends at the FIRST newline, so neither shape is reachable.
 func (p *Pusher) verifyPushDestination(ctx context.Context, repoDir, remoteURL string) error {
-	resolved, code, err := p.probeOut(ctx, repoDir,
-		append(HardeningArgs(), "ls-remote", "--get-url", remoteURL)...)
+	resolved, code, err := p.withPolicy(Strict).probeOut(ctx, repoDir, "ls-remote", "--get-url", remoteURL)
 	if err != nil {
 		return fmt.Errorf(
 			"gitops: refusing to push — the push destination could not be verified (git ls-remote --get-url exited %d): %w",
@@ -2925,8 +2945,7 @@ func (p *Pusher) verifyPushDestination(ctx context.Context, repoDir, remoteURL s
 			redactURLUserinfo(got), remoteURL)
 	}
 
-	out, code, err := p.probeOut(ctx, repoDir,
-		append(HardeningArgs(), "config", "--get-regexp", "-z", `^url\..*\.pushinsteadof$`)...)
+	out, code, err := p.withPolicy(Strict).probeOut(ctx, repoDir, "config", "--get-regexp", "-z", `^url\..*\.pushinsteadof$`)
 	switch {
 	case err == nil:
 		keys := make([]string, 0, 2)
@@ -3028,21 +3047,7 @@ func safeConfigPart(part string) string {
 // pins (AppendConfigEnv) for the same reason too; a malformed inherited
 // GIT_CONFIG_COUNT returns code -1 without spawning.
 func (p *Pusher) probeOut(ctx context.Context, dir string, gitArgs ...string) (string, int, error) {
-	binary := p.Binary
-	if binary == "" {
-		binary = "git"
-	}
-	cmdFn := p.Cmd
-	if cmdFn == nil {
-		cmdFn = exec.CommandContext
-	}
-	base, err := AppendConfigEnv(append(os.Environ(), NonInteractiveEnv()...))
-	if err != nil {
-		return "", -1, fmt.Errorf("git %s: %w", strings.Join(gitArgs, " "), err)
-	}
-	cmd := cmdFn(ctx, binary, gitArgs...)
-	cmd.Dir = dir
-	cmd.Env = base
+	cmd := p.command(ctx, dir, nil, gitArgs...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

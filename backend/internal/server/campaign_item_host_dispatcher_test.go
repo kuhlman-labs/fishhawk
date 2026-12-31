@@ -354,3 +354,35 @@ func TestCampaignStatus_StaleParentUnreadableDetail_NoUUID(t *testing.T) {
 		t.Fatalf("watch status body names the parent run %s:\n%s", parent, ww.Body.String())
 	}
 }
+
+func TestCampaignStatus_SpecProvisionNextStep(t *testing.T) {
+	const arbitrary = "arbitrary-dispatcher-text"
+	text := hdhText("host_dispatch_refused", "refusing", "")
+	for _, want := range []string{"host_dispatcher.refusal_code", "tick_failure_code", "--status", "fishhawk_dispatch_stage",
+		"target.provision", "host_dispatcher.refusal_detail first", "same refusal"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("refusing advice lacks %q (also check mcpserver/README.md): %q", want, text)
+		}
+	}
+	for _, code := range []string{"acceptance_provisioner_not_enabled", "path_outside_allowed_roots", "tick_failure"} {
+		t.Run(code, func(t *testing.T) {
+			mut := hdhEntry(code, hostdispatcher.DispositionRefusing, hdhStageID, "", arbitrary)
+			if code == "tick_failure" {
+				mut = func(hb *hostdispatcher.Heartbeat) { hb.TickFailureCode = "ledger_read_failed" }
+			}
+			rec := hdhRec("builder", 0, mut)
+			v := classifyHostDispatcherHeartbeat([]dispatcherheartbeat.Record{rec}, hdhRunID, hdhStageID, hdhNow)
+			if v.Kind != "human" || v.Reason != "host_dispatch_refused" || v.Observation.State != "refusing" ||
+				v.NextStep != text || strings.Contains(v.NextStep, arbitrary) {
+				t.Fatalf("want fixed refusing advice, got %+v", v)
+			}
+			if code == "tick_failure" {
+				if v.Observation.TickFailureCode != "ledger_read_failed" {
+					t.Fatalf("lost tick cause: %+v", v)
+				}
+			} else if v.Observation.RefusalCode != code || v.Observation.RefusalDetail != arbitrary {
+				t.Fatalf("lost refusal: %+v", v)
+			}
+		})
+	}
+}

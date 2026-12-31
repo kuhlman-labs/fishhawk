@@ -753,6 +753,7 @@ var runStatusPathTable = []pathClassification{
 	// skeleton-ledger entry, so it neither bypasses the budget nor perturbs the
 	// diagnosis-skeleton size the floor assertions pin.
 	{Path: "stages[].dispatched_at", Tier: tierNever},
+	{Path: "stages[].stage_execution", Tier: tierNever},
 	// concurrency (#3964): a redundant decode-mirror like stages[].progress; holders bounded by MaxLimit 64.
 	{Path: "stages[].concurrency", Tier: tierNever},
 	// review_agents_configured (#5298) is a small spec-resolved pointer-int
@@ -767,6 +768,7 @@ var runStatusPathTable = []pathClassification{
 	// characters, or `none`), a decode-mirror like the adjacent
 	// review_agents_configured row, so it rides along tierNever.
 	{Path: "stages[].acceptance_provisioner", Tier: tierNever},
+	{Path: "stages[].acceptance_provision_entitlement", Tier: tierNever},
 	{Path: "stages[].failure_reason", Tier: "T7", Class: classOversizedCapable, Surfaces: restStages, Unbounded: unboundedStages},
 	{Path: "stages[].id", Tier: "skeleton", Class: classStored, Surfaces: restStages},
 	{Path: "stages[].run_id", Tier: "skeleton", Class: classStored, Surfaces: restStages},

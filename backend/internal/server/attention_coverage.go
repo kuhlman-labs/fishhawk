@@ -12,12 +12,8 @@ import (
 // TestAttentionCoverage_EveryWaitHasADisposition reads the declared constants
 // from source and fails on one with no entry here.
 //
-// Two waits on a person are not run or campaign state, so no table names them
-// and this queue does not list them:
-//   - Open captain requests (ADR-159). The Web UI reads GET /v0/captain-requests
-//     itself, beside this queue.
-//   - Captain-addressed crew escalations appear by reference on that same
-//     route. Now skips them until #5940 and marks its list incomplete.
+// Open captain requests and crew escalation references come from the Desk
+// (ADR-159 D5), outside the run and campaign state tables. See attention_inbox.go.
 
 // attentionDisposition is one table entry: exactly one of the two is set.
 type attentionDisposition struct {

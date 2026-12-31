@@ -61,7 +61,7 @@ The composite action installs the CLI matching the selected `agent` — `@anthro
 
 For implement stages the runner additionally commits the agent's edits, pushes a fresh branch, opens a PR, and ships a `pull_request` artifact to the backend. **Push and PR creation use the Fishhawk App's installation token** (fetched from `POST /v0/runs/{run_id}/installation-token` per #197) — installing the App is the only repo-side dependency. The workflow's `GITHUB_TOKEN` doesn't need elevated permissions, and the customer doesn't need to enable "Allow Actions to create and approve pull requests" in repo settings. Branch name is `fishhawk/run-<short>/stage-<short>`. A clean working tree (agent decided no changes were needed) skips push + PR cleanly without failing the stage; the trace records an `implement_no_changes` event so the approver can see why.
 
-The compile/test/verify gates run *committed agent-authored code* (`go vet`, `go test`, and the spec `executor.verify.command`). For the implement stage the spec `executor.verify.command` runs `scripts/test verify` (golangci-lint per module THEN the test loop, no coverage), so formatting/lint defects fail the stage's verify in-loop rather than red-lining the PR in CI after the agent is terminal (#1064). Because `sanitizedGateEnv` passes PATH through, golangci-lint on the runner's PATH is reachable; `scripts/test verify` fails closed with an actionable error if it is absent, never silently skipping lint. Those subprocesses run with the runner's credentials stripped from their env (ADR-029 #650 item 4, `sanitizedGateEnv`): the GitHub App installation token, agent API keys, and MCP backend token are NOT visible to agent code — only PATH/HOME/system essentials and the Go toolchain vars are passed through. The Go rung is an explicit NAME set (`gateEnvAllowGo`) plus `CGO_*`/`LC_*`, NOT a bare `GO*` prefix — that prefix also admitted `GOOGLE_API_KEY`/`GOOGLE_APPLICATION_CREDENTIALS`, which a `GOOGLE_` deny prefix now drops belt-and-suspenders (#2504). The gate env also pins `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` to `/dev/null` (`gateEnvGitConfigPins`, #912/#3102) so a gate child's temp-repo `git commit` cannot inherit the operator's global `commit.gpgsign` and fail when its signing agent is down. See [`cmd/fishhawk-runner/README.md`](cmd/fishhawk-runner/README.md) "Gate-env allow-list". The git-plumbing operations (worktree/rev-parse/reset) deliberately keep the inherited env — the pin is applied only to gate children, not to the runner's own git — so push/auth still work.
+The compile/test/verify gates run *committed agent-authored code* (`go vet`, `go test`, and the spec `executor.verify.command`). For the implement stage the spec `executor.verify.command` runs `scripts/test verify` (golangci-lint per module THEN the test loop, no coverage), so formatting/lint defects fail the stage's verify in-loop rather than red-lining the PR in CI after the agent is terminal (#1064). Because `sanitizedGateEnv` passes PATH through, golangci-lint on the runner's PATH is reachable; `scripts/test verify` fails closed with an actionable error if it is absent, never silently skipping lint. Those subprocesses run with the runner's credentials stripped from their env (ADR-029 #650 item 4, `sanitizedGateEnv`): the GitHub App installation token, agent API keys, and MCP backend token are NOT visible to agent code — only PATH/HOME/system essentials and the Go toolchain vars are passed through. The Go rung is an explicit NAME set (`gateEnvAllowGo`) plus `CGO_*`/`LC_*`, NOT a bare `GO*` prefix — that prefix also admitted `GOOGLE_API_KEY`/`GOOGLE_APPLICATION_CREDENTIALS`, which a `GOOGLE_` deny prefix now drops belt-and-suspenders (#2504). The gate env also pins `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` to `/dev/null` (`gateEnvGitConfigPins`, #912/#3102) so a gate child's temp-repo `git commit` cannot inherit the operator's global `commit.gpgsign` and fail when its signing agent is down. See [`cmd/fishhawk-runner/README.md`](cmd/fishhawk-runner/README.md) "Gate-env allow-list". Runner-owned Git uses the separate policy below. Clone preparation and build-source reads also pin both config files to `/dev/null`.
 
 ## Lineage worktree seeding ([E83.29 / #3973](https://github.com/kuhlman-labs/fishhawk/issues/3973))
 
@@ -83,9 +83,85 @@ GitHub Actions does not reach this sequence yet. Without OIDC verification on th
 
 The workflow needs `permissions: id-token: write, contents: read`. Installing the App is the only repo-side dependency.
 
+### Runner Git environment (#6704)
+
+`gitops.NewCommand` constructs Git commands for the working checkout, linked
+worktrees, recovery, acceptance, coverage and gate preparation. Each child gets
+a fresh environment. The allow-list in `internal/gitops/gitenv.go` retains
+system essentials, locale and XDG settings, signing and display services,
+SSH (including `SSH_SK_PROVIDER`), `XAUTHORITY`, `KRB5CCNAME`, `KRB5_CONFIG`,
+selected Git transport and LFS settings, proxies, TLS and certificate settings,
+and operator Git configuration. It excludes repository redirects, trace
+settings and runner, forge, cloud and model tokens. Operations supply identity,
+a private index or retry locale explicitly.
+
+The runner preserves `GIT_CONFIG_COUNT` and its active indexed
+`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` entries, including a container's
+`safe.directory`. It appends maintenance pins once. For an authenticated
+HTTP operation it then appends an empty same-host extraheader and the fresh
+header, reindexing the standalone `ConfigEnv` entries. Inherited
+`GIT_CONFIG_PARAMETERS` is excluded because Git can apply it later and
+override both the maintenance pins and fresh header. The fresh header stays
+off argv and disk and out of independent local commands, including the commit.
+
+| Operation | Command settings |
+| --- | --- |
+| Ordinary plumbing, staging, scratch commits, worktree operations, checkout, reset, stash, apply, fetch and remote reads | Eight `-c` settings before the subcommand. `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.editor=true`, `sequence.editor=true`, `core.pager=cat`, `commit.gpgsign=false`, `core.commentChar=#` and `log.showSignature=false`. |
+| Signer configuration read and signed `commit-tree` probe | Omit the signing override and pin the signature programs. Hooks remain disabled. |
+| Final `CommitAndPush` commit | Omit hook and signing overrides so hooks, signing and sign-off work together. Pin the signature programs. |
+| Ordinary push, including retries | Omit the hook override so pre-push can upload Git LFS objects. The hook can see the push's command settings, including a fresh header. Pin the signature programs. |
+| Conflict resolution helpers, acceptance commit and `PushCommittedBranch` including destination checks | All nine `HardeningArgs` pairs, adding the `credential.helper=` reset even without a token. Pin the signature programs. |
+
+The program that signs with the operator's key is the operator's choice, not
+the repository's. Pinned calls first read `gpg.program`,
+`gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program` and
+`gpg.ssh.defaultKeyCommand` from system, global and `GIT_CONFIG_*` settings
+and pass all five with `-c`. A program the operator doesn't name is Git's
+default program, and an unset key command stays empty. Values in the
+repository's or worktree's config, including files they include, have no
+effect. A signer named only there stops working: name it in the global config.
+Before a committed verify gate the runner logs the ignored setting's name. If
+the read fails, the command doesn't start. `gpg.format`, `user.signingkey` and
+`commit.gpgsign` still follow the repository.
+
+A failed command's error can include output from hooks and helpers. The runner
+replaces the fresh header, its base64 part and the token in it. A value that
+was changed before printing and a bare token under eight characters aren't
+covered.
+
+All other calls retain credential helpers, including token-backed pushes,
+second-host lookups from hooks, `checkout-index`, `apply --3way` and partial
+clone object reads. A helper that expects `GH_TOKEN` or another unlisted
+variable needs its own stored sign-in. The final commit and ordinary push
+also receive the gate-approved toolchain environment (exact Go names, `CC`,
+`CXX`, `CGO_*` and sanitized Go URLs), without the gate's config-file pins.
+Adding a gate allow-list entry widens both hook environments. Hooks get no
+other inherited variables, for example `JAVA_HOME` or `HUSKY`.
+
+The staged patch and both snapshot conflict captures use `--no-color`,
+`--no-ext-diff` and `--no-textconv` on `diff` or `stash show -p`. Required
+filters and submodule changes remain visible to the workflow. This limits
+exposure without providing confinement (ADR-028, ADR-149). Operator config,
+`HOME`, SSH agents, helpers, hooks, signers, filters and merge drivers can still
+grant access or run programs. `GIT_SSL_NO_VERIFY` still disables TLS validation.
+
+`TestRunnerGitUsesConstructor` checks production sources alongside the dynamic
+spawn inventory. Three host Git sites have separate contracts. `cfGitApply`
+uses a fresh `GIT_DIR` and sanitized gate environment after untrusted execution
+(#4360). `provisionCheckoutGit` strips Git redirection and config injection
+before checking checkout identity. `hostJobGitRun` operates in untainted
+specialist scratch clones with `jobGit` guards, identity, config pins and
+`HardeningArgs`. Container worktree preflight runs as gate argv.
+
+`TestRunnerGitRemoteTransport` needs Git with `git-http-backend`,
+`git-remote-https`, `git-receive-pack` and `git-upload-pack`, a POSIX `/bin/sh`
+and IPv4 loopback sockets. It checks CONNECT, fixture CA trust and rejection, on-wire headers,
+stored credentials, pre-push and an SSH shim. A skip leaves proxy and CA
+support unproven until the fixture passes on a host or gate before merge.
+
 ### Non-interactive git (`gitops.NonInteractiveEnv`, E45.80 / #3613)
 
-Every git child the runner spawns runs with two pinned environment entries, applied unconditionally at the `gitops` exec choke points (`Pusher.runOutEnv`, which `run`/`runEnv`/`runOut` all funnel through, and `Pusher.probeOut`) and at the one raw remote-touching exec outside them (the acceptance-tree merge-candidate object fetch, `cmd/fishhawk-runner/acceptancetree.go`). The pin sits AFTER `os.Environ()` so an inherited `GIT_TERMINAL_PROMPT=1` cannot win, and BEFORE the caller's env so `authedRemoteOp`'s own pins keep their exact-equality contract.
+`gitops.NewCommand` applies both pins last, after inherited and per-command settings, including on the lazy acceptance-tree fetch with or without an auth provider.
 
 **The two pins are not of equal weight.**
 
@@ -96,14 +172,14 @@ Every git child the runner spawns runs with two pinned environment entries, appl
 
 **Two honest residuals.** An `ssh://` passphrase prompt is NOT covered: pinning `GIT_SSH_COMMAND` would override an operator's own. A credential HELPER that opens its own GUI or tty is not covered by `GIT_TERMINAL_PROMPT` either.
 
-**Tests.** `TestRunOutEnv_PinsNonInteractive` (`internal/gitops/commit_test.go`) is the deterministic counterfactual vehicle: it captures the `*exec.Cmd` through the `p.Cmd` seam and asserts both pins reach `cmd.Env` with a nil caller env and with a non-empty one, plus the ordering. `TestRunOutEnv_NoCredential_FailsFastNotPrompt` and `TestProvisionAcceptanceTree_CredentialChallengeFailsFast` are done-means tests — each drives a REAL git op against a 401 credential-challenging `httptest` listener with no usable credential and asserts git's `terminal prompts disabled` wording — and are explicitly NOT counterfactual vehicles: with the pin deleted on a tty-bearing host git prompts, the test's process group takes `SIGTTIN` and `go test` STOPS rather than fails, which is the defect itself.
+**Tests.** `TestRunOutEnv_PinsNonInteractive` checks the effective pins for nil and populated caller environments and `probeOut`, with zero or one inherited config entry. `TestRunOutEnv_NoCredential_FailsFastNotPrompt` and `TestProvisionAcceptanceTree_CredentialChallengeFailsFast` are done-means tests — each drives a REAL git op against a 401 credential-challenging `httptest` listener with no usable credential and asserts git's `terminal prompts disabled` wording — and are explicitly NOT counterfactual vehicles: with the pin deleted on a tty-bearing host git prompts, the test's process group takes `SIGTTIN` and `go test` STOPS rather than fails, which is the defect itself.
 
 ### Concurrency-safe git (ADR-115 D2, [#4648](https://github.com/kuhlman-labs/fishhawk/issues/4648))
 
 Linked worktrees share `$GIT_COMMON_DIR`: its `config`, its refs and their lockfiles, and its object store. Several stages run concurrently in sibling worktrees of one repository, so the runner's own git follows five rules.
 
 - **Identity per command, never `git config`.** `CommitAndPush` no longer runs `git config user.name/user.email`. In a linked worktree that wrote the SHARED `$GIT_COMMON_DIR/config`, which every sibling and the operator read. The commit carries `gitops.IdentityEnv` (`GIT_AUTHOR_*`/`GIT_COMMITTER_*`, which beat `user.*`). The specialist-job git runner (`hostJobGitRun`) carries the fan-in identity the same way, and `mergeSlices` no longer writes config. The conflict-resolution merge commit takes `-c user.name=… -c user.email=…` from the request, which `runConflictResolutionStage` fills from the stage's App identity (fallback `gitops.DefaultAuthorName/Email`). Before this change that commit silently used the identity `CommitAndPush` had leaked into the shared config.
-- **Maintenance off.** Every runner git child carries `maintenance.auto=false` and `gc.auto=0` as command-scope `GIT_CONFIG_COUNT/KEY_n/VALUE_n` entries, which beat repository-local config and are never written to a file. The entries come from three places. gitops' exec choke points add them through `gitops.AppendConfigEnv`, and its authenticated-op env through `gitops.ConfigEnv`. `hostJobGitRun` adds them explicitly, because it pins `GIT_CONFIG_GLOBAL=/dev/null` and must not depend on the process install. `run()` installs them into the runner PROCESS env (`gitops.InstallProcessGitConfig`, appended after any inherited set, idempotent) immediately after the `version` check and before the `specialist-job` dispatch, so the inherited-env git execs in `cmd/fishhawk-runner` carry them too. A malformed inherited `GIT_CONFIG_COUNT` fails startup with `runner_failed` reason `config`, because git would refuse every command under it.
+- **Maintenance off.** `run()` installs `maintenance.auto=false` and `gc.auto=0` in command-scope config after the `version` check and before `specialist-job` dispatch. `NewCommand` preserves those trailing pins or adds them when invoked independently. They beat local config without writing files. `hostJobGitRun` supplies its own pins. A malformed inherited `GIT_CONFIG_COUNT` fails startup with `runner_failed` reason `config` and prevents command construction from reaching the factory.
 - **Bounded lock-contention retry.** `gitops.RetryLockContention` retries ONLY git's lockfile message (`gitops.IsLockContention`: `.lock': File exists`). It allows 8 attempts, backing off 50 ms and doubling to a 1 s cap, which adds at most 3.55 s of sleep per call on top of git's own per-attempt lock wait. A CAS mismatch (`is at X but expected Y`) and every other error fail on the first attempt, as before. It wraps gitops' fetches, `update-ref` and `checkout -B`, the snapshot refs, the checkpoint refs (`checkpointGit` in `cmd/fishhawk-runner/childpushresume.go`) and every lineage worktree-admin op (`worktreeAdminGit`, which keeps its separate commondir-transient loop). Every retried invocation runs under `gitops.LockRetryLocaleEnv` (`LC_ALL=C`, `LANG=C`) so the message is the untranslated text the classifier matches. Those paths pin the locale themselves; they do not rely on `authedRemoteOp`. Push is not wrapped: a rejection there is remote-side, already classified by `ErrPushFailed`.
 - **No shared stash stack.** `refs/stash` is shared by every worktree, so a sibling's `stash push` could make the runner pop the wrong entry. A pre-commit snapshot is now a stash-SHAPED commit: W with parents HEAD, I (a private-index commit whose copy of the real index carries the real index's mtime, so git's racy-clean check still re-hashes a same-tick edit, [#5234](https://github.com/kuhlman-labs/fishhawk/issues/5234)) and U (untracked files only, from `ls-files --others --exclude-standard`, so ignored files are excluded). It is stored at `refs/fishhawk/stash/<key>` and restored by SHA with `git stash apply <sha>`, which is the same merge machinery and conflict contract as the old pop. `CommitAndPush` keys it by the stage id (`CommitAndPushArgs.SnapshotKey`). It drops the ref on success and RETAINS it on a restore conflict, naming the SHA in `BaseRebaseConflictError.SnapshotSHA`. `openPRAndShipArtifact` sweeps the stage's ref when it returns (`dropStageSnapshot`: `stage_snapshot_dropped` / `stage_snapshot_drop_failed`, log-only). The sweep runs AFTER the #4079 base-fetch arm has pinned the snapshot at `refs/fishhawk/checkpoints/<run>/<stage>-stash`. `CleanDriftPaths` and `RestoreHeadPreserving` use per-call keys.
 - **Private fetch refs ([#4835](https://github.com/kuhlman-labs/fishhawk/issues/4835)).** A fetch whose destination is the shared `refs/remotes/<remote>/<branch>` reads that ref's old value and stores the new one only if it is unchanged, so any other fetch of the same branch (an operator's, a sibling run's) landing in between fails it with `cannot lock ref ... is at X but expected Y`. `gitops.fetchRemoteBranchTip` is the chokepoint for the runner's branch-tip fetches (`FetchBaseTip`, `CheckoutRemoteBranch`, `CheckoutRemoteBranchDetached`, and through them the merge-candidate, conflict-pass, verify-resume, diff-base, fix-up and child-base fetches). It now runs `git fetch --no-tags --refmap= <remote> +refs/heads/<branch>:refs/fishhawk/fetch/tip-<hex>` into a per-call private ref (the key comes from `perCallSnapshotKey`, so sibling worktrees never share it), reads the tip from that ref, publishes it with `git update-ref <tracking-ref> <sha>` (no old value, so nothing to lose a race on) and deletes the private ref in a deferred drop that survives a cancelled context (30 s bound, error ignored). `--refmap=` is load-bearing: a fetch of a configured remote also updates the matching tracking ref opportunistically, with a compare against the value it read (git-fetch(1), CONFIGURED REMOTE-TRACKING BRANCHES), so a private destination alone does not remove the race. `--no-tags` stops auto-followed tags from being another shared write. Only the fetch carries the run token's auth env; the rev-parse, the publish and the delete are local. The bounded retry above is unchanged: it still refuses to retry a CAS mismatch because this path no longer has one. **Compatibility contract.** On return the tracking ref holds the fetched tip, so by-name readers see what they always saw, and the returned SHA is bound to the private ref's value. The publish is last-writer-wins, so a concurrent fetch can move the tracking ref between the publish and a later by-name read. That window existed before this change and is not closed here. Not every consumer uses the returned SHA: the conflict pass discards it and merges `mergeRef` (`refs/remotes/<baseRemote>/<baseBranch>`, set in `establishConflictResolutionTree`) by name. Pinning those consumers to the fetched SHA is deferred to [#5039](https://github.com/kuhlman-labs/fishhawk/issues/5039). The materialized gate clone copies the object directory wholesale, so a tip with no clonable ref still resolves in it. **By-SHA commit fetch (ADR-150 D3, #5647).** `gitops.EnsureCommit` makes a merge-train diff base present: it refuses anything but a full lowercase object id before any git runs, probes `cat-file -e <sha>^{commit}`, and only when absent runs `git -c protocol.version=2 fetch --quiet --no-tags --no-write-fetch-head <remote> <sha>` with the same per-invocation `AuthEnvForRemote` auth as `FetchBaseTip` (ambient fallback). It writes no ref and no FETCH_HEAD.
@@ -1295,8 +1371,8 @@ or a `core.fsmonitor` command that falsifies the very `git status` /
   EMPTY value would resolve hooks relative to the current directory, which the
   agent CAN write), plus `core.fsmonitor=false`, `core.editor`/`sequence.editor`,
   `core.pager`, `commit.gpgsign=false` and an emptied `credential.helper`. `-c`
-  beats every config file, and applying it inside `gitOutRaw` means a git
-  command added later cannot silently miss it.
+  beats every config file, and `gitOutRaw` and `gitOutStdin` both select
+  `gitops.Strict` in the shared constructor.
 - **Artifact verification**, because neutralization is a DENY-LIST and the
   residual is real: the eol/text/ident normalization and a content filter
   (`filter.<driver>.clean`) are named by the path's config/attributes and cannot
@@ -1529,6 +1605,13 @@ non-conflicted path) and `internal/upload/upload_pullrequest_test.go`
 
 
 ## Local invocation
+
+With `--fetch-prompt`, `FISHHAWK_STAGE_EXECUTION` says which attempt of the stage the runner was started for: the
+`stage_execution` of the host-dispatch answer, which the MCP server and the host dispatcher set, or `manual` when a
+person starts it for whatever attempt is current. `fishhawk runner start` sets `manual`; set it yourself when you start
+`fishhawk-runner` directly. The runner sends the value with its prompt request (`unknown` when it is unset), and the
+number the prompt answers with goes along with its trace and plan uploads, all in `X-Fishhawk-Stage-Execution`. A 409
+`stage_attempt_superseded` or `stage_attempt_required` ends the runner after one request.
 
 The same binary the action runs can be invoked locally for development:
 

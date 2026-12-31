@@ -708,7 +708,14 @@ func (s *Server) reconcileStageOrphanedReviewsMode(ctx context.Context, runID uu
 	// terminal failed entry regardless of model.
 	reason := orphanedReviewRestartReason
 	if allowRedispatch {
-		ok, slug, eerr := s.redispatchEligibility(ctx, runID, stage, latest, payload)
+		// Read before the decision: a stage reopened after this read is either
+		// found ineligible or refuses the round when it starts.
+		attempt, eerr := s.planAttempt(ctx, stage, latest.StageID)
+		var ok bool
+		var slug string
+		if eerr == nil {
+			ok, slug, eerr = s.redispatchEligibility(ctx, runID, stage, latest, payload)
+		}
 		if eerr != nil {
 			// An undecidable round falls back to today's closure rather than
 			// staying pending until an operator notices.
@@ -720,7 +727,7 @@ func (s *Server) reconcileStageOrphanedReviewsMode(ctx context.Context, runID uu
 			ok, slug = false, redispatchSlugEligibilityCheckFailed
 		}
 		if ok {
-			if s.redispatchOrphanedRound(ctx, runID, stage, latest, payload, landed) {
+			if s.redispatchOrphanedRound(ctx, runID, stage, latest, payload, landed, attempt) {
 				out.Redispatched = true
 				return out, nil
 			}
@@ -733,6 +740,7 @@ func (s *Server) reconcileStageOrphanedReviewsMode(ctx context.Context, runID uu
 	// write the store refuses goes to the lost-terminal registry and its
 	// detached settle rather than holding the lock across a retry backoff.
 	missing := payload.ConfiguredAgents - landed
+	ctx = withReviewedPlan(ctx, planreview.PlanArtifactID(latest.Payload))
 	for i := 0; i < missing; i++ {
 		s.emitReviewFailedLocked(ctx, runID, *latest.StageID, stage.failed, payload.Authority, "", reason, false)
 	}
@@ -774,6 +782,10 @@ func (s *Server) latestReviewStarted(ctx context.Context, runID uuid.UUID, stage
 // lower sequence and are excluded (the attempt-mixing fix, binding condition
 // 1 of #1781). Shared with GET /v0/restart-blockers (E83.30 / #3974).
 func (s *Server) countLandedReviewTerminals(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, afterSeq int64) (int, error) {
+	about, err := s.startedPlanID(ctx, runID, stage, afterSeq)
+	if err != nil {
+		return 0, err
+	}
 	landed := 0
 	for _, cat := range stage.terminals {
 		entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, cat)
@@ -781,10 +793,33 @@ func (s *Server) countLandedReviewTerminals(ctx context.Context, runID uuid.UUID
 			return 0, fmt.Errorf("list %s for run %s: %w", cat, runID, err)
 		}
 		for _, e := range entries {
-			if e.Sequence > afterSeq {
-				landed++
+			if e.Sequence <= afterSeq {
+				continue
 			}
+			// A review of an earlier plan that landed late is not of this round.
+			if id := planreview.PlanArtifactID(e.Payload); about != "" && id != "" && id != about {
+				continue
+			}
+			landed++
 		}
 	}
 	return landed, nil
+}
+
+// startedPlanID returns the plan the plan-review round that started at seq is
+// about: "" for another stage and for a round that names none.
+func (s *Server) startedPlanID(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, seq int64) (string, error) {
+	if stage.isImplement {
+		return "", nil
+	}
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, stage.started)
+	if err != nil {
+		return "", fmt.Errorf("list %s for run %s: %w", stage.started, runID, err)
+	}
+	for _, e := range entries {
+		if e.Sequence == seq {
+			return planreview.PlanArtifactID(e.Payload), nil
+		}
+	}
+	return "", nil
 }

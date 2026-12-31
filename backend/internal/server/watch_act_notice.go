@@ -6,9 +6,8 @@ package server
 // affects.
 //
 // A WATCH ACT is a row of a registered category (watchActCategories) whose
-// actor_subject satisfies watchseat.IsSubject. That single check lives in
-// deliverWatchActNotices, so the inline and the sweep paths share it: a human
-// or system promotion owes nothing here. The obligation set is the act
+// actor_subject satisfies watchseat.IsSubject. Both run delivery paths use
+// watchActFrom to exclude human and system promotions. The obligation set is the act
 // payload's notice_runs, the COMPLETE list of affected run ids (never capped
 // or truncated), plus the act's own run.
 //
@@ -705,6 +704,9 @@ func (s *Server) watchActNoticeWarn(ctx context.Context, msg string, act watchAc
 	s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, msg, attrs...)
 }
 
+// Test observer at dispatch, before the page worker's own source checks.
+var watchActPageDispatch func(*audit.Entry)
+
 // startWatchActNoticeDelivery delivers act's notices DETACHED: it joins
 // bgWatchActNotices on the caller's goroutine, then runs ONE pass on its own
 // goroutine with a watchActNoticeDetachedBudget budget, never inline on the
@@ -712,6 +714,13 @@ func (s *Server) watchActNoticeWarn(ctx context.Context, msg string, act watchAc
 // stay owed for the sweep. Each outcome append has its own detached deadline,
 // so the drain bound is the budget plus noticeOutcomeTimeout.
 func (s *Server) startWatchActNoticeDelivery(ctx context.Context, act *audit.Entry) {
+	// Dispatch on commit even with no recipients. Run replay never enters here.
+	if act != nil && act.Category == allstop.CategoryEngaged && act.ActorSubject != nil && watchseat.IsSubject(*act.ActorSubject) {
+		if hook := watchActPageDispatch; hook != nil {
+			hook(act)
+		}
+		s.startWatchAllStopPage(ctx, act)
+	}
 	s.bgWatchActNotices.Add(1)
 	go func() {
 		defer s.bgWatchActNotices.Done()

@@ -1927,14 +1927,18 @@ func mustGit(t *testing.T, dir string, args ...string) {
 // `-c <key=value>` pairs a command-scope config prefix puts ahead of it (the
 // URL-push guard, #4767). Empty when argv holds no subcommand.
 func gitSubcommand(args []string) string {
-	for i := 0; i < len(args); i++ {
-		if args[i] == "-c" {
-			i++
-			continue
-		}
-		return args[i]
+	args = gitOperands(args)
+	if len(args) == 0 {
+		return ""
 	}
-	return ""
+	return args[0]
+}
+
+func gitOperands(args []string) []string {
+	for len(args) >= 2 && args[0] == "-c" {
+		args = args[2:]
+	}
+	return args
 }
 
 // TestCommitAndPush_VerifyCommit_AbortsBeforePush is the #728 gate seam:
@@ -2486,13 +2490,14 @@ func TestCommitAndPush_FreshFetchBase_ForceWithLease_AbsentRefPlainPush(t *testi
 	// git accepts the push either way). The load-bearing assertion is on the push
 	// FLAGS: an absent remote ref must be pushed PLAIN, because observeRemoteHead
 	// returns "" and binding a lease to a to-be-created ref is meaningless.
+	var commands []*exec.Cmd
 	var pushArgs []string
 	p := &Pusher{
 		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
 			if gitSubcommand(args) == "push" {
 				pushArgs = append([]string(nil), args...)
 			}
-			return exec.CommandContext(ctx, name, args...)
+			return recordRemoteCommands(&commands)(ctx, name, args...)
 		},
 	}
 	res, err := p.CommitAndPush(context.Background(), CommitAndPushArgs{
@@ -2507,6 +2512,7 @@ func TestCommitAndPush_FreshFetchBase_ForceWithLease_AbsentRefPlainPush(t *testi
 		t.Fatalf("CommitAndPush (FreshFetchBase+ForceWithLease, absent ref): %v", err)
 	}
 
+	assertRemotePolicies(t, commands, false)
 	// The push must have run and carried NO --force-with-lease flag.
 	if pushArgs == nil {
 		t.Fatal("push was never invoked")
@@ -2596,7 +2602,7 @@ func TestCommitAndPush_FreshFetchBase_ForceWithLease_MovedRefFailsLease(t *testi
 	// so a space-separated `<sha> refs/heads/<branch>` line is sufficient.
 	p := &Pusher{
 		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			if len(args) > 0 && args[0] == "ls-remote" {
+			if gitSubcommand(args) == "ls-remote" {
 				return exec.CommandContext(ctx, "printf", "%s refs/heads/%s\n", authoritativeTip, branch)
 			}
 			return exec.CommandContext(ctx, name, args...)
@@ -3087,10 +3093,11 @@ func TestCommitAndPush_FreshFetchBase_ConflictCaptureFailure(t *testing.T) {
 	// normally against the real repo.
 	p := &Pusher{
 		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			if len(args) == 1 && args[0] == "diff" {
+			op := gitOperands(args)
+			if len(op) > 0 && op[0] == "diff" && !slices.Contains(op, "--cached") {
 				return exec.CommandContext(ctx, name, "diff", "--fishhawk-no-such-flag")
 			}
-			if len(args) >= 2 && args[0] == "stash" && args[1] == "show" {
+			if len(op) >= 2 && op[0] == "stash" && op[1] == "show" {
 				return exec.CommandContext(ctx, name, "stash", "show", "--fishhawk-no-such-flag")
 			}
 			return exec.CommandContext(ctx, name, args...)
@@ -3194,7 +3201,7 @@ func TestCommitAndPush_FreshFetchBase_LsFilesProbeFailure(t *testing.T) {
 	// double-failure branch while reset --hard still runs against the real repo.
 	p := &Pusher{
 		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			if len(args) >= 2 && args[0] == "ls-files" && args[1] == "--unmerged" {
+			if op := gitOperands(args); len(op) >= 2 && op[0] == "ls-files" && op[1] == "--unmerged" {
 				return exec.CommandContext(ctx, name, "ls-files", "--fishhawk-no-such-flag")
 			}
 			return exec.CommandContext(ctx, name, args...)
@@ -3445,8 +3452,8 @@ func isAncestor(t *testing.T, dir, maybeAncestor, ref string) bool {
 // TestAuthConfigEnv covers each branch of authConfigEnv, the process-scoped
 // auth builder that replaced the persistent configureExtraheader write (#1933).
 // It asserts (1) an http/https RemoteURL with a non-empty PushToken yields the
-// 5-entry GIT_CONFIG_* env with the EMPTY reset entry FIRST and the Basic header
-// derived from base64(x-access-token:token) second, scoped to the host key;
+// maintenance pins, then the EMPTY extraheader reset and the Basic header
+// derived from base64(x-access-token:token), scoped to the host key;
 // (2) an empty token yields nil (ambient auth); (3) a file-path / SSH RemoteURL
 // yields nil even with a token; and (4) an http:// URL scopes the env to the
 // http host key. This is a pure function so it needs no git binary or repo.
@@ -4086,11 +4093,12 @@ func TestCommitAndPush_FileRemote_TokenBearing_NoPersistence_NoArgvLeak(t *testi
 		t.Fatal(err)
 	}
 
+	var commands []*exec.Cmd
 	var recorded [][]string
 	p := &Pusher{
 		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
 			recorded = append(recorded, append([]string{name}, args...))
-			return exec.CommandContext(ctx, name, args...)
+			return recordRemoteCommands(&commands)(ctx, name, args...)
 		},
 	}
 	res, err := p.CommitAndPush(context.Background(), CommitAndPushArgs{
@@ -4103,6 +4111,7 @@ func TestCommitAndPush_FileRemote_TokenBearing_NoPersistence_NoArgvLeak(t *testi
 	if err != nil {
 		t.Fatalf("CommitAndPush (file remote + token): %v", err)
 	}
+	assertRemotePolicies(t, commands, false)
 	if res.NoChanges {
 		t.Fatal("expected NoChanges=false on a dirty tree")
 	}
@@ -4132,76 +4141,69 @@ func TestCommitAndPush_FileRemote_TokenBearing_NoPersistence_NoArgvLeak(t *testi
 // then fails at connect; the env is captured on the recorded *exec.Cmd, and the
 // token is additionally asserted absent from every git argv.
 func TestCommitAndPush_PushEnvCarriesAuthConfig(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
+	withOperatorConfig(t, func(t *testing.T, expected [][2]string) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git not available")
+		}
 
-	const (
-		token    = "ghs-env-token-1933"
-		httpsURL = "https://127.0.0.1:1/kuhlman-labs/fishhawk.git"
-	)
-	repo := initRepo(t)
-	if err := os.WriteFile(filepath.Join(repo, "agent.txt"), []byte("agent edit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+		const (
+			token    = "ghs-env-token-1933"
+			httpsURL = "https://127.0.0.1:1/kuhlman-labs/fishhawk.git"
+		)
+		repo := initRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "agent.txt"), []byte("agent edit\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
-	var pushCmd *exec.Cmd
-	var recorded [][]string
-	p := &Pusher{
-		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			c := exec.CommandContext(ctx, name, args...)
-			recorded = append(recorded, append([]string{name}, args...))
-			if gitSubcommand(args) == "push" {
-				pushCmd = c
-			}
-			return c
-		},
-	}
-	_, err := p.CommitAndPush(context.Background(), CommitAndPushArgs{
-		RepoDir:       repo,
-		Branch:        "fishhawk/env/branch",
-		CommitMessage: "agent change",
-		RemoteURL:     httpsURL,
-		PushToken:     token,
-	})
-	if err == nil {
-		t.Fatal("expected push to the unreachable https remote to fail")
-	}
-	if pushCmd == nil {
-		t.Fatal("push command was never constructed")
-	}
+		var pushCmd *exec.Cmd
+		var recorded [][]string
+		p := &Pusher{
+			Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				c := exec.CommandContext(ctx, name, args...)
+				recorded = append(recorded, append([]string{name}, args...))
+				if gitSubcommand(args) == "push" {
+					pushCmd = c
+				}
+				return c
+			},
+		}
+		_, err := p.CommitAndPush(context.Background(), CommitAndPushArgs{
+			RepoDir:       repo,
+			Branch:        "fishhawk/env/branch",
+			CommitMessage: "agent change",
+			RemoteURL:     httpsURL,
+			PushToken:     token,
+		})
+		if err == nil {
+			t.Fatal("expected push to the unreachable https remote to fail")
+		}
+		if pushCmd == nil {
+			t.Fatal("push command was never constructed")
+		}
 
-	host, err := pushHost(httpsURL)
-	if err != nil {
-		t.Fatalf("pushHost(%q): %v", httpsURL, err)
-	}
-	key := "http." + host + ".extraheader"
-	header := "AUTHORIZATION: basic " +
-		base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
-	wantEnv := []string{
-		"GIT_CONFIG_COUNT=4",
-		"GIT_CONFIG_KEY_0=maintenance.auto",
-		"GIT_CONFIG_VALUE_0=false",
-		"GIT_CONFIG_KEY_1=gc.auto",
-		"GIT_CONFIG_VALUE_1=0",
-		"GIT_CONFIG_KEY_2=" + key,
-		"GIT_CONFIG_VALUE_2=",
-		"GIT_CONFIG_KEY_3=" + key,
-		"GIT_CONFIG_VALUE_3=" + header,
-	}
-	if !envContainsAll(pushCmd.Env, wantEnv) {
-		t.Errorf("push cmd.Env missing auth entries;\nwant superset of %v\ngot %v", wantEnv, pushCmd.Env)
-	}
+		host, err := pushHost(httpsURL)
+		if err != nil {
+			t.Fatalf("pushHost(%q): %v", httpsURL, err)
+		}
+		key := "http." + host + ".extraheader"
+		header := "AUTHORIZATION: basic " +
+			base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
 
-	// The token stays off argv even though it is threaded via env.
-	tokenB64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
-	for _, inv := range recorded {
-		for _, a := range inv {
-			if strings.Contains(a, token) || strings.Contains(a, tokenB64) {
-				t.Errorf("token leaked onto git argv: %v", inv)
+		assertEffectiveConfig(t, pushCmd.Env, append(expected, [2]string{key, ""}, [2]string{key, header}))
+		if slices.Contains(pushCmd.Args, "credential.helper=") {
+			t.Fatal("authenticated push disabled helpers")
+		}
+
+		// The token stays off argv even though it is threaded via env.
+		tokenB64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		for _, inv := range recorded {
+			for _, a := range inv {
+				if strings.Contains(a, token) || strings.Contains(a, tokenB64) {
+					t.Errorf("token leaked onto git argv: %v", inv)
+				}
 			}
 		}
-	}
+	})
 }
 
 // TestCommitAndPush_RebaseFetchEnvCarriesAuthConfig asserts, at the Cmd recording
@@ -4214,85 +4216,78 @@ func TestCommitAndPush_PushEnvCarriesAuthConfig(t *testing.T) {
 // the fetch is CONSTRUCTED (env set) then fails at connect; the env is captured on
 // the recorded *exec.Cmd, and the token is asserted absent from every git argv.
 func TestCommitAndPush_RebaseFetchEnvCarriesAuthConfig(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
+	withOperatorConfig(t, func(t *testing.T, expected [][2]string) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git not available")
+		}
 
-	const (
-		token    = "ghs-rebase-token-1933"
-		httpsURL = "https://127.0.0.1:1/kuhlman-labs/fishhawk.git"
-	)
-	repo := initRepo(t)
-	if err := os.WriteFile(filepath.Join(repo, "agent.txt"), []byte("agent edit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+		const (
+			token    = "ghs-rebase-token-1933"
+			httpsURL = "https://127.0.0.1:1/kuhlman-labs/fishhawk.git"
+		)
+		repo := initRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "agent.txt"), []byte("agent edit\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
-	var fetchCmd *exec.Cmd
-	var recorded [][]string
-	p := &Pusher{
-		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			c := exec.CommandContext(ctx, name, args...)
-			recorded = append(recorded, append([]string{name}, args...))
-			if len(args) > 0 && args[0] == "fetch" {
-				fetchCmd = c
+		var fetchCmd *exec.Cmd
+		var recorded [][]string
+		p := &Pusher{
+			Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				c := exec.CommandContext(ctx, name, args...)
+				recorded = append(recorded, append([]string{name}, args...))
+				if gitSubcommand(args) == "fetch" {
+					fetchCmd = c
+				}
+				return c
+			},
+		}
+		_, err := p.CommitAndPush(context.Background(), CommitAndPushArgs{
+			RepoDir:          repo,
+			Branch:           "fishhawk/rebase/branch",
+			CommitMessage:    "agent change",
+			RemoteURL:        httpsURL,
+			PushToken:        token,
+			RebaseFromRemote: true,
+		})
+		if err == nil {
+			t.Fatal("expected the RebaseFromRemote fetch to the unreachable https remote to fail")
+		}
+		if fetchCmd == nil {
+			t.Fatal("RebaseFromRemote fetch command was never constructed")
+		}
+
+		host, err := pushHost(httpsURL)
+		if err != nil {
+			t.Fatalf("pushHost(%q): %v", httpsURL, err)
+		}
+		key := "http." + host + ".extraheader"
+		header := "AUTHORIZATION: basic " +
+			base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
+
+		assertEffectiveConfig(t, fetchCmd.Env, append(expected, [2]string{key, ""}, [2]string{key, header}))
+		if slices.Contains(fetchCmd.Args, "credential.helper=") {
+			t.Fatal("authenticated fetch disabled helpers")
+		}
+		// Approval condition C1 (#4648): the base fetch's stderr is classified by
+		// IsLockContention, so it runs under the C locale — the EFFECTIVE (last)
+		// LC_ALL/LANG of the child env must be C.
+		for _, name := range []string{"LC_ALL", "LANG"} {
+			if got, _ := lookupEnv(fetchCmd.Env, name); got != "C" {
+				t.Errorf("RebaseFromRemote fetch effective %s = %q, want C (lock-retry classified op must run under the C locale)", name, got)
 			}
-			return c
-		},
-	}
-	_, err := p.CommitAndPush(context.Background(), CommitAndPushArgs{
-		RepoDir:          repo,
-		Branch:           "fishhawk/rebase/branch",
-		CommitMessage:    "agent change",
-		RemoteURL:        httpsURL,
-		PushToken:        token,
-		RebaseFromRemote: true,
+		}
+
+		// The token stays off argv even though it is threaded via env.
+		tokenB64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		for _, inv := range recorded {
+			for _, a := range inv {
+				if strings.Contains(a, token) || strings.Contains(a, tokenB64) {
+					t.Errorf("token leaked onto git argv: %v", inv)
+				}
+			}
+		}
 	})
-	if err == nil {
-		t.Fatal("expected the RebaseFromRemote fetch to the unreachable https remote to fail")
-	}
-	if fetchCmd == nil {
-		t.Fatal("RebaseFromRemote fetch command was never constructed")
-	}
-
-	host, err := pushHost(httpsURL)
-	if err != nil {
-		t.Fatalf("pushHost(%q): %v", httpsURL, err)
-	}
-	key := "http." + host + ".extraheader"
-	header := "AUTHORIZATION: basic " +
-		base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
-	wantEnv := []string{
-		"GIT_CONFIG_COUNT=4",
-		"GIT_CONFIG_KEY_0=maintenance.auto",
-		"GIT_CONFIG_VALUE_0=false",
-		"GIT_CONFIG_KEY_1=gc.auto",
-		"GIT_CONFIG_VALUE_1=0",
-		"GIT_CONFIG_KEY_2=" + key,
-		"GIT_CONFIG_VALUE_2=",
-		"GIT_CONFIG_KEY_3=" + key,
-		"GIT_CONFIG_VALUE_3=" + header,
-	}
-	if !envContainsAll(fetchCmd.Env, wantEnv) {
-		t.Errorf("RebaseFromRemote fetch cmd.Env missing auth entries;\nwant superset of %v\ngot %v", wantEnv, fetchCmd.Env)
-	}
-	// Approval condition C1 (#4648): the base fetch's stderr is classified by
-	// IsLockContention, so it runs under the C locale — the EFFECTIVE (last)
-	// LC_ALL/LANG of the child env must be C.
-	for _, name := range []string{"LC_ALL", "LANG"} {
-		if got, _ := lookupEnv(fetchCmd.Env, name); got != "C" {
-			t.Errorf("RebaseFromRemote fetch effective %s = %q, want C (lock-retry classified op must run under the C locale)", name, got)
-		}
-	}
-
-	// The token stays off argv even though it is threaded via env.
-	tokenB64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
-	for _, inv := range recorded {
-		for _, a := range inv {
-			if strings.Contains(a, token) || strings.Contains(a, tokenB64) {
-				t.Errorf("token leaked onto git argv: %v", inv)
-			}
-		}
-	}
 }
 
 // gitConfigGetAll returns every local value of a git config key in config
@@ -4362,16 +4357,6 @@ func gitConfigProbeStderr(err error) string {
 		return strings.TrimSpace(string(exitErr.Stderr))
 	}
 	return ""
-}
-
-// envContainsAll reports whether env contains every entry in want.
-func envContainsAll(env, want []string) bool {
-	for _, w := range want {
-		if !slices.Contains(env, w) {
-			return false
-		}
-	}
-	return true
 }
 
 // TestDirtyPaths_EnumeratesModifiedAndUntracked: DirtyPaths reports tracked
@@ -5584,9 +5569,8 @@ func TestPushCommittedBranch_RequiredArgs(t *testing.T) {
 }
 
 // TestPushCommittedBranch_NeutralizesPrePushHook pins the credential half of
-// the conflict-resolution threat model (#3202): `git push` is the ONE
-// invocation of that pass carrying a freshly minted installation token in its
-// process environment, and it runs the repository's `pre-push` hook — which the
+// the conflict-resolution threat model (#3202). A push can carry a freshly
+// minted installation token in its environment, and it normally runs the repository's `pre-push` hook — which the
 // agent can write, since .git/hooks is outside the working tree its contract
 // confines it to. The hook here records that it ran; the assertion is its
 // ABSENCE, read off the filesystem after the push returns, because a hook that
@@ -5604,7 +5588,19 @@ func TestPushCommittedBranch_NeutralizesPrePushHook(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := (&Pusher{}).PushCommittedBranch(context.Background(), PushCommittedBranchArgs{
+	var seen []string
+	p := &Pusher{Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		op := gitSubcommand(args)
+		seen = append(seen, op)
+		// The two destination probes and write were strict before #6704.
+		// The final network ls-remote is the ordinary confirmation read.
+		strict := op != "ls-remote" || slices.Contains(args, "--get-url")
+		if slices.Contains(args, "credential.helper=") != strict || !slices.Contains(args, "core.hooksPath=/dev/null") {
+			t.Errorf("wrong publication policy: %q", args)
+		}
+		return exec.CommandContext(ctx, name, args...)
+	}}
+	if _, err := p.PushCommittedBranch(context.Background(), PushCommittedBranchArgs{
 		RepoDir:   repo,
 		Branch:    "fishhawk/run-x",
 		RemoteURL: bare,
@@ -5615,13 +5611,15 @@ func TestPushCommittedBranch_NeutralizesPrePushHook(t *testing.T) {
 	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
 		t.Errorf("the repository's pre-push hook RAN during the authorized push (stat err = %v)", err)
 	}
+	if !slices.Equal(seen, []string{"ls-remote", "config", "push", "ls-remote"}) || bareBranchTip(t, bare, "fishhawk/run-x") != head {
+		t.Fatalf("missing pinned publication or destination checks, calls %q", seen)
+	}
 }
 
 // TestHardeningArgs pins every key in the deny-list, one assertion per
 // execution vector, because the set is the control: a key silently dropped
 // from it re-opens exactly the bypass it was added for, and the keys whose
-// effect is hard to observe end to end (an fsmonitor command falsifying the
-// gate's own `git status` / `git diff` reads) have no other pin.
+// effect is hard to observe end to end need a direct check.
 func TestHardeningArgs(t *testing.T) {
 	args := HardeningArgs()
 	joined := strings.Join(args, " ")
@@ -5637,6 +5635,7 @@ func TestHardeningArgs(t *testing.T) {
 		// the conflict-resolution gate compares, so without it the runner-side
 		// normalization is a guess about the repository's configuration.
 		"core.commentChar=#",
+		"log.showSignature=false", // signature program spawn
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("HardeningArgs missing %q: %v", want, args)
@@ -6365,13 +6364,16 @@ func TestCommitAndPush_AuthRejectedLeaseLsRemote_RefreshesAndRetriesOnce(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRefreshWireFixture(t, refreshOldToken, "")
 			hook, calls := seqHook(tc.seq, tc.errAt)
-			_, err := (&Pusher{}).CommitAndPush(context.Background(), CommitAndPushArgs{
+			var commands []*exec.Cmd
+			p := &Pusher{Cmd: recordRemoteCommands(&commands)}
+			_, err := p.CommitAndPush(context.Background(), CommitAndPushArgs{
 				RepoDir: f.local, Branch: "fishhawk/run-3443/stage-d", CommitMessage: "agent change",
 				RemoteURL: f.url, FreshFetchBase: "main", ForceWithLease: true,
 				PushToken:        refreshOldToken,
 				RefreshPushToken: hook,
 				VerifyCommit:     func(context.Context, string, []string) error { f.expire(); return nil },
 			})
+			assertRemotePolicies(t, commands, true)
 			if err == nil {
 				t.Fatal("expected an error (the dumb-HTTP push fails by construction even on the success row)")
 			}
@@ -6450,13 +6452,16 @@ func TestCommitAndPush_AuthRejectedPush_RefreshesAndRetriesOnce(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRefreshWireFixture(t, refreshOldToken, "git-receive-pack")
 			hook, calls := seqHook(tc.seq, tc.errAt)
-			_, err := (&Pusher{}).CommitAndPush(context.Background(), CommitAndPushArgs{
+			var commands []*exec.Cmd
+			p := &Pusher{Cmd: recordRemoteCommands(&commands)}
+			_, err := p.CommitAndPush(context.Background(), CommitAndPushArgs{
 				RepoDir: f.local, Branch: "fishhawk/run-3443/stage-e", CommitMessage: "agent change",
 				RemoteURL: f.url, FreshFetchBase: "main", ForceWithLease: true,
 				PushToken:        refreshOldToken,
 				RefreshPushToken: hook,
 				VerifyCommit:     func(context.Context, string, []string) error { f.expire(); return nil },
 			})
+			assertRemotePolicies(t, commands, true)
 			if err == nil {
 				t.Fatal("expected an error")
 			}
@@ -6651,90 +6656,33 @@ func TestIsRemoteAuthRejected(t *testing.T) {
 // deletion counterfactual is run HERE and not against the two behavioural
 // tests below.
 func TestRunOutEnv_PinsNonInteractive(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-	dir := t.TempDir()
-	callerEnv := []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.x.extraheader", "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic zz"}
-
-	capture := func(run func(p *Pusher)) *exec.Cmd {
-		t.Helper()
-		var got *exec.Cmd
-		p := &Pusher{Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			got = exec.CommandContext(ctx, name, args...)
-			return got
-		}}
-		run(p)
-		if got == nil {
-			t.Fatal("the Cmd seam was never invoked")
-		}
-		return got
-	}
-
-	for _, tc := range []struct {
-		name    string
-		env     []string
-		inherit bool
-	}{
-		{"nil caller env", nil, false},
-		{"non-empty caller env", callerEnv, false},
-		// The gate container's safe.directory pin (#4393) puts
-		// GIT_CONFIG_COUNT=1 in os.Environ(), duplicating a caller entry
-		// verbatim (#4394). Not parallel: it uses t.Setenv.
-		{"non-empty caller env, inherited duplicate", callerEnv, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.inherit {
-				t.Setenv("GIT_CONFIG_COUNT", "1")
-				t.Setenv("GIT_CONFIG_KEY_0", "safe.directory")
-				t.Setenv("GIT_CONFIG_VALUE_0", "/work")
-			}
-			cmd := capture(func(p *Pusher) {
-				_, _ = p.runOutEnv(context.Background(), dir, tc.env, "version")
-			})
-			for _, want := range NonInteractiveEnv() {
-				if !slices.Contains(cmd.Env, want) {
-					t.Errorf("runOutEnv cmd.Env is missing %q; git could block on a credential prompt and wedge the process group on SIGTTIN (run f199dcf1)", want)
-				}
-			}
-			if len(tc.env) == 0 {
-				return
-			}
-			// The caller's entries must come AFTER the pins so a caller (or
-			// authedRemoteOp) keeps the last word, and the pins must come
-			// after os.Environ() so an inherited GIT_TERMINAL_PROMPT=1 loses.
-			// Positions are LAST occurrences: an inherited duplicate of an
-			// entry sits earlier, in the os.Environ() prefix (#4393/#4394).
-			lastIndex := func(s []string, v string) int {
-				for i := len(s) - 1; i >= 0; i-- {
-					if s[i] == v {
-						return i
+	withOperatorConfig(t, func(t *testing.T, expected [][2]string) {
+		t.Setenv("GIT_TERMINAL_PROMPT", "1")
+		t.Setenv("GIT_ASKPASS", "unexpected")
+		for _, op := range []string{"nil", "caller", "probe"} {
+			t.Run(op, func(t *testing.T) {
+				var cmd *exec.Cmd
+				p := &Pusher{Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					cmd = exec.CommandContext(ctx, name, args...)
+					return cmd
+				}}
+				want := expected
+				var err error
+				if op == "probe" {
+					_, _, err = p.probeOut(t.Context(), t.TempDir(), "version")
+				} else {
+					var env []string
+					if op == "caller" {
+						env = []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.x.extraheader", "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic zz"}
+						want = append(want, [2]string{"http.x.extraheader", "AUTHORIZATION: basic zz"})
 					}
+					_, err = p.runOutEnv(t.Context(), t.TempDir(), env, "version")
 				}
-				return -1
-			}
-			lastPin := -1
-			for _, pin := range NonInteractiveEnv() {
-				if i := lastIndex(cmd.Env, pin); i > lastPin {
-					lastPin = i
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			for _, e := range tc.env {
-				if i := lastIndex(cmd.Env, e); i < lastPin {
-					t.Errorf("caller env %q is at %d, before the last pin at %d; caller entries must win", e, i, lastPin)
-				}
-			}
-		})
-	}
-
-	t.Run("probeOut", func(t *testing.T) {
-		cmd := capture(func(p *Pusher) {
-			_, _, _ = p.probeOut(context.Background(), dir, "version")
-		})
-		for _, want := range NonInteractiveEnv() {
-			if !slices.Contains(cmd.Env, want) {
-				t.Errorf("probeOut cmd.Env is missing %q", want)
-			}
+				assertEffectiveConfig(t, cmd.Env, want)
+			})
 		}
 	})
 }
@@ -7404,7 +7352,7 @@ func TestCommitAndPush_PinnedBase_RevParseFailure_FailsClosed(t *testing.T) {
 	const branch = "fishhawk/run-3973/slice-revparse"
 	popped, failed := false, false
 	p := &Pusher{Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		joined := strings.Join(args, " ")
+		joined := strings.Join(gitOperands(args), " ")
 		if strings.HasPrefix(joined, "stash apply ") {
 			popped = true
 		}
@@ -7523,8 +7471,7 @@ func TestGitChildrenCarryMaintenancePins(t *testing.T) {
 
 // TestAuthConfigEnvCarriesMaintenancePins pins the authenticated-op env: a
 // child run with authConfigEnv's entries through runOutEnv reads the
-// maintenance pins (they REPLACE the inherited command-scope set, so they must
-// be carried explicitly) and still sees the extraheader reset entry before the
+// maintenance pins after any operator entries and sees the extraheader reset before the
 // set entry, the set entry last.
 func TestAuthConfigEnvCarriesMaintenancePins(t *testing.T) {
 	repo := maskedMaintenanceRepo(t)
@@ -7557,7 +7504,7 @@ func TestAuthConfigEnvCarriesMaintenancePins(t *testing.T) {
 // TestRunOutEnv_RefusesMalformedGitConfigCount pins the fail-closed branch of
 // the maintenance-pin merge: an inherited non-decimal GIT_CONFIG_COUNT is
 // returned as the git error naming the variable, WITHOUT spawning (git itself
-// would refuse to run under it), on both exec choke points. Not parallel: it
+// would refuse to run under it), on every execution path. Not parallel: it
 // uses t.Setenv.
 func TestRunOutEnv_RefusesMalformedGitConfigCount(t *testing.T) {
 	t.Setenv("GIT_CONFIG_COUNT", "x")
@@ -7574,8 +7521,14 @@ func TestRunOutEnv_RefusesMalformedGitConfigCount(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "GIT_CONFIG_COUNT") || code != -1 {
 		t.Errorf("probeOut under GIT_CONFIG_COUNT=x = (code %d, %v), want code -1 and an error naming GIT_CONFIG_COUNT", code, err)
 	}
+	if _, err := p.runStdinEnv(t.Context(), dir, nil, "", "version"); err == nil || !strings.Contains(err.Error(), "GIT_CONFIG_COUNT") {
+		t.Errorf("stdin count error = %v", err)
+	}
+	if err := NewCommand(t.Context(), CommandOptions{Cmd: p.Cmd}, "version").Run(); err == nil || !strings.Contains(err.Error(), "GIT_CONFIG_COUNT") {
+		t.Errorf("constructor count error = %v", err)
+	}
 	if spawned != 0 {
-		t.Errorf("a malformed inherited count spawned %d git children, want 0", spawned)
+		t.Errorf("invalid count reached factory %d times, want 0", spawned)
 	}
 }
 
@@ -7604,7 +7557,7 @@ func TestCommitAndPush_NoAutoMaintenanceChild(t *testing.T) {
 	mustGit(t, bare, "config", "receive.autogc", "false")
 
 	tracePath := filepath.Join(t.TempDir(), "trace2.json")
-	t.Setenv("GIT_TRACE2_EVENT", tracePath)
+	traceGit(t, "GIT_TRACE2_EVENT", tracePath)
 	if _, err := (&Pusher{}).CommitAndPush(context.Background(), CommitAndPushArgs{
 		RepoDir:       repo,
 		Branch:        "fishhawk/run-4648/maint",
@@ -7672,7 +7625,7 @@ func TestCommitAndPush_TrackingRefRetriesLockContention(t *testing.T) {
 	released := make(chan struct{})
 	p := &Pusher{Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
 		c := exec.CommandContext(ctx, name, args...)
-		if len(args) >= 2 && args[0] == "update-ref" && args[1] == trackingRef {
+		if op := gitOperands(args); len(op) >= 2 && op[0] == "update-ref" && op[1] == trackingRef {
 			attempts = append(attempts, c)
 			if len(attempts) == 1 {
 				go func() {
@@ -7890,5 +7843,195 @@ func TestDriftHelpers_SnapshotFailure(t *testing.T) {
 	}
 	if err := RestoreHeadPreserving(context.Background(), notRepo, "main", []string{"a.txt"}); err == nil || !strings.HasPrefix(err.Error(), "gitops: snapshot operator edits:") {
 		t.Errorf("RestoreHeadPreserving(not a repo) = %v, want the snapshot operator edits error", err)
+	}
+}
+
+func gitFixtureScript(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nset -eu\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func traceGit(t *testing.T, key, path string) {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	gitFixtureScript(t, bin+"/git", fmt.Sprintf("export %s=%q\nexec %q \"$@\"", key, path, git))
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+}
+
+func TestStageScoped_DisablesConfiguredPrograms(t *testing.T) {
+	repo := initRepo(t)
+	dir := t.TempDir()
+	gitFixtureScript(t, dir+"/watch", `echo called >> "$0.called"; echo token`)
+	gitFixtureScript(t, dir+"/post-index-change", `echo called >> "$0.called"`)
+	mustGit(t, repo, "config", "core.fsmonitor", dir+"/watch")
+	mustGit(t, repo, "config", "core.hooksPath", dir)
+	mustGit(t, repo, "status", "--porcelain")
+	snapWriteFile(t, repo, "README.md", "changed\n")
+	mustGit(t, repo, "add", "README.md")
+	for _, name := range []string{"watch", "post-index-change"} {
+		if err := os.Remove(dir + "/" + name + ".called"); err != nil {
+			t.Fatalf("unprotected %s did not run: %v", name, err)
+		}
+	}
+	snapWriteFile(t, repo, "fresh", "staged content\n")
+	if _, err := (&Pusher{}).StageScoped(t.Context(), repo, []string{"fresh"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGitOut(t, repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "show", ":fresh"); got != "staged content" {
+		t.Fatalf("staged blob=%q", got)
+	}
+	for _, name := range []string{"watch", "post-index-change"} {
+		if _, err := os.Stat(dir + "/" + name + ".called"); !os.IsNotExist(err) {
+			t.Errorf("StageScoped ran %s", name)
+		}
+	}
+}
+
+// A stored sign-in for a second host, independent of forge auth.
+func installStoredHelper(t *testing.T, repo string) string {
+	t.Helper()
+	gitNoPromptEnv(t)
+	path := t.TempDir() + "/helper"
+	gitFixtureScript(t, path, `test "$1" = get
+ grep -qx 'host=objects.invalid'
+ echo called >> "$0.called"
+ printf 'username=stored\npassword=fixture\n'`)
+	mustGit(t, repo, "config", "credential.helper", "")
+	mustGit(t, repo, "config", "--add", "credential.helper", path)
+	return path + ".called"
+}
+
+const lookupStored = `result=$(printf 'protocol=https\nhost=objects.invalid\n\n' | git credential fill)
+echo "$result" | grep -qx 'password=fixture'
+`
+
+func TestCommitAndPush_PrePushUploadsSecondObject(t *testing.T) {
+	repo := initRepo(t)
+	bare := t.TempDir() + "/origin.git"
+	mustGit(t, repo, "init", "--bare", bare)
+	snapWriteFile(t, repo, "outside", "independent blob")
+	oid := mustGitOut(t, repo, "hash-object", "-w", "outside")
+	if err := os.Remove(repo + "/outside"); err != nil {
+		t.Fatal(err)
+	}
+	if exec.Command("git", "-C", bare, "cat-file", "-e", oid).Run() == nil {
+		t.Fatal("remote already has blob")
+	}
+	marker := installStoredHelper(t, repo)
+	gitFixtureScript(t, repo+"/.git/hooks/pre-push", lookupStored+fmt.Sprintf(`
+test "$GOBIN" = fixture-tools
+test "$GOFLAGS" = -trimpath
+exec git -c %q push --no-verify %q %s:refs/tags/upload`, urlPushNoTrackingArgs(bare)[1], bare, oid))
+	snapWriteFile(t, repo, "agent", "branch content\n")
+	res, err := (&Pusher{}).CommitAndPush(t.Context(), CommitAndPushArgs{RepoDir: repo, RemoteURL: bare, Branch: "publish", CommitMessage: "publish", CommitToolchainEnv: []string{"GOBIN=fixture-tools", "GOFLAGS=-trimpath"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bareBranchTip(t, bare, "publish") != res.HeadSHA {
+		t.Fatal("branch did not land")
+	}
+	if strings.Contains(mustGitOut(t, bare, "rev-list", "--objects", "publish"), oid) {
+		t.Fatal("blob reachable from branch")
+	}
+	if snapRefSHA(t, bare, "refs/tags/upload") != oid {
+		t.Error("published branch missing second ref")
+	}
+	if out, err := exec.Command("git", "-C", bare, "cat-file", "blob", oid).Output(); err != nil || string(out) != "independent blob" {
+		t.Errorf("second blob missing or wrong: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Error("pre-push did not use stored helper")
+	}
+}
+
+func TestCheckoutRemoteBranch_RequiredSmudgeUsesHelper(t *testing.T) {
+	repo := initRepo(t)
+	bare := t.TempDir() + "/origin.git"
+	mustGit(t, repo, "init", "--bare", bare)
+	mustGit(t, repo, "remote", "add", "origin", bare)
+	mustGit(t, repo, "checkout", "-b", "target")
+	snapWriteFile(t, repo, ".gitattributes", "object filter=fixture\n")
+	snapWriteFile(t, repo, "object", "original\n")
+	mustGit(t, repo, "add", "-A")
+	mustGit(t, repo, "commit", "-m", "filtered file")
+	tip := mustGitOut(t, repo, "rev-parse", "HEAD")
+	mustGit(t, repo, "push", "origin", "target")
+	mustGit(t, repo, "checkout", "main")
+	mustGit(t, repo, "branch", "-D", "target")
+	marker := installStoredHelper(t, repo)
+	filter := t.TempDir() + "/smudge"
+	gitFixtureScript(t, filter, lookupStored+`sed 's/original/materialized/'`)
+	mustGit(t, repo, "config", "filter.fixture.smudge", filter)
+	mustGit(t, repo, "config", "filter.fixture.clean", "sed s/materialized/original/")
+	mustGit(t, repo, "config", "filter.fixture.required", "true")
+	if _, err := os.Stat(repo + "/object"); !os.IsNotExist(err) {
+		t.Fatal("file already present")
+	}
+	got, err := CheckoutRemoteBranch(t.Context(), repo, "origin", "target", "", nil)
+	if err != nil {
+		t.Fatalf("required smudge checkout failed: %v", err)
+	}
+	if got != tip || mustGitOut(t, repo, "rev-parse", "HEAD") != tip {
+		t.Fatal("target tip mismatch")
+	}
+	check := func() {
+		if snapReadFile(t, repo, "object") != "materialized\n" || mustGitOut(t, repo, "show", ":object") != "original" {
+			t.Fatal("wrong worktree or indexed bytes")
+		}
+		if err := os.Remove(marker); err != nil {
+			t.Fatal("smudge did not consult the helper")
+		}
+	}
+	check()
+	snapWriteFile(t, repo, "object", "dirty\n")
+	if err := (&Pusher{}).revertSnapshotted(t.Context(), repo, []string{"object"}); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
+// Retain the commands themselves so the assertions see the environment
+// assigned after the factory returns, including each refreshed attempt.
+func recordRemoteCommands(commands *[]*exec.Cmd) func(context.Context, string, ...string) *exec.Cmd {
+	return func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		c := exec.CommandContext(ctx, name, args...)
+		switch gitSubcommand(args) {
+		case "fetch", "ls-remote", "push":
+			*commands = append(*commands, c)
+		}
+		return c
+	}
+}
+
+func assertRemotePolicies(t *testing.T, commands []*exec.Cmd, auth bool) {
+	t.Helper()
+	if len(commands) == 0 {
+		t.Fatal("no remote commands recorded")
+	}
+	for _, c := range commands {
+		op := gitSubcommand(c.Args[1:])
+		if slices.Contains(c.Args, "credential.helper=") || slices.Contains(c.Args, "core.hooksPath=/dev/null") != (op != "push") || !slices.Contains(c.Args, "commit.gpgsign=false") {
+			t.Errorf("wrong policy for %s", op)
+		}
+		for _, key := range []string{"LC_ALL", "LANG"} {
+			if v, _ := lookupEnv(c.Env, key); v != "C" {
+				t.Errorf("%s: missing %s=C", op, key)
+			}
+		}
+		hasHeader := false
+		for _, e := range c.Env {
+			if strings.HasPrefix(e, "GIT_CONFIG_VALUE_") && strings.Contains(e, "=AUTHORIZATION: basic ") {
+				hasHeader = true
+			}
+		}
+		if auth != hasHeader {
+			t.Errorf("%s: header present=%t, want %t", op, hasHeader, auth)
+		}
 	}
 }

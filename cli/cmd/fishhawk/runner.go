@@ -354,8 +354,13 @@ func runRunnerStart(args []string, stdout, stderr io.Writer) int {
 	// here. Pass via env (matches how Claude Code's MCP
 	// registration passes the token) so the argv stays clean of
 	// secrets.
+	//
+	// A person starts this runner for whatever attempt of the stage is current,
+	// also one an earlier runner already failed in. An inherited value would name
+	// another one; the last entry of a name wins.
 	env := append(os.Environ(),
 		"FISHHAWK_API_TOKEN="+*cf.token,
+		"FISHHAWK_STAGE_EXECUTION=manual",
 	)
 	cmd.Env = env
 

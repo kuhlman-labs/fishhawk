@@ -5235,6 +5235,9 @@ func TestGetPlan_RetryChain_WalksParentRunID(t *testing.T) {
 	if out.Status != "available" {
 		t.Errorf("Status = %q, want available", out.Status)
 	}
+	if out.PlanArtifactID != "" {
+		t.Errorf("PlanArtifactID = %q, want none for a parent's plan", out.PlanArtifactID)
+	}
 	if out.ResolvedVia != "parent:"+parentID.String() {
 		t.Errorf("ResolvedVia = %q, want parent:%s", out.ResolvedVia, parentID)
 	}
@@ -15828,6 +15831,7 @@ func TestReapStage_WireContract(t *testing.T) {
 	fb.mu.Lock()
 	fb.getRunByID[runID] = Run{ID: runID.String(), Repo: "x/y", RunnerKind: "github_actions"}
 	fb.mu.Unlock()
+	seedStrandedStage(fb, runID, stageID.String(), "running")
 
 	raw := callBoundedToolOverSDK(t, srv, nil, registerReapStage, "fishhawk_reap_stage",
 		map[string]any{"run_id": runID.String(), "stage_id": stageID.String()})
@@ -21914,4 +21918,110 @@ func TestGetRunStatus_FixupAdvertisedBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each status surface describes a future launcher. Even both local consents
+// cannot establish the switch on that future process.
+func checkSpecAdvisory(t *testing.T, postStage bool) {
+	t.Helper()
+	for _, tc := range []struct{ name, verdict, local, head, wantSHA string }{
+		{"on", "enabled", "1", "abc1234", "abc1234"},
+		{"off", "enabled", "0", "abc1234", "abc1234"},
+		{"absent_sha", "not_enabled", "1", "", ""},
+		{"invalid_sha", "not_enabled", "0", "bad head", ""},
+		{"no_dispatch", "enabled", "1", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(specProvisionersEnv, tc.local)
+			fb, srv := newFakeBackend(t)
+			id := uuid.New()
+			acceptanceParkFixture(t, fb, id, tc.head)
+			if tc.head == "" {
+				fb.auditByRun[id] = fb.auditByRun[id][1:]
+			}
+			run := fb.getRunByID[id]
+			run.Repo = specDispatchRepo
+			fb.getRunByID[id] = run
+			acc := &fb.stagesByRun[id][2]
+			acc.AcceptanceProvisionEntitlement, acc.AcceptanceProvisioner = tc.verdict, "sandbox"
+			if tc.name == "no_dispatch" {
+				acc.State = "running"
+			}
+			r := newResolver(srv, map[string]string{acceptancePreviewCmdEnv: "HOOK_CANARY", "FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD": "HOOK_CANARY"})
+			old := checkoutGit
+			checkoutGit = func(context.Context, string, ...string) (string, error) {
+				t.Error("snapshot probed checkout")
+				return "", os.ErrInvalid
+			}
+			t.Cleanup(func() { checkoutGit = old })
+			var na *NextActions
+			if postStage {
+				captureArgv(t)
+				implID := fb.stagesByRun[id][1].ID
+				settleOnLaunch(t, fb, id, uuid.MustParse(implID), "succeeded")
+				if tc.name == "no_dispatch" {
+					acc.State = "awaiting_host_dispatch"
+					start := runStageCommand
+					runStageCommand = func(binary string, args ...string) *exec.Cmd {
+						fb.mu.Lock()
+						acc.State = "running"
+						fb.mu.Unlock()
+						return start(binary, args...)
+					}
+				}
+				_, out, err := r.runStage(t.Context(), nil, RunStageInput{RunID: id.String(), StageID: implID, Stage: "implement", Workflow: "feature_change", GitHubRepo: run.Repo})
+				if err != nil {
+					t.Fatal(err)
+				}
+				na = out.NextActions
+			} else {
+				_, out, err := r.getRunStatus(t.Context(), nil, GetRunStatusInput{RunID: id.String()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := firstAcceptanceStage(out.Stages); got.ID != acc.ID || got.AcceptanceProvisionEntitlement != tc.verdict {
+					t.Fatalf("normal budget lost acceptance verdict: %+v", got)
+				}
+				na = out.NextActions
+			}
+			wantReads := 1
+			if postStage {
+				wantReads = postDispatchStagesCall
+			}
+			if n := fb.stagesCalledByID[id]; n != wantReads {
+				t.Errorf("snapshot fetched stages %d times, want %d without a provisioning read", n, wantReads)
+			}
+			if na == nil {
+				t.Fatal("missing next actions")
+			}
+			seen := 0
+			for i, a := range na.Actions {
+				if a.Action != "run_preview" {
+					continue
+				}
+				seen++
+				if i+1 == len(na.Actions) || na.Actions[i+1].Params["stage"] != "acceptance" || na.Actions[i+1].Action != "fishhawk_dispatch_stage" {
+					t.Errorf("preview out of order: %+v", na.Actions)
+				}
+				want := map[string]string{"provisioner_source": "spec_argv", "runner_supply": "unknown", "acceptance_provision_entitlement": tc.verdict}
+				if tc.wantSHA != "" {
+					want["expected_head_sha"] = tc.wantSHA
+				}
+				if !reflect.DeepEqual(a.Params, want) {
+					t.Errorf("params=%v want %v. Check the run_preview contract in mcpserver/README.md and docs/acceptance-preview.md", a.Params, want)
+				}
+				assertSpecProvisionSetup(t, a.Reason, specDispatchRepo)
+				if strings.Contains(a.Reason, "HOOK_CANARY") || strings.Contains(a.Reason, "_CMD") {
+					t.Errorf("legacy advice: %s", a.Reason)
+				}
+			}
+			if tc.name == "no_dispatch" && seen != 0 || tc.name != "no_dispatch" && seen != 1 {
+				t.Fatalf("preview count=%d, actions=%+v", seen, na.Actions)
+			}
+		})
+	}
+}
+
+func TestGetRunStatus_SpecProvision(t *testing.T) {
+	checkSpecAdvisory(t, false)
 }

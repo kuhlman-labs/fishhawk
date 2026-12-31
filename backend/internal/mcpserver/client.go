@@ -2681,6 +2681,9 @@ type StartRunParams struct {
 type approvalRequest struct {
 	Decision string `json:"decision"`
 	Comment  string `json:"comment,omitempty"`
+	// PlanArtifactID names the plan the caller read. It is sent only as the
+	// caller gave it: looking it up here would name a plan nobody read.
+	PlanArtifactID string `json:"plan_artifact_id,omitempty"`
 	// RejectClass is the structured plan-rejection class (E75.1 / #3729): the
 	// closed set scope | approach | verification | other, validated
 	// server-side and recorded verbatim on the approval_submitted audit
@@ -2943,7 +2946,7 @@ type approvalResult struct {
 //     model_source, and adapter. Pre-insert: retry with an allowed
 //     implement_model, or widen the allow-list)
 func (c *apiClient) SubmitApproval(ctx context.Context, stageID uuid.UUID, decision, comment, approverGithubLogin string, addScopeFiles, removeScopeFiles []string, addScopeFilesToSlice, moveScopeFilesToSlice map[string][]string, bindingAssertions []BindingAssertion, claimsConcernIDs []string, claimsAllOpenPlanConcerns bool, amendAcceptanceCriteria []AcceptanceCriteriaAmendment, implementModel, rejectClass string) (*approvalResult, error) {
-	body, err := json.Marshal(approvalRequest{
+	return c.submitApproval(ctx, stageID, approvalRequest{
 		Decision:                  decision,
 		Comment:                   comment,
 		ApproverGithubLogin:       approverGithubLogin,
@@ -2958,6 +2961,11 @@ func (c *apiClient) SubmitApproval(ctx context.Context, stageID uuid.UUID, decis
 		ImplementModel:            implementModel,
 		RejectClass:               rejectClass,
 	})
+}
+
+// submitApproval posts one approval request body.
+func (c *apiClient) submitApproval(ctx context.Context, stageID uuid.UUID, req approvalRequest) (*approvalResult, error) {
+	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal approval: %w", err)
 	}
@@ -3114,6 +3122,19 @@ type HostDispatchResult struct {
 	// tags MUST byte-match the backend's hostDispatchResponse.
 	AllStop            *RunAllStop `json:"all_stop,omitempty"`
 	AllStopUnavailable bool        `json:"all_stop_unavailable,omitempty"`
+
+	// StageExecution is the attempt this admission belongs to. It goes to the
+	// runner started from it (withStageExecution) and into every report about that
+	// runner. 0 from a backend that predates the field.
+	StageExecution int `json:"stage_execution"`
+}
+
+// execution is the admission's attempt, or 0 when there is none to name.
+func (res *HostDispatchResult) execution() int {
+	if res == nil {
+		return 0
+	}
+	return res.StageExecution
 }
 
 // freshHostAdmission is required for ordinary launches. Stale recovery
@@ -3582,6 +3603,24 @@ type reapFailureRequest struct {
 	Detail        string  `json:"detail,omitempty"`
 	ExitCode      int     `json:"exit_code,omitempty"`
 	ExpectedState *string `json:"expected_state,omitempty"`
+	// ExpectedExecution is the attempt the report is about. Unlike ExpectedState
+	// it follows changes of the state inside the attempt. 0 (a backend that names
+	// no attempt) omits the key.
+	ExpectedExecution int `json:"expected_execution,omitempty"`
+}
+
+// The backend's refusals of a report for its attempt
+// (backend/internal/server/plan_execution.go). Sending the report again cannot
+// change them.
+const (
+	stageAttemptSupersededCode = "stage_attempt_superseded"
+	stageAttemptRequiredCode   = "stage_attempt_required"
+)
+
+func isStageAttemptRefused(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.StatusCode == http.StatusConflict &&
+		(ae.Code == stageAttemptSupersededCode || ae.Code == stageAttemptRequiredCode)
 }
 
 // ReapFailureResult mirrors the backend's reap-failure 200 body: whether this
@@ -3647,8 +3686,20 @@ func isReapExpectedStateOutOfSet(ae *apiError) bool {
 //     UUIDs/body)
 //   - 401 authentication_required / 403 insufficient_scope (needs write:runs)
 //   - 404 stage_not_found (unknown stage, or the stage's run_id disagrees)
-func (c *apiClient) ReportStageFailure(ctx context.Context, runID, stageID uuid.UUID, category, reason, detail string, exitCode int) (*ReapFailureResult, error) {
-	return c.ReportStageFailureFrom(ctx, runID, stageID, "", category, reason, detail, exitCode)
+//   - 409 stage_attempt_superseded / stage_attempt_required (isStageAttemptRefused)
+//
+// execution is the attempt the runner was started for
+// (HostDispatchResult.StageExecution): the backend fails no other one.
+func (c *apiClient) ReportStageFailure(ctx context.Context, runID, stageID uuid.UUID, execution int, category, reason, detail string, exitCode int) (*ReapFailureResult, error) {
+	return c.ReportStageFailureFrom(ctx, runID, stageID, "", execution, category, reason, detail, exitCode)
+}
+
+// failureReporter binds ReportStageFailure to the attempt admit admitted.
+func (c *apiClient) failureReporter(runID, stageID uuid.UUID, admit *HostDispatchResult) detachedFailureReporter {
+	return func(ctx context.Context, category, reason, detail string, exitCode int) error {
+		_, err := c.ReportStageFailure(ctx, runID, stageID, admit.execution(), category, reason, detail, exitCode)
+		return err
+	}
 }
 
 // ReportStageFailureFrom is ReportStageFailure with the OPTIONAL compare-and-set
@@ -3671,7 +3722,7 @@ func (c *apiClient) ReportStageFailure(ctx context.Context, runID, stageID uuid.
 //     the endpoint decodes with DisallowUnknownFields (the version-skew case
 //     reapStage classifies).
 //   - 409 stage_state_precondition_failed — the precondition lost.
-func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID uuid.UUID, expectedState, category, reason, detail string, exitCode int) (*ReapFailureResult, error) {
+func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID uuid.UUID, expectedState string, expectedExecution int, category, reason, detail string, exitCode int) (*ReapFailureResult, error) {
 	// Truncate both fields so the marshalled body fits the endpoint's 32*1024
 	// cap (#1791) — otherwise this backstop 413s for the very oversized detail
 	// that stranded the stage in the first place.
@@ -3682,7 +3733,7 @@ func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID u
 		expected = &expectedState
 	}
 	body, err := json.Marshal(reapFailureRequest{
-		Category: category, Reason: reason, Detail: detail, ExitCode: exitCode, ExpectedState: expected,
+		Category: category, Reason: reason, Detail: detail, ExitCode: exitCode, ExpectedState: expected, ExpectedExecution: expectedExecution,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal reap-failure: %w", err)
@@ -3699,6 +3750,10 @@ func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID u
 	// unchanged — no loop.
 	var ae *apiError
 	if errors.As(err, &ae) && ae.StatusCode >= 400 && ae.StatusCode < 500 {
+		// The attempt is a fact about the stage: a shorter body changes nothing.
+		if isStageAttemptRefused(err) {
+			return nil, err
+		}
 		// ...EXCEPT for the two responses a CONDITIONAL reap must not re-POST
 		// (E67.51 / #2699). The aggressive retry exists for ONE reason — a 413
 		// body_too_large caused by an oversized diagnostic — and re-sending the
@@ -3720,6 +3775,8 @@ func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID u
 			Detail:        truncateReason(detail, aggressiveReapFailureBytes),
 			ExitCode:      exitCode,
 			ExpectedState: expected,
+
+			ExpectedExecution: expectedExecution,
 		})
 		if mErr != nil {
 			return nil, fmt.Errorf("marshal aggressive reap-failure: %w", mErr)
@@ -8108,7 +8165,10 @@ type Stage struct {
 	// never dispatched, or an older backend that omits the key. The json tag
 	// MUST byte-match the backend or the field silently decodes to nil — the
 	// #371-class wire-mirror trap the adjacent AgentTimeoutSeconds comment names.
-	DispatchedAt    *time.Time `json:"dispatched_at,omitempty"`
+	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
+	// StageExecution is the number of the attempt the stage is in, starting at 1.
+	// 0 from an older backend.
+	StageExecution  int        `json:"stage_execution,omitempty"`
 	EndedAt         *time.Time `json:"ended_at,omitempty"`
 	FailureCategory *string    `json:"failure_category,omitempty"`
 	FailureReason   *string    `json:"failure_reason,omitempty"`
@@ -8135,12 +8195,14 @@ type Stage struct {
 	// AcceptanceProvisioner mirrors the backend
 	// stageResponse.acceptance_provisioner (ADR-086 decision 4 / #3796): the
 	// acceptance stage's declared target.provisioner NAME, or `none` for an
-	// externally managed target; never command text. Empty means undeclared
+	// externally managed target; never command text. Empty means no name reported
 	// (a non-acceptance stage, an acceptance stage without a target, an older
 	// backend, an action endpoint). The json tag MUST byte-match the backend or
 	// the field silently decodes to "" and a declared stage reads as
 	// undeclared — the #371-class wire-mirror trap.
-	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty" jsonschema:"acceptance stage only: the declared target.provisioner name the runner host resolves from its FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD registry, or none for an externally managed target; never command text; absent means the stage declares no target"`
+	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty" jsonschema:"acceptance stage only: the declared target.provisioner name the runner host resolves from its FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD registry, or none for an externally managed target; never command text; absent when no name is reported"`
+	// A verdict signals target.provision, independently of the legacy name.
+	AcceptanceProvisionEntitlement string `json:"acceptance_provision_entitlement,omitempty" jsonschema:"server entitlement for an acceptance stage declaring target.provision: enabled or not_enabled. Absent when no verdict was reported. Never carries argv"`
 	// Progress mirrors the backend stageResponse.progress (#2541): the runner's
 	// mid-execution stage_progress heartbeat, so a mid-stage poll projects real
 	// activity (last_event / turns / tokens) onto the stage-wait status instead
@@ -8207,7 +8269,20 @@ func (c *apiClient) ListRunStages(ctx context.Context, runID uuid.UUID) ([]Stage
 	if err := c.do(ctx, http.MethodGet, "/v0/runs/"+runID.String()+"/stages", nil, &res); err != nil {
 		return nil, err
 	}
+	for i := range res.Items {
+		st := &res.Items[i]
+		st.AcceptanceProvisionEntitlement = provisionEntitlement(st.AcceptanceProvisionEntitlement)
+	}
 	return res.Items, nil
+}
+
+// Keep absence distinct from a denial. Never echo an unfamiliar verdict or
+// let it turn a declared provisioner into a legacy stage.
+func provisionEntitlement(verdict string) string {
+	if verdict != "" && verdict != "enabled" {
+		return "not_enabled"
+	}
+	return verdict
 }
 
 // awaitStagePerCallWaitSeconds is the per-iteration ?wait long-poll the

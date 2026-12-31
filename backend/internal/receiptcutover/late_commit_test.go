@@ -13,7 +13,7 @@ import (
 
 // Characterize ineffective cancellation, not the outcome of a socket race.
 // The deferred trigger is a test latch, not itself an irreversible operation.
-// TestCutoverLostReply and TestCutoverTotalTimeout exercise the actual driver.
+// TestCutoverLostReply and TestCutoverTimeouts/total exercise the actual driver.
 func TestCutoverLateCommit(t *testing.T) {
 	db := newFixture(t)
 	locks := expectedLocks(t, db)
@@ -62,13 +62,23 @@ func TestCutoverLateCommit(t *testing.T) {
 	}
 	writer.queue(t, ctx, db, db.reader, s.identity.PID, locks[2])
 	offset := len(owner.queries)
-	if err := checked.install(); err != nil {
-		t.Fatal(err)
+	if err := owner.recordInstall(checked.install()); err != nil {
+		t.Fatal(owner.installation)
 	}
-	requireInstallTrace(t, &owner.sessionProbe, offset, installedQuery)
+	requireInstallTrace(t, &owner.sessionProbe, offset, installedQuery, owner.installation)
 
 	boundary := len(owner.queries)
 	commit := submitLatchedCommit(t, ctx, checked, 4*total)
+	t.Cleanup(func() {
+		if t.Failed() {
+			select {
+			case <-commit.done:
+				t.Logf("latched COMMIT: %s", trialCompletion{commit.outcome, commit.err, owner.clock.diagnostic(s.budget)})
+			default:
+				t.Log("latched COMMIT still pending")
+			}
+		}
+	})
 	defer commit.join(t)
 	defer release()
 	wait := waitForLock(t, ctx, db.reader, holder.PgConn().PID(), "ExclusiveLock", commit.done)
@@ -233,7 +243,7 @@ func submitLatchedCommit(t *testing.T, ctx context.Context, c *checkedCutover, f
 	b.transport = nil
 	b.mu.Unlock()
 	ms := strconv.FormatInt(fuse.Milliseconds(), 10)
-	commit := &latchedCommit{armed: time.Now()}
+	commit := &latchedCommit{armed: time.Now(), outcome: unknown}
 	if _, err := c.tx.Exec(ctx, refreshQuery, ms, ms, ms, ms); err != nil {
 		t.Fatal(err)
 	}

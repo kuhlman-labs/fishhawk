@@ -95,7 +95,7 @@ func worktreesDir(ctx context.Context, repoDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("worktreesDir: abs repo dir: %w", err)
 	}
-	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--git-common-dir").Output()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "rev-parse", "--git-common-dir").Output()
 	if err != nil {
 		return "", fmt.Errorf("worktreesDir: rev-parse --git-common-dir: %w", gitErr(err))
 	}
@@ -149,7 +149,7 @@ func (e *baseDivergenceError) Error() string {
 // so a test can force the probe-error degrade branch (#1866
 // ancestry_probe_failed) deterministically without corrupting a real repo.
 var ancestryProbe = func(ctx context.Context, repoDir, headRev, baseRev string) error {
-	return exec.CommandContext(ctx, "git", "-C", repoDir,
+	return gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir,
 		"merge-base", "--is-ancestor", headRev, baseRev).Run()
 }
 
@@ -158,7 +158,7 @@ var ancestryProbe = func(ctx context.Context, repoDir, headRev, baseRev string) 
 // subsequent `git worktree add` reference the SAME immutable commit rather than
 // re-resolving the mutable symbolic HEAD twice (the #1866 check-then-add race).
 func resolveHead(ctx context.Context, repoDir string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", "-C", repoDir,
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir,
 		"rev-parse", "HEAD").Output()
 	if err != nil {
 		return "", gitErr(err)
@@ -204,7 +204,7 @@ func verifySeedAncestry(ctx context.Context, repoDir, headRev, baseRef string, l
 	trackingRef := "refs/remotes/" + gitops.DefaultRemote + "/" + baseRef
 	// (c) Tracking ref unresolvable (never fetched, shallow single-ref
 	// checkout, deleted) — skip: there is no local base tip to compare against.
-	baseOut, err := exec.CommandContext(ctx, "git", "-C", repoDir,
+	baseOut, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir,
 		"rev-parse", "--verify", "--quiet", trackingRef).Output()
 	if err != nil {
 		_, _ = fmt.Fprintf(logSink,
@@ -269,8 +269,12 @@ const (
 // gitops.LockRetryLocaleEnv so a lockfile-contention failure carries the
 // untranslated message gitops.IsLockContention matches (ADR-115 D2, #4648).
 var worktreeAdminGitRun = func(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoDir}, args...)...)
-	cmd.Env = append(os.Environ(), gitops.LockRetryLocaleEnv()...)
+	policy := gitops.Ordinary
+	if len(args) >= 2 && args[0] == "worktree" && args[1] == "add" {
+		policy = gitops.Materialize
+	}
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Policy: policy, Env: gitops.LockRetryLocaleEnv()},
+		append([]string{"-C", repoDir}, args...)...)
 	return cmd.CombinedOutput()
 }
 
@@ -437,7 +441,7 @@ func verifySeedCommit(ctx context.Context, repoDir, tip string) error {
 	if tip == "" {
 		return errors.New("fetch returned an empty base tip")
 	}
-	if err := exec.CommandContext(ctx, "git", "-C", repoDir,
+	if err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir,
 		"rev-parse", "--verify", "--quiet", tip+"^{commit}").Run(); err != nil {
 		return fmt.Errorf("fetched base tip %s is not a commit in the local object store: %w", tip, gitErr(err))
 	}

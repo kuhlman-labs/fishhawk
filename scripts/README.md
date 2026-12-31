@@ -1468,14 +1468,16 @@ The freshness check rejects obsolete inputs when each publisher runs.
 
 `scripts/ci-test-leg` is the partition behind CI's `go-test` matrix. CI used
 to run `scripts/test coverage` (every module, serially, on one 4-vCPU runner,
-~15-20 min); it now runs eight legs in parallel and a `go-coverage` job merges
+~15-20 min); it now runs ten legs in parallel and a `go-coverage` job merges
 their profiles and applies the same `--threshold 80 --exclude '/db/'` gate.
 
 | Leg | Tests |
 |---|---|
 | `backend-mcp` | `backend/internal/mcpserver` |
-| `backend-server-a` | `backend/internal/server`, `-run '^Test[A-LNO]'` |
-| `backend-server-b` | `backend/internal/server`, `-skip '^Test[A-LNO]'` |
+| `backend-server-a` | `backend/internal/server`, `-run '^Test[AN-R]'` |
+| `backend-server-b` | `backend/internal/server`, `-run '^Test[BCT-V]'` |
+| `backend-server-c` | `backend/internal/server`, `-run '^Test[D-M]'` |
+| `backend-server-d` | `backend/internal/server`, `-skip` of all these letters: every other test |
 | `backend-storage` | `backend/internal/{postgres,integration/mcp}` |
 | `backend-rest` | every other `backend` package |
 | `runner-main-a` | `runner/cmd/fishhawk-runner`, `-run '^TestRun'` |
@@ -1485,27 +1487,32 @@ their profiles and applies the same `--threshold 80 --exclude '/db/'` gate.
 **Complete by construction.** `backend-rest` and `rest` are COMPUTED from
 `go list` / `go.work` minus the fixed parts, so a new package or a new module
 lands in a leg with no edit. `-run X` / `-skip X` of one regex are exact
-complements, so the two halves of `fishhawk-runner` or `server` never drop or
+complements, so the two halves of `fishhawk-runner` never drop or
 double-run a top-level test, example or fuzz seed (package setup and any
-`TestMain` run in both); their shared blocks are merged by `check-coverage.py`
+`TestMain` run in both). `server` has four parts: three `-run ^Test[letters]`
+without a common letter, and one `-skip` of exactly those letters, which takes
+every other name, also one added later. The blocks that parts share are merged by `check-coverage.py`
 ([#3881](#merging-overlapping-profiles-3881)), so the denominator counts each
 statement once. `^TestRun` was picked from measured per-test times (~52/48).
-`^Test[A-LNO]` splits `server` ~47/53 (486 s and 541 s of package time in CI run
-51805361384, against 857 s unsplit). It was split because the single leg reached
-Go's 20m package timeout ([#5802](https://github.com/kuhlman-labs/fishhawk/issues/5802)).
+`server` was split because the single leg reached Go's 20m package timeout
+([#5802](https://github.com/kuhlman-labs/fishhawk/issues/5802)), and went from two
+legs to four when the slower half took up to 1,087 s
+([#6731](https://github.com/kuhlman-labs/fishhawk/issues/6731)). Per-test times
+measured on 2026-12-31 give each of the four 24 to 26 % of the package.
 
 **A split changes which test runs last.** Tests that leave process-global state
-behind can pass in the whole package and fail in one half. Restore it in
+behind can pass in the whole package and fail in one part. Restore it in
 `t.Cleanup`, as `restoreProviderAfter` does for the `workmgmt` provider registry.
 
 **Proven, not assumed.** `--check-partition` fails closed when a package is
 tested by no leg, a leg names a package that does not exist, a package is
-claimed twice by anything other than a `-run X`/`-skip X` pair of one regex, or
-only one half of such a pair is claimed (#5802); `go-coverage`
+claimed twice by anything other than a `-run X`/`-skip X` pair of one regex or
+a complete split by letters (#6731), a part of such a split is missing (#5802),
+or a leg has arguments other than `-v`, `-run X` and `-skip X` without a `/`; `go-coverage`
 runs it before the gate, and also fails when a leg in `--list` delivered no
 profiles (a leg added to the script but not to the YAML matrix). Each failure
 branch was reddened by mutation when the script landed, and
-`test-ci-workflows.py` keeps the split-pair mutations as a standing test.
+`test-ci-workflows.py` keeps the split mutations as a standing test.
 
 **Same environment as `scripts/test`.** The script sources `scripts/test`
 lib-only (`FISHHAWK_TEST_LIB_ONLY=1`), so every leg gets the `GIT_CONFIG_*`
@@ -1542,8 +1549,8 @@ scripts/ci-test-leg rest /tmp/profiles     # run one leg locally
 scripts/ci-test-leg --patch-coverage origin/main /tmp/profiles/*.out  # CI's patch gate
 ```
 
-Rebalancing is a one-line change to `HEAVY_BACKEND`, `SERVER_SPLIT` or
-`RUNNER_SPLIT`, plus the YAML matrix only when a leg is added or removed.
+Rebalancing is a small change to `HEAVY_BACKEND`, `RUNNER_SPLIT` or the letters in
+`SERVER_A`, `SERVER_B` and `SERVER_C`, plus the YAML matrix only when a leg is added or removed.
 
 ## Gate image: `verify --no-tests` and `--in-gate-image` (E51.17 / [#3966](https://github.com/kuhlman-labs/fishhawk/issues/3966))
 
@@ -2538,8 +2545,8 @@ retries, revives or dispatches.
 
 ### `post-merge` and `reload`
 
-`scripts/dev post-merge [<issue>] [--start-deps]` is the one-step full per-PR
-post-merge walk: it `git pull --ff-only origin main` (a diverged local main
+`scripts/dev post-merge [<issue>] [--expect <commit>] [--start-deps] [--force]`
+is the one-step full per-PR post-merge walk: it `git pull --ff-only origin main` (a diverged local main
 fails loud rather than landing a merge commit), prunes the merged local branch
 via `scripts/cleanup-merged` (reused, not reimplemented — it deletes only
 ancestors of `origin/main`, never `main`), trims the host Go build cache when its
@@ -2558,6 +2565,31 @@ its `git pull` would strand, or a review round a restart would lose — one the
 next boot would not re-dispatch, #4077), or answers that check with an undecided
 HTTP 503 (ADR-140 D7, #5047); `--force` overrides both guards (see "Live-run guard
 for reload / post-merge" and "Restart-blocker guard for reload / post-merge" below).
+
+#### An expected commit: `--expect` (#6683)
+
+Without it, `post-merge` takes whatever `origin/main` is when it pulls. With
+`--expect <commit>` (all 40 digits) it installs the commit that was checked, or
+stops:
+
+1. Before the dispatcher is paused, it checks the checkout and compares. It exits
+   1 and names the reason if it is run outside the checkout it builds, if that has
+   local changes (untracked files too, ignored ones not), if the fetch fails, if
+   `origin/main` is another commit, or if local `main` cannot be fast-forwarded.
+   At most the fetch has happened.
+2. After the guards it runs `git merge --ff-only <commit>` instead of the pull.
+   There is no second fetch, so a merge that lands in between does not get in.
+3. The re-executed copy gets the same arguments and checks `HEAD` again before it
+   goes on. `cleanup-merged` runs with `--no-fetch`.
+4. `reload` checks the branch, `HEAD` and local changes once more right before the
+   teardown. A refusal after the quiesce restarts the dispatcher.
+
+git cannot lock the checkout: a change by another session during the build itself
+is not seen.
+
+`--expect` is not passed on to `reload`. `post-merge` refuses an argument it does
+not know with exit 2, because an ignored typing error in `--expect` would leave
+the walk unprotected. Pins: `scripts/test-dev` PM-X1–PM-X12.
 
 #### Re-exec of a pulled `scripts/dev` (#5224)
 
@@ -2649,6 +2681,57 @@ scan: pause, drain, stopped (ADR-104 Q5). A runner its last tick spawned is
 therefore caught by the scan instead of racing the teardown. A guard refusal
 restarts the dispatcher the command stopped, and the `up` at the end of every
 reload restarts it on the rebuilt `fishhawk-mcp`. See "Host dispatcher" below.
+
+### The environment of fishhawkd, the TLS proxy and the relay (#6682)
+
+These processes outlive the shell that starts them. Started from an agent
+session or a CI job, they used to inherit its variables, and so did everything
+that fishhawkd starts. They now get an allowlist. `scripts/dev` itself, `go
+build` and docker keep the shell's full environment, and the host dispatcher has
+its own list (below).
+
+fishhawkd, and `fishhawkd migrate up` before it, get:
+
+| Source | What |
+|---|---|
+| `.env` | every name it assigns, whatever it is called. `.env` goes before the shell, as before. A line such as `: ${X:=1}` that keeps the shell's `X` does not assign it |
+| `scripts/dev` | what it sets for the server: start nonce, web directory, trace store, host capacity and group limits |
+| Shell, by name | `_CHILD_ENV_BASICS` (paths, locale, proxies, CA files), `_CHILD_ENV_SERVER` (what the review adapters, `go`, docker and MCP-route runners need), `_CHILD_ENV_POSTGRES` (what a database address leaves open), the dispatcher's `_HD_ENV_PASSTHROUGH` (fishhawkd's MCP route can start runners), the trace-store names, and the names in `FISHHAWKD_REVIEWER_ENV_PASSTHROUGH` |
+| Shell, by family | `FISHHAWKD_*`, `OTEL_*`, `FISHHAWK_AGENT_ENV_*`, `FISHHAWK_ACCEPTANCE_ENV_*`, `FISHHAWK_ACCEPTANCE_PROVISIONER_*` |
+
+Two names never reach it, even from `.env`: `FISHHAWK_HUMAN_TOKEN` and
+`FISHHAWK_DEV_HOST_DISPATCH_TOKEN`. fishhawkd reads neither. Two consents count
+only from the shell that starts `scripts/dev`, never from `.env`:
+`FISHHAWK_ACCEPTANCE_CODEX_CHATGPT` (ADR-172, and not beside a CI marker) and
+`FISHHAWK_RUNNER_SPEC_PROVISIONERS` (ADR-161 D4).
+
+A runner-side credential in the shell, such as `FISHHAWK_GITLAB_TOKEN`, does not
+pass (fishhawkd's own, `FISHHAWKD_*`, do), unless `FISHHAWKD_REVIEWER_ENV_PASSTHROUGH` names it. If an MCP-route
+runner needs it, assign it in `.env`. A secret whose variable name comes from
+configuration must be there too, because fishhawkd reads it from its own
+environment: that of a deploy trigger, and each `secret_env` in
+`FISHHAWKD_ALERT_SOURCES_FILE`.
+
+The TLS proxy and the relay get `_CHILD_ENV_BASICS` only: no token or key from
+`.env`, but the proxy variables, so also a password inside a proxy URL. A line in
+`.env` cannot add a name for them. If a version manager's `smee` or `caddy` needs
+more, point `FISHHAWK_DEV_SMEE_BIN` or `FISHHAWK_DEV_TLS_PROXY_BIN` at a wrapper.
+
+**When something is missing.** `up` prints the names it left out, never a value.
+A `reload` prints them before it stops the old server. Each start also adds a
+line with the time and the names to `logs/fishhawkd-env.log`, so look there first
+when a run or a reviewer suddenly lacks a variable. Names that look like settings
+(`FISHHAWK_*`, `AWS_*`) get a warning as well. The remedy is a line in `.env`,
+except for the two consents. Nothing is refused.
+
+To see which names `.env` assigns, `_child_env_snapshot` loads it once more in a
+subshell and lets only names out. So `.env` must stay free of side effects, and a condition in it must not ask
+another program for a variable of the shell (`printenv CI`), or depend on
+something that changes between two loads, such as the branch or a variable that
+`.env` itself sets further down.
+
+Pins: `scripts/test-dev` CE1–CE11. They start the real `up` and `reload` with stub
+children and read the environment those received.
 
 ### Host dispatcher (E88.3 / [#4527](https://github.com/kuhlman-labs/fishhawk/issues/4527), ADR-104)
 
@@ -3705,10 +3788,11 @@ id could not be read reads `pid <pid> (run id unreadable)`.
   has no meaning for `--force`), then calls the guard **before `cmd_down`** — so
   the refusal is structurally ahead of the stop. Its full order is the
   `--when-quiet` wait when requested (the host dispatcher paused throughout),
-  the bounded registration probe (#4875), the host dispatcher quiesce, a fresh
-  live-run guard, a fresh restart-blocker guard, then the teardown. The probe
-  runs first so a slow one cannot widen the window between the final scan and the
-  teardown.
+  the bounded registration probe (#4875), the report on fishhawkd's environment
+  (#6682), the host dispatcher quiesce, a fresh live-run guard, a fresh
+  restart-blocker guard, the check of `post-merge --expect` when it was given,
+  then the teardown. The probe and the report run first so a slow one cannot
+  widen the window between the final scan and the teardown.
 - `cmd_post_merge` calls the guard at its top, after only the host dispatcher
   quiesce and before `git checkout main` / `git pull --ff-only` /
   `scripts/cleanup-merged`, so a refusal never leaves local git state
@@ -4039,7 +4123,9 @@ stage. `--force` never bypasses it. The scan is a sample: a build that starts a
 second after it is not seen, and the age floor is what makes that harmless (a
 new build only touches fresh entries or refreshes old ones). The trim also
 refuses a directory whose `README` lacks Go's marker sentence (`cached build
-artifacts from the Go build system`).
+artifacts from the Go build system`). A `scripts/dev` that a test sourced, or one
+in a repository without a `go.work`, trims only a cache below the temp directory
+(`_gocache_trim_allowed`, GC-n), so not the usual one of the host.
 
 **Knobs** (`.env`, documented in `.env.example`):
 
@@ -5057,9 +5143,14 @@ The session is served fishhawkd's watch-fenced HTTP `/mcp` route, never a
 stdio `fishhawk-mcp`. The server's `/mcp` gate (`authorizeWatchMCPTool`)
 refuses any tool outside `watchseat.Tools()` with 403 `watch_tool_forbidden`
 before it builds a registry, and none of the nine table tools takes a local
-path (`fishhawk_all_stop` answers `watch_verb_unavailable` until #6186). The
-launcher is an operator convenience inside ADR-151's grant and creates no new
-authority: it neither attaches nor retires a seat.
+path. The launcher already pre-approves `fishhawk_all_stop`. The server
+requires the `all_stop` grant, the seat's exact repository and `read:runs`
+for status or `write:runs` for engage and release. The launcher neither
+attaches nor retires a seat. Only the owning generation releases as watch.
+Engagement and expiry while still engaged alert the captain. Expired stops
+still block admission. After a timeout or lost connection read status before
+deciding whether to repeat. See [the operating model](../docs/OPERATING_MODEL.md#11-the-officer-of-the-watch)
+for lease refusals and notice visibility.
 
 ### Requirements
 
@@ -6300,8 +6391,8 @@ it cannot resolve the repo root or `site/` is absent.
 
 `scripts/is-run-agent [DIR]` prints `operator` (exit 0) or
 `run-agent: <reason>` (exit 10). The agent skills that stop services,
-delete state or change operator tokens
-(`.agents/skills/{teardown-local,dev-clean,sync-main,deploy-local,token-migrate}`)
+delete state, change operator tokens or publish under a person's name
+(`.agents/skills/{teardown-local,dev-clean,sync-main,deploy-local,token-migrate,human-led-pr}`)
 run it first and stop on a non-zero exit, because their confirmation steps
 need a human and an unattended runner agent has none (#3938). It is the one
 shared definition of a run agent, so a new runner agent tree is a one-line

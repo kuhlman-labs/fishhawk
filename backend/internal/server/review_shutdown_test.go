@@ -766,7 +766,7 @@ func TestGatingRoundLostByRestart_Modes(t *testing.T) {
 			if tc.closed {
 				s.reviewers.closeAndCancel()
 			}
-			lost, err := s.gatingRoundLostByRestart(context.Background(), runID, implementReviewKind(), stageID, head)
+			lost, err := s.gatingRoundLostByRestart(context.Background(), runID, implementReviewKind(), stageID, head, "")
 			if err != nil {
 				t.Fatalf("gatingRoundLostByRestart: %v", err)
 			}
@@ -785,7 +785,7 @@ func TestGatingRoundLostByRestart_Modes(t *testing.T) {
 		runID, stageID := uuid.New(), uuid.New()
 		seedRoundRow(t, au, runID, &stageID, "plan_review_started", 10, beforeBoot,
 			planreview.ReviewStartedPayload{ConfiguredAgents: 1, Authority: planreview.AuthorityGating})
-		if !s.planRoundLost(context.Background(), runID, stageID) {
+		if !s.planRoundLost(context.Background(), runID, stageID, uuid.New()) {
 			t.Fatal("a prior-process gating plan round with no terminal is lost")
 		}
 	})
@@ -811,13 +811,13 @@ func TestGatingRoundLostByRestart_Modes(t *testing.T) {
 			seedRoundRow(t, au, runID, &stageID, "plan_review_started", 10, beforeBoot,
 				planreview.ReviewStartedPayload{ConfiguredAgents: 1, Authority: planreview.AuthorityGating})
 			tc.fault(au, runID, stageID)
-			if _, err := s.gatingRoundLostByRestart(context.Background(), runID, implementReviewKind(), stageID, head); err == nil {
+			if _, err := s.gatingRoundLostByRestart(context.Background(), runID, implementReviewKind(), stageID, head, ""); err == nil {
 				t.Fatal("gatingRoundLostByRestart swallowed the fault")
 			}
 			if !s.sameHeadGatingRoundLost(context.Background(), runID, stageID, head) {
 				t.Error("sameHeadGatingRoundLost must fail closed")
 			}
-			if tc.name == "read_error" && !s.planRoundLost(context.Background(), runID, stageID) {
+			if tc.name == "read_error" && !s.planRoundLost(context.Background(), runID, stageID, uuid.New()) {
 				t.Error("planRoundLost must fail closed")
 			}
 		})
@@ -1488,7 +1488,9 @@ func newPGEdgeSeam(t *testing.T) *pgEdgeSeam {
 		t.Fatal("setup: the postgres repository lacks the guarded edge")
 	}
 	s := &pgEdgeSeam{pool: pool, repo: repo, guarded: guarded, auditR: audit.NewPostgresRepository(pool)}
-	s.runID, _ = seedPGReviewRun(t, repo)
+	runID, planStage := seedPGReviewRun(t, repo)
+	finishPlan(t, repo, planStage)
+	s.runID = runID
 	s.stageID, s.attempt = s.addRunningStage(t, 1)
 	return s
 }

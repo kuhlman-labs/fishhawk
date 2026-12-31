@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ const (
 
 // Match the whole pgx trace. A premature ALTER followed by a perfect
 // rollback would be invisible even to the independent xmin snapshots.
-func refusalTrace(t *testing.T, a *driverTrial, last, recheck string) {
+func refusalTrace(t traceReporter, a *driverTrial, last, recheck string) {
 	t.Helper()
 	want := []string{sessionQuery}
 	if last != "startup" {
@@ -65,12 +66,12 @@ func refusalTrace(t *testing.T, a *driverTrial, last, recheck string) {
 		}
 	}
 	for i, q := range a.queries {
-		if i >= len(want) || q != want[i] || a.deadlines[i].IsZero() {
-			t.Fatalf("unexpected or unbounded statement %d: %.65q, expected stop at %.45q", i+1, q, last)
+		if i >= len(want) || q != want[i] || a.deadlineAt(i).IsZero() {
+			t.Fatalf("unexpected or unbounded statement %d: %.65q, expected stop at %.45q, %s", i+1, q, last, a.completed.Load())
 		}
 	}
 	if len(a.queries) != len(want) {
-		t.Fatalf("stopped after %d statements, want %d through %.45q", len(a.queries), len(want), last)
+		t.Fatalf("stopped after %d statements, want %d through %.45q, %s", len(a.queries), len(want), last, a.completed.Load())
 	}
 }
 
@@ -86,8 +87,8 @@ func requireDenied(t *testing.T, a *driverTrial, r result, err error, problem st
 	t.Helper()
 	if a.auth.claims.Load() != claims || a.auth.grants.Load() != grants || a.auth.reads.Load() != 0 ||
 		a.b != nil || a.dials.Load() != 0 || len(a.queries) != 0 || r != (result{Outcome: refused}) {
-		t.Fatalf("claim boundary crossed: claims=%d grants=%d reads=%d dials=%d SQL=%d outcome=%s",
-			a.auth.claims.Load(), a.auth.grants.Load(), a.auth.reads.Load(), a.dials.Load(), len(a.queries), r.Outcome)
+		t.Fatalf("claim boundary crossed: claims=%d grants=%d reads=%d dials=%d SQL=%d, %s",
+			a.auth.claims.Load(), a.auth.grants.Load(), a.auth.reads.Load(), a.dials.Load(), len(a.queries), a.completed.Load())
 	}
 	requireOutcome(t, r, err, refused, "claim: "+problem)
 }
@@ -121,7 +122,7 @@ func checkRefusal(t *testing.T, db *fixture, a *driverTrial, problem, last strin
 		reads = 1
 	}
 	if a.auth.reads.Load() != reads {
-		t.Fatalf("authority rechecks=%d, want %d", a.auth.reads.Load(), reads)
+		t.Fatalf("authority rechecks=%d, want %d, %s", a.auth.reads.Load(), reads, a.completed.Load())
 	}
 }
 
@@ -299,7 +300,7 @@ func refusalProofs(t *testing.T, db *fixture) {
 			before := snapshot(t, db)
 			r, err := a.run(t.Context())
 			refusalTrace(t, a, sessionQuery, sessionQuery)
-			requireSessionExit(t, db, &ownerSession{budget: a.b, identity: a.id})
+			requireSessionExit(t, db, a.exitSession(t))
 			requireLocks(t, db.reader, a.id.PID)
 			before.requireChanges(t, snapshot(t, db))
 			requireOutcome(t, r, err, aborted, "preflight: authority recheck failed")
@@ -430,14 +431,16 @@ func refusalDatabase(t *testing.T) {
 		}
 		checkRefusal(t, db, a, "preflight: "+wantRelease, sessionQuery)
 	})
-	for _, level := range []string{"read uncommitted", "repeatable read", "serializable"} {
-		t.Run("isolation/"+level, func(t *testing.T) {
-			db := newFixture(t)
-			a := newDriverTrial(t, db)
-			a.dsn = migrationURL(t, db) + "&default_transaction_isolation=" + strings.ReplaceAll(level, " ", "%20")
-			checkRefusal(t, db, a, "connect: cutover requires read committed", "startup")
-		})
-	}
+	t.Run("isolation", func(t *testing.T) {
+		db := newFixture(t)
+		for _, level := range []string{"read uncommitted", "repeatable read", "serializable"} {
+			t.Run(level, func(t *testing.T) {
+				a := newDriverTrial(t, db)
+				a.dsn = migrationURL(t, db) + "&default_transaction_isolation=" + strings.ReplaceAll(level, " ", "%20")
+				checkRefusal(t, db, a, "connect: cutover requires read committed", "startup")
+			})
+		}
+	})
 	for _, probe := range barrierProbes() {
 		t.Run("evidence/"+probe.table, func(t *testing.T) {
 			db := newFixture(t)
@@ -498,44 +501,52 @@ func commitDrift(t *testing.T, db *fixture, tc relationDrift) {
 }
 
 func refusalDrifts(t *testing.T) {
-	for _, group := range []struct {
-		projection catalogProjection
-		cases      []relationDrift
-	}{
-		{relations, relationDrifts(t, false)},
-		{keys, keyDrifts(false)},
-		{tracking, trackingDrifts(false)},
-	} {
-		for _, tc := range group.cases {
-			t.Run(group.projection.name+"/"+tc.name, func(t *testing.T) {
-				db := newFixture(t)
-				if tc.name == "filtered-owner" {
-					// SET LOCAL ROLE in the producer ends on COMMIT. Use a
-					// genuine filtered login for this independent session.
-					owner := restrictedOwner(t, db, false)
-					if !value[bool](t, owner.reader, tc.witness) {
-						t.Fatal("owner is not filtered")
-					}
-					checkRefusal(t, db, newDriverTrial(t, owner), "preflight: filtered cutover evidence", "row_security_active")
-					return
-				}
-				commitDrift(t, db, tc)
-				a := newDriverTrial(t, db)
-				if tc.want == "" {
-					publishAttempt(t, db, a, false)
-					return
-				}
-				switch tc.name {
-				case "missing":
-					checkRefusal(t, db, a, "acquire: cutover lock failed: "+clockLock, clockLock)
-				case "replaced", "unlogged":
-					checkRefusal(t, db, a, "preflight: "+wantLocked, lockedHeapsQuery)
-				default:
-					p, problem := firstMismatch(group.projection, tc)
-					checkRefusal(t, db, a, "preflight: cutover "+p.name+": "+problem, p.query)
-				}
-			})
+	var live driftCounter
+	var dispatched atomic.Int32
+	err := dispatchDrifts(refusalCases(t), func(job refusalDrift, serial bool) {
+		t.Run(job.name(), func(t *testing.T) {
+			// Count only children selected by -run.
+			dispatched.Add(1)
+			t.Cleanup(live.enter(serial))
+			runRefusalDrift(t, job)
+		})
+	})
+	if err != nil {
+		t.Error(err)
+	}
+	t.Logf("drift cases=%d active=%d peak=%d", live.seen, live.active, live.peak)
+	if err := live.check(int(dispatched.Load())); err != nil {
+		t.Error(err)
+	}
+}
+
+func runRefusalDrift(t *testing.T, job refusalDrift) {
+	tc := job.tc
+	db := newFixture(t)
+	if tc.name == "filtered-owner" {
+		// SET LOCAL ROLE in the producer ends on COMMIT. Use a
+		// genuine filtered login for this independent session.
+		owner := restrictedOwner(t, db, false)
+		if !value[bool](t, owner.reader, tc.witness) {
+			t.Fatal("owner is not filtered")
 		}
+		checkRefusal(t, db, newDriverTrial(t, owner), "preflight: filtered cutover evidence", "row_security_active")
+		return
+	}
+	commitDrift(t, db, tc)
+	a := newDriverTrial(t, db)
+	if tc.want == "" {
+		publishAttempt(t, db, a, false)
+		return
+	}
+	switch tc.name {
+	case "missing":
+		checkRefusal(t, db, a, "acquire: cutover lock failed: "+clockLock, clockLock)
+	case "replaced", "unlogged":
+		checkRefusal(t, db, a, "preflight: "+wantLocked, lockedHeapsQuery)
+	default:
+		p, problem := firstMismatch(job.projection, tc)
+		checkRefusal(t, db, a, "preflight: cutover "+p.name+": "+problem, p.query)
 	}
 }
 
@@ -838,7 +849,7 @@ func raceAttempt(t *testing.T) {
 	}
 	requireDenied(t, lose.a, lose.r, lose.err, "authority claim failed", 1, 0)
 	if !win.reserved {
-		t.Fatal("dial before durable exclusive consumption")
+		t.Fatalf("dial before durable exclusive consumption: %s", win.a.completed.Load())
 	}
 	requireOutcome(t, win.r, win.err, committed, "")
 	requirePublication(t, db, win.a, win.r, lower, before)

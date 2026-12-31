@@ -71,6 +71,9 @@ func (f *fakeApprovalRepo) Submit(_ context.Context, p approval.SubmitParams) (*
 		Surface:         p.Surface,
 		SubmittedAt:     time.Now().UTC(),
 	}
+	if p.Observed != nil {
+		a.PlanArtifactID = p.Observed.PlanArtifactID
+	}
 	f.all = append(f.all, a)
 	return &approval.SubmitResult{Approval: a, Inserted: true}, nil
 }
@@ -2261,17 +2264,19 @@ func TestSubmitApproval_Approve_FallsOpenWhenStageCheckRepoNil(t *testing.T) {
 
 // seedBudgetPlanArtifact inserts a standard_v1 plan artifact with real content
 // into art for stageID. Uses fakeArtifactRepo.Create so the ListForStage path
-// in loadApprovedPlanForRun finds the decoded plan fields.
+// in loadApprovedPlanForRun finds the decoded plan fields. The plan is of the
+// stage's first attempt.
 func seedBudgetPlanArtifact(t *testing.T, art *fakeArtifactRepo, stageID uuid.UUID, p *plan.Plan) {
 	t.Helper()
 	b, _ := json.Marshal(p)
-	sv := "standard_v1"
+	sv, first := "standard_v1", 1
 	if _, err := art.Create(context.Background(), artifact.CreateParams{
 		StageID:       stageID,
 		Kind:          artifact.KindPlan,
 		SchemaVersion: &sv,
 		Content:       b,
 		ContentHash:   "hash",
+		Execution:     &first,
 	}); err != nil {
 		t.Fatalf("seedBudgetPlanArtifact: %v", err)
 	}
@@ -4106,6 +4111,7 @@ func seedReviewAudit(au *auditFake, runID uuid.UUID, category string, ts time.Ti
 	defer au.mu.Unlock()
 	rid := runID
 	au.seeded = append(au.seeded, &audit.Entry{
+		Sequence:  int64(len(au.seeded) + 1),
 		RunID:     &rid,
 		Category:  category,
 		Timestamp: ts,
@@ -7260,7 +7266,7 @@ func TestAdvanceForDecision_AcceptanceStage_GenericGate(t *testing.T) {
 	rr.mu.Lock()
 	approveStage.Type = run.StageTypeAcceptance
 	rr.mu.Unlock()
-	got, err := s.advanceForDecision(context.Background(), approveStage, approval.DecisionApprove)
+	got, err := s.advanceForDecision(context.Background(), approveStage, approval.DecisionApprove, nil)
 	if err != nil {
 		t.Fatalf("advanceForDecision(approve): %v", err)
 	}
@@ -7273,7 +7279,7 @@ func TestAdvanceForDecision_AcceptanceStage_GenericGate(t *testing.T) {
 	rr.mu.Lock()
 	rejectStage.Type = run.StageTypeAcceptance
 	rr.mu.Unlock()
-	rejected, err := s.advanceForDecision(context.Background(), rejectStage, approval.DecisionReject)
+	rejected, err := s.advanceForDecision(context.Background(), rejectStage, approval.DecisionReject, nil)
 	if err != nil {
 		t.Fatalf("advanceForDecision(reject): %v", err)
 	}
@@ -10656,6 +10662,13 @@ func TestApprovalAudit_NoAmendments_PayloadByteIdentical(t *testing.T) {
 		t.Fatalf("expected an approval_submitted audit entry, got %+v", au.appended)
 	}
 	want := fmt.Sprintf(wantPreChangeAmendlessApprovalPayload, stage.ID.String())
+	// The bound plan's id joined the payload later; take it out of the frozen
+	// comparison.
+	planID, _ := payload["plan_artifact_id"].(string)
+	if planID == "" {
+		t.Error("approval_submitted does not name the plan")
+	}
+	got = []byte(strings.Replace(string(got), `"plan_artifact_id":"`+planID+`",`, "", 1))
 	if string(got) != want {
 		t.Errorf("amendment-less approve payload is not byte-identical to the pre-#2581 shape:\n got %s\nwant %s", got, want)
 	}
@@ -13413,7 +13426,7 @@ func TestSubmitApproval_DecompositionSplitExclusivity_NewestPlanArtifactDecides(
 			stage := rr.seedStage(r.ID, 0, run.StageStateAwaitingApproval)
 			seed(t, art, stage.ID, tc.first, tc.second, tc.firstAt, tc.secondAt)
 
-			w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+			w := submitApproval(t, s, stage.ID, approveNewestPlan(t, s, stage.ID))
 			assertExclusivityRefusedCommitted(t, w, app, rr, au, stage)
 		})
 	}
@@ -13436,7 +13449,7 @@ func TestSubmitApproval_DecompositionSplitExclusivity_NewestPlanArtifactDecides(
 			if v := s.planDecompositionSplitExclusivity(context.Background(), stage); v.refused {
 				t.Fatalf("classifier refused on an older carries-both artifact: %+v", v)
 			}
-			w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+			w := submitApproval(t, s, stage.ID, approveNewestPlan(t, s, stage.ID))
 			if w.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200 (the newest plan carries one field):\n%s", w.Code, w.Body.String())
 			}

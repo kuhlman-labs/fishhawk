@@ -156,11 +156,11 @@ func (m *adE2EMerger) count() int {
 	return m.calls
 }
 
-// adE2ESpawn is one recorded spawn, with the runner environment the
+// adE2ESpawn is one recorded spawn, with the runner arguments and environment the
 // dispatcher composed for it.
 type adE2ESpawn struct {
 	RunID, StageID, StageType string
-	Env                       []string
+	Argv, Env                 []string
 }
 
 // adE2ESpawner is the dispatcher's spawn seam. It records every spawn and, per
@@ -174,13 +174,16 @@ type adE2ESpawner struct {
 	emulate map[string]func(runID, stageID uuid.UUID)
 }
 
-func (s *adE2ESpawner) spawn(_ string, _, env []string, runID, stageID string, _ detachedFailureReporter, _ detachedStageStateProbe) (string, error) {
+func (s *adE2ESpawner) spawn(_ string, argv, env []string, runID, stageID string, _ detachedFailureReporter, _ detachedStageStateProbe) (string, error) {
 	st, err := s.h.runs.GetStage(s.h.ctx, uuid.MustParse(stageID))
 	if err != nil {
 		return "", err
 	}
 	s.mu.Lock()
-	s.spawns = append(s.spawns, adE2ESpawn{RunID: runID, StageID: stageID, StageType: string(st.Type), Env: append([]string(nil), env...)})
+	s.spawns = append(s.spawns, adE2ESpawn{
+		RunID: runID, StageID: stageID, StageType: string(st.Type),
+		Argv: append([]string(nil), argv...), Env: append([]string(nil), env...),
+	})
 	fn := s.emulate[string(st.Type)]
 	s.mu.Unlock()
 	if fn != nil {

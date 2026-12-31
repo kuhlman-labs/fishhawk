@@ -61,6 +61,56 @@ func TestResolveAcceptanceProvisioning(t *testing.T) {
 			t.Errorf("got %+v, want unconfigured", got)
 		}
 	})
+	for _, tc := range []struct {
+		name, declared string
+		hooks          map[string]string
+	}{
+		{"registered", "sandbox", map[string]string{"FISHHAWK_ACCEPTANCE_PROVISIONER_SANDBOX_CMD": "up", acceptancePreviewCmdEnv: "legacy"}},
+		{"unregistered", "sandbox", map[string]string{acceptancePreviewCmdEnv: "legacy"}},
+		{"invalid", "bad-name", map[string]string{acceptancePreviewCmdEnv: "legacy"}},
+		{"none", "none", map[string]string{acceptancePreviewCmdEnv: "legacy"}},
+		{"legacy", "", map[string]string{acceptancePreviewCmdEnv: "legacy"}},
+		{"unconfigured", "", nil},
+	} {
+		t.Run("spec_argv_beats_"+tc.name, func(t *testing.T) {
+			for _, verdict := range []string{"enabled", "not_enabled", "unknown-canary", ""} {
+				st := specProvisionStage(verdict)
+				st.AcceptanceProvisioner = tc.declared
+				var lookups []string
+				got := resolveStageProvisioning(st, "Acme/App", []string{"FISHHAWK_RUNNER_SPEC_PROVISIONERS=1"}, func(k string) string {
+					lookups = append(lookups, k)
+					return tc.hooks[k]
+				})
+				want := resolveAcceptanceProvisioning(mapEnv(tc.hooks), tc.declared)
+				if verdict != "" {
+					entitlement := "not_enabled"
+					if verdict == "enabled" {
+						entitlement = verdict
+					}
+					want = acceptanceProvisioning{Source: "spec_argv", repo: "Acme/App", entitlement: entitlement, supply: "on"}
+				}
+				if got != want || (verdict != "" && len(lookups) != 0) {
+					t.Errorf("verdict %q: got %+v, lookups %v, want %+v", verdict, got, lookups, want)
+				}
+			}
+		})
+	}
+	t.Run("acceptance_only", func(t *testing.T) {
+		other := Stage{Type: "implement", AcceptanceProvisionEntitlement: "enabled", AcceptanceProvisioner: "sandbox"}
+		if isSpecProvisionStage(other) || isSpecProvisionStage(specProvisionStage("")) {
+			t.Error("spec provisioning requires an acceptance row with a verdict")
+		}
+		got := resolveStageProvisioning(other, "Acme/App", nil, func(string) string { t.Fatal("read a hook for implement"); return "" })
+		if got != (acceptanceProvisioning{}) {
+			t.Errorf("non-acceptance resolution = %+v", got)
+		}
+		first := specProvisionStage("not_enabled")
+		first.ID = "first"
+		if !reflect.DeepEqual(firstAcceptanceStage([]Stage{other, first, specProvisionStage("enabled")}), first) ||
+			!reflect.DeepEqual(firstAcceptanceStage([]Stage{other}), Stage{}) {
+			t.Fatal("expected the complete first acceptance stage or zero")
+		}
+	})
 }
 
 // TestResolveAcceptanceProvisioner_MirrorsResolver pins the exported accessor
@@ -196,6 +246,31 @@ func TestAcceptancePreviewAction_NeverRendersCommandText(t *testing.T) {
 			}
 			if strings.Contains(a.Reason, "scripts/dev") {
 				t.Errorf("declared %q: reason names scripts/dev: %q", declared, a.Reason)
+			}
+		}
+	}
+	for _, verdict := range []string{"enabled", "not_enabled", "unknown-canary"} {
+		for _, declared := range []string{"sandbox", "unregistered_one", "bad-name", "none", ""} {
+			for _, hooks := range []map[string]string{env, nil} {
+				st := specProvisionStage(verdict)
+				st.AcceptanceProvisioner = declared
+				prov := resolveStageProvisioning(st, "Acme/App", nil, mapEnv(hooks))
+				a := acceptancePreviewAction(prov, "bad SHA", "", "")
+				entitlement := "not_enabled"
+				if verdict == "enabled" {
+					entitlement = verdict
+				}
+				want := map[string]string{"provisioner_source": "spec_argv", "acceptance_provision_entitlement": entitlement, "runner_supply": "unknown"}
+				if !reflect.DeepEqual(a.Params, want) {
+					t.Errorf("declared %q: params = %v, want %v", declared, a.Params, want)
+				}
+				raw := string(mustMarshal(t, a))
+				for _, forbidden := range []string{sentinel, "unknown-canary", "bad-name", "FISHHAWK_ACCEPTANCE_", "target.provisioner", "_CMD", "register"} {
+					if strings.Contains(raw, forbidden) {
+						t.Errorf("spec preview contains %q: %s", forbidden, raw)
+					}
+				}
+				assertSpecProvisionSetup(t, a.Reason, "Acme/App")
 			}
 		}
 	}
@@ -881,5 +956,98 @@ func TestFoldAcceptancePreviewAdvisory_ByProvisioningSource(t *testing.T) {
 				t.Errorf("provisioner_source = %q, want %q", got, prov.Source)
 			}
 		})
+	}
+}
+
+func specProvisionStage(verdict string) Stage {
+	return Stage{Type: "acceptance", AcceptanceProvisionEntitlement: verdict}
+}
+
+func assertSpecProvisionSetup(t *testing.T, text, repo string) {
+	t.Helper()
+	for _, want := range []string{"target.provision", "FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", repo, "FISHHAWK_RUNNER_SPEC_PROVISIONERS=1", "launcher"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in %q", want, text)
+		}
+	}
+}
+
+func TestSpecProvisionMissingVerdictCompatibility(t *testing.T) {
+	// The server cannot distinguish these on the wire. A later read may
+	// supply the verdict. Without one, keep pinned legacy runs working.
+	for _, name := range []string{"undeclared", "projection_failure"} {
+		t.Run(name, func(t *testing.T) {
+			var st Stage
+			if err := json.Unmarshal([]byte(`{"type":"acceptance"}`), &st); err != nil {
+				t.Fatal(err)
+			}
+			got := resolveStageProvisioning(st, "Acme/App", []string{"FISHHAWK_RUNNER_SPEC_PROVISIONERS=1"}, mapEnv(map[string]string{acceptancePreviewCmdEnv: "legacy"}))
+			if got.Source != "legacy_env" || !got.Registered {
+				t.Errorf("missing both fields: got %+v, want legacy hook", got)
+			}
+		})
+	}
+	for _, verdict := range []string{"null", `""`} {
+		var st Stage
+		if err := json.Unmarshal([]byte(`{"type":"acceptance","acceptance_provisioner":"none","acceptance_provision_entitlement":`+verdict+`}`), &st); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolveStageProvisioning(st, "Acme/App", nil, nil); got.Source != "none" {
+			t.Errorf("wire verdict %s displaced none: %+v", verdict, got)
+		}
+	}
+}
+
+func TestLegacyDispatchDirectory(t *testing.T) {
+	p := resolveStageProvisioning(Stage{Type: "acceptance"}, "Acme/App", nil, mapEnv(map[string]string{acceptancePreviewCmdEnv: "true"}))
+	opts := acceptanceTargetOpts{workingDir: "original/alias", provisioning: p, autoPreview: true}
+	for _, head := range []string{probeExpectedSHA, ""} {
+		adm := &AcceptanceAdmissionResult{NeedsTarget: true, TargetHosts: []string{"preview.invalid"}, ExpectedHeadSHA: head}
+		dir, refusal, _ := (&runResolver{}).checkAcceptanceDispatch(t.Context(), adm, opts)
+		if dir != opts.workingDir || (refusal != nil) != (head == "") {
+			t.Errorf("legacy head=%q dir=%q refusal=%+v", head, dir, refusal)
+		}
+	}
+}
+
+func TestSpecProvisionRemedy(t *testing.T) {
+	advice := specProvisionRemedy("", "")
+	assertSpecProvisionSetup(t, advice, "the run repository")
+	if !strings.Contains(advice, "If live validation") {
+		t.Errorf("expected conditional advice: %q", advice)
+	}
+	if got := specProvisionRemedy("UNKNOWN_CANARY", ""); got != advice {
+		t.Errorf("unknown code reached setup advice: %q", got)
+	}
+}
+
+func TestFoldAcceptancePreviewAdvisory_SpecProvision(t *testing.T) {
+	on := []string{"FISHHAWK_RUNNER_SPEC_PROVISIONERS=1"}
+	for _, tc := range []struct {
+		verdict, supply string
+		env             []string
+		fold            bool
+	}{
+		{"enabled", "on", on, false},
+		{"enabled", "off", []string{}, true},
+		{"not_enabled", "on", on, true},
+		{"enabled", "unknown", nil, true},
+	} {
+		prov := resolveStageProvisioning(specProvisionStage(tc.verdict), "Acme/App", tc.env, nil)
+		na := &NextActions{Actions: []SuggestedAction{{Action: "before"}, acceptanceDispatchAction()}}
+		foldAcceptancePreviewAdvisory(&Run{WorkingDir: "/work"}, prov, "abc1234", na)
+		if !tc.fold {
+			if len(na.Actions) != 2 {
+				t.Errorf("both confirmed: got %+v", na.Actions)
+			}
+			continue
+		}
+		if len(na.Actions) != 3 || na.Actions[1].Action != "run_preview" || na.Actions[2].Action != "fishhawk_dispatch_stage" {
+			t.Fatalf("preview order for %+v: %+v", tc, na.Actions)
+		}
+		p := na.Actions[1].Params
+		if p["runner_supply"] != tc.supply || p["acceptance_provision_entitlement"] != tc.verdict || p["working_dir"] != "/work" || p["expected_head_sha"] != "abc1234" {
+			t.Errorf("wrong preview params for %+v: %v", tc, p)
+		}
 	}
 }

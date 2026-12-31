@@ -730,7 +730,7 @@ Notes:
 - The typed-reply approval path (`+1` / `lgtm` per E17.4) does NOT post its
   own slash reply (`silent=true`) — the user's typed reply *is* the
   acknowledgment. The plan-on-issue comment edit covers the broadcast.
-- **The three cases where the slash-command reply surface deliberately posts
+- **The four cases where the slash-command reply surface deliberately posts
   NOTHING at all**, all refusals on the typed-reply (`silent=true`) channel
   before `Submit`, because a passer-by `+1` should not draw an unsolicited bot
   comment: (1) an over-cap approve comment (E67.24 / #2621; #2583 — the
@@ -750,8 +750,13 @@ Notes:
   `artifact_store_unconfigured` / `artifact_read_failed` /
   `plan_artifact_undecodable` / `no_plan_artifact` (plus `sub_plan_count`
   and `split_phase_count` on `carries_both`, which also appends a
-  `plan_decomposition_with_split_proposal` row with `channel:"issue_comment"`).
-  The standing-in machine record for all three is the `approval_comment_refused`
+  `plan_decomposition_with_split_proposal` row with `channel:"issue_comment"`);
+  (4) a plan-stage approve for which the server cannot tell which plan was
+  read, or whose plan was replaced meanwhile — payload
+  `reason:"plan_binding"` with `cause` ∈ `plan_changed` /
+  `plan_artifact_id_required` / `plan_binding_unverifiable` /
+  `invalid_state_transition` (the stage is not waiting for a decision).
+  The standing-in machine record for all four is the `approval_comment_refused`
   audit category (`Server.writeApprovalCommentRefusedAudit`, also written on
   the non-silent slash variant with `silent:false`, which additionally posts
   the refusal reply) — so the drop is visible in the run record even though
@@ -835,8 +840,8 @@ Notes:
   `plan_review_backstop_elapsed` (ADR-036 / #875), written by the approval
   handler (`server/approvals.go::checkPlanReviewSettled`) when a plan-stage
   approve is allowed because the hard backstop (`ReviewBudget.Cap` ×
-  configured agents, measured from the earliest `plan_review_started`)
-  elapsed before the configured agent reviews all reached a terminal state —
+  configured agents, measured from the round's latest `plan_review_started`,
+  or from the time the plan was stored when that row is missing) elapsed before the configured agent reviews all reached a terminal state —
   is an **internal, degrade-record audit kind, not an issue-comment
   surface**. Nothing in `issuecomment` posts it to the issue thread. Payload:
   `{stage_id, configured_agents, landed_terminal, started_at,
@@ -1087,27 +1092,23 @@ Notes:
   E23.9 never-created case is caught here, the E23.10 wrong-content case is a
   review catch.) Payload `{undelivered_paths, undelivered_count,
   operator_added_count, indeterminate, evaluated_against, history_complete,
-  incomplete_reason, cumulative_base_sha, head_sha}`. Since #3029 the file set is
-  the implement stage's CUMULATIVE committed state (`stage_base..head`, resolved
-  by a second forge compare) rather than the current pass's delta — so a grant
-  delivered by an EARLIER pass of the same stage is no longer reported
-  undelivered. `evaluated_against` is `stage-cumulative` or `this-pass` and
-  `history_complete` its boolean twin; when the cumulative state cannot be
-  established the entry FAILS CLOSED to the per-pass set with
-  `history_complete:false` and a machine `incomplete_reason` (one of
-  `push_ledger_unreadable`, `stage_push_ledger_empty`,
-  `stage_base_sha_unavailable`, `stage_base_equals_head`,
-  `forge_compare_unavailable`, `cumulative_compare_failed`,
-  `cumulative_compare_truncated`), and the reviewer wording downgrades with it.
-  The check is STAGE-scoped: a grant delivered in a DIFFERENT implement stage
-  still fires. Older rows decode with `evaluated_against` empty and
+  incomplete_reason, cumulative_base_sha, head_sha}`. Ordinary stages use the oldest stage push base
+  through the reviewed head (#3029). Decomposed parents use net changes at
+  the consolidated head, including slices and parent fixes (#6044). A later
+  repair compares the integration target ref to the pushed SHA. Parent
+  entries omit `cumulative_base_sha` because no merge-base SHA is known.
+  File-list proof is independent of the displayed patch and its truncation.
+  `evaluated_against` is `stage-cumulative` with `history_complete: true`
+  or `this-pass` with `history_complete: false` and a machine reason.
+  The [reason table](../backend/internal/server/docs/review.md#operator-scope-undelivered-pre-review-signal-1407)
+  includes parentage, round, integration, comparison and empty-inventory gaps.
+  Older rows decode with `evaluated_against` empty and
   `history_complete` false, which is the honest reading — they were computed
   per-pass. Advisory + best-effort — a nil `ScopeAmendmentRepo` or
   a `ListByRun` error contributes nothing and never blocks the review, and the
   entry is written only when the undelivered set is non-empty (an all-delivered
-  commit keeps the prompt byte-identical and emits no entry). The same set is
-  rendered into the implement-review prompt's gate-evidence section as a
-  high-priority `operator_scope_path_undelivered` warning. The complementary
+  parent retains provenance without a miss warning). The prompt reserves
+  high-priority wording for determinate misses on complete evidence. The complementary
   BLOCKING gate for a FULLY-untouched concrete DECLARED scope path is the
   runner's #1151/#1231 scope-completeness park; this signal is the advisory
   pre-review surface for the partial / operator-added case. Listed here only so a

@@ -212,6 +212,15 @@ func (s *Server) HandleApprovalCommand(ctx context.Context, p webhook.ApprovalCo
 	// the verdict reason as cause; a carries-both verdict also appends the
 	// plan_decomposition_with_split_proposal row with channel issue_comment.
 	// The reply-comment channel stays silent.
+	//
+	// A comment cannot name the plan it approves, so it is accepted only while
+	// the stage holds one plan of the current attempt (bindPlanDecision). The
+	// plan is named before the gates below read it.
+	planArtifactID, unbound := s.bindPlanDecision(ctx, stage, decision, nil)
+	if unbound != nil {
+		s.refusePlanBindingComment(ctx, p, stage, subject, decision, silent, unbound)
+		return nil
+	}
 	if decision == approval.DecisionApprove {
 		if v := s.planDecompositionSplitExclusivity(ctx, stage); v.refused {
 			s.appendPlanExclusivityRefusedRow(ctx, stage, v, "issue_comment")
@@ -263,7 +272,20 @@ func (s *Server) HandleApprovalCommand(ctx context.Context, p webhook.ApprovalCo
 		Decision:        decision,
 		Comment:         commentPtr,
 		Surface:         approvalSurfaceForSource(p.Source),
+		Observed:        observedPlanStage(stage, planArtifactID),
 	})
+	var changed *approval.PlanChangedError
+	if errors.As(err, &changed) {
+		s.refusePlanBindingComment(ctx, p, stage, subject, decision, silent,
+			planChangedRefusal(stage.ID, changed.Expected, changed.Newest))
+		return nil
+	}
+	var moved *approval.StageMovedError
+	if errors.As(err, &moved) {
+		s.refusePlanBindingComment(ctx, p, stage, subject, decision, silent,
+			&planBindingRefusal{code: "invalid_state_transition"})
+		return nil
+	}
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelError,
 			"slash-command approval: submit failed",
@@ -290,7 +312,7 @@ func (s *Server) HandleApprovalCommand(ctx context.Context, p webhook.ApprovalCo
 		return nil
 	}
 
-	advanced, err := s.advanceStage(ctx, stage, decision)
+	advanced, err := s.advanceStage(ctx, stage, decision, planArtifactID)
 	if err != nil {
 		// Raced second decision (E50.15 / #2656): the approve advance is a
 		// compare-and-swap anchored on the state this handler observed, so a
@@ -307,6 +329,10 @@ func (s *Server) HandleApprovalCommand(ctx context.Context, p webhook.ApprovalCo
 				slog.String("observed_state", string(sce.Expected)),
 				slog.String("actual_state", string(sce.Actual)))
 			if silent {
+				return nil
+			}
+			if overtakenDecision(err) {
+				s.replyApproval(ctx, p, fmt.Sprintf("@%s: %s.", subject, overtakenDecisionMessage))
 				return nil
 			}
 			s.replyApproval(ctx, p, fmt.Sprintf(
@@ -579,6 +605,22 @@ func planGateRefusedReply(v planGateVerdict, subject string) string {
 	return fmt.Sprintf("Cannot approve (`%s`): %s. Nothing was recorded; the stage is still awaiting approval. (Caller: @%s)", v.code, v.message, subject)
 }
 
+// approvalCommentRefusedReasonPlanBinding is the approval_comment_refused reason
+// for a comment that could not be tied to one plan.
+const approvalCommentRefusedReasonPlanBinding = "plan_binding"
+
+// refusePlanBindingComment records and answers a comment approval that could not
+// be tied to one plan. No approval was recorded.
+func (s *Server) refusePlanBindingComment(ctx context.Context, p webhook.ApprovalCommandParams, stage *run.Stage, subject string, decision approval.Decision, silent bool, ref *planBindingRefusal) {
+	s.writeApprovalCommentRefusedAudit(ctx, stage, subject, decision, p.Source, silent,
+		approvalCommentRefusedReasonPlanBinding, map[string]any{"cause": ref.code})
+	if !silent && ref.code == "invalid_state_transition" {
+		s.replyApproval(ctx, p, fmt.Sprintf("Cannot %s: the plan is not waiting for this decision. Nothing was recorded. (Caller: @%s)", decision, subject))
+	} else if !silent {
+		s.replyApproval(ctx, p, fmt.Sprintf("Cannot %s (`%s`): a comment cannot say which plan it is about, and the server cannot tell. Nothing was recorded. Decide in the dashboard, or with the CLI or MCP tool and the plan's id. (Caller: @%s)", decision, ref.code, subject))
+	}
+}
+
 // planExclusivityRefusalExtra is the approval_comment_refused payload extension
 // for a #5392 exclusivity refusal: the verdict reason as `cause`, plus the
 // counts on a carries-both verdict. The underlying error is never recorded.
@@ -791,6 +833,9 @@ func (s *Server) writeSlashApprovalAudit(ctx context.Context, stage *run.Stage, 
 		"decision": string(app.Decision),
 		"surface":  string(app.Surface),
 		"approver": approver,
+	}
+	if app.PlanArtifactID != nil {
+		auditPayload["plan_artifact_id"] = app.PlanArtifactID.String()
 	}
 	if app.Decision == approval.DecisionReject && comment != "" {
 		auditPayload["rejection_comment"] = comment

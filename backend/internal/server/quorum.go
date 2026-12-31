@@ -307,9 +307,9 @@ func (s *Server) delegatedApproverSubjects(ctx context.Context, runID uuid.UUID)
 //
 // Read-after-write serialization (#1734 — deliberately NOT serialized). This
 // count is a read-after-write: approveStageAs calls ApprovalRepo.Submit
-// (which autocommits the approver's row via approvaldb.New(r.pool) — a
-// pool-backed, single-statement INSERT that commits BEFORE Submit returns) and
-// only THEN calls this count, whose ListForStage runs on the SAME single
+// (which commits the approver's row BEFORE it returns: a single-statement
+// INSERT, or for a decision bound to a plan a short transaction that also locks
+// the stage row) and only THEN calls this count, whose ListForStage runs on the SAME single
 // Postgres primary under READ COMMITTED. PR #1733 deferred a concern that two
 // concurrent approvers could each observe only their own row and stall below
 // quorum. That stall is a temporal contradiction and cannot occur today:
@@ -328,10 +328,8 @@ func (s *Server) delegatedApproverSubjects(ctx context.Context, runID uuid.UUID)
 // would only over-serialize. The safety leg on the two-approvers-reach-quorum
 // path is advanceStage's TransitionStage InvalidTransition guard: a losing /
 // late approve that reaches a stage already off its gate cannot double-advance
-// it (surfaced as an advance-phase error / HTTP 409). NOTE the stale package
-// doc in backend/internal/approval/approval.go still describes a "SELECT FOR
-// UPDATE on the stage row" — the current path holds no such lock; the
-// transition guard is the actual safeguard.
+// it (surfaced as an advance-phase error / HTTP 409). The stage lock that a
+// bound Submit takes is released at its commit and does not cover this count.
 //
 // Invariants a future change MUST preserve to keep this reasoning sound:
 //   - NEVER route this count (ListForStage) through a read-replica / lagging

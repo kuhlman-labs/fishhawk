@@ -963,6 +963,19 @@ var KnownCategories = map[string]struct{}{
 	// ADR-106 registry option B; it takes the mandatory run-bound flag when
 	// #4599 / E89 #4537 lands.
 	"plan_decomposition_with_split_proposal": {},
+	// plan_upload_refused marks a plan upload that was refused because it names an
+	// earlier attempt of the stage, or names none after the first attempt
+	// (server/plan_execution.go). Actor system, INTERNAL: no Notifier method and no
+	// activityCategories entry. Payload {stage_id, reason, sent_attempt,
+	// current_attempt, content_hash, size_bytes}, reason a closed set
+	// {stage_attempt_superseded, stage_attempt_required}; never the upload's text.
+	// Run-bound READABLE: it names only this run's own stage. INTERIM under
+	// ADR-106 like its neighbour above.
+	"plan_upload_refused": {},
+	// trace_upload_refused is the same for a trace upload (server/trace.go). Payload
+	// as above plus variant {raw, redacted}. What the refused runner spent is still
+	// recorded as cost_recorded.
+	"trace_upload_refused": {},
 	// #5392 (HH6) added plan_advisory_sweep_skipped, the note a plan-gate
 	// advisory sweep (scope_precheck, surface_sweep, test_sweep or
 	// scope_regression) appends when it skipped because plan.Parse failed. The
@@ -1004,6 +1017,7 @@ var KnownCategories = map[string]struct{}{
 	"release_publish_partial":                 {}, // #4521: a GitHub Release publish failed at a GitHub write (server/release_publish.go). Payload: tag, step, asset_deleted, asset_replaced, artifact_id, release_url, content_hash. INTERNAL, not an issue-comment surface
 	"release_published":                       {},
 	"repository_all_stop_engaged":             {}, // E116.1 / #5710 (ADR-151 D5; #6185): a human OR a watch seat engaged a repository all stop (allstop.Store.Apply) — run-less GLOBAL-chain row in the engager's partition, keyed by payload.repo; a watch row also carries seat_id, seat_generation and notice_runs (other runs' ids); not decision-bearing and NOT issue-thread activity — INTERNAL, not an issue-comment surface. Carries free-text operator prose (reason), so it is WITHHELD from run-bound readers and watch seats (server/reads.go withholdScopeOverlapFromRunBound), anonymous callers (withholdAllStopFromAnonymous) and callers lacking read:audit (withholdRestrictedAuditWithoutScope), and every UNTENANTED row, whoever the actor, is also WITHHELD from tenanted readers (withholdUntenantedAllStopFromTenanted; #4599 must carry this tenant-partition rule into the registry flag); interim under ADR-106 (#4599 registry flag follow-up; E89 #4537)
+	"repository_all_stop_watch_page":          {}, // #6186 (ADR-151 D5): run-less watch all-stop page history — INTERNAL, outside issue-comment activity. WITHHELD from run-bound readers, watch seats, anonymous callers and callers lacking read:audit regardless of anchor. NULL-account rows withheld from tenanted readers. Keep on rollback, interim under ADR-106 (#4599 registry flag follow-up)
 	"repository_all_stop_released":            {}, // E116.1 / #5710 (ADR-151 D5; #6185): a human OR a watch seat released a stop (allstop.Store.Apply), written into the STOP's partition with release_basis, identity_verified, cross_partition, stop_reason (copied from the stop, so a human release of a watch stop carries the watch's reason), acknowledgment and notice_to; a watch row also carries seat_id, seat_generation, notice_runs and stop_expires_at — run-less GLOBAL-chain row; not decision-bearing and NOT issue-thread activity — INTERNAL, not an issue-comment surface; WITHHELD from run-bound readers, watch seats, anonymous callers and callers lacking read:audit (same deny-list entries), and every UNTENANTED row, whoever the actor, is also WITHHELD from tenanted readers (withholdUntenantedAllStopFromTenanted; #4599 must carry this tenant-partition rule into the registry flag); interim under ADR-106 (#4599 registry flag follow-up; E89 #4537)
 	"review_obligation_checkpoint":            {}, // ADR-140 (#5047) D9: a known-required held-commit report, stored apart from its checkpoint-less pull_request_failed sibling so a reverted backend re-runs the agent (server/review_recovery.go) — INTERNAL resolver hint, not an issue-comment surface; intended run-bound READABLE with a same-run-only payload, and takes the mandatory flag when #4599 lands. This comment and its allow-list test (TestRecoveryCategories_RegisteredAndRunBoundReadable) are INTERIM, not ADR-106 registry option B
 	"review_head_mismatch":                    {}, // #3655: reviewed tree != pushed tree on a success ship (server/pullrequest.go)

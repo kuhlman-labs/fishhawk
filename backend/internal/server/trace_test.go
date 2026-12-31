@@ -43,6 +43,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/defaultbranch"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/fixupobligation"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	forgegitlab "github.com/kuhlman-labs/fishhawk/backend/internal/forge/gitlab"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
@@ -16404,8 +16405,8 @@ func TestReviewedHead_DeltaReReview_ScopesDeltaFiles(t *testing.T) {
 }
 
 // TestReviewedHead_PlanRoundUnchanged: a REAL plan upload's plan_review_started
-// row never carries reviewed_head, so its payload is byte-identical to before
-// A1.7 apart from the #4436 seed_unresolved key: this upload sends no plan seed
+// row never carries reviewed_head. Its payload is the one from before A1.7 plus
+// the id of the reviewed plan and the #4436 seed_unresolved key: this upload sends no plan seed
 // header, so the round records seed_not_recorded.
 func TestReviewedHead_PlanRoundUnchanged(t *testing.T) {
 	rr := newOrchestratorRepo()
@@ -16430,8 +16431,8 @@ func TestReviewedHead_PlanRoundUnchanged(t *testing.T) {
 	if len(raws) != 1 {
 		t.Fatalf("plan_review_started = %d, want 1", len(raws))
 	}
-	if want := `{"configured_agents":2,"authority":"advisory","seed_unresolved":"seed_not_recorded"}`; raws[0] != want {
-		t.Errorf("plan_review_started payload = %s, want byte-identical %s (no reviewed_head)", raws[0], want)
+	if want := `{"authority":"advisory","configured_agents":2,"plan_artifact_id":"` + art.all[0].ID.String() + `","seed_unresolved":"seed_not_recorded"}`; raws[0] != want {
+		t.Errorf("plan_review_started payload = %s, want %s (no reviewed_head)", raws[0], want)
 	}
 }
 
@@ -18793,7 +18794,7 @@ func TestFirstFanInReview_FullDiff(t *testing.T) {
 				}
 			case "rerun_full", "redispatch_full":
 				acc.State = run.StageStatePending
-				pl := advisoryImplementStarted(reviewRoundOriginConsolidated, repairReviewBase, fanInHead)
+				pl := recordedScopeRound()
 				f.appendRow(&sid, "implement_review_started", pl)
 				seq := int64(len(f.au.appended))
 				if name == "rerun_full" {
@@ -19128,5 +19129,625 @@ func TestFirstFanInReview_VerifyAfterRepair(t *testing.T) {
 				t.Fatal("verify-only pass borrowed a repair receipt" + firstFanInDocHint)
 			}
 		})
+	}
+}
+
+// A parent PR has its own artifact, independent of the stage push ledger.
+// Keep every plausible (including stale and too narrow) span reachable.
+type parentScopeForge struct {
+	*firstFanInForge
+	spans  map[string]*forge.ComparePatchResult
+	failed string
+}
+
+func (g *parentScopeForge) ComparePatch(_ context.Context, _ forge.CredentialScope, _ forge.RepoRef, base, head string) (*forge.ComparePatchResult, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	key := base + "..." + head
+	g.reads = append(g.reads, key)
+	result, ok := g.spans[key]
+	if !ok || g.failed == key {
+		return result, fmt.Errorf("compare failed for %s", key)
+	}
+	return result, nil
+}
+
+func (g *parentScopeForge) checkReads(t *testing.T, want ...string) {
+	t.Helper()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !slices.Equal(g.reads, want) {
+		t.Errorf("comparisons %v, want %v", g.reads, want)
+	}
+}
+
+func scopeCompare(paths ...string) *forge.ComparePatchResult {
+	c := &forge.ComparePatchResult{HeadSHA: fanInHead, FilesComplete: true, Files: []forge.ComparePatchFile{}}
+	for _, p := range paths {
+		c.Files = append(c.Files, forge.ComparePatchFile{Status: "modified", Path: p})
+		c.Patch += fmt.Sprintf("diff --git a/%s b/%s\n@@ -0,0 +1 @@\n+hunk-%s\n", p, p, p)
+	}
+	return c
+}
+
+const scopeNet = "release..." + fanInHead
+const scopeDelta = repairPriorHead + "..." + fanInHead
+const scopeClaim = "the net changes at the consolidated head, including slices and parent fixes"
+const scopeDocHint = " (check server/docs/review.md, server/docs/merge.md, prompt and planreview READMEs, docs/issue-comment-surfaces.md and docs/spec/workflow-v2.md)"
+
+func parentScopeFixture(t *testing.T, paths, grants []string) (*fanInFixture, *parentScopeForge, map[string]any) {
+	t.Helper()
+	f, _ := newFanInAcceptanceAheadFixture(t, specImplementAdvisoryReviewers)
+	f.parent.Repo = "coastal/forecast"
+	prURL := "https://github.com/coastal/forecast/pull/31"
+	f.parent.PullRequestURL = &prURL
+	f.s.cfg.DefaultBranch = defaultbranch.Static(repairReviewBase)
+	f.s.cfg.Orchestrator.DefaultBranch = f.s.cfg.DefaultBranch
+	f.s.cfg.TraceStore = nil
+	f.rr.seedRun().DecomposedFrom = &f.parent.ID
+	var ids []string
+	for _, child := range f.rr.runs {
+		if child.DecomposedFrom == nil {
+			continue
+		}
+		i := len(ids)
+		child.SliceIndex = &i
+		child.State = run.StateSucceeded
+		ids = append(ids, child.ID.String())
+		st := f.rr.seedStage(child.ID, 1, run.StageStateSucceeded)
+		st.Type = run.StageTypeImplement
+		seedHeadEntry(f.au, child.ID, &st.ID, "child_pushed", 1, map[string]any{"base_sha": "stale", "head_sha": fmt.Sprint("child", i)})
+	}
+	p := plan.Plan{PlanVersion: "standard_v1", Summary: "forecast", PredictedRuntimeMinutes: 10, PredictedRuntimeConfidence: plan.RuntimeConfidenceMedium}
+	for _, path := range paths {
+		p.Scope.Files = append(p.Scope.Files, plan.ScopeFile{Path: path, Operation: plan.FileOpModify})
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setFanInPlanBytes(t, f, raw)
+	if len(grants) > 0 {
+		f.au.seeded = append(f.au.seeded, makeApproveWithScopeFilesEntry(f.parent.ID, grants))
+	}
+	g := &parentScopeForge{firstFanInForge: f.recordingForge(false, ""), spans: map[string]*forge.ComparePatchResult{
+		scopeDelta: scopeCompare("repair.go"), scopeNet: scopeCompare("net.go"),
+	}}
+	g.tip = fanInHead
+	f.s.cfg.ForgeResolver = func(string) (forge.Forge, error) { return g, nil }
+	t.Cleanup(f.s.waitBackgroundReviews)
+	return f, g, map[string]any{"child_run_ids": ids, "consolidated_branch": f.branch, "base_ref": repairReviewBase, "base_sha": "stale"}
+}
+
+func scopeBlock(t *testing.T, text string) string {
+	t.Helper()
+	_, block, ok := strings.Cut(text, "Declared-scope provenance (")
+	if !ok {
+		t.Error("missing declared-scope provenance" + scopeDocHint)
+		return ""
+	}
+	_, block, _ = strings.Cut(block, "\n\n")
+	block, _, _ = strings.Cut(block, "\n\n")
+	return block
+}
+
+func checkParentScope(t *testing.T, f *fanInFixture, head, reason string, untouched, miss []string) (string, *planreview.ReviewedHead) {
+	t.Helper()
+	f.s.waitBackgroundReviews()
+	prompts := f.reviewerPrompts()
+	if len(prompts) != 1 {
+		t.Fatalf("reviewer calls %d", len(prompts))
+	}
+	text := prompts[0]
+	block := scopeBlock(t, text)
+	if strings.Contains(block, scopeClaim) != (reason == "") || reason != "" && (!strings.Contains(block, "THIS PASS ONLY") || !strings.Contains(block, reason) || !strings.Contains(block, "Integrated delivery could not be verified")) {
+		t.Errorf("wrong history label for reason %q: %s%s", reason, block, scopeDocHint)
+	}
+	var got []string
+	for line := range strings.SplitSeq(block, "\n") {
+		if path, _, ok := strings.Cut(line, " (plan scope, UNTOUCHED"); ok {
+			got = append(got, strings.TrimPrefix(path, "  - "))
+		}
+	}
+	if strings.Count(block, "UNTOUCHED in the evaluated file set") != len(untouched) {
+		t.Errorf("expected %d pass or net qualified plan labels, got %s", len(untouched), block)
+	}
+	if !slices.Equal(got, untouched) {
+		t.Errorf("UNTOUCHED %v, want %v", got, untouched)
+	}
+	rows := getAuditFeed(t, f.s, f.parent.ID, operatorScopeUndeliveredCategory)
+	_, warning, found := strings.Cut(text, "operator_scope_path_undelivered (")
+	if len(miss) == 0 {
+		if found || len(rows) != 0 {
+			t.Errorf("unexpected miss: warning %t, entries %d", found, len(rows))
+		}
+	} else {
+		label, phrase := "stage-cumulative", scopeClaim
+		if reason != "" {
+			label, phrase = "this-pass", "THIS PASS ONLY"
+		}
+		if !found || !strings.Contains(warning, phrase) || !strings.Contains(warning, reason) ||
+			strings.Contains(warning, "HIGH-priority miss") != (reason == "") {
+			t.Errorf("missing %q warning for %q", phrase, reason)
+		}
+		_, listed, _ := strings.Cut(warning, "\n- ")
+		listed, _, _ = strings.Cut(listed, "\n\n")
+		if listed != strings.Join(miss, "\n- ") {
+			t.Errorf("warning paths %q, want %v", listed, miss)
+		}
+		if len(rows) != 1 {
+			t.Errorf("miss entries %d, want 1", len(rows))
+		} else {
+			var m operatorScopeUndeliveredPayload
+			if err := json.Unmarshal(rows[0].Payload, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m.Indeterminate || !slices.Equal(m.UndeliveredPaths, miss) || m.UndeliveredCount != len(miss) || m.EvaluatedAgainst != label || m.HistoryComplete != (reason == "") || m.IncompleteReason != reason || m.HeadSHA != head || bytes.Contains(rows[0].Payload, []byte("cumulative_base_sha")) {
+				t.Errorf("persisted miss = %s, want %s %v reason %q%s", rows[0].Payload, label, miss, reason, scopeDocHint)
+			}
+		}
+	}
+	starts := getAuditFeed(t, f.s, f.parent.ID, "implement_review_started")
+	var pl planreview.ReviewStartedPayload
+	if len(starts) == 0 || json.Unmarshal(starts[len(starts)-1].Payload, &pl) != nil || pl.ReviewedHead == nil || pl.HeadSHA != head {
+		t.Fatalf("bad start %+v", pl)
+	}
+	return text, pl.ReviewedHead
+}
+
+func TestParentScopeProvenance_Consolidated(t *testing.T) {
+	for _, name := range strings.Fields("no_push first_fixup all_touched pinned_tip target_contains_head replay") {
+		t.Run(name, func(t *testing.T) {
+			paths := []string{"slice1.go", "slice2.go"}
+			files := slices.Clone(paths)
+			var untouched, grants, miss []string
+			if name != "all_touched" {
+				untouched = []string{"never.go"}
+				paths = append(paths, untouched...)
+				grants = []string{"grant.go", "missing.go"}
+				miss = grants[1:]
+				files = append(files, "grant.go")
+			}
+			if name == "first_fixup" {
+				files = append(files, "repair.go")
+				paths = append(paths, "repair.go")
+			}
+			f, g, row := parentScopeFixture(t, paths, grants)
+			f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+			key := "release..." + f.branch
+			g.spans[key] = scopeCompare(files...)
+			reads := []string{key}
+			switch name {
+			case "pinned_tip":
+				g.spans[key].HeadSHA = mcvOtherHead
+				g.spans[key].CommitsTruncated = true
+				g.spans[scopeNet] = scopeCompare(files...)
+				g.spans[scopeNet].CommitsTruncated = true
+				g.spans[scopeNet].HeadSHA = mcvOtherHead
+				reads = append(reads, "ref "+f.branch, scopeNet)
+			case "target_contains_head":
+				g.spans[key] = scopeCompare()
+				g.spans[key].HeadSHA = ""
+			}
+			switch name {
+			case "replay":
+				f.appendRow(&f.impl.ID, "implement_review_started", recordedScopeRound())
+				g.spans[scopeNet] = g.spans[key]
+				reads = []string{scopeNet}
+				bootSweep(t, f.s)
+			case "first_fixup":
+				f.appendRow(&f.impl.ID, CategoryStageFixupTriggered, map[string]string{"prior_state": "succeeded"})
+				f.recordFirstRepairPush()
+				f.startRepairReview(false)
+			default:
+				f.dispatch()
+			}
+			f.s.waitBackgroundReviews()
+			g.checkReads(t, reads...)
+			if name == "target_contains_head" {
+				if len(f.reviewerPrompts()) != 0 || f.count("implement_review_started") != 0 {
+					t.Error("no commits ahead must not start first review")
+				}
+				return
+			}
+			text, rh := checkParentScope(t, f, fanInHead, "", untouched, miss)
+			if rh.Status != planreview.ReviewedHeadRecorded || rh.SHA != fanInHead || rh.BaseSHA != "release" || rh.Origin != "consolidated" || rh.Kind != "compare_head" || rh.DiffMode != "full" || !slices.Equal(rh.Files, files) {
+				t.Errorf("full reviewed head %+v", rh)
+			}
+			block := scopeBlock(t, text)
+			if !strings.Contains(block, "Concrete plan paths not listed below are TOUCHED.") {
+				t.Error("missing all-match explanation")
+			}
+			if name == "all_touched" {
+				if !strings.Contains(text, "Correctness on the paths the diff touches (enabled") {
+					t.Error("scope alone suppressed correctness lens")
+				}
+			} else if !strings.Contains(block, "grant.go (folded: approval-add-scope-files)\n") || !strings.Contains(block, "missing.go (folded: approval-add-scope-files) — folded, UNTOUCHED") {
+				t.Errorf("wrong grant classifications %s", block)
+			}
+		})
+	}
+}
+
+type scopeChildFault struct {
+	run.Repository
+	later bool
+}
+
+func (r scopeChildFault) ListRuns(ctx context.Context, q run.ListRunsFilter) ([]*run.Run, error) {
+	if q.DecomposedFrom == nil || q.Limit != 100 {
+		return r.Repository.ListRuns(ctx, q)
+	}
+	if r.later && q.Offset == 0 {
+		page := make([]*run.Run, 100)
+		for i := range page {
+			page[i] = &run.Run{ID: uuid.New(), DecomposedFrom: q.DecomposedFrom}
+		}
+		return page, nil
+	}
+	return nil, errors.New("children unavailable")
+}
+
+type scopeIntegrationFault struct{ audit.Repository }
+
+func (a scopeIntegrationFault) ListForRunByCategory(ctx context.Context, id uuid.UUID, cat string) ([]*audit.Entry, error) {
+	rows, err := a.Repository.ListForRunByCategory(ctx, id, cat)
+	if cat == lineageIntegrationLedgerCategory {
+		return rows, errors.New("integration read failed")
+	}
+	return rows, err
+}
+
+func TestParentScopeProvenance_Incomplete(t *testing.T) {
+	for reason, names := range map[string]string{
+		"parentage_unavailable":          "child_list_error later_child_page_error consolidated_children_missing all_parentage_unknown",
+		"parent_round_unresolved":        "unknown_source legacy_wip conflict_resolution missing_head missing_round_base unresolved_listing",
+		"parent_integration_unavailable": "audit_unwired integration_read_error missing_row stage_row_only malformed_newest missing_base_ref null_base_ref blank_base_ref wrong_branch uncovered_child",
+		"forge_compare_unavailable":      "no_comparer",
+		"cumulative_compare_failed":      "compare_error nil_result empty_result_head mismatched_result_head target_contains_head",
+		"cumulative_compare_truncated":   "full_truncated full_unknown fixup_net_compare_truncated fixup_net_unknown unpinned_commit_cap all_pass_paths_match",
+		"parent_compare_empty":           "full_empty fixup_empty",
+	} {
+		for _, name := range strings.Fields(names) {
+			t.Run(name, func(t *testing.T) {
+				paths, grants := []string{"repair.go", "net.go"}, []string{"missing.go"}
+				if name == "all_pass_paths_match" || name == "all_parentage_unknown" {
+					paths = paths[:1]
+					grants = nil
+				}
+				f, g, row := parentScopeFixture(t, paths, grants)
+				f.recordFirstRepairPush()
+				head := fanInHead
+				src := reviewRoundSource{Origin: reviewRoundOriginFixupPush, BaseSHA: repairPriorHead, FilesComplete: true}
+				if strings.HasPrefix(name, "full_") || slices.Contains([]string{"all_pass_paths_match", "missing_round_base", "unresolved_listing", "consolidated_children_missing"}, name) {
+					src.Origin, src.BaseSHA = reviewRoundOriginConsolidated, "release"
+				}
+				pass := consolidatedReviewDiff(g.spans[scopeDelta])
+				net := g.spans[scopeNet]
+				const integrated = lineageIntegrationLedgerCategory
+				if reason == "parent_integration_unavailable" && !slices.Contains([]string{"missing_row", "stage_row_only"}, name) {
+					f.appendRow(nil, integrated, row)
+					f.au.appended[len(f.au.appended)-1].Timestamp = time.Unix(100, 0)
+				}
+				switch name {
+				case "child_list_error", "later_child_page_error", "all_parentage_unknown":
+					f.s.cfg.RunRepo = scopeChildFault{f.rr, name == "later_child_page_error"}
+				case "consolidated_children_missing":
+					for id, c := range f.rr.runs {
+						if c.DecomposedFrom != nil {
+							delete(f.rr.runs, id)
+						}
+					}
+				case "unknown_source":
+					src = reviewRoundSource{}
+				case "legacy_wip":
+					src.Origin, src.HeadSHA = reviewRoundOriginTrace, "wip"
+				case "conflict_resolution":
+					src.Origin = reviewRoundOriginConflictResolution
+				case "missing_head":
+					head = ""
+				case "missing_round_base":
+					src.BaseSHA = " "
+				case "unresolved_listing":
+					src.HeadUnresolvedReason = reviewedHeadReasonCompareCommitsTruncated
+				case "audit_unwired":
+					f.s.cfg.AuditRepo = nil
+				case "integration_read_error":
+					f.s.cfg.AuditRepo = scopeIntegrationFault{f.au}
+				case "stage_row_only":
+					f.appendRow(&f.impl.ID, integrated, row)
+				case "malformed_newest":
+					// Type error even though decoding continues and a later
+					// valid value for the same key supplies usable coverage.
+					raw, _ := json.Marshal(row)
+					f.appendRow(nil, integrated, json.RawMessage(append([]byte(`{"child_run_ids":42,`), raw[1:]...)))
+				case "missing_base_ref":
+					delete(row, "base_ref")
+				case "null_base_ref":
+					row["base_ref"] = nil
+				case "blank_base_ref":
+					row["base_ref"] = "   "
+				case "wrong_branch":
+					row["consolidated_branch"] = "other"
+				case "uncovered_child":
+					row["child_run_ids"] = row["child_run_ids"].([]string)[:1]
+				case "no_comparer":
+					f.parent.InstallationRef = nil
+					f.s.cfg.GitHub = nil
+				case "compare_error":
+					g.failed = scopeNet
+				case "nil_result":
+					g.spans[scopeNet] = nil
+				case "empty_result_head":
+					net.HeadSHA = ""
+				case "target_contains_head":
+					g.spans[scopeNet] = scopeCompare()
+					g.spans[scopeNet].HeadSHA = ""
+				case "mismatched_result_head":
+					net.HeadSHA = "different"
+				case "full_truncated", "all_pass_paths_match":
+					src.FilesComplete = false
+					pass.PatchTruncated = true
+				case "full_unknown":
+					src.FilesComplete = false
+				case "fixup_net_compare_truncated":
+					net.FilesComplete, net.Truncated = false, true
+				case "fixup_net_unknown":
+					net.FilesComplete = false
+				case "unpinned_commit_cap":
+					net.CommitsTruncated = true
+				case "full_empty":
+					pass = consolidatedReviewDiff(scopeCompare())
+				case "fixup_empty":
+					g.spans[scopeNet] = scopeCompare()
+				}
+				if name != "missing_row" && name != "stage_row_only" && name != "malformed_newest" {
+					f.appendRow(nil, integrated, row)
+				}
+				ctx := withReviewRoundSource(t.Context(), src)
+				if name == "audit_unwired" {
+					ev := f.s.resolveReviewCumulativeEval(ctx, f.parent, f.parent.ID, f.impl.ID, head, pass)
+					if ev.StageCumulative || ev.IncompleteReason != reason || ev.HeadSHA != head || !reflect.DeepEqual(ev.Diff, pass) {
+						t.Errorf("fallback %+v", ev)
+					}
+				} else {
+					f.s.runImplementReviewsForTree(ctx, f.parent.ID, f.impl.ID, pass, nil, head, "", "", nil)
+					untouched := paths[1:]
+					if name == "full_empty" {
+						untouched = paths
+					}
+					checkParentScope(t, f, head, reason, untouched, grants)
+				}
+				if reason == "cumulative_compare_failed" || name == "fixup_empty" || name == "unpinned_commit_cap" || strings.HasPrefix(name, "fixup_net_") {
+					g.checkReads(t, scopeNet)
+				} else {
+					g.checkReads(t)
+				}
+			})
+		}
+	}
+}
+
+// Decode on the real adapter before handing the result to each dispatch
+// path. The display-only loss happens AFTER GitLab proved the file list.
+func scopeAdapterResult(t *testing.T, variant string) *forge.ComparePatchResult {
+	t.Helper()
+	ctx := t.Context()
+	repo := forge.RepoRef{Owner: "coastal", Name: "forecast"}
+	if strings.HasPrefix(variant, "gitlab") {
+		body := "@@ -0,0 +1 @@\n+hidden"
+		if variant == "gitlab_omitted" {
+			body = ""
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v4/projects/42/repository/compare" {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprintf(w, `{"commit":{"id":%q},"commits":[{"id":%q}],"compare_timeout":false,"diffs":[{"old_path":"visible.go","new_path":"visible.go","diff":"@@ -0,0 +1 @@\n+visible"},{"old_path":"grant.go","new_path":"grant.go","diff":%q}]}`, fanInHead, fanInHead, body)
+		}))
+		defer srv.Close()
+		gl := forgegitlab.New(srv.URL, forgegitlab.NewStaticCredentialProvider("token"), forgegitlab.WithHTTPClient(srv.Client()))
+		c, err := gl.ComparePatch(ctx, forge.FromRef("gitlab:42"), repo, "release", fanInHead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if variant == "gitlab_display" {
+			c.Patch, _, _ = strings.Cut(c.Patch, "diff --git a/grant.go")
+			c.Truncated = true
+		}
+		return c
+	}
+	var files []map[string]any
+	for _, path := range []string{"visible.go", "grant.go"} {
+		files = append(files, map[string]any{"filename": path, "status": "modified", "patch": "@@ -0,0 +1 @@\n+visible", "changes": 1})
+	}
+	if variant == "github_oversized" {
+		delete(files[1], "patch")
+	}
+	if variant == "github_cap" {
+		for i := len(files); i < 300; i++ {
+			files = append(files, map[string]any{"filename": fmt.Sprintf("path%d.go", i), "patch": "@@ -0,0 +1 @@\n+edit"})
+		}
+	}
+	payload, err := json.Marshal(map[string]any{"total_commits": 1, "commits": []map[string]string{{"sha": fanInHead}}, "files": files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh, _ := recordingCompareClient(t, string(payload))
+	c, err := gh.ComparePatch(ctx, forge.FromGitHubInstallationID(55), repo, "release", fanInHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if variant == "unknown" {
+		c.FilesComplete = false
+	}
+	return c
+}
+
+func TestParentScopeProvenance_FileList(t *testing.T) {
+	for _, variant := range strings.Fields("complete unknown github_cap github_oversized gitlab_omitted gitlab_display") {
+		for _, mode := range []string{"full", "replay", "fixup"} {
+			t.Run(variant+"/"+mode, func(t *testing.T) {
+				c := scopeAdapterResult(t, variant)
+				c.TruncationReason = "files"
+				complete := variant == "complete" || variant == "github_oversized" || variant == "gitlab_display"
+				truncated := variant == "github_cap" || variant == "github_oversized" || variant == "gitlab_display"
+				if c.FilesComplete != complete || c.Truncated != truncated {
+					t.Errorf("proof=%t truncated=%t", c.FilesComplete, c.Truncated)
+				}
+				f, g, row := parentScopeFixture(t, []string{"visible.go"}, []string{"grant.go", "missing.go"})
+				f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+				g.spans[scopeNet] = c
+				switch mode {
+				case "full":
+					g.spans["release..."+f.branch] = c
+					f.dispatch()
+				case "replay":
+					f.appendRow(&f.impl.ID, "implement_review_started", recordedScopeRound())
+					bootSweep(t, f.s)
+				case "fixup":
+					f.seedLaterParentFixup()
+					f.startRepairReview(false)
+				}
+				reason := ""
+				miss := []string{"missing.go"}
+				var untouched []string
+				if !complete {
+					reason = "cumulative_compare_truncated"
+					if mode == "fixup" {
+						untouched = []string{"visible.go"}
+						miss = []string{"grant.go", "missing.go"}
+					}
+				}
+				text, rh := checkParentScope(t, f, fanInHead, reason, untouched, miss)
+				displayed := truncated && mode != "fixup"
+				rows := getAuditFeed(t, f.s, f.parent.ID, reviewDiffTruncatedCategory)
+				wantRows := 0
+				if displayed {
+					wantRows = 1
+				}
+				if rh.Truncated != displayed || strings.Contains(text, "THE DIFF BELOW IS TRUNCATED") != displayed || len(rows) != wantRows {
+					t.Errorf("display truncation = %t, audit rows %d, want %t and %d", rh.Truncated, len(rows), displayed, wantRows)
+				}
+				if mode == "fixup" {
+					if rh.DiffMode != "delta" || !slices.Equal(rh.Files, []string{"repair.go"}) || strings.Contains(text, "+visible") || !strings.Contains(text, "hunk-repair.go") {
+						t.Error("evaluation leaked into displayed delta")
+					}
+				} else if !strings.Contains(text, "+visible") {
+					t.Error("visible hunk missing")
+				}
+				if displayed && variant != "github_cap" && (!slices.Equal(rh.OmittedFiles, []string{"grant.go"}) || !slices.Equal(rh.PartialFiles, []string{"visible.go"}) || !strings.Contains(text, "grant.go (no hunks shown)") || len(rows) != 1 || !bytes.Contains(rows[0].Payload, []byte("grant.go (no hunks shown)"))) {
+					t.Errorf("omission not retained: %+v", rh)
+				}
+			})
+		}
+	}
+}
+
+// Sub-plans are declarations. Only minted children prove a parent, and a
+// child stays ordinary even if a malformed tree gives it descendants.
+func TestParentScopeProvenance_Ordinary(t *testing.T) {
+	for _, name := range strings.Fields("subplans child empty_ledger all_delivered truncated child_list_error nil_result") {
+		t.Run(name, func(t *testing.T) {
+			f, g, _ := parentScopeFixture(t, []string{"slice.go"}, nil)
+			if name == "child" {
+				parent := uuid.New()
+				f.parent.DecomposedFrom = &parent
+			} else {
+				for id, r := range f.rr.runs {
+					if r.DecomposedFrom != nil {
+						delete(f.rr.runs, id)
+					}
+				}
+			}
+			if name == "subplans" {
+				p := plan.Plan{PlanVersion: "standard_v1", Summary: "forecast", Scope: plan.Scope{Files: []plan.ScopeFile{{Path: "slice.go", Operation: plan.FileOpModify}}},
+					Decomposition: &plan.Decomposition{Rationale: "independent changes", SubPlans: []plan.SubPlanSummary{{Title: "first"}, {Title: "second"}}}}
+				b, err := json.Marshal(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				setFanInPlanBytes(t, f, b)
+			}
+			const span = "oldest..." + fanInHead
+			if name != "empty_ledger" {
+				seedStageCumulativeLedger(f.au, f.parent.ID, f.impl.ID, "oldest", repairPriorHead)
+			}
+			c := scopeCompare("ordinary.go")
+			g.spans[span] = c
+			reason := ""
+			switch name {
+			case "empty_ledger":
+				reason = "stage_push_ledger_empty"
+			case "all_delivered":
+				g.spans[span] = scopeCompare("slice.go")
+			case "nil_result":
+				g.spans[span] = nil
+				reason = "cumulative_compare_failed"
+			case "truncated":
+				c.Truncated = true
+				reason = "cumulative_compare_truncated"
+			case "child_list_error":
+				f.s.cfg.RunRepo = scopeChildFault{f.rr, false}
+				f.au.seeded = append(f.au.seeded, makeApproveWithScopeFilesEntry(f.parent.ID, []string{"missing.go"}))
+				reason = "parentage_unavailable"
+			}
+			ctx := withReviewRoundSource(t.Context(), reviewRoundSource{Origin: reviewRoundOriginFixupPush, BaseSHA: repairPriorHead})
+			f.s.runImplementReviews(ctx, f.parent.ID, f.impl.ID, consolidatedReviewDiff(g.spans[scopeDelta]), nil, fanInHead, nil)
+			f.s.waitBackgroundReviews()
+			if name == "child_list_error" {
+				checkParentScope(t, f, fanInHead, reason, []string{"slice.go"}, []string{"missing.go"})
+				g.checkReads(t)
+				return
+			}
+			if name == "empty_ledger" {
+				g.checkReads(t)
+			} else {
+				g.checkReads(t, span)
+			}
+			prompts := f.reviewerPrompts()
+			if len(prompts) != 1 {
+				t.Fatalf("calls %d", len(prompts))
+			}
+			if name == "all_delivered" {
+				if strings.Contains(prompts[0], "Declared-scope provenance (") || strings.Contains(prompts[0], "operator_scope_path_undelivered (") {
+					t.Error("ordinary all-match changed")
+				}
+				return
+			}
+			label := "- TOUCHED/UNTOUCHED below are evaluated against the STAGE-CUMULATIVE committed file set (every commit this implement stage has pushed), NOT merely this pass's delta."
+			if reason != "" {
+				label = "- TOUCHED/UNTOUCHED below are evaluated against THIS PASS's committed diff ONLY (reason: " + reason + "); earlier passes of this implement stage, if any, were NOT evaluated, so a path labelled UNTOUCHED may have been delivered by a pass this evaluation could not see. Verify against the PR's cumulative base..head diff before raising an untouched label as a finding."
+			}
+			want := label + "\n- plan scope.files: 1 entries\n  - slice.go (plan scope, UNTOUCHED — reviewer judgment: an approved-plan file the commit left unchanged; not machine-classified either way)"
+			if block := scopeBlock(t, prompts[0]); block != want {
+				t.Errorf("ordinary provenance changed: %q%s", block, scopeDocHint)
+			}
+		})
+	}
+}
+
+func TestParentScopeProvenance_UnknownRenameSource(t *testing.T) {
+	f, g, row := parentScopeFixture(t, []string{"old.go"}, []string{"grant.go"})
+	f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+	c := scopeCompare("new.go")
+	c.Files[0].Status = "renamed"
+	g.spans["release..."+f.branch] = c
+	f.dispatch()
+	calls := f.reviewerPrompts()
+	if len(calls) != 1 {
+		t.Fatalf("reviewer calls %d", len(calls))
+	}
+	text := calls[0]
+	block := scopeBlock(t, text)
+	if !strings.Contains(block, scopeClaim) || !strings.Contains(block, "old.go (plan scope — UNTOUCHED label NOT DETERMINABLE") ||
+		strings.Contains(block, "Concrete plan paths not listed below are TOUCHED") || !strings.Contains(text, "Delivery is NOT DETERMINABLE") || strings.Contains(text, "HIGH-priority miss") {
+		t.Error("complete inventory cannot settle a missing rename source")
+	}
+	rows := getAuditFeed(t, f.s, f.parent.ID, operatorScopeUndeliveredCategory)
+	var p operatorScopeUndeliveredPayload
+	if len(rows) != 1 || json.Unmarshal(rows[0].Payload, &p) != nil || !p.HistoryComplete || !p.Indeterminate || !slices.Equal(p.UndeliveredPaths, []string{"grant.go"}) {
+		t.Errorf("expected complete history with indeterminate grant, got %+v", p)
 	}
 }

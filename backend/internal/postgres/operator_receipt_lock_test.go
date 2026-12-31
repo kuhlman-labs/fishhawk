@@ -297,7 +297,7 @@ func (tc opLockCase) check(t *testing.T) {
 }
 
 func TestOperatorReceiptLockTiming(t *testing.T) {
-	for _, tc := range []opLockCase{
+	cases := []opLockCase{
 		{name: "down-drop-runs", parent: "runs"},
 		{name: "late-index", late: true},
 		{name: "down-drop-accounts", parent: "accounts"},
@@ -313,10 +313,12 @@ func TestOperatorReceiptLockTiming(t *testing.T) {
 		{name: "down-statement", statement: 750},
 		{name: "free-up", up: true, free: true},
 		{name: "free-down", free: true},
-	} {
+	}
+	runLockCases(len(cases), func(i int) {
+		tc := cases[i]
 		tc.boundary = receiptBoundary()
 		t.Run(tc.name, tc.check)
-	}
+	})
 }
 
 // L1–6 pin the sampled budgets independently of elapsed time. L7/8

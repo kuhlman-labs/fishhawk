@@ -502,7 +502,7 @@ func TestReviewRedispatchD6Guard_FlagsPlantedViolations(t *testing.T) {
 		{
 			name:  "handler calls the re-dispatch hand-off",
 			ident: "redispatchOrphanedRound",
-			src:   plantedHandler(`_ = s.redispatchOrphanedRound(r.Context(), uuid.Nil, orphanedReviewStages[0], nil, planreview.ReviewStartedPayload{}, 0)`),
+			src:   plantedHandler(`_ = s.redispatchOrphanedRound(r.Context(), uuid.Nil, orphanedReviewStages[0], nil, planreview.ReviewStartedPayload{}, 0, 0)`),
 			site:  handler,
 		},
 		{
@@ -532,7 +532,7 @@ func TestReviewRedispatchD6Guard_FlagsPlantedViolations(t *testing.T) {
 		{
 			name:  "handler calls the re-dispatch goroutine body",
 			ident: "runOrphanedRoundRedispatch",
-			src:   plantedHandler(`s.runOrphanedRoundRedispatch(r.Context(), uuid.Nil, orphanedReviewStages[0], 1, planreview.ReviewStartedPayload{})`),
+			src:   plantedHandler(`s.runOrphanedRoundRedispatch(r.Context(), uuid.Nil, uuid.Nil, orphanedReviewStages[0], 1, planreview.ReviewStartedPayload{}, 0)`),
 			site:  handler,
 		},
 	}
@@ -2770,6 +2770,7 @@ func newPGRouteSeam(t *testing.T, workflowSpec []byte, requiresApproval bool, st
 	if err != nil {
 		t.Fatalf("setup: plan stage: %v", err)
 	}
+	finishPlan(t, realRuns, planStage.ID)
 	version := "standard_v1"
 	if _, err := arts.Create(ctx, artifact.CreateParams{StageID: planStage.ID, Kind: artifact.KindPlan, SchemaVersion: &version, Content: validPlanBytes(t), ContentHash: strings.Repeat("a", 64)}); err != nil {
 		t.Fatalf("setup: plan artifact: %v", err)

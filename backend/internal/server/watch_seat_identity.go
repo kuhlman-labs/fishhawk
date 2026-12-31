@@ -237,9 +237,8 @@ func (s *Server) fenceWatchSeat(w http.ResponseWriter, r *http.Request, id Ident
 	case watchseat.BindingTransport, watchseat.BindingPayload:
 		// Transport: each /mcp tool call is fenced by the tool table and its
 		// REST dial-back by this table. Payload: the handler binds the target.
-		// The live payload entries are the crew-message send
-		// (authorizeWatchSend) and read-one (authorizeCrewRead's watch arm);
-		// every other payload entry is pending until its handler check ships.
+		// Crew send and read-one bind the anchor, stage promotion binds the
+		// stage's run, and watchAllStopRepoBound checks repo in the query or body.
 		return id, true
 	default:
 		s.refuseWatch(w, r, id, seat, http.StatusForbidden, "watch_route_forbidden",
@@ -368,7 +367,13 @@ func (s *Server) appendWatchRefusal(r *http.Request, subject string, seat *watch
 	}
 	payload, _ := json.Marshal(body)
 	actor := audit.ActorAgent
-	if _, err := s.cfg.AuditRepo.AppendGlobalChained(context.WithoutCancel(r.Context()), audit.GlobalChainAppendParams{
+	ctx := context.WithoutCancel(r.Context())
+	if watchAllStopMutation(r) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, watchAllStopRefusalTimeout)
+		defer cancel()
+	}
+	if _, err := s.cfg.AuditRepo.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
 		Timestamp: time.Now().UTC(), Category: auditWatchActionRefused,
 		ActorKind: &actor, ActorSubject: &subject, Payload: payload,
 		AccountID: parseAccountUUID(accountID),

@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 )
 
 // ReviewStatus is the lifecycle summary the MCP surface derives from the
@@ -144,6 +147,7 @@ func (r *runResolver) decodeReviewVerdicts(ctx context.Context, runID uuid.UUID,
 		if uerr := json.Unmarshal(raw, &review); uerr != nil {
 			continue
 		}
+		review.planArtifactID = planreview.PlanArtifactID(raw)
 		reviews = append(reviews, review)
 	}
 	return reviews, nil
@@ -186,10 +190,11 @@ func (r *runResolver) decodeSkippedReviews(ctx context.Context, runID uuid.UUID,
 			continue
 		}
 		reviews = append(reviews, PlanReview{
-			ReviewerKind: "agent",
-			Authority:    p.Authority,
-			Verdict:      "skipped",
-			Reason:       p.Reason,
+			planArtifactID: planreview.PlanArtifactID(raw),
+			ReviewerKind:   "agent",
+			Authority:      p.Authority,
+			Verdict:        "skipped",
+			Reason:         p.Reason,
 		})
 	}
 	return reviews, nil
@@ -234,11 +239,12 @@ func (r *runResolver) decodeFailedReviews(ctx context.Context, runID uuid.UUID, 
 			continue
 		}
 		reviews = append(reviews, PlanReview{
-			ReviewerKind:  "agent",
-			ReviewerModel: p.ReviewerModel,
-			Authority:     p.Authority,
-			Verdict:       "failed",
-			Reason:        p.Reason,
+			planArtifactID: planreview.PlanArtifactID(raw),
+			ReviewerKind:   "agent",
+			ReviewerModel:  p.ReviewerModel,
+			Authority:      p.Authority,
+			Verdict:        "failed",
+			Reason:         p.Reason,
 		})
 	}
 	return reviews, nil
@@ -498,7 +504,25 @@ func (r *runResolver) loadReviewRound(ctx context.Context, runID uuid.UUID, stag
 			return out, err
 		}
 	}
+	// A start from before the floor is an earlier plan's: the current round's own
+	// row was lost, and its reviews still count.
+	about := out.Started.PlanArtifactID
+	if out.Started.Sequence <= out.SinceSeq {
+		about = ""
+	}
+	out.Reviewed, out.Skipped, out.Failed = reviewsOfPlan(out.Reviewed, about), reviewsOfPlan(out.Skipped, about), reviewsOfPlan(out.Failed, about)
 	return out, nil
+}
+
+// reviewsOfPlan drops the reviews of another plan: a review of an earlier plan
+// can end after that plan was replaced. A row that names no plan stays.
+func reviewsOfPlan(rows []PlanReview, planID string) []PlanReview {
+	if planID == "" {
+		return rows
+	}
+	return slices.DeleteFunc(rows, func(p PlanReview) bool {
+		return p.planArtifactID != "" && p.planArtifactID != planID
+	})
 }
 
 // reviewStatusFromRound is the pure status derivation over an already-read
@@ -856,6 +880,8 @@ type startedRound struct {
 	// stage_id, which liveRetryFloor treats permissively.
 	StageID string
 	Exists  bool
+	// PlanArtifactID is the plan the round is about; "" when the row names none.
+	PlanArtifactID string
 }
 
 // latestStartedRound reads the run's *_review_started entries for the category
@@ -898,6 +924,7 @@ func (r *runResolver) latestStartedRound(ctx context.Context, runID uuid.UUID, c
 		return out, nil
 	}
 	out.ConfiguredAgents = p.ConfiguredAgents
+	out.PlanArtifactID = planreview.PlanArtifactID(raw)
 	return out, nil
 }
 

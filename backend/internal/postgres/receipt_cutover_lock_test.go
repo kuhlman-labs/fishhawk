@@ -24,7 +24,7 @@ func TestReceiptCutoverSettings(t *testing.T) {
 }
 
 func TestReceiptCutoverLocks(t *testing.T) {
-	for _, tc := range []opLockCase{
+	cases := []opLockCase{
 		{name: "up-default", up: true},
 		{name: "up-loose", up: true, inherited: 3500},
 		{name: "up-tight", up: true, inherited: 750},
@@ -38,10 +38,12 @@ func TestReceiptCutoverLocks(t *testing.T) {
 		{name: "down-free", free: true},
 		{name: "late-index", late: true},
 		{name: "late-attachment", late: true},
-	} {
+	}
+	runLockCases(len(cases), func(i int) {
+		tc := cases[i]
 		tc.boundary = cutoverBoundary()
 		t.Run(tc.name, tc.checkCutover)
-	}
+	})
 }
 
 func (tc opLockCase) checkCutover(t *testing.T) {

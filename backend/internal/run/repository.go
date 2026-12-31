@@ -510,6 +510,17 @@ type StageAttemptCASTransitioner interface {
 	TransitionStageFromAttempt(ctx context.Context, id uuid.UUID, from, to StageState, expectedAttempt string, completion *StageCompletion) (*Stage, error)
 }
 
+// StagePlanCASTransitioner is an OPTIONAL capability on the concrete postgres
+// repo: TransitionStageFromAttempt plus, in the SAME transaction, a check that
+// planArtifactID is still the stage's newest plan (uuid.Nil: that it holds none).
+// It returns StagePlanChangedError and mutates nothing when it is not. The plan
+// upload stores under the same stage lock, so the plan a gate approved is the
+// newest one when the stage succeeds. Kept OFF the Repository interface like
+// StageAttemptCASTransitioner.
+type StagePlanCASTransitioner interface {
+	TransitionStageFromPlan(ctx context.Context, id uuid.UUID, from, to StageState, expectedAttempt string, planArtifactID uuid.UUID) (*Stage, error)
+}
+
 // StageLiveRunCASTransitioner is an OPTIONAL capability on the concrete
 // postgres repo (#4035): TransitionStageFrom (no completion) plus, in the SAME
 // transaction, a read of the stage's run that refuses with RunTerminalError —

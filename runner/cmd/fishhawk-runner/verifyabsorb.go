@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"os/exec"
 	"path"
 	"sort"
 	"strings"
@@ -14,6 +13,8 @@ import (
 	"golang.org/x/mod/modfile"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 )
 
 // Outside-only verify flake absorption at the verify-fix loop's terminal
@@ -206,13 +207,13 @@ type wsModule struct {
 // tree whose verify failed, never the working tree.
 func workspaceModuleMap(ctx context.Context, repoDir, sha string) ([]wsModule, error) {
 	show := func(p string) ([]byte, error) {
-		out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "show", sha+":"+p).Output() //nolint:gosec // fixed git argv; sha is a runner-resolved commit
+		out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "show", sha+":"+p).Output()
 		if err != nil {
 			return nil, fmt.Errorf("git show %s:%s: %w", sha, p, err)
 		}
 		return out, nil
 	}
-	ls, err := exec.CommandContext(ctx, "git", "-C", repoDir, "ls-tree", "--name-only", sha, "--", "go.work", "go.mod").Output() //nolint:gosec // fixed git argv
+	ls, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "ls-tree", "--name-only", sha, "--", "go.work", "go.mod").Output()
 	if err != nil {
 		return nil, fmt.Errorf("git ls-tree %s: %w", sha, err)
 	}
