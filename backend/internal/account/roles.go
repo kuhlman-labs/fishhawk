@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // Role tiers the handler-authz middleware bounds a write against (E44.5 /
@@ -26,67 +27,114 @@ const (
 	RoleMember = "member"
 )
 
-// RoleReader is the query surface Store needs. *accountdb.Queries (constructed
-// via accountdb.New(pool)) satisfies it; tests inject a fake.
-type RoleReader interface {
-	GetAccountMemberRole(ctx context.Context, arg accountdb.GetAccountMemberRoleParams) (*string, error)
+// CookieEvidence is the authenticated browser session, including its original
+// account and (when available) verified sign-in observation. It carries no role.
+type CookieEvidence struct {
+	SessionID, UserID, AccountID uuid.UUID
+	ForgeUser                    identity.ForgeUser
 }
 
-// Store resolves a caller's role within a tenant account (E44.5 / #1829). It is
-// the forge-agnostic role lookup the server's account-ownership middleware
-// consults on the cookie write-tier path: it derives the forge-neutral
-// member_ref by stripping the "<provider>:" prefix from the identity subject
-// GENERICALLY (never a hard-coded "github:" literal), so github:, gitlab:, and
-// any future forge all resolve.
+type cookieEvidenceKey struct{}
+
+// WithCookieEvidence binds the evidence to the current principal. The source
+// sees the consuming context so replacing the identity also drops its proof.
+func WithCookieEvidence(ctx context.Context, source func(context.Context) CookieEvidence) context.Context {
+	return context.WithValue(ctx, cookieEvidenceKey{}, source)
+}
+
+// CookieEvidenceFrom returns zero outside an authenticated cookie request.
+func CookieEvidenceFrom(ctx context.Context) CookieEvidence {
+	source, _ := ctx.Value(cookieEvidenceKey{}).(func(context.Context) CookieEvidence)
+	if source == nil {
+		return CookieEvidence{}
+	}
+	return source(ctx)
+}
+
+// Store resolves browser roles for both write tiers and repo visibility.
 type Store struct {
-	q RoleReader
+	q *accountdb.Queries
 }
 
-// NewStore wraps a role reader (accountdb.New(pool)) into a Store. A nil reader
-// is tolerated: MemberRole then returns "" (member-tier) — the untenanted-allow
-// posture for a deployment without a database.
-func NewStore(q RoleReader) *Store {
+// NewStore requires a pool-backed query handle for tenant-scoped role reads.
+func NewStore(q *accountdb.Queries) *Store {
 	return &Store{q: q}
 }
 
-// MemberRole returns the caller's role in accountID, or "" when there is no
-// membership grant, the grant carries a NULL role, or the store is unwired —
-// all member-tier (least privilege). accountID is the account UUID string;
-// provider is the forge discriminator ("github", "gitlab", …); subject is the
-// identity subject "<provider>:<member_ref>" the member_ref is stripped from
-// generically. An empty accountID/provider or a non-UUID accountID returns ""
-// without a query (defensive — the caller supplies a resolved Identity).
-//
-// A genuine query error (not pgx.ErrNoRows) is surfaced so the middleware can
-// fail closed (503) rather than silently granting or denying on a transient DB
-// fault.
+// MemberRole grants admin only through the exact admission of a live cookie.
+// Missing or stale admissions retain member access. Tenant and database faults
+// propagate to the caller, including failures to commit the read transaction.
 func (s *Store) MemberRole(ctx context.Context, accountID, provider, subject string) (string, error) {
-	if s == nil || s.q == nil {
+	cookie := CookieEvidenceFrom(ctx)
+	login, qualified := strings.CutPrefix(subject, provider+":")
+	if cookie.AccountID == uuid.Nil || cookie.AccountID.String() != accountID ||
+		cookie.UserID == uuid.Nil || cookie.SessionID == uuid.Nil ||
+		provider == "" || !qualified || login == "" {
 		return "", nil
 	}
-	if accountID == "" || provider == "" {
-		return "", nil
+	if s == nil {
+		return "", errors.New("account: missing role store")
 	}
-	aid, err := uuid.Parse(accountID)
-	if err != nil {
-		return "", nil
-	}
-	// Forge-agnostic member_ref: strip the "<provider>:" prefix generically.
-	// A subject that lacks the prefix (unexpected) is used verbatim.
-	memberRef := strings.TrimPrefix(subject, provider+":")
-	role, err := s.q.GetAccountMemberRole(ctx, accountdb.GetAccountMemberRoleParams{
-		AccountID: aid,
-		Provider:  provider,
-		MemberRef: memberRef,
+	var role string
+	err := withGrantTenant(ctx, s.q, cookie.AccountID, func(_ pgx.Tx, q *accountdb.Queries) error {
+		row, err := q.GetSessionGrantRole(ctx, accountdb.GetSessionGrantRoleParams{
+			SessionID: cookie.SessionID, UserID: cookie.UserID, AccountID: cookie.AccountID,
+			Provider: provider, Subject: subject,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if row.Role != nil && *row.Role == RoleAdmin && rolePolicyMatches(row, provider, login) &&
+			roleHolderMatches(row, provider, subject, cookie.ForgeUser) {
+			role = RoleAdmin
+		} else {
+			role = RoleMember
+		}
+		return nil
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
 	if err != nil {
 		return "", err
 	}
-	if role == nil {
-		return "", nil
+	return role, nil
+}
+
+// SQL checks the configured automatic role. Check the parts of the membership
+// predicate available locally without repeating the sign-in forge request.
+func rolePolicyMatches(row accountdb.GetSessionGrantRoleRow, provider, login string) bool {
+	if row.Origin == "invited" {
+		return true
 	}
-	return *role, nil
+	if row.AccountKey == "" {
+		return false
+	}
+	switch row.Granularity {
+	case "user":
+		return login == row.AccountKey
+	case "enterprise":
+		i := strings.LastIndexByte(login, '_')
+		return provider == "github" && row.ForgeHost == nil && i > 0 && login[i+1:] == row.AccountKey
+	case "organization":
+		return provider == "github"
+	case "group":
+		return provider == "gitlab"
+	default:
+		return false
+	}
+}
+
+// The 0142 and 0144 constraints make each observation or binding all-or-none.
+// An unbound grant still needs the exact link and current ref checked in SQL.
+func roleHolderMatches(row accountdb.GetSessionGrantRoleRow, provider, subject string, verified identity.ForgeUser) bool {
+	if row.ForgeHost == nil {
+		return true
+	}
+	if row.SessionHost == nil {
+		return false
+	}
+	holder := identity.ForgeUser{Provider: provider, Subject: subject, Host: *row.ForgeHost, UserID: *row.ForgeUserID}
+	observed := identity.ForgeUser{Provider: provider, Subject: *row.ForgeSubject, Host: *row.SessionHost, UserID: *row.SessionForgeUserID}
+	return holder.Matches(verified) && holder.Matches(observed)
 }

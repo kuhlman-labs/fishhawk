@@ -2,134 +2,282 @@ package account
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
-// fakeRoleReader records the params it was called with and returns a
-// programmed (role, err). rows==false makes it return pgx.ErrNoRows (the
-// no-membership case).
-type fakeRoleReader struct {
-	role    *string
-	rows    bool
-	lastArg accountdb.GetAccountMemberRoleParams
+// Exercise the production transaction from a clean connection where even
+// the intended session is invisible until the tenant has been set.
+func restrictedRoleStore(f grantQueryFixture) *Store {
+	t := f.t
+	t.Helper()
+	role := pgx.Identifier{"role_reader_" + uuid.NewString()}.Sanitize()
+	f.exec("CREATE ROLE " + role + " NOSUPERUSER NOBYPASSRLS")
+	t.Cleanup(func() {
+		_, err := f.pool.Exec(context.WithoutCancel(t.Context()), "DROP OWNED BY "+role+"; DROP ROLE "+role)
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	f.exec("GRANT " + role + " TO CURRENT_USER; GRANT USAGE ON SCHEMA public TO " + role +
+		"; GRANT SELECT ON sessions,users,accounts,account_members TO " + role)
+	cfg := f.pool.Config()
+	cfg.MaxConns = 1
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET ROLE "+role)
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	grantOK(t, err)
+	t.Cleanup(pool.Close)
+	var isolated bool
+	grantOK(t, pool.QueryRow(t.Context(), `SELECT row_security_active('sessions')
+		AND relforcerowsecurity AND NOT EXISTS (SELECT FROM sessions)
+		FROM pg_class WHERE oid='sessions'::regclass`).Scan(&isolated))
+	if !isolated {
+		t.Fatal("restricted reader must start with FORCE RLS hiding the linked session")
+	}
+	return NewStore(accountdb.New(pool))
 }
 
-func (f *fakeRoleReader) GetAccountMemberRole(_ context.Context, arg accountdb.GetAccountMemberRoleParams) (*string, error) {
-	f.lastArg = arg
-	if !f.rows {
-		return nil, pgx.ErrNoRows
-	}
-	return f.role, nil
+// Override only the tenant readback in a dedicated pool on this test clone.
+// The bypass role would otherwise see the admin session even with no setting.
+func roleSettingFault(f grantQueryFixture, value string) *Store {
+	f.exec("CREATE FUNCTION public.current_setting(text,boolean) RETURNS text LANGUAGE SQL AS $$ SELECT " + value + "::text $$")
+	cfg := f.pool.Config()
+	cfg.ConnConfig.RuntimeParams["search_path"] = "public,pg_catalog"
+	p, err := pgxpool.NewWithConfig(f.t.Context(), cfg)
+	grantOK(f.t, err)
+	f.t.Cleanup(p.Close)
+	return NewStore(accountdb.New(p))
 }
 
-func strptr(s string) *string { return &s }
+// Match the whole statement. A substring match would cancel BEGIN ... READ
+// COMMITTED before the query could return an otherwise usable admin role.
+type cancelRoleCommit struct{}
 
-func TestMemberRole_StripsProviderPrefixGenerically(t *testing.T) {
-	acct := uuid.New()
-	cases := []struct {
-		name         string
-		provider     string
-		subject      string
-		wantRef      string
-		role         *string
-		wantResolved string
-	}{
-		{
-			name:         "github admin",
-			provider:     "github",
-			subject:      "github:octocat",
-			wantRef:      "octocat",
-			role:         strptr(RoleAdmin),
-			wantResolved: RoleAdmin,
-		},
-		{
-			// The forge-agnostic case the plan requires: a non-github
-			// subject must resolve its member_ref via the generic
-			// "<provider>:" strip, NOT a hard-coded "github:" literal.
-			name:         "gitlab member",
-			provider:     "gitlab",
-			subject:      "gitlab:some.user",
-			wantRef:      "some.user",
-			role:         strptr(RoleMember),
-			wantResolved: RoleMember,
-		},
-		{
-			name:         "null role maps to member-tier",
-			provider:     "github",
-			subject:      "github:nobody",
-			wantRef:      "nobody",
-			role:         nil,
-			wantResolved: "",
-		},
+func (cancelRoleCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if d.SQL == "commit" {
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		return canceled
 	}
-	for _, tc := range cases {
+	return ctx
+}
+
+func (cancelRoleCommit) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestMemberRole(t *testing.T) {
+	t.Run("invalid-context", testInvalidRoleContext)
+	for _, tc := range []struct{ name, want, fault string }{
+		{"tenant", RoleAdmin, ""}, {"bypass", RoleAdmin, ""},
+		{"missing-setting", "", "missing or mismatched grant tenant"},
+		{"empty-setting", "", "missing or mismatched grant tenant"},
+		{"wrong-setting", "", "missing or mismatched grant tenant"},
+		{"pool-failure", "", "closed pool"}, {"query-failure", "", "context canceled"},
+		{"commit-failure", "", "context canceled"}, {"nil-store", "", "missing role store"},
+		{"missing-context", "", ""}, {"other-user", "", ""}, {"other-account", "", ""},
+		{"wrong-ref", "", ""}, {"wrong-provider", "", ""}, {"wrong-grant", "", ""},
+		{"missing-grant", "", ""}, {"no-link", "", ""}, {"expired", "", ""}, {"absolute-expiry", "", ""},
+		{"revoked-session", "", ""}, {"revoked-grant", "", ""}, {"retired", "", ""}, {"stale", "", ""},
+		{"policy-off", "", ""}, {"policy-changed", "", ""}, {"automatic", RoleAdmin, ""},
+		{"wrong-grain", RoleMember, ""}, {"wrong-key", RoleMember, ""}, {"empty-key", RoleMember, ""},
+		{"unknown-role", RoleMember, ""}, {"null-role", RoleMember, ""}, {"member", RoleMember, ""},
+		{"wrong-id", RoleMember, ""}, {"wrong-host", RoleMember, ""}, {"wrong-subject", RoleMember, ""},
+		{"missing-proof", RoleMember, ""}, {"missing-observation", RoleMember, ""},
+		{"other-cookie", RoleMember, ""}, {"malformed", RoleMember, ""}, {"unbound", RoleAdmin, ""},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fr := &fakeRoleReader{role: tc.role, rows: true}
-			s := NewStore(fr)
-			got, err := s.MemberRole(context.Background(), acct.String(), tc.provider, tc.subject)
-			if err != nil {
-				t.Fatalf("MemberRole error: %v", err)
+			f := newGrantQueryFixture(t)
+			store := NewStore(accountdb.New(f.pool))
+			grant := f.grant("alice")
+			holder := identity.ForgeUser{Provider: "github", Subject: "github:alice", Host: "forge.example:8443", UserID: 42}
+			if tc.name == "malformed" {
+				holder.Host = "FORGE.example:8443"
 			}
-			if got != tc.wantResolved {
-				t.Errorf("role = %q, want %q", got, tc.wantResolved)
+			if tc.name != "unbound" {
+				f.exec("UPDATE account_members SET forge_host=$1,forge_user_id=$2 WHERE id=$3", holder.Host, holder.UserID, grant)
 			}
-			if fr.lastArg.MemberRef != tc.wantRef {
-				t.Errorf("member_ref = %q, want %q (generic prefix strip)", fr.lastArg.MemberRef, tc.wantRef)
+			switch tc.name {
+			case "revoked-grant":
+				f.exec("UPDATE account_members SET revoked_at=now() WHERE id=$1", grant)
+			case "retired":
+				f.exec("UPDATE account_members SET retired_member_ref=member_ref,member_ref=NULL,revoked_at=now() WHERE id=$1", grant)
+			case "unknown-role", "null-role", "member":
+				f.exec("UPDATE account_members SET role=$1 WHERE id=$2", map[string]any{"unknown-role": "admn", "member": "member"}[tc.name], grant)
+			case "policy-off", "policy-changed", "automatic", "wrong-grain", "wrong-key", "empty-key":
+				f.exec("UPDATE account_members SET origin='auto_join' WHERE id=$1", grant)
 			}
-			if fr.lastArg.Provider != tc.provider {
-				t.Errorf("provider = %q, want %q", fr.lastArg.Provider, tc.provider)
+			// Issue after any grant change so freshness cannot mask a refusal.
+			sid := f.session(f.account, f.user, &grant)
+			cookie := CookieEvidence{SessionID: sid, UserID: f.user, AccountID: f.account, ForgeUser: holder}
+			obs := holder
+			provider, subject := holder.Provider, holder.Subject
+			switch tc.name {
+			case "tenant":
+				store = restrictedRoleStore(f)
+			case "bypass":
+				var bypass bool
+				grantOK(t, f.pool.QueryRow(t.Context(), "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user").Scan(&bypass))
+				if !bypass {
+					t.Fatal("need a bypass principal")
+				}
+			case "missing-setting", "empty-setting", "wrong-setting":
+				store = roleSettingFault(f, map[string]string{"missing-setting": "NULL", "empty-setting": "''", "wrong-setting": "gen_random_uuid()"}[tc.name])
+			case "pool-failure":
+				store = NewStore(grantWriter(f))
+				store.q.DBTX().(*pgxpool.Pool).Close()
+			case "nil-store":
+				store = nil
+			case "query-failure":
+				store = NewStore(grantWriterWithFault(f, "GetSessionGrantRole"))
+			case "commit-failure":
+				cfg := f.pool.Config()
+				cfg.ConnConfig.Tracer = cancelRoleCommit{}
+				pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+				grantOK(t, err)
+				t.Cleanup(pool.Close)
+				store = NewStore(accountdb.New(pool))
+			case "other-user":
+				cookie.UserID = uuid.New()
+			case "other-account":
+				cookie.AccountID = f.other
+			case "wrong-ref":
+				subject = "github:bob"
+			case "wrong-provider":
+				provider, subject = "gitlab", "gitlab:alice"
+			case "wrong-grant":
+				f.exec("UPDATE sessions SET admitted_grant_id=$1 WHERE id=$2", f.grant("bob"), sid)
+			case "missing-grant":
+				f.exec("DELETE FROM account_members WHERE id=$1", grant)
+			case "no-link":
+				f.exec("UPDATE sessions SET admitted_grant_id=NULL WHERE id=$1", sid)
+			case "expired":
+				f.exec("UPDATE sessions SET sliding_expires_at=now() WHERE id=$1", sid)
+			case "absolute-expiry":
+				f.exec("UPDATE sessions SET absolute_expires_at=now() WHERE id=$1", sid)
+			case "revoked-session":
+				f.exec("UPDATE sessions SET revoked_at=now() WHERE id=$1", sid)
+			case "stale":
+				f.exec("UPDATE sessions SET issued_at=issued_at-interval '1 day' WHERE id=$1", sid)
+			case "policy-off":
+				f.exec("UPDATE accounts SET auto_join_role=NULL WHERE id=$1", f.account)
+			case "policy-changed":
+				f.exec("UPDATE accounts SET auto_join_role='member' WHERE id=$1", f.account)
+			case "wrong-grain":
+				f.exec("UPDATE accounts SET granularity='group' WHERE id=$1", f.account)
+			case "empty-key":
+				f.exec("UPDATE accounts SET account_key='' WHERE id=$1", f.account)
+			case "wrong-key":
+				f.exec("UPDATE accounts SET granularity='user' WHERE id=$1", f.account)
+			case "wrong-id":
+				obs.UserID++
+			case "wrong-host":
+				obs.Host = "forge.example:9443"
+			case "wrong-subject":
+				obs.Subject = "github:other"
+			case "missing-proof", "unbound":
+				cookie.ForgeUser = identity.ForgeUser{}
+			case "other-cookie":
+				cookie.ForgeUser.UserID++
 			}
-			if fr.lastArg.AccountID != acct {
-				t.Errorf("account_id = %v, want %v", fr.lastArg.AccountID, acct)
+			if tc.name != "missing-observation" && tc.name != "unbound" {
+				f.observe(sid, obs.Subject, obs.Host, obs.UserID)
+			}
+			ctx := t.Context()
+			if tc.name != "missing-context" {
+				ctx = WithCookieEvidence(ctx, func(context.Context) CookieEvidence { return cookie })
+			}
+			got, err := store.MemberRole(ctx, cookie.AccountID.String(), provider, subject)
+			if got != tc.want || (tc.fault == "" && err != nil) || (tc.fault != "" && (err == nil || !strings.Contains(err.Error(), tc.fault))) {
+				t.Fatalf("MemberRole = %q, %v, want %q, fault %q", got, err, tc.want, tc.fault)
 			}
 		})
 	}
 }
 
-func TestMemberRole_NoMembershipIsMemberTier(t *testing.T) {
-	fr := &fakeRoleReader{rows: false} // pgx.ErrNoRows
-	s := NewStore(fr)
-	got, err := s.MemberRole(context.Background(), uuid.New().String(), "github", "github:stranger")
-	if err != nil {
-		t.Fatalf("MemberRole error: %v", err)
-	}
-	if got != "" {
-		t.Errorf("role = %q, want \"\" (no membership -> member-tier)", got)
-	}
-}
-
-func TestMemberRole_DefensiveInputs(t *testing.T) {
-	s := NewStore(&fakeRoleReader{rows: true, role: strptr(RoleAdmin)})
-	// Empty account id, empty provider, and a non-uuid account id all return
-	// "" WITHOUT consulting the reader (defensive — the caller supplies a
-	// resolved Identity).
-	for _, tc := range []struct{ acct, provider string }{
-		{"", "github"},
-		{uuid.New().String(), ""},
-		{"not-a-uuid", "github"},
+// A broken pool makes even an attempted lookup observable.
+func testInvalidRoleContext(t *testing.T) {
+	store := NewStore(nil)
+	id := uuid.New()
+	good := CookieEvidence{AccountID: id, UserID: uuid.New(), SessionID: uuid.New()}
+	for _, tc := range []struct {
+		name                    string
+		cookie                  CookieEvidence
+		acct, provider, subject string
+	}{
+		{"account", good, uuid.NewString(), "github", "github:alice"},
+		{"invalid", good, "bad", "github", "github:alice"},
+		{"zero", CookieEvidence{SessionID: good.SessionID, UserID: good.UserID}, uuid.Nil.String(), "github", "github:alice"},
+		{"user", CookieEvidence{SessionID: good.SessionID, AccountID: id}, id.String(), "github", "github:alice"},
+		{"session", CookieEvidence{UserID: good.UserID, AccountID: id}, id.String(), "github", "github:alice"},
+		{"provider", good, id.String(), "", ":alice"},
+		{"unqualified", good, id.String(), "github", "alice"},
+		{"empty", good, id.String(), "github", "github:"},
 	} {
-		got, err := s.MemberRole(context.Background(), tc.acct, tc.provider, "github:x")
-		if err != nil || got != "" {
-			t.Errorf("MemberRole(%q,%q) = (%q,%v), want (\"\",nil)", tc.acct, tc.provider, got, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := WithCookieEvidence(t.Context(), func(context.Context) CookieEvidence { return tc.cookie })
+			if got, err := store.MemberRole(ctx, tc.acct, tc.provider, tc.subject); got != "" || err != nil {
+				t.Fatalf("invalid evidence reached reader: %q, %v", got, err)
+			}
+		})
 	}
 }
 
-// A nil Store / nil reader is the untenanted-allow posture (no DB wired): it
-// returns member-tier without panicking.
-func TestMemberRole_NilStoreAllows(t *testing.T) {
-	var s *Store
-	got, err := s.MemberRole(context.Background(), uuid.New().String(), "github", "github:x")
-	if err != nil || got != "" {
-		t.Errorf("nil Store MemberRole = (%q,%v), want (\"\",nil)", got, err)
+// The query checks the configured role. These are the policy facts that
+// remain locally checkable without the OAuth token or a live membership call.
+func TestMemberRolePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, grain, provider, login string
+		bound, want                  bool
+	}{
+		{"self", "user", "github", "acme", true, true},
+		{"other-self", "user", "github", "alice", true, false},
+		{"enterprise", "enterprise", "github", "a_b_acme", false, true},
+		{"wrong-code", "enterprise", "github", "a_else", false, false},
+		{"no-user", "enterprise", "github", "_acme", false, false},
+		{"bound-enterprise", "enterprise", "github", "a_acme", true, false},
+		{"other-provider", "enterprise", "gitlab", "a_acme", false, false},
+		{"org", "organization", "github", "a", true, true},
+		{"gitlab-org", "organization", "gitlab", "a", true, false},
+		{"group", "group", "gitlab", "a", true, true},
+		{"github-group", "group", "github", "a", true, false},
+		{"unknown", "unknown", "github", "a", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := accountdb.GetSessionGrantRoleRow{Origin: "auto_join", Granularity: tc.grain, AccountKey: "acme"}
+			if tc.bound {
+				row.ForgeHost = new("forge.example")
+			}
+			if got := rolePolicyMatches(row, tc.provider, tc.login); got != tc.want {
+				t.Errorf("local policy = %v, want %v", got, tc.want)
+			}
+		})
 	}
-	got, err = NewStore(nil).MemberRole(context.Background(), uuid.New().String(), "github", "github:x")
-	if err != nil || got != "" {
-		t.Errorf("nil-reader Store MemberRole = (%q,%v), want (\"\",nil)", got, err)
+}
+
+func TestMemberRoleGitLab(t *testing.T) {
+	f := newGrantQueryFixture(t)
+	f.exec("UPDATE accounts SET provider='gitlab',granularity='group' WHERE id=$1", f.account)
+	f.exec("UPDATE users SET provider='gitlab' WHERE id=$1", f.user)
+	id := uuid.New()
+	f.exec(`INSERT INTO account_members(id,account_id,provider,member_ref,role,origin,forge_host,forge_user_id)
+		VALUES($1,$2,'gitlab','alice','admin','auto_join','gitlab.example',42)`, id, f.account)
+	session := f.session(f.account, f.user, &id)
+	obs := identity.ForgeUser{Provider: "gitlab", Subject: "gitlab:alice", Host: "gitlab.example", UserID: 42}
+	f.observe(session, obs.Subject, obs.Host, obs.UserID)
+	ctx := WithCookieEvidence(t.Context(), func(context.Context) CookieEvidence {
+		return CookieEvidence{AccountID: f.account, UserID: f.user, SessionID: session, ForgeUser: obs}
+	})
+	got, err := NewStore(accountdb.New(f.pool)).MemberRole(ctx, f.account.String(), obs.Provider, obs.Subject)
+	if err != nil || got != RoleAdmin {
+		t.Fatalf("GitLab role = %q, %v", got, err)
 	}
 }
