@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -225,7 +227,7 @@ func TestWatchClearanceAnsweredFrom_ClosedEvidenceAndOutcomeSource(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{`"evidence":[]`, `"code_overlaps":[]`, `"docs_only_overlaps":[]`, `"excluded_targets":[]`, `"stale_targets":[]`} {
+	for _, key := range []string{`"evidence":[]`, `"code_overlaps":[]`, `"docs_only_overlaps":[]`, `"live_targets":[]`, `"excluded_targets":[]`, `"stale_targets":[]`} {
 		if !strings.Contains(string(raw), key) {
 			t.Fatalf("empty row = %s; want %s", raw, key)
 		}
@@ -700,6 +702,97 @@ func TestRunlessEntries_ClosedByDefaultWithoutReadAudit(t *testing.T) {
 		operator := Identity{Subject: "github:ops", TokenID: "t", Scopes: []string{"read:audit"}}
 		if got := withholdRestrictedAuditWithoutScope(rows, operator); len(got) != len(rows) {
 			t.Errorf("an operator keeps %d of %d entries, want all", len(got), len(rows))
+		}
+	})
+}
+
+// The table pins the pre-lock vocabulary independently of the constants.
+// Even a decision carrying a complete act must produce only advice.
+func TestWatchClearanceAdvisory(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, outcome, reason string
+		evidence                      []string
+		wantOutcome, wantReason       string
+	}{
+		{"clear", "none", "clearance", "", nil, "clearance", "no_code_overlap"},
+		{"releasable episode", "release", "clearance", "", nil, "clearance", "no_code_overlap"},
+		{"stale", "none", "clearance_stale", "", nil, "clearance_stale", "targets_stale"},
+		{"admitted set", "hold", "hold_recommended", "", nil, "hold_recommended", "automatic_holds_unavailable"},
+		{"grant", "none", "hold_recommended", "no_grant", nil, "hold_recommended", "no_grant"},
+		{"cap", "none", "hold_recommended", "target_overflow", nil, "hold_recommended", "target_overflow"},
+		{"reciprocal", "none", "hold_recommended", "reciprocal_hold_present", nil, "hold_recommended", "reciprocal_hold_present"},
+		{"anonymous", "none", "hold_withheld", "untenanted_peer_only", nil, "hold_withheld", "untenanted_peer_only"},
+		{"hotfix", "none", "hold_withheld", "hotfix_lineage", nil, "hold_withheld", "hotfix_lineage"},
+		{"seat", "none", "hold_withheld", "seat_unverifiable", nil, "hold_withheld", "seat_unverifiable"},
+		{"timeout first", "none", "unknown", "", []string{"hold_state_unknown", "admission_refused", "check_timeout"}, "unknown", "check_timeout"},
+		{"hold first", "none", "unknown", "", []string{"admission_refused", "hold_state_unknown"}, "unknown", "hold_state_unknown"},
+		{"sorted failure", "none", "unknown", "", []string{"scope_unresolved", "plan_absent", "plan_absent"}, "unknown", "plan_absent"},
+		{"count alone", "none", "unknown", "", []string{"untenanted_peer_present"}, "unknown", "scope_unresolved"},
+		{"free text", "none", "unknown", "private prose", []string{"private/path.go"}, "unknown", "scope_unresolved"},
+		{"missing", "", "", "", nil, "unknown", "scope_unresolved"},
+		{"invalid outcome", "none", "private prose", "", nil, "unknown", "scope_unresolved"},
+		{"commit only", "hold", "hold_set", "", nil, "unknown", "scope_unresolved"},
+		{"wrong clear reason", "none", "clearance", "no_grant", nil, "unknown", "scope_unresolved"},
+		{"wrong stale reason", "none", "clearance_stale", "private prose", nil, "unknown", "scope_unresolved"},
+		{"wrong withheld reason", "none", "hold_withheld", "no_grant", nil, "unknown", "scope_unresolved"},
+		{"wrong recommendation", "none", "hold_recommended", "hotfix_lineage", nil, "unknown", "scope_unresolved"},
+		{"missing reason", "none", "hold_recommended", "", nil, "unknown", "scope_unresolved"},
+		{"reserved hold", "none", "hold_withheld", "already_held", nil, "unknown", "scope_unresolved"},
+		{"reserved new target", "none", "hold_recommended", "satisfied_hold_new_overlap", nil, "unknown", "scope_unresolved"},
+		{"invalid clear act", "hold", "clearance", "", nil, "unknown", "scope_unresolved"},
+		{"invalid stale act", "release", "clearance_stale", "", nil, "unknown", "scope_unresolved"},
+		{"invalid withheld act", "hold", "hold_withheld", "seat_unverifiable", nil, "unknown", "scope_unresolved"},
+		{"invalid set outcome", "hold", "clearance_stale", "", nil, "unknown", "scope_unresolved"},
+		{"invalid set reason", "hold", "hold_recommended", "no_grant", nil, "unknown", "scope_unresolved"},
+		{"invalid recommendation act", "release", "hold_recommended", "no_grant", nil, "unknown", "scope_unresolved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := watchClearanceDecision{
+				Action: tc.action, Outcome: tc.outcome, Reason: tc.reason, Evidence: tc.evidence,
+				Setter: &dispatchHoldSetter{Subject: "private setter"}, Reciprocity: []uuid.UUID{uuid.New()},
+				EpisodeSetSequence: 52, EpisodeClearanceID: "private episode", OverlapKey: "private key",
+			}
+			got := watchClearanceAdvisory(d)
+			if got.Action != "none" || got.Setter != nil || got.EpisodeSetSequence != 0 || got.EpisodeClearanceID != "" ||
+				got.OverlapKey != "" || len(got.Reciprocity) != 0 || slices.Contains(got.Evidence, "private/path.go") {
+				t.Fatalf("unsafe advisory decision %+v", got)
+			}
+			row := watchClearanceAnsweredFrom(uuid.New(), "plan_submitted", "", 3, watchClearancePairs{}, got, watchClearanceCommitResult{})
+			raw, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.Outcome != tc.wantOutcome || row.Reason != tc.wantReason || strings.Contains(string(raw), "private") {
+				t.Fatalf("answer %q/%q, want %q/%q (row %s)", row.Outcome, row.Reason, tc.wantOutcome, tc.wantReason, raw)
+			}
+		})
+	}
+
+	t.Run("wire diagnostics", func(t *testing.T) {
+		subject, code, docs, stale, excluded := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+		first, last := uuid.UUID{1}, uuid.UUID{2}
+		pairs := watchClearancePairs{Pairs: []watchClearancePair{
+			{RunID: code, Class: "code", Paths: []string{"private.go", "private_test.go"}},
+			{RunID: docs, Class: "docs_only", Paths: []string{"private.md"}},
+		}}.finish()
+		d := watchClearanceAdvisory(watchClearanceDecision{
+			Action: "none", Outcome: "unknown", Reason: "private error", OverlapKey: "private digest",
+			Evidence: []string{"scope_read_failed", "private error", "plan_absent", "plan_absent"},
+			Targets:  []uuid.UUID{last, first, last}, StaleTargets: []uuid.UUID{stale}, ExcludedTargets: []uuid.UUID{excluded},
+			Overflow: 2, UntenantedPeers: 1,
+		})
+		row := watchClearanceAnsweredFrom(subject, "scope_amendment_pending", "amd-1", 7, pairs, d, watchClearanceCommitResult{})
+		raw, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf(`{"run_id":"%s","trigger":"scope_amendment_pending","amendment_id":"amd-1",
+			"outcome":"unknown","reason":"plan_absent","evidence":["plan_absent","scope_read_failed"],
+			"code_overlaps":[{"run_id":"%s","path_count":2}],"docs_only_overlaps":[{"run_id":"%s","path_count":1}],
+			"live_targets":["%s","%s"],"stale_targets":["%s"],"excluded_targets":["%s"],
+			"overflow":2,"untenanted_peers":1,"seat_generation":7}`, subject, code, docs, first, last, stale, excluded)
+		if !jsonValueEqual(t, raw, []byte(want)) {
+			t.Fatalf("advisory wire = %s, want %s", raw, want)
 		}
 	})
 }

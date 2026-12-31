@@ -2,7 +2,7 @@ package server
 
 // watch_overlap.go is the watch clearance's shared vocabulary and its
 // cross-campaign overlap pairs (E5717.1 / #6036, phase 1 of the #5717 split,
-// slice 0). It lands DARK: nothing in phase 1 calls the clearance on an event.
+// slice 0). Advisory checks share the decision core with the dormant acts.
 //
 //   - The closed vocabularies (pair class, evidence, notice and row outcome,
 //     reason, trigger, initiated_by, the fixed hold and release reasons, the
@@ -46,6 +46,8 @@ const (
 // hold; every value that comes from a failed or truncated read makes the
 // answer unknown, never a clearance.
 const (
+	watchClearanceEvidenceCheckTimeout       = "check_timeout"
+	watchClearanceEvidenceHoldStateUnknown   = "hold_state_unknown"
 	watchClearanceEvidencePlanAbsent         = "plan_absent"
 	watchClearanceEvidenceScopeReadFailed    = "scope_read_failed"
 	watchClearanceEvidenceScopeUnresolved    = "scope_unresolved"
@@ -81,16 +83,20 @@ const (
 
 // Reasons (closed).
 const (
-	watchClearanceReasonReciprocalHold     = "reciprocal_hold_present"
-	watchClearanceReasonHumanCleared       = "human_cleared_overlap"
-	watchClearanceReasonTargetOverflow     = "target_overflow"
-	watchClearanceReasonNoGrant            = "no_grant"
-	watchClearanceReasonUntenantedPeerOnly = "untenanted_peer_only"
-	watchClearanceReasonSeatRetired        = "seat_retired"
-	watchClearanceReasonHotfixLineage      = "hotfix_lineage"
-	watchClearanceReasonSeatUnverifiable   = "seat_unverifiable"
-	watchClearanceReasonAlreadyHeld        = "already_held"
-	watchClearanceReasonCommitRefused      = "commit_refused"
+	watchClearanceReasonNoCodeOverlap             = "no_code_overlap"
+	watchClearanceReasonTargetsStale              = "targets_stale"
+	watchClearanceReasonAutomaticHoldsUnavailable = "automatic_holds_unavailable"
+	watchClearanceReasonSatisfiedHoldNewOverlap   = "satisfied_hold_new_overlap"
+	watchClearanceReasonReciprocalHold            = "reciprocal_hold_present"
+	watchClearanceReasonHumanCleared              = "human_cleared_overlap"
+	watchClearanceReasonTargetOverflow            = "target_overflow"
+	watchClearanceReasonNoGrant                   = "no_grant"
+	watchClearanceReasonUntenantedPeerOnly        = "untenanted_peer_only"
+	watchClearanceReasonSeatRetired               = "seat_retired"
+	watchClearanceReasonHotfixLineage             = "hotfix_lineage"
+	watchClearanceReasonSeatUnverifiable          = "seat_unverifiable"
+	watchClearanceReasonAlreadyHeld               = "already_held"
+	watchClearanceReasonCommitRefused             = "commit_refused"
 )
 
 // Triggers (closed): what asked for the clearance.
@@ -283,7 +289,8 @@ func (s *Server) watchClearanceCampaignKey(ctx context.Context, runRow *run.Run)
 
 // watchClearancePairs classifies subject's overlap with every candidate from
 // overlapCandidates (its exclusions unchanged), given subject's strict
-// effective scope subjectPaths (clearanceResolveScope). In order:
+// effective scope subjectPaths. A pending run can start between list reads.
+// Classify each id once, preserving the original page truncation signal:
 //   - an unresolved subject key is one scan-level unknown entry
 //     (lineage_unresolved) and nothing is scanned: same-campaign peers could
 //     not be told apart;
@@ -319,7 +326,15 @@ func (s *Server) watchClearancePairs(ctx context.Context, subject *run.Run, subj
 	if truncated {
 		unknown(uuid.Nil, watchClearanceEvidenceScanTruncated)
 	}
-	for _, peer := range cands {
+	for _, listed := range watchClearanceStatusDistinct(cands) {
+		// overlapCandidates filters accounts, allowing a null peer. Confirm
+		// that exact partition and id before reading even a docs-only scope.
+		reads := watchClearanceRunReads{Repository: s.cfg.RunRepo, subject: listed}
+		peer, err := reads.GetRun(ctx, listed.ID)
+		if err != nil || peer.Repo != subject.Repo {
+			unknown(uuid.Nil, watchClearanceEvidenceTargetStateUnknown)
+			continue
+		}
 		countOnly := subject.AccountID != "" && peer.AccountID == ""
 		id := peer.ID
 		if countOnly {
