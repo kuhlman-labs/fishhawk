@@ -145,7 +145,9 @@ class WorkflowContracts(unittest.TestCase):
     def test_partition_check_requires_every_part_of_a_split_package(self):
         # #5802, #6731: a missing part would silently drop its tests, and a letter
         # in two parts would run them twice. Mutate a copy of the script in a small fixture workspace.
-        source = (ROOT / "scripts/ci-test-leg").read_text()
+        # The letters are in scripts/test (#5802), so both files are one text here.
+        border = "\n# --- scripts/test ---\n"
+        source = border.join((ROOT / "scripts" / name).read_text() for name in ("ci-test-leg", "test"))
 
         def replace(old, new):
             self.assertEqual(source.count(old), 1, old)
@@ -185,7 +187,6 @@ class WorkflowContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "scripts").mkdir()
-            shutil.copy(ROOT / "scripts/test", root / "scripts/test")
             (root / "go.work").write_text("go 1.21\n\nuse (\n\t./backend\n\t./runner\n)\n")
             for module, dirs in packages.items():
                 for name in dirs:
@@ -195,7 +196,9 @@ class WorkflowContracts(unittest.TestCase):
             script = root / "scripts/ci-test-leg"
             for name, (text, error) in cases.items():
                 with self.subTest(name):
-                    script.write_text(text)
+                    leg_text, test_text = text.split(border)
+                    script.write_text(leg_text)
+                    (root / "scripts/test").write_text(test_text)
                     result = subprocess.run(["bash", str(script), "--check-partition"],
                                             capture_output=True, text=True)
                     if error is None:

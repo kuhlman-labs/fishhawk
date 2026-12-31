@@ -68,18 +68,10 @@ unset FISHHAWK_TEST_LIB_ONLY
 # The slowest backend packages (CI seconds at #3881's merge: mcpserver 240,
 # server 199, postgres 84, integration/mcp 59). Module-relative.
 HEAVY_BACKEND="./internal/mcpserver ./internal/server ./internal/postgres ./internal/integration/mcp"
-SERVER_PKG="./internal/server"
 MCP_SHIM="./cmd/fishhawk-mcp-shim"
-# RUNNER_MAIN and RUNNER_SPLIT come from scripts/test, which splits the same
-# package in its full loops. ^TestRun splits its test time ~52/48.
-# internal/server runs in four legs, by the first letter after `Test`. Three legs
-# take the letters below, the fourth skips all of them and so takes the rest.
-# By per-test times of 2026-12-31 each has 24 to 26 % (parallel tests cost far
-# less than their own times say). Only capital letters and rising ranges are
-# allowed, and no letter twice: --check-partition fails otherwise.
-SERVER_A='AN-R'
-SERVER_B='BCT-V'
-SERVER_C='D-M'
+# RUNNER_MAIN and RUNNER_SPLIT, SERVER_PKG and the letters SERVER_A to SERVER_C
+# come from scripts/test, which splits the same two packages in its full loops.
+# ^TestRun splits its package's test time ~52/48.
 LEGS="backend-mcp backend-server-a backend-server-b backend-server-c backend-server-d backend-storage backend-rest runner-main-a runner-main-b rest"
 
 # _module_pkgs <module-dir>: every package of a module, module-relative

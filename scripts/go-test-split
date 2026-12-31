@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
 # scripts/go-test-split — test one go.work module with one slow package split
 # into two halves (#6573). scripts/test's full loops call it for the runner
-# module, whose cmd/fishhawk-runner nears the package timeout as one process.
+# module, whose cmd/fishhawk-runner nears the package timeout as one process,
+# and for the backend module with its internal/server (#5802).
 #
 # usage (from the module's directory):
-#   scripts/go-test-split <package> <regex> <profile|-> <go test flag>...
+#   scripts/go-test-split [--halves-in-turn] <package> <regex> <profile|-> <go test flag>...
 #
 #   part 1  <package>, -run <regex>
 #   part 2  <package>, -skip <regex>, the exact complement: tests, examples and
 #           fuzz seeds each land in one half (TestMain runs in both)
 #   part 3  every other package of the module, computed from `go list ./...`
 #
-# Part 1 runs beside parts 2 and 3. When the host reports memory pressure at the
-# start, or reports none this script can read (any system but macOS), all parts
-# run one after another. Part 1 prints live; the other output is buffered and
-# replayed, so no two parts mix. The flags, -timeout included, apply per part.
+# --halves-in-turn, for a module that already fills its -p N: parts 1 and 2 run
+# one after the other at -p 1, beside part 3 at -p N-1. So no more than N test
+# binaries run at once, as in a plain `go test -p N ./...`, whatever the memory
+# pressure. Part 3 prints live. Below -p 3 all parts run in turn at the given -p:
+# with one slot left, part 3 would take longer than that.
+#
+# Otherwise part 1 runs beside parts 2 and 3, and prints live. When the host
+# reports memory pressure at the start, or reports none this script can read (any
+# system but macOS), all parts run one after another.
+#
+# What does not print live is buffered and replayed, so no two parts mix. The
+# flags, -timeout included, apply per part.
 #
 # Exit 0 only when every part passed. With a profile path each part writes its
 # own profile and they are joined into that one file; if one is missing or has
@@ -27,8 +36,13 @@
 # also counts the parts' three "exit" lines, so a killed half is seen as well.
 #
 # No `set -e`: every status is checked. bash 3.2.
+IN_TURN=0
+if [ "${1:-}" = "--halves-in-turn" ]; then
+  IN_TURN=1
+  shift
+fi
 if [ "$#" -lt 3 ]; then
-  echo "usage: scripts/go-test-split <package> <regex> <profile|-> <go test flag>..." >&2
+  echo "usage: scripts/go-test-split [--halves-in-turn] <package> <regex> <profile|-> <go test flag>..." >&2
   exit 2
 fi
 PKG="$1"
@@ -64,24 +78,65 @@ run_part() {
   local n="$1" label="$2" t0=$SECONDS rc cov=()
   shift 2
   if [ "$PROFILE" != "-" ]; then cov=("-coverprofile=$DIR/$n.out"); fi
+  # 74: tee could not write the output, a full disk for example. A signal that
+  # ended go test comes first: stop_after needs it.
   ( go test ${FLAGS[@]+"${FLAGS[@]}"} ${cov[@]+"${cov[@]}"} "$@" | tee "$DIR/$n.log"
-    exit "${PIPESTATUS[0]}" ) &
+    st=("${PIPESTATUS[@]}")
+    [ "${st[1]}" = 0 ] || [ "${st[0]}" -gt 128 ] || exit 74
+    exit "${st[0]}" ) &
   wait "$!"
   rc=$?
   # go test exits 1 for failed packages; any other failure has no full result.
   if [ "$rc" -ne 0 ] && { [ "$rc" -ne 1 ] || ! grep -q $'^FAIL\t' "$DIR/$n.log"; }; then
-    printf 'scripts/test: split %s: failed without a package result\n' "$label"
+    # The leading newline: a killed test may have left an unfinished line.
+    printf '\nscripts/test: split %s: failed without a package result\n' "$label"
   fi
-  printf 'scripts/test: split %s: exit %s, %ss\n' "$label" "$rc" "$((SECONDS - t0))" >&2
+  if ! printf 'scripts/test: split %s: exit %s, %ss\n' "$label" "$rc" "$((SECONDS - t0))" >&2 && [ "$rc" -eq 0 ]; then
+    rc=74
+  fi
   return "$rc"
 }
 first_half() { run_part 1 "$PKG -run $RE" -run "$RE" "$PKG"; }
+# stop_after <status> <label>: true when --halves-in-turn must not start its next
+# part. A killed go test may leave its test binary running, and one more beside it
+# would exceed -p N.
+stop_after() {
+  [ "$IN_TURN" = 1 ] && [ "$1" -gt 128 ] || return 1
+  printf 'scripts/test: split %s: not started, the part before it was killed\n' "$2" >&2
+  return 0
+}
 # second_half: parts 2 and 3; exit bit 1 for part 2, bit 2 for part 3.
 second_half() {
-  local mask=0
-  run_part 2 "$PKG -skip $RE" -skip "$RE" "$PKG" || mask=1
+  local mask=0 rc
+  run_part 2 "$PKG -skip $RE" -skip "$RE" "$PKG"
+  rc=$?
+  if stop_after "$rc" "other packages"; then return 3; fi
+  [ "$rc" -eq 0 ] || mask=1
   run_part 3 "other packages" "${rest[@]}" || mask=$((mask + 2))
   return "$mask"
+}
+
+# with_p <n>: set the -p of FLAGS to <n>.
+with_p() {
+  local i
+  for ((i = 0; i + 1 < ${#FLAGS[@]}; i++)); do
+    if [ "${FLAGS[$i]}" = "-p" ]; then FLAGS[i + 1]="$1"; fi
+  done
+}
+# halves_in_turn: parts 1 and 2 at -p 1; exit bit 1 for part 1, bit 2 for part 2.
+halves_in_turn() {
+  local mask=0 rc
+  with_p 1
+  first_half
+  rc=$?
+  if stop_after "$rc" "$PKG -skip $RE"; then return 3; fi
+  [ "$rc" -eq 0 ] || mask=1
+  run_part 2 "$PKG -skip $RE" -skip "$RE" "$PKG" || mask=$((mask + 2))
+  return "$mask"
+}
+other_packages() {
+  with_p "$1"
+  run_part 3 "other packages" "${rest[@]}"
 }
 
 # tree <pid>: the pid and its descendants.
@@ -91,10 +146,20 @@ tree() {
   echo "$1"
   for c in $(pgrep -P "$1" 2>/dev/null); do tree "$c"; done
 }
+# replay: print the buffered output; non-zero when some of it is gone.
 replay() {
-  [ -f "$DIR/b.out" ] && cat "$DIR/b.out"
-  [ -f "$DIR/b.err" ] && cat "$DIR/b.err" >&2
-  return 0
+  local rc=0
+  cat "$DIR/b.out" 2>/dev/null || rc=1
+  cat "$DIR/b.err" >&2 2>/dev/null || rc=1
+  return "$rc"
+}
+# replay_or_fail: without its output a half's failure cannot be named, so the run
+# fails, with the marker that keeps it from being classed as another part's flake.
+lost=0
+replay_or_fail() {
+  replay && return 0
+  lost=1
+  printf '\nscripts/test: split %s: failed without a package result\n' "buffered output"
 }
 # stopped <signal>: stop both halves, then die of the same signal, so that a
 # caller interrupted by Ctrl-C stops too instead of starting its next module.
@@ -123,8 +188,31 @@ trap 'stopped TERM' TERM
 trap 'stopped INT' INT
 trap 'stopped HUP' HUP
 
+# The -p that --halves-in-turn divides. One that is no plain number from 1 to 99
+# is left to go, in turn: go decides whether it is valid.
+total_p=1
+for ((i = 0; i + 1 < ${#FLAGS[@]}; i++)); do
+  if [ "${FLAGS[$i]}" = "-p" ]; then total_p="${FLAGS[$((i + 1))]}"; fi
+done
+case "$total_p" in [1-9]|[1-9][0-9]) ;; *) total_p=1 ;; esac
+
+# A half whose status is never read counts as failed.
+a_rc=1
+b_rc=1
+
 pressure="$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)"
-if [ "$pressure" = 1 ]; then
+if [ "$IN_TURN" = 1 ] && [ "$total_p" -ge 3 ]; then
+  echo "scripts/test: split $PKG: two halves in turn at -p 1 (-run and -skip $RE), beside the other packages at -p $((total_p - 1))" >&2
+  halves_in_turn > "$DIR/b.out" 2> "$DIR/b.err" &
+  A=$!
+  other_packages "$((total_p - 1))" &
+  B=$!
+  wait "$A"
+  a_rc=$?
+  wait "$B"
+  b_rc=$?
+  replay_or_fail
+elif [ "$IN_TURN" = 0 ] && [ "$pressure" = 1 ]; then
   echo "scripts/test: split $PKG: two halves at the same time (-run and -skip $RE)" >&2
   first_half &
   A=$!
@@ -134,21 +222,25 @@ if [ "$pressure" = 1 ]; then
   a_rc=$?
   wait "$B"
   b_rc=$?
-  replay
+  replay_or_fail
 else
-  echo "scripts/test: split $PKG: two halves one after the other (memory pressure level: ${pressure:-unknown})" >&2
+  why="memory pressure level: ${pressure:-unknown}"
+  if [ "$IN_TURN" = 1 ]; then why="-p not from 3 to 99"; fi
+  echo "scripts/test: split $PKG: two halves one after the other ($why)" >&2
   first_half &
   A=$!
   wait "$A"
   a_rc=$?
-  second_half &
-  B=$!
-  wait "$B"
-  b_rc=$?
+  if ! stop_after "$a_rc" "$PKG -skip $RE and other packages"; then
+    second_half &
+    B=$!
+    wait "$B"
+    b_rc=$?
+  fi
 fi
 
 rc=0
-if [ "$a_rc" -ne 0 ] || [ "$b_rc" -ne 0 ]; then rc=1; fi
+if [ "$a_rc" -ne 0 ] || [ "$b_rc" -ne 0 ] || [ "$lost" -ne 0 ]; then rc=1; fi
 
 if [ "$PROFILE" != "-" ]; then
   rm -f "$PROFILE"
