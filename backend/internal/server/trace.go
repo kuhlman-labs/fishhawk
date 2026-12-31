@@ -54,6 +54,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/unpricedmodel"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/wavecoverage"
 	"github.com/kuhlman-labs/fishhawk/pricing"
 )
 
@@ -4434,8 +4435,8 @@ type operatorScopeUndeliveredPayload struct {
 	// field existed and older rows decode to false.
 	Indeterminate bool `json:"indeterminate,omitempty"`
 	// EvaluatedAgainst names the file set the undelivered decision was made
-	// against (#3029): "stage-cumulative" (every commit this implement stage has
-	// pushed, CumulativeBaseSHA..HeadSHA) or "this-pass" (this pass's committed
+	// against: "stage-cumulative" (ordinary stage span or net consolidated
+	// change including slices) or "this-pass" (this pass's committed
 	// diff only). HistoryComplete is its boolean twin and IncompleteReason names
 	// the machine reason the cumulative state could not be established. Older
 	// rows decode with EvaluatedAgainst "" and HistoryComplete false, which is
@@ -4443,9 +4444,8 @@ type operatorScopeUndeliveredPayload struct {
 	EvaluatedAgainst string `json:"evaluated_against"`
 	HistoryComplete  bool   `json:"history_complete"`
 	IncompleteReason string `json:"incomplete_reason,omitempty"`
-	// CumulativeBaseSHA is the stage base the cumulative compare spanned; HeadSHA
-	// is the head it spanned to. Both omitted when unset so a degrade path adds
-	// no empty keys.
+	// CumulativeBaseSHA is the ordinary stage base. Parent comparisons supply
+	// no merge-base SHA. HeadSHA identifies the review even on a history gap.
 	CumulativeBaseSHA string `json:"cumulative_base_sha,omitempty"`
 	HeadSHA           string `json:"head_sha,omitempty"`
 }
@@ -4979,7 +4979,7 @@ func (s *Server) runConsolidatedReviewRound(ctx context.Context, runRow *run.Run
 	//
 	// The first-round compare pins a capped commit list to the actual ref.
 	// Other rounds retain ADR-117 A1.7 head_unknown on an unresolved listing.
-	src := reviewRoundSource{Origin: reviewRoundOriginConsolidated, BaseSHA: base}
+	src := reviewRoundSource{Origin: reviewRoundOriginConsolidated, BaseSHA: base, FilesComplete: cmp.FilesComplete}
 	switch {
 	case cmp.HeadSHA == "":
 		src.HeadUnresolvedReason = reviewedHeadReasonCompareNoCommits
@@ -5822,14 +5822,14 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// #3029: the DELIVERY question is "has this implement STAGE committed the
 	// path", not "did THIS PASS touch it" — a fix-up re-review's diff is the
 	// fix-up DELTA, so a path delivered by an earlier pass reads as untouched.
-	// Resolve the stage's CUMULATIVE committed state (stageBase..head) ONCE here
+	// Resolve the net delivery (including integrated slices on a parent) ONCE here
 	// and classify both this signal and the sibling scope-provenance surface
 	// against the SAME set, so the two can never contradict each other. Every
 	// degrade returns the current pass diff with a named machine reason, and the
 	// audit payload + reviewer wording downgrade to the this-pass hedge with it.
 	// The reviewed DIFF (reviewedDiff, the #1725 delta framing) is deliberately
 	// untouched: this moves the evaluation set only, never what the reviewer reads.
-	eval := s.resolveStageCumulativeEval(ctx, runRow, runID, stageID, headSHA, diff)
+	eval := s.resolveReviewCumulativeEval(ctx, runRow, runID, stageID, headSHA, diff)
 	evalDiff := eval.Diff
 	operatorAdded := append([]string(nil), approvalScopeAdds...)
 	operatorAdded = append(operatorAdded, s.approvedAmendmentScopePaths(ctx, runID)...)
@@ -6191,6 +6191,15 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// operator-scope-undelivered signal used, so the two surfaces can never
 	// contradict each other, and carry the set label onto the block so the
 	// reviewer is told which set the labels were derived from.
+	if eval.ParentScope {
+		if gateEvidence == nil && approvedPlan != nil && len(approvedPlan.Scope.Files) > 0 {
+			gateEvidence = &prompt.GateEvidence{}
+			trig.GateEvidence = gateEvidence
+		}
+		if gateEvidence != nil {
+			gateEvidence.ParentScope = true
+		}
+	}
 	if prov := s.scopeProvenanceForReview(ctx, runID, stageID, approvedPlan, trig, parentFanOut, evalDiff, gateEvidence); prov != nil {
 		if gateEvidence == nil {
 			gateEvidence = &prompt.GateEvidence{}
@@ -6403,16 +6412,16 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	//
 	// Escalation-attached personas (E55.9 / #3754) join the reviewed stage's
 	// static set, matched against the APPROVED plan's scope union UNION every
-	// path the change touched: the pass diff AND the stage-cumulative evalDiff
-	// (so a fix-up delta cannot hide a sensitive path an earlier pass
-	// committed), rename/copy sources included. The diff half is what attaches
+	// path the change touched: the pass, delivery and supplemental reviewer
+	// paths, including rename/copy sources. The diff half is what attaches
 	// the persona when the implementation drifted into a sensitive path the
 	// plan never named.
 	personaInvs := s.resolveReviewPersonaInvocations(ctx, runRow, stageID, "implement_review", reviewPaths{
-		plan:    planGateScopePaths(approvedPlan),
-		diff:    diffReviewPaths(diff, evalDiff),
-		source:  escalationPathSourceApprovedAndDiff,
-		headSHA: headSHA,
+		plan:         planGateScopePaths(approvedPlan),
+		diff:         diffReviewPaths(diff, evalDiff),
+		supplemental: eval.ReviewerPaths,
+		source:       escalationPathSourceApprovedAndDiff,
+		headSHA:      headSHA,
 	})
 	s.buildPersonaPrompts(ctx, runRow, stageID, "implement_review", trig, injected, treeDir, personaInvs)
 	invocations = append(invocations, personaInvs...)
@@ -6709,9 +6718,8 @@ func (s *Server) approvedAmendmentScopePaths(ctx context.Context, runID uuid.UUI
 //
 // Best-effort throughout: any channel lookup WARN-logs inside its resolver and
 // contributes nothing; the construction never blocks review dispatch. Returns
-// nil when there is nothing to report (no folds, no untouched plan path, no
-// unexplained residual, and not a fix-up pass), keeping the prompt
-// byte-identical for the common plain-plan-scope case.
+// nil for an ordinary all-match with no other evidence to report. Parent
+// scope keeps the history label even if all declared paths match.
 func (s *Server) scopeProvenanceForReview(ctx context.Context, runID, stageID uuid.UUID, approvedPlan *plan.Plan, trig prompt.Trigger, fanOut []parentFanOutScopePath, diff policy.Diff, ev *prompt.GateEvidence) *prompt.GateScopeProvenance {
 	if approvedPlan == nil || len(approvedPlan.Scope.Files) == 0 {
 		return nil
@@ -6895,7 +6903,7 @@ func (s *Server) scopeProvenanceForReview(ctx context.Context, runID, stageID uu
 	// plain-plan-scope case (no folds, every plan file touched, no residual, no
 	// declared-path rename, and a determinable diff mode).
 	if len(folds) == 0 && len(planUntouched) == 0 && unexplained == 0 && !fixupPass &&
-		len(scopeRenames) == 0 && !renameIndeterminate {
+		len(scopeRenames) == 0 && !renameIndeterminate && (ev == nil || !ev.ParentScope) {
 		return nil
 	}
 
@@ -8204,10 +8212,10 @@ const (
 	// cumulativeReasonForgeUnavailable: no GitHub client, no installation, no
 	// current head, or an unparseable repo (the CLI/dev posture).
 	cumulativeReasonForgeUnavailable = "forge_compare_unavailable"
-	// cumulativeReasonCompareFailed: ComparePatch returned an error.
+	// cumulativeReasonCompareFailed: failed result or unconfirmed parent fix-up head.
 	cumulativeReasonCompareFailed = "cumulative_compare_failed"
-	// cumulativeReasonCompareTruncated: the forge capped the compare's file
-	// inventory, so a delivered path can be MISSING from the response.
+	// cumulativeReasonCompareTruncated: ordinary patch truncation, unproven
+	// parent inventory, or capped commit list on a later parent fix-up.
 	cumulativeReasonCompareTruncated = "cumulative_compare_truncated"
 )
 
@@ -8226,10 +8234,12 @@ const (
 // Diff is ALWAYS usable: on every degrade it is the caller's current-pass diff,
 // so the signal keeps working — only the claim it licenses weakens.
 // StageCumulative is true ONLY when the cumulative state was actually
-// established by a forge compare over stageBase..head; otherwise
+// established by a stage or consolidated comparison. Otherwise
 // IncompleteReason names the machine reason and both the audit payload and the
 // reviewer wording downgrade to the this-pass hedge.
 type stageCumulativeEval struct {
+	ParentScope      bool     // Includes uncertain parentage. Never infer it from plan declarations.
+	ReviewerPaths    []string // Additional paths for personas and governing records only.
 	Diff             policy.Diff
 	StageBaseSHA     string
 	HeadSHA          string
@@ -8245,6 +8255,131 @@ func (e stageCumulativeEval) evaluatedAgainst() string {
 	return evaluatedAgainstThisPass
 }
 
+// resolveReviewCumulativeEval keeps #3029 for ordinary stages. A parent's
+// first push can already be based on all the slices, so that ledger cannot
+// establish delivery. Keep it independently for reviewer coverage (#6044).
+func (s *Server) resolveReviewCumulativeEval(ctx context.Context, row *run.Run, runID, stageID uuid.UUID, head string, pass policy.Diff) stageCumulativeEval {
+	ordinary := func() stageCumulativeEval {
+		return s.resolveStageCumulativeEval(ctx, row, runID, stageID, head, pass)
+	}
+	if row.DecomposedFrom != nil {
+		return ordinary()
+	}
+	children, err := s.listAllDecomposedChildren(ctx, runID)
+	src, _ := reviewRoundSourceFrom(ctx)
+	if err == nil && len(children) == 0 && src.Origin != reviewRoundOriginConsolidated {
+		return ordinary()
+	}
+
+	ev := stageCumulativeEval{ParentScope: true, HeadSHA: head, Diff: pass, IncompleteReason: "parentage_unavailable"}
+	if err == nil && len(children) > 0 {
+		ev = s.parentDelivery(ctx, row, children, src, head, pass)
+	}
+	wf, _, _, _ := resolveSpecStageForRun(row, run.StageTypeImplement)
+	keepStagePaths := escalationsDeclareReviewers(wf.Escalations)
+	if !keepStagePaths && workflowAttachesPersonas(wf) {
+		// Match staticReviewerPersonas by type ordinal. A plan-only attachment
+		// needs no comparison. On lookup failure preserve coverage for a retry.
+		rows, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+		stage, ok := specStageForRunStage(wf, rows, &run.Stage{ID: stageID, Type: run.StageTypeImplement})
+		keepStagePaths = err != nil || !ok || (stage.Reviewers != nil && len(stage.Reviewers.Personas) > 0)
+	}
+	if keepStagePaths {
+		ev.ReviewerPaths = unionPaths(ev.ReviewerPaths, diffReviewPaths(ordinary().Diff))
+	}
+	return ev
+}
+
+// parentDelivery never replaces the pass with a partial result. A full
+// round already carries firstFanInCompare's tip proof where applicable.
+// For a later push compare the integration target to the exact pushed SHA.
+// The forge does not supply a merge-base SHA for either span.
+func (s *Server) parentDelivery(ctx context.Context, row *run.Run, children []*run.Run, src reviewRoundSource, head string, pass policy.Diff) stageCumulativeEval {
+	ev := stageCumulativeEval{ParentScope: true, HeadSHA: head, Diff: pass}
+	gap := func(reason string) stageCumulativeEval {
+		ev.IncompleteReason = reason
+		return ev
+	}
+	if strings.TrimSpace(head) == "" || src.HeadUnresolvedReason != "" {
+		return gap("parent_round_unresolved")
+	}
+	net, complete := pass, src.FilesComplete
+	switch src.Origin {
+	case reviewRoundOriginConsolidated:
+		if strings.TrimSpace(src.BaseSHA) == "" {
+			return gap("parent_round_unresolved")
+		}
+	case reviewRoundOriginFixupPush:
+		target := s.parentIntegrationTarget(ctx, row.ID, children)
+		if target == "" {
+			return gap("parent_integration_unavailable")
+		}
+		comparer, scope, repo, reason := s.forgeCompareFor(row)
+		if reason != "" {
+			return gap(cumulativeReasonForgeUnavailable)
+		}
+		cmp, err := comparer.ComparePatch(ctx, scope, repo, target, head)
+		if cmp != nil {
+			net, complete = consolidatedReviewDiff(cmp), cmp.FilesComplete
+			ev.ReviewerPaths = diffReviewPaths(net)
+		}
+		switch {
+		case err != nil || cmp == nil:
+			return gap(cumulativeReasonCompareFailed)
+		case cmp.CommitsTruncated:
+			return gap(cumulativeReasonCompareTruncated)
+		case cmp.HeadSHA != head:
+			return gap(cumulativeReasonCompareFailed)
+		}
+	default:
+		return gap("parent_round_unresolved")
+	}
+	if !complete {
+		return gap(cumulativeReasonCompareTruncated)
+	}
+	if len(net.ChangedFiles) == 0 {
+		return gap("parent_compare_empty")
+	}
+	ev.Diff, ev.StageCumulative, ev.ReviewerPaths = net, true, nil
+	return ev
+}
+
+// Read all three facts from one run-level record. An unusable newest
+// integration must never resurrect an older target or child set.
+func (s *Server) parentIntegrationTarget(ctx context.Context, id uuid.UUID, children []*run.Run) string {
+	if s.cfg.AuditRepo == nil {
+		return ""
+	}
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, id, lineageIntegrationLedgerCategory)
+	if err != nil {
+		return ""
+	}
+	var rows []*audit.Entry
+	for _, e := range entries {
+		if e != nil && e.StageID == nil {
+			rows = append(rows, e)
+		}
+	}
+	newest := latestBySequence(rows)
+	var integration struct {
+		BaseRef  string   `json:"base_ref"`
+		Branch   string   `json:"consolidated_branch"`
+		Children []string `json:"child_run_ids"`
+	}
+	if newest == nil || json.Unmarshal(newest.Payload, &integration) != nil ||
+		integration.Branch != orchestrator.ConsolidatedBranch(id) {
+		return ""
+	}
+	ids := make([]string, len(children))
+	for i, child := range children {
+		ids[i] = child.ID.String()
+	}
+	if len(wavecoverage.Uncovered(ids, integration.Children)) != 0 {
+		return ""
+	}
+	return strings.TrimSpace(integration.BaseRef)
+}
+
 // resolveStageCumulativeEval resolves the implement stage's CUMULATIVE committed
 // state — every commit the stage has pushed, stageBase..head — for the
 // operator-scope-undelivered (#1407) and scope-provenance (#1914) surfaces
@@ -8252,10 +8387,10 @@ func (e stageCumulativeEval) evaluatedAgainst() string {
 //
 // WHY it exists. Since #2884 a post-fix-up re-review is dispatched from
 // maybeBackstopFixupReReview, whose diff is ComparePatch(fixupBase, head) — the
-// fix-up DELTA — and runImplementReviews feeds that delta straight into
-// committedPathSet. Both surfaces then ask "did THIS PASS touch the path" while
-// their evidence text asserts "absent from the committed file set", so every
-// operator-granted path delivered by an EARLIER pass of the same stage is
+// fix-up DELTA. Feeding that delta straight into committedPathSet made
+// both surfaces ask "did THIS PASS touch the path" while
+// their evidence text asserted "absent from the committed file set", so every
+// operator-granted path delivered by an EARLIER pass of the same stage was
 // reported undelivered (#3029: six occurrences, three reject verdicts on correct
 // work).
 //
@@ -8275,14 +8410,10 @@ func (e stageCumulativeEval) evaluatedAgainst() string {
 // whose StageID does not match are indistinguishable to this read, so an empty
 // stage-scoped set does not establish that the pass diff spans the stage base.
 //
-// SCOPE BOUNDARY: stage-scoped. The ledger is filtered to THIS stage, so a grant
-// delivered in a DIFFERENT implement stage of the same run (a decomposition
-// child, a re-run stage) still reports undelivered. That is the operator-ratified
-// boundary, recorded in backend/internal/server/README.md.
-//
-// ASSUMPTION (verified in-repo): the base_sha on the OLDEST stage-scoped push
-// ledger entry is the commit the implement stage started from. The pull-request
-// report handler requires base_sha on every pushed / fixup_pushed outcome
+// The oldest push anchors an ordinary stage. A parent ledger can start
+// after all the slices landed, so resolveReviewCumulativeEval uses this
+// span only for additional reviewer paths on parents (#6044).
+// The pull-request report requires base_sha on every pushed / fixup_pushed outcome
 // (pullrequest.go, the Outcome validation block) and stamps the entry with the
 // stage id, and maybeBackstopFixupReReview is already called with that value as
 // the fix-up base.
@@ -8375,14 +8506,14 @@ func (s *Server) resolveStageCumulativeEval(ctx context.Context, runRow *run.Run
 	}
 	// (f) Compare error.
 	cmp, err := comparer.ComparePatch(ctx, scope, repo, stageBase, headSHA)
-	if err != nil {
+	if err != nil || cmp == nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"implement review: cumulative compare failed — evaluating against this pass only",
 			slog.String("run_id", runID.String()),
 			slog.String("stage_id", stageID.String()),
 			slog.String("stage_base", stageBase),
 			slog.String("head", headSHA),
-			slog.String("error", err.Error()),
+			slog.Any("error", err),
 		)
 		return incomplete(cumulativeReasonCompareFailed)
 	}

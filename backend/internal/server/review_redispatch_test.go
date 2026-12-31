@@ -1386,6 +1386,9 @@ func TestReviewedHead_RerunRounds(t *testing.T) {
 				f.seedRedactedBundle(t, reviewedHeadTwoVerifyBundle(t))
 			}
 			payload := advisoryImplementStarted(tc.origin, tc.base, tc.head)
+			if tc.origin == reviewRoundOriginConsolidated {
+				payload.ReviewedHead = &planreview.ReviewedHead{Status: "recorded", Kind: "compare_head", Origin: tc.origin, SHA: tc.head, BaseSHA: tc.base}
+			}
 			seq := f.appendAt(t, f.implStage.ID, beforeBoot, "implement_review_started", payload)
 
 			ctx := withReviewRerun(context.Background(), reviewRerun{Of: seq, StageID: f.implStage.ID, HeadSHA: tc.head})
@@ -1405,6 +1408,127 @@ func TestReviewedHead_RerunRounds(t *testing.T) {
 			rh := got.ReviewedHead
 			if rh == nil || rh.Status != planreview.ReviewedHeadRecorded || rh.Kind != tc.wantKind || rh.SHA != tc.wantSHA || rh.BaseSHA != tc.base {
 				t.Errorf("reviewed_head = %+v, want recorded %s %s base %q", rh, tc.wantKind, tc.wantSHA, tc.base)
+			}
+		})
+	}
+}
+
+func recordedScopeRound() planreview.ReviewStartedPayload {
+	p := advisoryImplementStarted(reviewRoundOriginConsolidated, repairReviewBase, fanInHead)
+	p.ReviewedHead = &planreview.ReviewedHead{Status: "recorded", Kind: "compare_head", Origin: "consolidated", SHA: fanInHead, BaseSHA: repairReviewBase, DiffMode: "full", Files: []string{"original.go"}}
+	return p
+}
+
+func TestParentScopeProvenance_Replay(t *testing.T) {
+	t.Run("fixup_push", func(t *testing.T) {
+		f, g, row := parentScopeFixture(t, []string{"slice.go"}, []string{"grant.go", "missing.go"})
+		f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+		pl := advisoryImplementStarted(reviewRoundOriginFixupPush, repairPriorHead, fanInHead)
+		f.appendRow(&f.impl.ID, "implement_review_started", pl)
+		g.spans[scopeNet] = scopeCompare("slice.go", "grant.go", "repair.go")
+		bootSweep(t, f.s)
+		g.checkReads(t, scopeDelta, scopeNet)
+		checkParentScope(t, f, fanInHead, "", nil, []string{"missing.go"})
+	})
+
+	for _, name := range strings.Fields("resolved original_head_unknown missing_reviewed_head malformed_status wrong_kind wrong_origin blank_sha wrong_sha wrong_base blank_base blank_pair_sha blank_pair_base recorded_with_reason replay_missing_head replay_target_contains_head replay_head_mismatch replay_commit_cap replay_unknown_files replay_empty missing_top_head missing_top_base") {
+		t.Run(name, func(t *testing.T) {
+			pl := recordedScopeRound()
+			h := pl.ReviewedHead
+			reason, unknown := "parent_round_unresolved", "replay_head_unproven"
+			files := []string{"fresh.go"}
+			cmp := scopeCompare(files...)
+			switch name {
+			case "resolved":
+				reason, unknown = "", ""
+			case "original_head_unknown":
+				unknown = "compare_commits_truncated"
+				h.Status, h.SHA, h.UnknownReason = "head_unknown", "", unknown
+			case "missing_reviewed_head":
+				pl.ReviewedHead = nil
+			case "malformed_status":
+				h.Status = "bad"
+			case "wrong_kind":
+				h.Kind = "pushed_commit"
+			case "wrong_origin":
+				h.Origin = "fixup_push"
+			case "blank_sha":
+				h.SHA = ""
+			case "wrong_sha":
+				h.SHA = "other"
+			case "wrong_base":
+				h.BaseSHA = "other"
+			case "blank_base":
+				h.BaseSHA = " "
+			case "blank_pair_sha":
+				pl.HeadSHA, h.SHA, cmp.HeadSHA = " ", " ", " "
+			case "blank_pair_base":
+				pl.RoundBaseSHA, h.BaseSHA = " ", " "
+			case "recorded_with_reason":
+				h.UnknownReason = "compare_commits_truncated"
+			case "replay_missing_head", "replay_target_contains_head":
+				if name == "replay_target_contains_head" {
+					cmp = scopeCompare()
+					files = nil
+				}
+				cmp.HeadSHA = ""
+				unknown = "compare_reported_no_commits"
+			case "replay_head_mismatch":
+				cmp.HeadSHA = "other"
+			case "replay_commit_cap":
+				cmp.CommitsTruncated = true
+				unknown = "compare_commits_truncated"
+			case "replay_unknown_files":
+				cmp.FilesComplete = false
+				reason, unknown = "cumulative_compare_truncated", ""
+			case "replay_empty":
+				cmp = scopeCompare()
+				files = nil
+				reason, unknown = "parent_compare_empty", ""
+			case "missing_top_head":
+				pl.HeadSHA = ""
+			case "missing_top_base":
+				pl.RoundBaseSHA = ""
+			}
+			for {
+				f, g, row := parentScopeFixture(t, []string{"fresh.go"}, []string{"missing.go"})
+				f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+				f.appendRow(&f.impl.ID, "implement_review_started", pl)
+				seq := int64(len(f.au.appended))
+				span := pl.RoundBaseSHA + "..." + pl.HeadSHA
+				g.spans[span] = cmp
+				bootSweep(t, f.s)
+				if strings.HasPrefix(name, "missing_top_") {
+					g.checkReads(t)
+					failed := failedReasonsAfter(t, f.au, f.parent.ID, "implement_review_failed", seq)
+					if len(f.reviewerPrompts()) != 0 || f.count("implement_review_started") != 1 || len(failed) != 1 || !strings.Contains(failed[0], redispatchSlugUnknownRoundSource) {
+						t.Error("missing coordinates must refuse before dispatch")
+					}
+					break
+				}
+				g.checkReads(t, span)
+				starts, _ := startedAfter(t, f.au, f.parent.ID, "implement_review_started", seq)
+				if len(starts) != 1 || starts[0].RedispatchOf != seq || starts[0].RedispatchDepth != pl.RedispatchDepth+1 || starts[0].RerunOf != 0 {
+					t.Fatalf("redispatch lineage %+v", starts)
+				}
+				next := starts[0]
+				var untouched []string
+				if len(files) == 0 {
+					untouched = []string{"fresh.go"}
+				}
+				text, rh := checkParentScope(t, f, pl.HeadSHA, reason, untouched, []string{"missing.go"})
+				status, sha := "recorded", fanInHead
+				if unknown != "" {
+					status, sha = "head_unknown", ""
+				}
+				if rh.Status != status || rh.SHA != sha || rh.UnknownReason != unknown || rh.BaseSHA != pl.RoundBaseSHA || strings.Join(rh.Files, ",") != strings.Join(files, ",") || strings.Contains(text, "original.go") || strings.Contains(text, "hunk-fresh.go") != (len(files) > 0) {
+					t.Errorf("replayed head %+v, want %s %q %q files %v", rh, status, sha, unknown, files)
+				}
+				if name != "original_head_unknown" || pl.RedispatchDepth != 0 {
+					break
+				}
+				// Model another lost round with the exact new persisted proof.
+				pl = next
 			}
 		})
 	}
