@@ -1,0 +1,14 @@
+id: scenario:issue-6656/member-help
+statement: The fishhawkd help command exits 0 and advertises member invite, list, bind and revoke.
+verify_hint: Inspect the candidate fishhawkd help exit code and stderr usage lines for all four verbs.
+steps: From the designated checkout at 9eb247a9 export GOPROXY=off GOFLAGS=-buildvcs=false W=$(mktemp -d). Run (cd backend && go build -o "$W/fishhawkd" ./cmd/fishhawkd). Run "$W/fishhawkd" help . Capture each exit status and stderr separately. Exit 0 and advertise member invite, list, bind and revoke.
+assertions:
+    expected: Exit 0 and advertise member invite, list, bind and revoke.
+    observed_at_record: Exit 0, all four member commands listed on stderr, stdout empty.
+    repro_handle: From the designated checkout at 9eb247a9 export GOPROXY=off GOFLAGS=-buildvcs=false W=$(mktemp -d). Run (cd backend && go build -o "$W/fishhawkd" ./cmd/fishhawkd). Run "$W/fishhawkd" help . Capture each exit status and stderr separately. Exit 0 and advertise member invite, list, bind and revoke.
+origin:
+    issue: 6656
+    pr: 6737
+    run_id: c971751f-260d-49af-ba63-9bb3eabe81e5
+    head_sha: 9eb247a95926302cdaa22c6f35d25652ca6976bd
+    recorded_at: 2026-12-31T16:38:16Z

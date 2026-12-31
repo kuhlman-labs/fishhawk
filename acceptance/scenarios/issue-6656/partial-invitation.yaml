@@ -1,0 +1,14 @@
+id: scenario:issue-6656/partial-invitation
+statement: For the default GitHub authority, member invite with only the host half of the binding exits 2 and names the missing user ID.
+verify_hint: Observe CLI status and stderr with a dummy database option, valid account and login, --forge-host github.com and no --forge-user-id. No database connection is needed.
+steps: From the designated checkout at 9eb247a9 export GOPROXY=off GOFLAGS=-buildvcs=false W=$(mktemp -d). Run (cd backend && go build -o "$W/fishhawkd" ./cmd/fishhawkd). Run "$W/fishhawkd" member invite --db postgres://localhost:1/dummy --provider github --account-key acme --member-ref alice --forge-host github.com . Capture each exit status and stderr separately. Host-only GitHub invite exits 2 naming --forge-user-id.
+assertions:
+    expected: Host-only GitHub invite exits 2 naming --forge-user-id.
+    observed_at_record: 'Exit 2. First stderr line was fishhawkd member invite: --forge-user-id requires a positive decimal int64.'
+    repro_handle: From the designated checkout at 9eb247a9 export GOPROXY=off GOFLAGS=-buildvcs=false W=$(mktemp -d). Run (cd backend && go build -o "$W/fishhawkd" ./cmd/fishhawkd). Run "$W/fishhawkd" member invite --db postgres://localhost:1/dummy --provider github --account-key acme --member-ref alice --forge-host github.com . Capture each exit status and stderr separately. Host-only GitHub invite exits 2 naming --forge-user-id.
+origin:
+    issue: 6656
+    pr: 6737
+    run_id: c971751f-260d-49af-ba63-9bb3eabe81e5
+    head_sha: 9eb247a95926302cdaa22c6f35d25652ca6976bd
+    recorded_at: 2026-12-31T16:38:16Z

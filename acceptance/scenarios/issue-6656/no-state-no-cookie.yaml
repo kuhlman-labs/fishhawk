@@ -1,0 +1,14 @@
+id: scenario:issue-6656/no-state-no-cookie
+statement: A GET to either forge callback without OAuth state cannot issue a browser or CSRF cookie.
+verify_hint: Read both localhost responses for GET /v0/auth/github/callback and GET /v0/auth/gitlab/callback without cookies or callback parameters. Expect 400 validation_failed if configured or 503 oauth_unconfigured if disabled, with neither session nor CSRF issuance.
+steps: Send GET http://localhost:8090/v0/auth/github/callback and GET http://localhost:8090/v0/auth/gitlab/callback with no query parameters, cookies or authorization. Do not follow redirects. Inspect status, JSON error code and every Set-Cookie header.
+assertions:
+    expected: Both callbacks return 400 validation_failed or 503 oauth_unconfigured with no session or CSRF cookie.
+    observed_at_record: GitHub and GitLab both returned HTTP 503 oauth_unconfigured with zero Set-Cookie headers.
+    repro_handle: Send GET http://localhost:8090/v0/auth/github/callback and GET http://localhost:8090/v0/auth/gitlab/callback with no query parameters, cookies or authorization. Do not follow redirects. Inspect status, JSON error code and every Set-Cookie header.
+origin:
+    issue: 6656
+    pr: 6737
+    run_id: c971751f-260d-49af-ba63-9bb3eabe81e5
+    head_sha: 9eb247a95926302cdaa22c6f35d25652ca6976bd
+    recorded_at: 2026-12-31T16:38:16Z
