@@ -1129,3 +1129,193 @@ func TestParseVerifyFailures_LossyCoversEveryList(t *testing.T) {
 		t.Errorf("packages overflow: lossy=%v pkgsLossy=%v, want true/true", f.lossy, f.pkgsLossy)
 	}
 }
+
+// noisyBlocks leaves exactly five message slots, or three per block in d.
+// Each message costs 320 bytes including LF regardless of its site.
+func noisyBlocks(budget int, variant string) (input, want string) {
+	var raw, selected strings.Builder
+	blocks, slots := variant, 5
+	if variant == "d" {
+		blocks, slots = "abc", 3
+	}
+	for _, id := range blocks {
+		header := "--- FAIL: TestCutoverInstall\n"
+		switch id {
+		case 'b':
+			header = "--- FAIL: TestReceiptCutoverLocks\n    --- FAIL: TestReceiptCutoverLocks/down-tight\n"
+		case 'c':
+			header = "--- FAIL: TestUniqueSites\n"
+		}
+		raw.WriteString(header)
+		selected.WriteString(header)
+		var msgs []string
+		add := func(label string, site int) {
+			if id == 'c' {
+				site = 100 + len(msgs)
+			}
+			msg := fmt.Sprintf("        helper.go:%d: %c-%s ", site, id, label)
+			msgs = append(msgs, msg+strings.Repeat(".", 319-len(msg))+"\n")
+		}
+		for i := 1; i <= 10; i++ {
+			site := 50
+			if id == 'b' && i == 9 {
+				site = 60
+			}
+			if i == 10 {
+				site = 70
+			}
+			add(fmt.Sprintf("L%02d", i), site)
+		}
+		check := 80
+		if id == 'b' {
+			check = 70
+		}
+		add("E assertion", check)
+		if id == 'e' {
+			for i := 1; i <= 7; i++ {
+				add(fmt.Sprintf("P%d", i), 90)
+			}
+		} else {
+			add("A", 50)
+			add("C", 99)
+		}
+		raw.WriteString(strings.Join(msgs, ""))
+		fmt.Fprintf(&selected, "... [%d lines omitted] ...\n", len(msgs)-slots)
+		selected.WriteString(strings.Join(msgs[len(msgs)-slots:], ""))
+	}
+	const end = "FAIL\tcutover\n"
+	raw.WriteString(end)
+	selected.WriteString(end)
+	n := budget - selected.Len() - len(failureSignalExcerptMarker(10, budget))
+	var prefix strings.Builder
+	for i := 0; n > 0; i++ {
+		line := fmt.Sprintf("p.go:%d:1: ", i+1)
+		size := min(960, n)
+		if n-size < 32 && size < n {
+			size -= 32
+		}
+		prefix.WriteString(line + strings.Repeat("x", size-len(line)-1) + "\n")
+		n -= size
+	}
+	return prefix.String() + raw.String(), prefix.String() + selected.String()
+}
+
+func TestFailureSignalExcerpt_BlockMessages(t *testing.T) {
+	for _, budget := range []int{8192, 4096} {
+		for _, variant := range []string{"a", "b", "c", "d", "e"} {
+			t.Run(fmt.Sprintf("%s/%d", variant, budget), func(t *testing.T) {
+				raw, want := noisyBlocks(budget, variant)
+				got := failureSignalExcerpt(raw, budget)
+				if got != want || len(got) > budget || len(raw) <= budget {
+					t.Fatalf("wrong message selection (update runner README, docs/api/v0.md and v0.openapi.yaml if changing priority): checks=%d want %d, first body %.90q", strings.Count(got, "-E assertion"), strings.Count(want, "-E assertion"), got[max(0, strings.Index(got, "--- FAIL:")):])
+				}
+			})
+		}
+	}
+}
+
+func TestFailureSignalExcerpt_BlockBudget(t *testing.T) {
+	const header = "--- FAIL: TestA\n"
+	const check = "    f.go:9: assertion\n"
+	for _, budget := range []int{8192, 4096} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			for _, report := range []string{"stderr", "panic: boom", "WARNING: DATA RACE"} {
+				context := report + "\nstack one\nstack two\nstack three\nstack four\n"
+				input := header + check + context + strings.Repeat("other worker\n", 900)
+				want := header + check
+				if report != "stderr" {
+					want += context
+				}
+				if got := failureSignalExcerpt(input, budget); got != want {
+					t.Errorf("%s boundary: %.200q", report, got)
+				}
+			}
+			const continuation = "        detail\n"
+			raw := header + check + strings.Repeat(continuation, 1000)
+			got := failureSignalExcerpt(raw, budget)
+			n := strings.Count(got, continuation)
+			want := header + check + strings.Repeat(continuation, n) + fmt.Sprintf("... [%d lines omitted] ...\n", 1000-n)
+			free := budget - len(got) - len(failureSignalExcerptMarker(1, budget))
+			if n == 0 || n >= 1000 || got != want || free < 0 || free >= len(continuation) {
+				t.Errorf("oversized message: %d lines, %d free, %.100q", n, free, got)
+			}
+			long := header + "    f.go:1: " + strings.Repeat("z", 1600) + "\n"
+			if got := failureSignalExcerpt(long, budget); got != header+long[len(header):len(header)+1024]+" [... line truncated, 588 more bytes]\n" {
+				t.Errorf("long line suffix: %q", got)
+			}
+			flood := raw + strings.Repeat("FAIL\n", 3000)
+			if got := failureSignalExcerpt(flood, budget); len(got) > budget || !strings.Contains(got, "... [1001 lines omitted] ...") || !strings.HasSuffix(got, failureSignalExcerptMarker(3000-strings.Count(got, "FAIL\n"), budget)) {
+				t.Errorf("physical and signal counts: %q", got)
+			}
+		})
+	}
+	short := header + "    unlocated\r\n    another\r\n" + check + "\n        detail\r\n    g.go:2: cleanup"
+	if got := failureSignalExcerpt(short, 4096); got != short+"\n" {
+		t.Errorf("short body: %q", got)
+	}
+	for _, boundary := range []string{"    --- PASS: TestOther", "    --- SKIP: TestOther", "    === RUN   TestOther", "=== CONT  TestOther", "# build", "ok  m/x", "?   m/x", "FAIL", "FAIL\tm/x", "    --- FAIL: TestOther"} {
+		raw := header + check + boundary + "\n" + strings.Repeat("    unrelated\n", 6) + "    alien.go:1: distinct\n"
+		got := failureSignalExcerpt(raw, 4096)
+		if !strings.Contains(got, check) || strings.Contains(got, "distinct") != strings.Contains(boundary, "--- FAIL:") {
+			t.Errorf("boundary %q: %q", boundary, got)
+		}
+	}
+
+	// A skipped prefix, a middle gap and a skipped suffix. The omitted
+	// messages each contain two physical lines. A package window must not
+	// sneak the end of the last one back in.
+	huge := "    f.go:1: " + strings.Repeat("l", 500) + "\n        more\n"
+	raw := header + huge + check + huge + "    h.go:2: second\n" + huge + "FAIL\n"
+	const gap = "... [2 lines omitted] ...\n"
+	if got := failureSignalExcerpt(raw, 220); got != header+gap+check+gap+"    h.go:2: second\n"+gap+"FAIL\n" {
+		t.Errorf("disjoint omissions: %q", got)
+	}
+	// With no locations, indentation alone does not join adjacent messages.
+	unlocated := header + strings.Repeat("    old unlocated output\n", 20) + "    newest unlocated output\n"
+	wantUnlocated := header + "... [20 lines omitted] ...\n    newest unlocated output\n"
+	if got := failureSignalExcerpt(unlocated, len(wantUnlocated)+len(failureSignalExcerptMarker(1, 150))); got != wantUnlocated {
+		t.Errorf("unlocated message: %q", got)
+	}
+	// The sixth message may be skipped if it cannot fit intact. Continue
+	// offering older messages, and recover the entire body given room.
+	older := header + check + huge + strings.Repeat(check, 5)
+	partial := header + check + gap + strings.Repeat(check, 5)
+	if got := failureSignalExcerpt(older, len(partial)+len(failureSignalExcerptMarker(1, 250))); got != partial {
+		t.Errorf("older rounds: %q", got)
+	}
+	if got := failureSignalExcerpt(older, 4096); got != older {
+		t.Errorf("lost complete body: %q", got)
+	}
+	// Paying for a marker instead of a tiny complete body would evict FAIL.
+	tiny := header + "  x\nFAIL\n"
+	if got := failureSignalExcerpt(tiny, len(tiny)+len(failureSignalExcerptMarker(2, 100))); got != tiny {
+		t.Errorf("tiny gap: %q", got)
+	}
+
+	const old = "    earlier message that should yield to context and harness rows\n"
+	body := header + old + strings.Repeat(check, 5)
+	other := "panic: p\n" + strings.Repeat("context line\n", 4)
+	harness := "FAIL: case\n" + strings.Repeat("harness line\n", 4)
+	for _, withRow := range []bool{false, true} {
+		want := header + "... [1 lines omitted] ...\n" + strings.Repeat(check, 5) + other
+		if withRow {
+			want += harness
+		}
+		budget := len(want) + len(failureSignalExcerptMarker(3, 300))
+		if !withRow {
+			want += failureSignalExcerptMarker(1, budget)
+		}
+		if got := failureSignalExcerpt(body+other+harness, budget); got != want {
+			t.Errorf("priority: %q want %q", got, want)
+		}
+	}
+}
+
+const noisySentinel = "only-in-the-middle-of-verify"
+const noisyToken = "ghp_0123456789abcdef0123456789abcdef0123"
+
+func noisyVerifyOutput(budget int) string {
+	out, _ := noisyBlocks(budget, "d")
+	out = strings.Replace(out, "a-E assertion "+strings.Repeat(".", 40), "a-E assertion "+noisyToken, 1)
+	return out + strings.Repeat("ok  filler\n", 6) + noisySentinel + "\n" + strings.Repeat("ok  late/module\n", 400)
+}

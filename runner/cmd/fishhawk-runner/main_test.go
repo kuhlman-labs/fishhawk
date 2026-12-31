@@ -97,6 +97,19 @@ func mustGetwd() string {
 // runTestMain does TestMain's work in a func so its cleanup defer runs
 // before os.Exit (os.Exit skips deferred funcs).
 func runTestMain(m *testing.M) int {
+	// Isolate even tests that run before the git fixture is installed.
+	root, err := os.MkdirTemp("", "fishhawk-verify-test-*")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer os.RemoveAll(root)
+	verifyOutputBase, err = filepath.EvalSymlinks(root)
+	if err != nil || !filepath.IsAbs(verifyOutputBase) {
+		fmt.Fprintln(os.Stderr, "cannot isolate verify output", err)
+		return 1
+	}
+
 	// Gate-isolation e2e sentinel (ADR-063 / #2134, approval condition 3).
 	// Eligibility comes from an INDEPENDENT runtime probe — never from
 	// gateiso.DetectRuntime's Safe verdict — so a DetectRuntime regression

@@ -3616,3 +3616,104 @@ func TestObserveHostDispatch_RepositoryAllStopReadsHeld(t *testing.T) {
 		hdoContainsAll(t, "next_step", blk.NextStep, "repository_all_stop_unavailable")
 	})
 }
+
+// Each tick is a new observation, even when the dispatcher cannot launch.
+// The filtered token alias must disappear before the family scan.
+func TestDoctor_SpecProvisionTickToResult(t *testing.T) {
+	clearDoctorProvisionEnv(t)
+	lh := newHDLoopHarness(t)
+	lh.d.r.api.hostLabel = func() hostLabelResolution { return hostLabelResolution{Label: "builder"} }
+	l := lh.loop(nil)
+	fb, srv := newDoctorFakeBackend(t)
+	fb.resp = &OnboardingReadinessReport{Repo: "Acme/Widgets", App: OnboardingApp{InstallationID: 42}}
+	r := hlDispatcherDoctorResolver(t, srv, lh.dir)
+	r.hostDispatchNow = func() time.Time { return lh.clock }
+	reads := 0
+	r.hostDispatchOwner = func(fi os.FileInfo) (int, bool) {
+		reads++
+		return fileOwnerUID(fi)
+	}
+	const (
+		preview      = "FISHHAWK_ACCEPTANCE_PREVIEW_CMD"
+		registration = "FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_CMD"
+	)
+	for i, tc := range []struct {
+		state, interactive, dispatcher string
+	}{
+		{"live", "on", "off"},
+		{"live", "off", "on"},
+		{"paused", "on", "off"},
+		{"failing", "off", "on"},
+	} {
+		lh.clock = lh.clock.Add(time.Second)
+		if err := SetHostDispatcherPaused(lh.dir, tc.state == "paused"); err != nil {
+			t.Fatal(err)
+		}
+		if tc.state == "failing" {
+			lh.mu.Lock()
+			lh.listCode = 500
+			lh.mu.Unlock()
+		}
+		env := []string{"FISHHAWK_ACCEPTANCE_PREVIEW_ALIAS=" + hdTestBearer}
+		if tc.dispatcher == "on" {
+			env = append(env, "FISHHAWK_RUNNER_SPEC_PROVISIONERS=1")
+		}
+		t.Setenv("FISHHAWK_RUNNER_SPEC_PROVISIONERS", map[string]string{"on": "1", "off": "0"}[tc.interactive])
+		localNames, remoteNames := []string{}, []string{}
+		localWarnings, remoteWarnings := []string{}, []string{}
+		if i == 0 {
+			t.Setenv(preview, "interactive-canary")
+			localNames = append(localNames, preview)
+			localWarnings = append(localWarnings, doctorPreviewWarning)
+			env = append(env, registration+"=dispatcher-canary")
+			remoteNames = append(remoteNames, registration)
+			remoteWarnings = append(remoteWarnings, doctorRegistryWarning)
+		} else if err := os.Unsetenv(preview); err != nil {
+			t.Fatal(err)
+		}
+		l.core.environ = func() []string { return env }
+		lh.tick(l)
+		st := hdMustStatus(t, lh.dir)
+		if st.State(lh.clock) != tc.state {
+			t.Fatalf("tick %d state = %s, want %s", i, st.State(lh.clock), tc.state)
+		}
+		raw, err := os.ReadFile(filepath.Join(lh.dir, hostDispatchStatusFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var file map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &file); err != nil {
+			t.Fatal(err)
+		}
+		families := func(p, n []string) map[string]any {
+			return map[string]any{"preview": map[string]any{"names": p, "omitted": 0}, "provisioner": map[string]any{"names": n, "omitted": 0}}
+		}
+		checkDoctorProvisionJSON(t, file["acceptance_provisioning"], map[string]any{
+			"runner_switch_on": tc.dispatcher == "on", "deprecated_variables": families([]string{}, remoteNames),
+		})
+		heartbeat := mustMarshalJSON(t, l.heartbeatSnapshot())
+		for _, key := range []string{"acceptance_provisioning", "runner_switch_on", "deprecated_variables", registration, "canary"} {
+			if strings.Contains(heartbeat, key) {
+				t.Fatalf("tick %d: local data in heartbeat: %s", i, heartbeat)
+			}
+		}
+		_, out, err := r.doctor(t.Context(), nil, DoctorInput{Repo: "Acme/Widgets"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reads != i+1 || out.HostLabel.DispatcherLabel != "builder" || out.HostDispatchBudget.Status != "ok" {
+			t.Fatalf("tick %d reads=%d label=%+v budget=%+v", i, reads, out.HostLabel, out.HostDispatchBudget)
+		}
+		file = nil
+		if err := json.Unmarshal([]byte(mustMarshalJSON(t, out)), &file); err != nil {
+			t.Fatal(err)
+		}
+		checkDoctorProvisionJSON(t, file["report"], fb.resp)
+		checkDoctorProvisionJSON(t, file["acceptance_provisioning"], map[string]any{
+			"status": "ok", "entitlement_variable": "FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", "entitlement_entry": "Acme/Widgets",
+			"runner_variable": "FISHHAWK_RUNNER_SPEC_PROVISIONERS", "replacement_field": "target.provision",
+			"interactive": map[string]any{"supply": tc.interactive, "deprecated_variables": families(localNames, []string{}), "warnings": localWarnings},
+			"dispatcher":  map[string]any{"host": "builder", "supply": tc.dispatcher, "deprecated_variables": families([]string{}, remoteNames), "warnings": remoteWarnings},
+		})
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -240,6 +241,83 @@ type hostDispatchTickFailure struct {
 	At   time.Time `json:"at"`
 }
 
+// Only the local status file and doctor carry these observations. The
+// dispatcher heartbeat is a separate projection with no environment data.
+type acceptanceProvisionObservation struct {
+	RunnerSwitchOn      *bool                         `json:"runner_switch_on"`
+	DeprecatedVariables acceptanceDeprecatedVariables `json:"deprecated_variables"`
+}
+
+type acceptanceDeprecatedVariables struct {
+	Preview     acceptanceVariableFamily `json:"preview"`
+	Provisioner acceptanceVariableFamily `json:"provisioner"`
+}
+
+type acceptanceVariableFamily struct {
+	Names   []string `json:"names" jsonschema:"up to 16 distinct, sorted variable names, never their values"`
+	Omitted int      `json:"omitted" jsonschema:"distinct unsafe or excess names omitted from this family"`
+}
+
+const (
+	acceptancePreviewPrefix = "FISHHAWK_ACCEPTANCE_PREVIEW_"
+	acceptanceFamilyLimit   = 16
+	acceptanceKeyLimit      = 128
+)
+
+var acceptanceKeySuffix = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+func safeAcceptanceKey(key, prefix string) bool {
+	suffix, ok := strings.CutPrefix(key, prefix)
+	return ok && len(key) <= acceptanceKeyLimit && acceptanceKeySuffix.MatchString(suffix)
+}
+
+func scanAcceptanceProvisioning(env []string) acceptanceProvisionObservation {
+	obs := acceptanceProvisionObservation{RunnerSwitchOn: new(specProvisionSupply(env) == "on")}
+	scan := func(prefix string) acceptanceVariableFamily {
+		family := acceptanceVariableFamily{Names: []string{}}
+		seen := make(map[string]bool)
+		for _, kv := range env {
+			key, _, assigned := strings.Cut(kv, "=")
+			if !assigned || !strings.HasPrefix(key, prefix) || key == prefix || seen[key] {
+				continue
+			}
+			seen[key] = true
+			if !safeAcceptanceKey(key, prefix) {
+				family.Omitted++
+				continue
+			}
+			// Detach the key so the snapshot never retains the assignment.
+			family.Names = append(family.Names, strings.Clone(key))
+		}
+		sort.Strings(family.Names)
+		if n := len(family.Names); n > acceptanceFamilyLimit {
+			family.Omitted += n - acceptanceFamilyLimit
+			family.Names = family.Names[:acceptanceFamilyLimit]
+		}
+		return family
+	}
+	obs.DeprecatedVariables.Preview = scan(acceptancePreviewPrefix)
+	obs.DeprecatedVariables.Provisioner = scan(acceptanceProvisionerVarPrefix)
+	return obs
+}
+
+func validateAcceptanceObservation(obs *acceptanceProvisionObservation) bool {
+	valid := func(f acceptanceVariableFamily, prefix string) bool {
+		if f.Names == nil || len(f.Names) > acceptanceFamilyLimit || f.Omitted < 0 {
+			return false
+		}
+		for i, name := range f.Names {
+			if !safeAcceptanceKey(name, prefix) || (i > 0 && name <= f.Names[i-1]) {
+				return false
+			}
+		}
+		return true
+	}
+	return obs != nil && obs.RunnerSwitchOn != nil &&
+		valid(obs.DeprecatedVariables.Preview, acceptancePreviewPrefix) &&
+		valid(obs.DeprecatedVariables.Provisioner, acceptanceProvisionerVarPrefix)
+}
+
 // HostDispatcherStatus is the status file a dispatcher rewrites every tick
 // (<state-dir>/status.json, mode 0600).
 type HostDispatcherStatus struct {
@@ -273,6 +351,8 @@ type HostDispatcherStatus struct {
 	// LastCapacityWarning is the latest marker capacity_warning (#5615,
 	// ADR-094 A5), cleared only by a capacity-evaluated answer without one.
 	LastCapacityWarning *hostDispatchCapacityWarning `json:"last_capacity_warning,omitempty"`
+	// AcceptanceProvisioning describes this tick, independently of spawns.
+	AcceptanceProvisioning *acceptanceProvisionObservation `json:"acceptance_provisioning,omitempty"`
 }
 
 // interval is the staleness unit: interval_seconds clamped to
@@ -401,8 +481,21 @@ func ReadHostDispatcherStatus(stateDir string) (HostDispatcherStatus, error) {
 	if err != nil {
 		return st, err
 	}
-	if err := json.Unmarshal(raw, &st); err != nil {
+	// Shadow just this optional member. A type error in it must not hide
+	// budget refusals or the dispatcher label from older consumers.
+	wire := struct {
+		*HostDispatcherStatus
+		Observation json.RawMessage `json:"acceptance_provisioning"`
+	}{HostDispatcherStatus: &st}
+	if err := json.Unmarshal(raw, &wire); err != nil {
 		return st, fmt.Errorf("decode %s: %w", path, err)
+	}
+	// Missing and null counts must remain distinguishable from zero.
+	var obs acceptanceProvisionObservation
+	obs.DeprecatedVariables.Preview.Omitted = -1
+	obs.DeprecatedVariables.Provisioner.Omitted = -1
+	if json.Unmarshal(wire.Observation, &obs) == nil && validateAcceptanceObservation(&obs) {
+		st.AcceptanceProvisioning = &obs
 	}
 	return st, nil
 }
@@ -946,6 +1039,7 @@ func (l *hostDispatchLoop) persistLedger() error {
 }
 
 func (l *hostDispatchLoop) writeStatus() {
+	l.status.AcceptanceProvisioning = new(scanAcceptanceProvisioning(l.core.runnerEnv()))
 	if l.ledger != nil {
 		l.status.SpawnsToday = l.ledger.SpawnsToday
 		l.status.SpawnsDay = l.ledger.Day

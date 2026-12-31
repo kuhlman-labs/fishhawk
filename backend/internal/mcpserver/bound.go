@@ -768,6 +768,7 @@ var runStatusPathTable = []pathClassification{
 	// characters, or `none`), a decode-mirror like the adjacent
 	// review_agents_configured row, so it rides along tierNever.
 	{Path: "stages[].acceptance_provisioner", Tier: tierNever},
+	{Path: "stages[].acceptance_provision_entitlement", Tier: tierNever},
 	{Path: "stages[].failure_reason", Tier: "T7", Class: classOversizedCapable, Surfaces: restStages, Unbounded: unboundedStages},
 	{Path: "stages[].id", Tier: "skeleton", Class: classStored, Surfaces: restStages},
 	{Path: "stages[].run_id", Tier: "skeleton", Class: classStored, Surfaces: restStages},

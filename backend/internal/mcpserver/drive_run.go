@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -165,7 +165,7 @@ const (
 	// concurrency_slot_queued, ADR-087 / ADR-094 D1, #3969). It is not a
 	// failure: NO runner is spawned by the drive, the stage stays
 	// awaiting_host_dispatch, and this session's slot waiter spawns it through
-	// the drive's own spawn closure exactly once on admission (or, when a
+	// the drive's own spawn closure once admitted and rechecked (or, when a
 	// waiter already held the stage, through that waiter's own inputs). It is
 	// also the stop when the marker answers transitioned:false while this
 	// process's waiter held the stage in the iteration: that waiter may own the
@@ -185,7 +185,7 @@ const (
 	// default_branch_unresolved_reason (or neither field, not_reported). NO
 	// act, host-dispatch marker or spawn — the drive never guesses a base —
 	// and the warning names the reason and the remedy (pass base_branch). It
-	// is checked after the working_dir, runner-binary and forge-target reads,
+	// is checked after the working_dir and forge-target reads,
 	// so those failures take precedence over it.
 	stoppedBaseBranchUnresolved = "base_branch_unresolved"
 	// stoppedContextCancelled is the stop when the drive context is cancelled
@@ -204,13 +204,8 @@ const (
 	// clear it (behind, draft, review_required, changes_requested, a
 	// conflict). It has its own driveDecisionActions arm.
 	driveMergeNotReadyState = "merge_not_ready"
-	// stoppedAcceptanceNeedsTarget is the resumable stop when the acceptance
-	// target-identity gate (#1953) refuses to spawn: the admission endpoint
-	// reported the plan needs live validation against a declared target and the
-	// verb-side probe found that target unreachable or stale. No record-act and no
-	// spawn — the stage stays awaiting_host_dispatch, so the drive is resumable
-	// with the same run_id once the operator provisions the target at the named
-	// head SHA.
+	// Acceptance preflight refused the target or target.provision launch.
+	// Resume after repairing the cause in the dispatch step.
 	stoppedAcceptanceNeedsTarget = "acceptance_needs_target"
 	// stoppedAcceptanceStageFailed is the stop for a run the server PARKED on a
 	// category-C acceptance failure (#4356): the run stays running with a
@@ -271,8 +266,8 @@ const driveRunnerKindLocal = "local"
 // DriveRunInput is the fishhawk_drive_run tool's input (#1700).
 type DriveRunInput struct {
 	RunID        string `json:"run_id" jsonschema:"Fishhawk run UUID; the local runner_kind:local run to drive between human gates"`
-	WorkingDir   string `json:"working_dir,omitempty" jsonschema:"checkout the runner runs in. OPTIONAL when the run carries a start_run binding (E66.42 / #2482): omit it to INHERIT the bound checkout. An explicit value is an override and must match the binding after path cleaning — a conflicting value is refused. Over the HTTP MCP transport (fishhawkd's /mcp route, or fishhawk-mcp --transport http) an omitted-and-unbound or relative value is refused — the server's cwd is the daemon's own checkout. On the stdio transport an omitted-and-unbound value defaults to the client-spawned process's own directory (resolved to an absolute path) Over the HTTP MCP transport the path must resolve inside an operator-configured allowed checkout root (fishhawkd --mcp-allowed-roots / FISHHAWKD_MCP_ALLOWED_ROOTS, fishhawk-mcp --allowed-roots / FISHHAWK_MCP_ALLOWED_ROOTS); a path outside every root — or any path at all when no root is configured — is refused path_outside_allowed_roots. The INHERITED binding is confined identically, so a bound checkout stays usable exactly when it is itself inside a root."`
-	GitHubRepo   string `json:"github_repo,omitempty" jsonschema:"repo slug (owner/name, or the GitLab path_with_namespace); defaults to the run row's repo for a gitlab run, else auto-detected from working_dir's origin remote when empty"`
+	WorkingDir   string `json:"working_dir,omitempty" jsonschema:"checkout the runner runs in. OPTIONAL when the run carries a start_run binding (E66.42 / #2482): omit it to INHERIT the bound checkout. An explicit value is an override and must match the binding after path cleaning — a conflicting value is refused. Over the HTTP MCP transport (fishhawkd's /mcp route, or fishhawk-mcp --transport http) an omitted-and-unbound or relative value is refused — the server's cwd is the daemon's own checkout. On stdio ordinary stages can use the client process's directory. A target.provision launch requires an explicit or inherited checkout matching the run repository. Over the HTTP MCP transport the path must resolve inside an operator-configured allowed checkout root (fishhawkd --mcp-allowed-roots / FISHHAWKD_MCP_ALLOWED_ROOTS, fishhawk-mcp --allowed-roots / FISHHAWK_MCP_ALLOWED_ROOTS); a path outside every root — or any path at all when no root is configured — is refused path_outside_allowed_roots. The INHERITED binding is confined identically, so a bound checkout stays usable exactly when it is itself inside a root."`
+	GitHubRepo   string `json:"github_repo,omitempty" jsonschema:"repo slug (owner/name, or the GitLab path_with_namespace); defaults to the run row's repo for a gitlab run or target.provision stage, else auto-detected from working_dir's origin remote when empty"`
 	BaseBranch   string `json:"base_branch,omitempty" jsonschema:"base branch for the implement-stage PR; when omitted, the run's forge default_branch (GET /v0/runs/{run_id}) is used, and the call is refused (stopped_reason base_branch_unresolved, naming default_branch_unresolved_reason) when it is unresolved (a gitlab run always reports forge_unsupported, so pass it) On a DEPENDENT decomposition child the host-dispatch marker's base_branch (the parent's consolidated branch, #2363) wins over this value and over the default branch, and the marker refuses wave_not_integrated until the predecessor slices are merged"`
 	RunnerBinary string `json:"runner_binary,omitempty" jsonschema:"path to fishhawk-runner; on stdio resolved in order: this input, FISHHAWK_RUNNER_BIN env, sibling to this binary, then PATH. Over the HTTP MCP transport a supplied value is refused runner_binary_not_allowed_over_http and the daemon resolves only from its own FISHHAWK_RUNNER_BIN, sibling, then PATH"`
 	MaxMinutes   int    `json:"max_minutes,omitempty" jsonschema:"wall-clock budget in minutes for this drive; clamped to [1,240], default 60. Inspect the stop before resuming with the same run_id"`
@@ -398,7 +393,7 @@ A dispatch the host-dispatch marker QUEUES for this host's local concurrency
 slot (409 concurrency_slot_queued, ADR-087; #3969) is not a failure, for a
 plan, implement or acceptance stage alike: the drive spawns nothing, hands the
 stage to this session's slot waiter, and stops awaiting_concurrency_slot. The
-waiter keeps the queue row live and, once the stage is admitted, spawns its
+waiter keeps the queue row live and, after admission and launch checks, spawns its
 runner DETACHED exactly once through the drive's own spawn path, with the
 runner binary, argv and token resolved at admission. When this MCP process
 already had a waiter for the stage (waiter already_waiting), that FIRST
@@ -417,7 +412,19 @@ verb you call between drives) is a STATE signal, not a stop condition: re-read
 fishhawk_get_run_status and act on its next_actions before ending the turn
 (#5214).
 
-Requires the fishhawk-runner binary to resolve on the MCP server's host, like
+Drive checks for a runner before the loop. Acceptance can still settle
+without one. A pass that selects no stage or a non-acceptance stage returns
+the lookup error, as does acceptance admission without settlement. A drive
+waiting on the implement review round or a dispatched acceptance reports
+the error as a warning at timeout. A target.provision launch needs
+the run repository in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS on fishhawkd,
+FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 in the launcher and an explicit or bound
+matching checkout. On acceptance_needs_target, follow the code and repair in
+steps_taken before retrying. Queued launches recheck supply, entitlement and
+checkout without repeating acceptance admission. Failure triggers a conditional
+category C report instead of a launch.
+
+Launch requires the fishhawk-runner binary to resolve on the MCP server's host, like
 fishhawk_run_stage / fishhawk_dispatch_stage (local-only by design, ADR-024).
 Use fishhawk_dispatch_stage for a single eligible local park.
 `),
@@ -465,7 +472,7 @@ func (r *runResolver) driveAttachGateBlocks(ctx context.Context, out *DriveRunOu
 
 // driveRunLoop is the drive loop proper; driveRun wraps it with the hand-off
 // captain + precedent enrichment.
-func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest, in DriveRunInput) (*mcp.CallToolResult, DriveRunOutput, error) {
+func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest, in DriveRunInput) (res *mcp.CallToolResult, out DriveRunOutput, err error) {
 	if in.RunID == "" {
 		return nil, DriveRunOutput{}, errors.New("run_id is required")
 	}
@@ -491,35 +498,32 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 		return nil, DriveRunOutput{}, rerr
 	}
 
-	// Resolve working_dir transport-conditionally BEFORE the spawn-seam/binary
-	// resolution and before the drive loop takes its first act (#2479). An
-	// omitted/relative working_dir over HTTP fails here with a clean error, so no
-	// act is recorded and no runner is spawned on a refused call. Fold the
-	// resolved ABSOLUTE dir back onto `in` so every downstream consumer — the
-	// composeRunnerArgv dispatch literal, the best-effort repo detection, and the
-	// driveDecisionActions next_actions params — carries it. Run-aware (E66.42 /
-	// #2482): an omitted parameter inherits the run's start_run binding (the
-	// INHERITED value is what folds back onto `in` and reaches driveDecisionActions);
-	// a conflicting explicit value is refused; a run-read failure fails closed over HTTP.
-	workingDir, err := r.resolveWorkingDirForRun(ctx, runUUID, in.WorkingDir)
+	// Enforce binding and transport errors before any write. Keep the
+	// original source across iterations: an earlier ordinary stage may use
+	// cwd, but that never supplies a checkout for target.provision.
+	d, err := r.resolveDispatchDir(ctx, runUUID, in.WorkingDir)
 	if err != nil {
+		if _, refusal := r.unboundSpecRefusal(ctx, runUUID, "", "", d, true); refusal != nil {
+			out := DriveRunOutput{RunID: runUUID.String(), RunState: d.run.State}
+			out.stopForAcceptanceTarget(runUUID, refusal)
+			return nil, out, nil
+		}
 		return nil, DriveRunOutput{}, err
 	}
-	in.WorkingDir = workingDir
+	in.WorkingDir = d.path
 
-	// Resolve the spawn seam + binary once. When a spawn seam is injected
-	// (tests) the real binary resolution is skipped so the loop runs without a
-	// runner on PATH; the production nil-seam path resolves the binary exactly
-	// as fishhawk_dispatch_stage does.
+	// Keep the lookup error across passes. Only acceptance settlement can
+	// proceed without a runner, and it may leave another gate to drive.
 	spawn := r.driveSpawn
 	binary := in.RunnerBinary
+	var binaryErr error
 	if spawn == nil {
 		spawn = spawnRunnerStageDetached
-		binary, err = r.resolveRunnerBinary(in.RunnerBinary)
-		if err != nil {
-			return nil, DriveRunOutput{}, err
-		}
+		binary, binaryErr = r.resolveRunnerBinary(in.RunnerBinary)
 	}
+	originWarning := -1
+	var ordinaryRepo string
+	detectedRepo := false
 
 	// Forge target (E45.46 / #3463), resolved ONCE per drive invocation before
 	// the loop's first spawn — forge is immutable on a run row, and the loop's
@@ -527,13 +531,12 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	// deliberately NOT used for this: one derivation path, one helper. A
 	// refusal here is surfaced as a stopped_reason + warning with NO spawn (the
 	// drive contract for a pre-spawn refusal), never a github default.
-	var warnings []string
 	if ctx.Err() != nil {
 		// A context already cancelled before the first read keeps its distinct
 		// context_cancelled stop (the loop's own check would otherwise be
 		// pre-empted by the helper's read failing on the dead context).
 		return nil, DriveRunOutput{
-			RunID: runUUID.String(), ResolvedWorkingDir: workingDir,
+			RunID: runUUID.String(), ResolvedWorkingDir: d.path,
 			StoppedReason: stoppedContextCancelled,
 			Warnings:      []string{"context cancelled: " + ctx.Err().Error()},
 		}, nil
@@ -541,7 +544,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	forgeTarget, ferr := r.resolveRunForgeTarget(ctx, runUUID)
 	if ferr != nil {
 		return nil, DriveRunOutput{
-			RunID: runUUID.String(), ResolvedWorkingDir: workingDir,
+			RunID: runUUID.String(), ResolvedWorkingDir: d.path,
 			StoppedReason: stoppedForgeUnresolved,
 			Warnings:      []string{ferr.Error()},
 		}, nil
@@ -549,28 +552,10 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	baseBranch, berr := forgeTarget.resolveSpawnBaseBranch(runUUID, in.BaseBranch)
 	if berr != nil {
 		return nil, DriveRunOutput{
-			RunID: runUUID.String(), ResolvedWorkingDir: workingDir,
+			RunID: runUUID.String(), ResolvedWorkingDir: d.path,
 			StoppedReason: stoppedBaseBranchUnresolved,
 			Warnings:      []string{berr.Error()},
 		}, nil
-	}
-
-	// Resolve the repo once (best-effort): implement dispatch needs it, but a
-	// missing repo is a warning here — the per-stage spawn surfaces a real
-	// failure rather than blocking the whole drive. A gitlab run defaults an
-	// omitted github_repo to the run row's project path and skips the
-	// github.com-only origin auto-detect entirely (E45.46 / #3463).
-	repo := in.GitHubRepo
-	if repo == "" && forgeTarget.Forge == startRunForgeGitLab {
-		repo = forgeTarget.Repo
-	}
-	if repo == "" {
-		if detected, derr := runStageDetectGitHubRepo(workingDir); derr == nil {
-			repo = detected
-		} else {
-			warnings = append(warnings,
-				fmt.Sprintf("github_repo not set and origin auto-detect failed (%v); implement dispatch may fail to open a PR.", derr))
-		}
 	}
 
 	maxMinutes := in.MaxMinutes
@@ -603,7 +588,18 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	}
 	var progress float64
 
-	out := DriveRunOutput{RunID: runUUID.String(), ResolvedWorkingDir: workingDir, Warnings: warnings}
+	out = DriveRunOutput{RunID: runUUID.String(), ResolvedWorkingDir: d.path}
+
+	// Replaying a suggested cwd would turn it into an explicit checkout.
+	// Cover every stop, including failures before acceptance admission.
+	var omitImplicitDir bool
+	defer func() {
+		if omitImplicitDir && out.NextActions != nil {
+			for _, action := range out.NextActions.Actions {
+				delete(action.Params, "working_dir")
+			}
+		}
+	}()
 
 	spawned := map[string]bool{}        // stage IDs spawned this invocation (idempotency guard)
 	dispatchedCount := map[string]int{} // stage ID -> dispatch count (fixup_redispatch discriminator)
@@ -648,15 +644,23 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	var lastRoundHoldStatus *ReviewStatus
 	var lastRoundHoldRun *Run
 	var lastRoundHoldStages []Stage
+	var acceptanceWaitErr error
 
 	for {
 		if time.Now().After(deadline) {
 			out.StoppedReason = stoppedTimeout
+			if acceptanceWaitErr != nil {
+				out.Warnings = append(out.Warnings, acceptanceWaitErr.Error())
+			}
 			if lastRoundHold != "" {
 				out.Warnings = append(out.Warnings, fmt.Sprintf(
 					"max_minutes elapsed while the acceptance stage was held by the implement review round (%s); acceptance dispatches once the round settles", lastRoundHold))
 				out.NextActions = roundHoldNextActions(lastRoundHoldRun, lastRoundHoldStages, lastRoundHold, lastRoundHoldStatus)
 				r.resolveImplementReviewNotStartedShape(ctx, runUUID, lastRoundHoldRun, lastRoundHoldStages, out.NextActions)
+				if acc := firstAcceptanceStage(lastRoundHoldStages); isSpecProvisionStage(acc) {
+					prov := resolveStageProvisioning(acc, lastRoundHoldRun.Repo, nil, nil)
+					foldAcceptancePreviewAdvisory(lastRoundHoldRun, prov, "", out.NextActions)
+				}
 			}
 			return nil, out, nil
 		}
@@ -665,6 +669,8 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			out.Warnings = append(out.Warnings, "context cancelled: "+ctx.Err().Error())
 			return nil, out, nil
 		}
+
+		acceptanceWaitErr = nil
 
 		// Read the run via fetchRunDriveView (the SAME GET /v0/runs/{id}, richer
 		// decode carrying derived_status): the drive taxonomy keys the acceptance
@@ -751,6 +757,25 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			})
 		}
 
+		omitImplicitDir = !d.provided() && slices.ContainsFunc(stages, func(st Stage) bool {
+			return isSpecProvisionStage(st) && !stageStateIsTerminal(st.State)
+		})
+		disp := driveDispatchableStage(stages, spawned, acceptancePendingDerived)
+		if disp == nil || disp.Type != "acceptance" {
+			if binaryErr != nil {
+				return nil, out, binaryErr
+			}
+			// Ordinary stdio stops can report cwd. Keep d.path unchanged
+			// so acceptance never inherits that fallback.
+			if in.WorkingDir == "" {
+				in.WorkingDir, err = d.ordinaryPath(r)
+				if err != nil {
+					return nil, out, err
+				}
+				out.ResolvedWorkingDir = in.WorkingDir
+			}
+		}
+
 		// (b) A pending scope amendment is ALWAYS a decision — no delegation
 		// knob covers amendments, and its window times out in minutes.
 		if pending, aerr := r.driveScopeAmendmentPending(ctx, runUUID); aerr != nil {
@@ -792,7 +817,6 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 
 		// (c) Dispatch the first host-dispatchable stage — record BEFORE spawn.
 		lastRoundHold, lastRoundHoldStatus, lastRoundHoldRun, lastRoundHoldStages = "", nil, nil, nil
-		disp := driveDispatchableStage(stages, spawned, acceptancePendingDerived)
 		// The implement review ROUND hold (#5298): a spawnable acceptance waits
 		// for the implement round to settle, whether it is in flight or expected
 		// but not yet recorded. Both codes POLL (stall reset, no gate call), so a
@@ -810,6 +834,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			}
 			lastRoundHold, lastRoundHoldStatus, lastRoundHoldRun, lastRoundHoldStages = accHold, accSt, runRow, stages
 			if accHold != "" {
+				acceptanceWaitErr = binaryErr
 				stall = 0
 				driveSleep(ctx, pollInterval)
 				continue
@@ -885,6 +910,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 					// threshold next iteration. Deliberately NOT a one-shot spawned[] mark —
 					// leaving the stage dispatchable lets this guard re-trip once the
 					// threshold passes mid-invocation.
+					acceptanceWaitErr = binaryErr
 					driveSleep(ctx, pollInterval)
 					continue
 				}
@@ -930,32 +956,28 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				// implement classification is preserved while the note names the recovery.
 				note = staleRedispatchNote
 			}
-			// Acceptance-dispatch admission (#1928): before recording + spawning
-			// an acceptance dispatch, ask the backend to short-circuit an
-			// all-skip-with-basis / empty-criteria plan (a not_validated verdict,
-			// #2347) or an out-of-scope plan (an acceptance_skipped_out_of_scope
-			// marker, no verdict). On a hit the stage settles server-side with no
-			// preview — record NO act, spawn nothing, and let the next poll observe
-			// the terminal stage. Fail OPEN on a TRANSPORT error (network / 5xx):
-			// append a warning and fall through to today's record+spawn path (which
-			// opens no NEW
-			// code-execution surface); a short_circuited:false result is the normal
-			// no-op with no warning. A 4xx admission REJECTION (403
-			// cross_run_admission etc.) is NOT fail-open — it halts the drive so a
-			// runner never spawns after the backend rejected the request on
-			// authorization grounds.
+			// Refresh a missing verdict only after the existing review, audit
+			// and stale-attempt guards. Settlement consumes no launch inputs.
+			stageUUID, perr := uuid.Parse(disp.ID)
+			if perr != nil {
+				return nil, out, fmt.Errorf("drive: resolved stage_id %q not a UUID: %w", disp.ID, perr)
+			}
+			var admission *AcceptanceAdmissionResult
 			if disp.Type == "acceptance" {
-				accStageUUID, perr := uuid.Parse(disp.ID)
-				if perr != nil {
-					return nil, out, fmt.Errorf("drive: resolved stage_id %q not a UUID: %w", disp.ID, perr)
+				// Discard an earlier ordinary stage's implicit cwd even on
+				// settlement. Only an explicit or bound path belongs here.
+				in.WorkingDir, out.ResolvedWorkingDir = d.path, d.path
+				selected, result, warn, admitErr := r.admitAcceptance(ctx, runUUID, stageUUID, *disp)
+				if binaryErr != nil && (result == nil || !result.ShortCircuited) {
+					return nil, out, binaryErr
 				}
-				admission, warn, admitErr := r.maybeShortCircuitAcceptance(ctx, runUUID, accStageUUID)
 				if admitErr != nil {
 					return nil, out, admitErr
 				}
 				if warn != "" {
 					out.Warnings = append(out.Warnings, warn)
 				}
+				disp, admission = &selected, result
 				if admission != nil && admission.ShortCircuited {
 					out.StepsTaken = append(out.StepsTaken, DriveStep{
 						Kind: "dispatch", Stage: "acceptance", Delegated: false,
@@ -965,50 +987,67 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 					driveSleep(ctx, pollInterval)
 					continue
 				}
-				// Acceptance target-identity gate (#1953): a needs_target admission
-				// means the runner would validate against a live target — probe it
-				// FROM THIS HOST BEFORE recording an act or spawning. Unreachable/
-				// stale STOPS the drive resumably (acceptance_needs_target) without
-				// record-act or spawn, so the stage stays awaiting_host_dispatch and a
-				// re-invocation with the same run_id dispatches cleanly once the
-				// operator provisions the target. An UNRESOLVED expected head stops
-				// the drive the same way (#3091,
-				// acceptance_expected_head_unresolved) instead of proceeding
-				// unverified. Verified/unverifiable/no-hosts/preview-cmd-set all
-				// proceed (nil refusal).
-				// #4659 / #3796: the stage's declared provisioner (or the legacy
-				// variable) resolves the provisioning; autoPreview is false
-				// because the drive loop carries no auto_preview flag, so an
-				// undeclared stage is probed rather than refused.
-				if refusal, gwarn := r.checkAcceptanceTarget(ctx, admission, acceptanceTargetOpts{
-					workingDir:   in.WorkingDir,
-					provisioning: resolveAcceptanceProvisioning(r.getenv, disp.AcceptanceProvisioner),
-				}); refusal != nil {
-					out.StepsTaken = append(out.StepsTaken, DriveStep{
-						Kind: "dispatch", Stage: "acceptance", Delegated: false,
-						Note: fmt.Sprintf(
-							"acceptance target %q not ready for head %s (%s); NOT spawning — %s",
-							refusal.TargetHost, refusal.ExpectedHeadSHA, refusal.Detail, refusal.Remediation),
-					})
-					out.StoppedReason = stoppedAcceptanceNeedsTarget
-					out.NextActions = driveDecisionActions(stoppedAcceptanceNeedsTarget, runUUID, in.WorkingDir)
-					return nil, out, nil
-				} else if gwarn != "" {
-					out.Warnings = append(out.Warnings, gwarn)
+			}
+
+			specStage := isSpecProvisionStage(*disp)
+			if disp.Type == "acceptance" && !specStage && in.WorkingDir == "" {
+				in.WorkingDir, err = d.ordinaryPath(r)
+				if err != nil {
+					return nil, out, err
 				}
+			}
+			out.ResolvedWorkingDir = in.WorkingDir
+			launchDir := in.WorkingDir
+			env := r.interactiveRunnerEnv()
+			if disp.Type == "acceptance" {
+				checked, refusal, warning := r.checkAcceptanceDispatch(ctx, admission, acceptanceTargetOpts{
+					workingDir: in.WorkingDir, dirProvided: d.provided(),
+					provisioning: resolveStageProvisioning(*disp, forgeTarget.Repo, env, r.getenv),
+				})
+				if refusal != nil {
+					if specStage && originWarning >= 0 {
+						out.Warnings = slices.Delete(out.Warnings, originWarning, originWarning+1)
+					}
+					out.stopForAcceptanceTarget(runUUID, refusal)
+					return nil, out, nil
+				}
+				launchDir = checked
+				if warning != "" {
+					out.Warnings = append(out.Warnings, warning)
+				}
+			}
+
+			// An earlier ordinary dispatch may have auto-detected a different
+			// repo. Spec stages default only from the immutable run target.
+			repo := in.GitHubRepo
+			if repo == "" && (specStage || forgeTarget.Forge == startRunForgeGitLab) {
+				repo = forgeTarget.Repo
+			} else if repo == "" {
+				if !detectedRepo {
+					detectedRepo = true
+					var derr error
+					ordinaryRepo, derr = runStageDetectGitHubRepo(in.WorkingDir)
+					if derr != nil {
+						originWarning = len(out.Warnings)
+						out.Warnings = append(out.Warnings,
+							fmt.Sprintf("github_repo not set and origin auto-detect failed (%v); implement dispatch may fail to open a PR.", derr))
+					}
+				}
+				repo = ordinaryRepo
 			}
 
 			// Compose the argv BEFORE the record-act (#5095): it reads no state the
 			// act or marker changes, and composing here is what makes an unsupported
 			// executor agent refuse with no act, marker or spawn.
-			argv, aerr := r.composeStageRunnerArgv(RunStageInput{
+			argvIn := RunStageInput{
 				RunID:      in.RunID,
 				Workflow:   runRow.WorkflowID,
 				Stage:      disp.Type,
-				WorkingDir: in.WorkingDir,
+				WorkingDir: launchDir,
 				GitHubRepo: repo,
 				BaseBranch: baseBranch,
-			}, *disp, repo, baseBranch, true, forgeTarget)
+			}
+			argv, aerr := r.composeStageRunnerArgv(argvIn, *disp, repo, baseBranch, true, forgeTarget)
 			if aerr != nil {
 				out.StoppedReason = stoppedExecutorAgentUnsupported
 				out.Warnings = append(out.Warnings, aerr.Error())
@@ -1029,10 +1068,6 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				return nil, out, nil
 			}
 
-			stageUUID, perr := uuid.Parse(disp.ID)
-			if perr != nil {
-				return nil, out, fmt.Errorf("drive: resolved stage_id %q not a UUID: %w", disp.ID, perr)
-			}
 			// Keep attribution even on a lost race. Queue and waiter ownership
 			// take precedence over ordinary admission. Only #1955 stale recovery
 			// can proceed here on a successful idempotent marker.
@@ -1042,20 +1077,13 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			}
 			probe := r.stageStateProbe(runUUID, disp.ID)
 			if q, queued := asConcurrencySlotQueued(hderr); queued {
-				prepare := r.driveQueuedPrepare(RunStageInput{
-					RunID:      in.RunID,
-					Workflow:   runRow.WorkflowID,
-					Stage:      disp.Type,
-					WorkingDir: in.WorkingDir,
-					GitHubRepo: repo,
-					BaseBranch: baseBranch,
-				}, *disp, repo, baseBranch, forgeTarget, in.RunnerBinary)
+				prepare := r.driveQueuedPrepare(runUUID, argvIn, *disp, forgeTarget, in.RunnerBinary, admission)
 				spec := newQueuedSlotSpec(runUUID, stageUUID, q, r.api, prepare, detachedSpawnFunc(spawn), report, probe)
 				slot, queuedWarning := startQueuedSlotWaiter(q, spec, "fishhawk_drive_run")
 				out.StepsTaken = append(out.StepsTaken, DriveStep{
 					Kind: "dispatch", Stage: recordName, Delegated: false,
 					Note: fmt.Sprintf(
-						"queued for the local concurrency slot (group %q, limit %d, position %d; waiter %s); NO runner spawned by the drive — the slot waiter spawns it on admission",
+						"queued for the local concurrency slot (group %q, limit %d, position %d; waiter %s); NO runner spawned by the drive — the slot waiter spawns it on admission if launch checks pass",
 						slot.Group, slot.Limit, slot.Position, slot.Waiter),
 				})
 				out.StoppedReason = stoppedAwaitingConcurrencySlot
@@ -1101,7 +1129,6 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			if markerWarning != "" {
 				out.Warnings = append(out.Warnings, markerWarning)
 			}
-			env := append(os.Environ(), "FISHHAWK_API_TOKEN="+r.api.token)
 			if _, spwErr := spawn(binary, argv, withStageExecution(env, hdRes), runUUID.String(), disp.ID, report(hdRes), probe); spwErr != nil {
 				out.StoppedReason = stoppedStageFailed
 				out.Warnings = append(out.Warnings,
@@ -1534,7 +1561,7 @@ func roundHoldNextActions(run *Run, stages []Stage, hold string, st *ReviewStatu
 	case hdRefuseImplementReviewInFlight:
 		return implementReviewPendingNextActions(run, st)
 	case hdRefuseImplementReviewNotStarted:
-		return implementReviewNotStartedNextActions(run, implementReviewShapeOf(run, impl))
+		return implementReviewNotStartedNextActions(run, implementReviewShapeOf(run, impl), firstAcceptanceStage(stages))
 	}
 	return nil
 }
@@ -1564,7 +1591,7 @@ func (r *runResolver) resolveImplementReviewNotStartedShape(ctx context.Context,
 	if pd != nil {
 		shape = implementReviewShapeDecomposedParent
 	}
-	*na = *implementReviewNotStartedNextActions(run, shape)
+	*na = *implementReviewNotStartedNextActions(run, shape, firstAcceptanceStage(stages))
 }
 
 // driveAnyInFlight reports whether any stage is still executing: a running
@@ -1837,25 +1864,30 @@ const CategoryRunAutoDriven = "run_auto_driven"
 // consolidated branch the server named, and an empty value keeps the drive's
 // base branch (the input or the run's default branch). The waiter has no
 // output channel, so the override warning is dropped.
-func (r *runResolver) driveQueuedPrepare(argvIn RunStageInput, disp Stage, repo, baseBranch string, forgeTarget runForgeTarget, runnerBinary string) func(*HostDispatchResult) (slotSpawnInputs, error) {
+func (r *runResolver) driveQueuedPrepare(runID uuid.UUID, argvIn RunStageInput, disp Stage, forgeTarget runForgeTarget, runnerBinary string, admission *AcceptanceAdmissionResult) func(*HostDispatchResult) (slotSpawnInputs, error) {
+	facts := queuedTargetFacts(admission)
 	return func(admit *HostDispatchResult) (slotSpawnInputs, error) {
+		env := r.interactiveRunnerEnv()
+		if err := r.recheckQueuedSpec(runID, disp, forgeTarget.Repo, argvIn.WorkingDir, facts, env); err != nil {
+			return slotSpawnInputs{}, err
+		}
 		binary, err := r.resolveRunnerBinary(runnerBinary)
 		if err != nil {
 			return slotSpawnInputs{}, err
 		}
-		argv, err := r.composeStageRunnerArgv(argvIn, disp, repo, baseBranch, true, forgeTarget)
+		argv, err := r.composeStageRunnerArgv(argvIn, disp, argvIn.GitHubRepo, argvIn.BaseBranch, true, forgeTarget)
 		if err != nil {
 			return slotSpawnInputs{}, err
 		}
 		argv, _ = markerSpawnArgv(argv, admit)
-		return slotSpawnInputs{binary: binary, argv: argv, env: append(os.Environ(), "FISHHAWK_API_TOKEN="+r.api.token)}, nil
+		return slotSpawnInputs{binary: binary, argv: argv, env: env}, nil
 	}
 }
 
 // driveSlotQueuedActions is the next-actions pointer for an
 // awaiting_concurrency_slot stop (#3969): first fishhawk_await_stage on the
 // queued stage, which holds through the queue while this session's slot
-// waiter keeps the queue row live and spawns the runner on admission; then
+// waiter keeps the queue row live and rechecks launch inputs on admission; then
 // fishhawk_drive_run to resume the drive once the stage settles.
 func driveSlotQueuedActions(runID uuid.UUID, stageID, stage, workingDir string) *NextActions {
 	params := map[string]string{"run_id": runID.String()}
@@ -1911,6 +1943,31 @@ func driveMergeNotReadyActions(nr *autoDriveMergeNotReady, note string, runID uu
 			Reason:       remedy + ", then re-invoke the merge (or fishhawk_drive_run)",
 		})
 	return &NextActions{State: driveMergeNotReadyState, Actions: actions}
+}
+
+// stopForAcceptanceTarget keeps legacy target advice separate from the
+// settings needed for a spec launch. A retry is a future launcher, so offer
+// the preview step when the attempted launch lacked either consent.
+func (out *DriveRunOutput) stopForAcceptanceTarget(runID uuid.UUID, refusal *AcceptanceNeedsTarget) {
+	out.StoppedReason = stoppedAcceptanceNeedsTarget
+	out.NextActions = driveDecisionActions(stoppedAcceptanceNeedsTarget, runID, out.ResolvedWorkingDir)
+	note := fmt.Sprintf("acceptance target %q not ready for head %s (%s); NOT spawning — %s",
+		refusal.TargetHost, refusal.ExpectedHeadSHA, refusal.Detail, refusal.Remediation)
+	if isSpecProvisionRefusal(refusal.Code) {
+		note = refusal.Detail + " " + refusal.Remediation
+		out.Warnings = append(out.Warnings, note)
+		dispatch := &out.NextActions.Actions[0]
+		dispatch.Params["stage"] = "acceptance"
+		dispatch.Precondition = refusal.Remediation
+		dispatch.Reason = refusal.Remediation + " Retry acceptance and resume fishhawk_drive_run."
+		if refusal.Code == specProvisionCapabilityMissing || refusal.Code == specProvisionNotEnabled {
+			preview := *refusal.PreviewAction
+			preview.Precondition = refusal.Remediation
+			preview.Reason = refusal.Remediation
+			out.NextActions.Actions = append([]SuggestedAction{preview}, out.NextActions.Actions...)
+		}
+	}
+	out.StepsTaken = append(out.StepsTaken, DriveStep{Kind: "dispatch", Stage: "acceptance", Note: note})
 }
 
 // driveDecisionActions builds the drive verb's own next-actions pointer for a

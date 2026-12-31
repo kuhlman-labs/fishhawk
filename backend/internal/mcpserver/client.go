@@ -8195,12 +8195,14 @@ type Stage struct {
 	// AcceptanceProvisioner mirrors the backend
 	// stageResponse.acceptance_provisioner (ADR-086 decision 4 / #3796): the
 	// acceptance stage's declared target.provisioner NAME, or `none` for an
-	// externally managed target; never command text. Empty means undeclared
+	// externally managed target; never command text. Empty means no name reported
 	// (a non-acceptance stage, an acceptance stage without a target, an older
 	// backend, an action endpoint). The json tag MUST byte-match the backend or
 	// the field silently decodes to "" and a declared stage reads as
 	// undeclared — the #371-class wire-mirror trap.
-	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty" jsonschema:"acceptance stage only: the declared target.provisioner name the runner host resolves from its FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD registry, or none for an externally managed target; never command text; absent means the stage declares no target"`
+	AcceptanceProvisioner string `json:"acceptance_provisioner,omitempty" jsonschema:"acceptance stage only: the declared target.provisioner name the runner host resolves from its FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_CMD registry, or none for an externally managed target; never command text; absent when no name is reported"`
+	// A verdict signals target.provision, independently of the legacy name.
+	AcceptanceProvisionEntitlement string `json:"acceptance_provision_entitlement,omitempty" jsonschema:"server entitlement for an acceptance stage declaring target.provision: enabled or not_enabled. Absent when no verdict was reported. Never carries argv"`
 	// Progress mirrors the backend stageResponse.progress (#2541): the runner's
 	// mid-execution stage_progress heartbeat, so a mid-stage poll projects real
 	// activity (last_event / turns / tokens) onto the stage-wait status instead
@@ -8267,7 +8269,20 @@ func (c *apiClient) ListRunStages(ctx context.Context, runID uuid.UUID) ([]Stage
 	if err := c.do(ctx, http.MethodGet, "/v0/runs/"+runID.String()+"/stages", nil, &res); err != nil {
 		return nil, err
 	}
+	for i := range res.Items {
+		st := &res.Items[i]
+		st.AcceptanceProvisionEntitlement = provisionEntitlement(st.AcceptanceProvisionEntitlement)
+	}
 	return res.Items, nil
+}
+
+// Keep absence distinct from a denial. Never echo an unfamiliar verdict or
+// let it turn a declared provisioner into a legacy stage.
+func provisionEntitlement(verdict string) string {
+	if verdict != "" && verdict != "enabled" {
+		return "not_enabled"
+	}
+	return verdict
 }
 
 // awaitStagePerCallWaitSeconds is the per-iteration ?wait long-poll the
