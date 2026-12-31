@@ -1420,7 +1420,18 @@ func recordedScopeRound() planreview.ReviewStartedPayload {
 }
 
 func TestParentScopeProvenance_Replay(t *testing.T) {
-	for _, name := range strings.Fields("resolved original_head_unknown missing_reviewed_head malformed_status wrong_kind wrong_origin blank_sha wrong_sha wrong_base blank_base blank_pair_sha blank_pair_base recorded_with_reason replay_missing_head replay_head_mismatch replay_commit_cap replay_unknown_files replay_empty missing_top_head missing_top_base") {
+	t.Run("fixup_push", func(t *testing.T) {
+		f, g, row := parentScopeFixture(t, []string{"slice.go"}, []string{"grant.go", "missing.go"})
+		f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+		pl := advisoryImplementStarted(reviewRoundOriginFixupPush, repairPriorHead, fanInHead)
+		f.appendRow(&f.impl.ID, "implement_review_started", pl)
+		g.spans[scopeNet] = scopeCompare("slice.go", "grant.go", "repair.go")
+		bootSweep(t, f.s)
+		g.checkReads(t, scopeDelta, scopeNet)
+		checkParentScope(t, f, fanInHead, "", nil, []string{"missing.go"})
+	})
+
+	for _, name := range strings.Fields("resolved original_head_unknown missing_reviewed_head malformed_status wrong_kind wrong_origin blank_sha wrong_sha wrong_base blank_base blank_pair_sha blank_pair_base recorded_with_reason replay_missing_head replay_target_contains_head replay_head_mismatch replay_commit_cap replay_unknown_files replay_empty missing_top_head missing_top_base") {
 		t.Run(name, func(t *testing.T) {
 			pl := recordedScopeRound()
 			h := pl.ReviewedHead
@@ -1455,7 +1466,11 @@ func TestParentScopeProvenance_Replay(t *testing.T) {
 				pl.RoundBaseSHA, h.BaseSHA = " ", " "
 			case "recorded_with_reason":
 				h.UnknownReason = "compare_commits_truncated"
-			case "replay_missing_head":
+			case "replay_missing_head", "replay_target_contains_head":
+				if name == "replay_target_contains_head" {
+					cmp = scopeCompare()
+					files = nil
+				}
 				cmp.HeadSHA = ""
 				unknown = "compare_reported_no_commits"
 			case "replay_head_mismatch":

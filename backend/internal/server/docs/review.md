@@ -458,15 +458,18 @@ catch arm. This package keeps the forge reads, the build-then-attribute order, e
   every escalation that FIRED for the change, de-duplicated (static first in attachment order, then escalated by
   name; a persona in both runs ONCE). Plan review matches the scope union of the plan UNDER REVIEW
   (`path_source: plan_scope`); implement review matches the APPROVED plan's scope union UNION
-  `diffReviewPaths(diff, evalDiff)` — the pass diff and the stage-cumulative evaluation diff, rename/copy
-  `OldPath`s included (`path_source: approved_plan_scope_and_diff`) — so scope drift into a sensitive path still
-  attaches. Labels/trigger are `escalationAdmissionChange` (the approval/delegation seams' snapshot). A workflow
+  the pass and delivery paths, including rename/copy `OldPath`s
+  (`path_source: approved_plan_scope_and_diff`) — so scope drift into a sensitive path still attaches.
+  Labels/trigger are `escalationAdmissionChange` (the approval/delegation seams' snapshot). A workflow
   whose escalations declare no `require.reviewers` evaluates nothing; a non-firing escalation attaches nothing.
   On decomposed parents the delivery comparison can add surviving slice paths. Keep partial
   paths (including rename and copy sources) even on a cap, mismatch or error with a result.
-  When reviewer escalations are declared, retain the old stage span too, even on a complete
-  comparison or uncertain parentage. This can cost one extra forge call before the dispatch
-  lock. Each additional distinct persona adds one invocation, latency and model cost.
+  Retain the stage span when the workflow declares reviewer escalations or the reviewed
+  implement stage attaches a static persona. An earlier fix-up can govern record selection
+  even when the parent comparison is incomplete or no longer lists the path. A plan-only
+  attachment needs no extra comparison. If the stage lookup fails, retain the span for
+  possible static attachments. Reading the span can cost one extra forge call before the
+  dispatch lock. Each additional distinct persona adds one invocation, latency and model cost.
   Supplemental paths affect attachment and governing records only. They never establish delivery.
   Each attaching round writes ONE best-effort `escalation_persona_attached` entry on the reviewed stage:
   `{review_kind, stage_id, path_source, head_sha?, attachments: [{persona, fired, fired_keys, via_diff_only,
@@ -768,7 +771,7 @@ MCP surface: `fishhawk_get_plan` adds `test_sweep` (`TestSweep{findings[], scann
   | `incomplete_reason` | Cause |
   |---|---|
   | `parentage_unavailable` | A child page failed or a consolidated origin had no minted children. |
-  | `parent_round_unresolved` | Missing or unsupported parent round source (including a temporary trace head), absent head, missing consolidated base, unresolved listing or unproven replay head. A target already containing the head has no commits ahead and no comparison head. First fan-in refuses it, and a dispatched consolidated round remains unresolved. |
+  | `parent_round_unresolved` | Missing or unsupported parent round source (including a temporary trace head or a `conflict_resolution` round), absent head, missing consolidated base, unresolved listing or unproven replay head. A target already containing the head has no commits ahead and no comparison head. First fan-in refuses it, and a dispatched consolidated round remains unresolved. |
   | `parent_integration_unavailable` | Integration audit unavailable, missing run-level row, or newest by sequence malformed, on the wrong consolidated branch, missing a nonblank target ref or failing to cover every minted child. Older rows without `base_ref` and deployments without integration authority (including GitLab-only deployments that never write the row) leave subsequent fixes hedged. |
   | `parent_compare_empty` | Commits ahead with a resolved head and a proven empty net file list, for example after every change was reverted. |
   | `push_ledger_unreadable` | Ordinary stage ledger unavailable or unreadable. |

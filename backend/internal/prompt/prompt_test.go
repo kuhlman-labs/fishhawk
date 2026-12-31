@@ -17995,6 +17995,7 @@ func TestBuild_ImplementReview_SliceVerifyOnlyKeepsCorrectnessLens(t *testing.T)
 func TestHoldsHeadLevelGateEvidence(t *testing.T) {
 	run := []GateVerifyRun{{Command: "scripts/test verify", Outcome: "passed"}}
 	sv := []GateSliceVerify{{ChildRunID: "cid"}}
+	placeholder := &GateEvidence{ParentScope: true, VerifyEvidenceUnavailableReason: "no_redacted_trace_for_stage"}
 	cases := []struct {
 		name string
 		ev   *GateEvidence
@@ -18002,6 +18003,7 @@ func TestHoldsHeadLevelGateEvidence(t *testing.T) {
 	}{
 		{"nil", nil, false},
 		{"per-slice only", &GateEvidence{SliceVerify: sv}, false},
+		{"parent scope with only unavailable verify placeholder", placeholder, false},
 		{"per-slice + parent run", &GateEvidence{SliceVerify: sv, VerifyRuns: run}, true},
 		{"per-slice + parent summary", &GateEvidence{SliceVerify: sv,
 			VerifySummary: &GateVerifySummary{Outcome: "passed"}}, true},
@@ -18012,6 +18014,10 @@ func TestHoldsHeadLevelGateEvidence(t *testing.T) {
 		if got := holdsHeadLevelGateEvidence(tc.ev); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	got := implementReviewWithGateEvidence(t, placeholder)
+	if !strings.Contains(got, "Correctness on the paths the diff touches (enabled") || !strings.Contains(got, "Machine reason: `no_redacted_trace_for_stage`") {
+		t.Error("parent verify placeholder must name the gap and leave the correctness lens enabled")
 	}
 }
 

@@ -465,15 +465,19 @@ func TestResolveEscalations_ReviewersOnlyFiringAuditsWithoutRaise(t *testing.T) 
 }
 
 func TestImplementReview_EscalationPersona_ParentSlice(t *testing.T) {
-	for _, name := range strings.Fields("net_only earlier_fixup_only static_and_escalated child_list_error net_compare_error complete_net_without_old_path partial_only partial_empty_pass partial_rename_source partial_copy_source partial_error partial_mismatch partial_no_stage no_match no_reviewer_escalation duplicate_sources") {
+	for _, name := range strings.Fields("net_only earlier_fixup_only static_only static_only_complete static_and_escalated plan_only child_list_error net_compare_error complete_net_without_old_path partial_only partial_empty_pass partial_rename_source partial_copy_source partial_error partial_mismatch partial_no_stage no_match no_reviewer_escalation duplicate_sources") {
 		t.Run(name, func(t *testing.T) {
 			grants := []string{"supplemental-grant.go"}
 			f, g, row := parentScopeFixture(t, []string{"supplemental-plan.go"}, grants)
 			opts := drSpecOpts("")
-			if name == "static_and_escalated" {
+			staticOnly := name == "static_only" || name == "static_only_complete"
+			neither := name == "no_reviewer_escalation" || name == "plan_only"
+			if staticOnly || name == "static_and_escalated" {
 				opts.attachOn = "implement"
+			} else if name == "plan_only" {
+				opts.attachOn = "plan"
 			}
-			if name != "no_reviewer_escalation" {
+			if !staticOnly && !neither {
 				opts.escalatePaths = []string{"backend/internal/audit/**"}
 			}
 			specBytes := personaSpec(opts)
@@ -491,19 +495,19 @@ func TestImplementReview_EscalationPersona_ParentSlice(t *testing.T) {
 			g.spans[old] = scopeCompare("earlier.go")
 			sensitive := scopeCompare(drChangePath, "supplemental-plan.go", grants[0])
 			switch name {
-			case "net_only", "no_reviewer_escalation":
+			case "net_only":
 				g.spans[scopeNet] = scopeCompare(drChangePath)
 			case "duplicate_sources":
 				g.spans[scopeNet], g.spans[old] = scopeCompare(drChangePath), sensitive
 			case "no_match":
-			case "earlier_fixup_only", "static_and_escalated", "child_list_error", "net_compare_error", "complete_net_without_old_path":
+			case "earlier_fixup_only", "static_only", "static_only_complete", "static_and_escalated", "no_reviewer_escalation", "plan_only", "child_list_error", "net_compare_error", "complete_net_without_old_path":
 				g.spans[old] = sensitive
 				switch name {
 				case "child_list_error":
 					f.s.cfg.RunRepo = scopeChildFault{f.rr, false}
 				case "net_compare_error":
 					g.failed = scopeNet
-				case "complete_net_without_old_path":
+				case "complete_net_without_old_path", "static_only_complete":
 				default:
 					g.spans[scopeNet].FilesComplete = false
 				}
@@ -540,25 +544,29 @@ func TestImplementReview_EscalationPersona_ParentSlice(t *testing.T) {
 			if name == "child_list_error" {
 				reads = reads[1:]
 			}
-			if name == "no_reviewer_escalation" || name == "partial_no_stage" {
+			if neither || name == "partial_no_stage" {
 				reads = reads[:1]
 			}
 			g.checkReads(t, reads...)
-			if name == "no_match" || name == "no_reviewer_escalation" {
+			if name == "no_match" || neither {
 				if len(calls) != 0 || len(attached) != 0 || started.ConfiguredAgents != 1 || len(started.Personas) != 0 {
 					t.Errorf("unexpected persona calls=%d attachments=%v start=%+v", len(calls), attached, started)
 				}
 				return
 			}
-			if len(calls) != 1 || len(attached) != 1 || len(attached[0].Attachments) != 1 || !attached[0].Attachments[0].ViaDiffOnly || attached[0].Attachments[0].Persona != personaTestName || started.ConfiguredAgents != 2 || !slices.Equal(started.Personas, []string{personaTestName}) {
+			attachmentOK := len(attached) == 1 && len(attached[0].Attachments) == 1 && attached[0].Attachments[0].ViaDiffOnly && attached[0].Attachments[0].Persona == personaTestName
+			if staticOnly {
+				attachmentOK = len(attached) == 0
+			}
+			if len(calls) != 1 || !attachmentOK || started.ConfiguredAgents != 2 || !slices.Equal(started.Personas, []string{personaTestName}) {
 				t.Errorf("persona calls=%d attachments=%v configured=%d names=%v%s", len(calls), attached, started.ConfiguredAgents, started.Personas, scopeDocHint)
 			}
 			if len(calls) == 1 && !strings.Contains(calls[0], drAuditBody) {
-				t.Error("sensitive path lost governing decision record ADR-101")
+				t.Error("sensitive path lost governing decision record ADR-101" + scopeDocHint)
 			}
 			reason := "cumulative_compare_truncated"
 			switch name {
-			case "net_only", "duplicate_sources", "complete_net_without_old_path":
+			case "net_only", "duplicate_sources", "complete_net_without_old_path", "static_only_complete":
 				reason = ""
 			case "child_list_error":
 				reason = "parentage_unavailable"

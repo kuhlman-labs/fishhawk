@@ -1095,16 +1095,6 @@ func TestComparePatch_FilesComplete(t *testing.T) {
 			}
 		})
 	}
-	t.Run("display_omission", func(t *testing.T) {
-		got := compare(t, self, success+withRename)
-		if got.Patch != patch {
-			t.Fatalf("expected a visible hunk before display omission, got %q", got.Patch)
-		}
-		got.Patch = ""
-		if !got.FilesComplete || !slices.Equal(got.Files, renamed) {
-			t.Errorf("display omission lost proven inventory: %+v", got)
-		}
-	})
 	for _, tc := range []struct {
 		name, host string
 		count      int

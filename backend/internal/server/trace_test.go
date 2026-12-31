@@ -19401,7 +19401,7 @@ func (a scopeIntegrationFault) ListForRunByCategory(ctx context.Context, id uuid
 func TestParentScopeProvenance_Incomplete(t *testing.T) {
 	for reason, names := range map[string]string{
 		"parentage_unavailable":          "child_list_error later_child_page_error consolidated_children_missing all_parentage_unknown",
-		"parent_round_unresolved":        "unknown_source legacy_wip missing_head missing_round_base unresolved_listing",
+		"parent_round_unresolved":        "unknown_source legacy_wip conflict_resolution missing_head missing_round_base unresolved_listing",
 		"parent_integration_unavailable": "audit_unwired integration_read_error missing_row stage_row_only malformed_newest missing_base_ref null_base_ref blank_base_ref wrong_branch uncovered_child",
 		"forge_compare_unavailable":      "no_comparer",
 		"cumulative_compare_failed":      "compare_error nil_result empty_result_head mismatched_result_head target_contains_head",
@@ -19442,6 +19442,8 @@ func TestParentScopeProvenance_Incomplete(t *testing.T) {
 					src = reviewRoundSource{}
 				case "legacy_wip":
 					src.Origin, src.HeadSHA = reviewRoundOriginTrace, "wip"
+				case "conflict_resolution":
+					src.Origin = reviewRoundOriginConflictResolution
 				case "missing_head":
 					head = ""
 				case "missing_round_base":
@@ -19621,8 +19623,12 @@ func TestParentScopeProvenance_FileList(t *testing.T) {
 				text, rh := checkParentScope(t, f, fanInHead, reason, untouched, miss)
 				displayed := truncated && mode != "fixup"
 				rows := getAuditFeed(t, f.s, f.parent.ID, reviewDiffTruncatedCategory)
-				if rh.Truncated != displayed || strings.Contains(text, "THE DIFF BELOW IS TRUNCATED") != displayed || (len(rows) == 1) != displayed {
-					t.Errorf("display truncation = %t, audit rows %d, want %t", rh.Truncated, len(rows), displayed)
+				wantRows := 0
+				if displayed {
+					wantRows = 1
+				}
+				if rh.Truncated != displayed || strings.Contains(text, "THE DIFF BELOW IS TRUNCATED") != displayed || len(rows) != wantRows {
+					t.Errorf("display truncation = %t, audit rows %d, want %t and %d", rh.Truncated, len(rows), displayed, wantRows)
 				}
 				if mode == "fixup" {
 					if rh.DiffMode != "delta" || !slices.Equal(rh.Files, []string{"repair.go"}) || strings.Contains(text, "+visible") || !strings.Contains(text, "hunk-repair.go") {

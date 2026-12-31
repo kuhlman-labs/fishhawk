@@ -8276,7 +8276,15 @@ func (s *Server) resolveReviewCumulativeEval(ctx context.Context, row *run.Run, 
 		ev = s.parentDelivery(ctx, row, children, src, head, pass)
 	}
 	wf, _, _, _ := resolveSpecStageForRun(row, run.StageTypeImplement)
-	if escalationsDeclareReviewers(wf.Escalations) {
+	keepStagePaths := escalationsDeclareReviewers(wf.Escalations)
+	if !keepStagePaths && workflowAttachesPersonas(wf) {
+		// Match staticReviewerPersonas by type ordinal. A plan-only attachment
+		// needs no comparison. On lookup failure preserve coverage for a retry.
+		rows, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+		stage, ok := specStageForRunStage(wf, rows, &run.Stage{ID: stageID, Type: run.StageTypeImplement})
+		keepStagePaths = err != nil || !ok || (stage.Reviewers != nil && len(stage.Reviewers.Personas) > 0)
+	}
+	if keepStagePaths {
 		ev.ReviewerPaths = unionPaths(ev.ReviewerPaths, diffReviewPaths(ordinary().Diff))
 	}
 	return ev
