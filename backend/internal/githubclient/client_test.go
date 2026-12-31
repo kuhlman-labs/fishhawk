@@ -4143,6 +4143,9 @@ func TestComparePatch_HappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ComparePatch: %v", err)
 	}
+	if !got.FilesComplete {
+		t.Error("FilesComplete = false, want true")
+	}
 	if got.HeadSHA != "c2" {
 		t.Errorf("HeadSHA = %q, want c2 (last commit)", got.HeadSHA)
 	}
@@ -4211,6 +4214,9 @@ func TestComparePatch_CommitListingCapped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ComparePatch: %v", err)
 	}
+	if !got.FilesComplete {
+		t.Error("FilesComplete = false, want true")
+	}
 	if !got.CommitsTruncated {
 		t.Errorf("CommitsTruncated = false, want true for total_commits 300 with 250 listed")
 	}
@@ -4229,6 +4235,9 @@ func TestComparePatch_TruncatedFileCap(t *testing.T) {
 	got, err := c.ComparePatch(context.Background(), forge.FromGitHubInstallationID(7), RepoRef{Owner: "o", Name: "r"}, "main", "head")
 	if err != nil {
 		t.Fatalf("ComparePatch: %v", err)
+	}
+	if got.FilesComplete {
+		t.Error("FilesComplete = true, want false")
 	}
 	if !got.Truncated {
 		t.Fatal("Truncated = false, want true at the 300-file cap")
@@ -4253,6 +4262,9 @@ func TestComparePatch_TruncatedOmittedPatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ComparePatch: %v", err)
 	}
+	if !got.FilesComplete {
+		t.Error("FilesComplete = false, want true")
+	}
 	if !got.Truncated {
 		t.Fatal("Truncated = false, want true for an omitted oversized patch")
 	}
@@ -4273,8 +4285,83 @@ func TestComparePatch_BinaryOnlyNotTruncated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ComparePatch: %v", err)
 	}
+	if !got.FilesComplete {
+		t.Error("FilesComplete = false, want true")
+	}
 	if got.Truncated {
 		t.Errorf("Truncated = true for a binary-only diff (changes==0); want false")
+	}
+}
+
+func TestComparePatch_FilesComplete(t *testing.T) {
+	const (
+		ahead         = `{"total_commits":1,"commits":[{"sha":"head"}]`
+		rename        = `{"filename":"new","previous_filename":"old","status":"renamed","changes":1,"patch":"@@ -1 +1 @@\n-x\n+y"}`
+		capReason     = "changed-file count reached GitHub's 300-file compare cap; files beyond the cap are not reviewed"
+		omittedReason = "one or more changed-file patch bodies omitted by GitHub (oversized diff)"
+	)
+	renamed := ComparePatchFile{Path: "new", PreviousPath: "old", Status: "renamed"}
+	check := func(t *testing.T, body, head string, files []ComparePatchFile, complete bool, reason string) string {
+		t.Helper()
+		c, _ := comparePatchServer(t, http.StatusOK, body)
+		got, err := c.ComparePatch(context.Background(), forge.FromGitHubInstallationID(7), RepoRef{Owner: "o", Name: "r"}, "main", "branch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.FilesComplete != complete {
+			t.Errorf("FilesComplete = %v, want %v (check forge/README.md and githubclient/README.md)", got.FilesComplete, complete)
+		}
+		if !slices.Equal(got.Files, files) {
+			t.Errorf("Files differ from the wire rows (got %d, want %d)", len(got.Files), len(files))
+		}
+		if got.Truncated != (reason != "") || got.TruncationReason != reason {
+			t.Errorf("Truncated = %v, reason = %q, want %v, %q", got.Truncated, got.TruncationReason, reason != "", reason)
+		}
+		if got.HeadSHA != head || got.CommitsTruncated {
+			t.Errorf("HeadSHA = %q, CommitsTruncated = %v, want %q, false", got.HeadSHA, got.CommitsTruncated, head)
+		}
+		return got.Patch
+	}
+	for _, tc := range []struct {
+		name, body, head string
+		files            []ComparePatchFile
+		complete         bool
+		reason           string
+	}{
+		{"missing_files", ahead + `}`, "head", nil, false, ""},
+		{"null_files", ahead + `,"files":null}`, "head", nil, false, ""},
+		{"empty_files", ahead + `,"files":[]}`, "head", nil, true, ""},
+		{"target_contains_head", `{"total_commits":0,"commits":[],"files":[]}`, "", nil, true, ""},
+		{"blank_path", ahead + `,"files":[` + rename + `,{"filename":" ","status":"added"}]}`, "head",
+			[]ComparePatchFile{renamed, {Path: " ", Status: "added"}}, false, ""},
+		{"mixed_omitted_patch", ahead + `,"files":[` + rename + `,{"filename":"big","status":"modified","changes":99999}]}`, "head",
+			[]ComparePatchFile{renamed, {Path: "big", Status: "modified"}}, true, omittedReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patch := check(t, tc.body, tc.head, tc.files, tc.complete, tc.reason)
+			if tc.reason == omittedReason && patch != "diff --git a/new b/new\n@@ -1 +1 @@\n-x\n+y\n" {
+				t.Errorf("unexpected mixed patch %q", patch)
+			}
+		})
+	}
+	for _, n := range []int{299, 300, 301} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			rows := []string{rename}
+			files := []ComparePatchFile{renamed}
+			for i := 1; i < n; i++ {
+				path := "f" + strconv.Itoa(i)
+				rows = append(rows, `{"filename":"`+path+`","status":"added","changes":1,"patch":"@@ -0,0 +1 @@\n+y"}`)
+				files = append(files, ComparePatchFile{Path: path, Status: "added"})
+			}
+			reason := ""
+			if n >= 300 {
+				reason = capReason
+			}
+			patch := check(t, ahead+`,"files":[`+strings.Join(rows, ",")+`]}`, "head", files, n < 300, reason)
+			if count := strings.Count(patch, "diff --git "); count != n {
+				t.Errorf("got %d hunks, want %d", count, n)
+			}
+		})
 	}
 }
 
