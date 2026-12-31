@@ -882,6 +882,8 @@ fi
 # time when the lib is sourced, not when cmd_test_with_patch_coverage runs.
 FISHHAWK_TEST_TIMEOUT=7m FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
 set +e
+# Sourcing resets ROOT to this repository, where the backend module is split.
+ROOT="$tmproot/buckets"
 modules() { printf './backend\n./cli\n'; }
 _arm_container_lease() { :; }
 : > "$GOLOG"
