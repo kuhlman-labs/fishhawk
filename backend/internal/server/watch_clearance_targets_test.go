@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -151,22 +152,15 @@ func TestWatchClearanceDecide_DecomposedPeerMapsToParent(t *testing.T) {
 	}
 }
 
-// Resolver refusals other than already_merged and cannot_merge exclude.
+// A valid same-partition lineage refusal excludes. A foreign row is unknown.
 func TestWatchClearanceDecide_ResolverRefusalExcluded(t *testing.T) {
-	for name, setup := range map[string]func(f *watchClearanceFixture, subject, peer *run.Run){
-		"not_found": func(_ *watchClearanceFixture, _, peer *run.Run) { peer.Repo = "other/repo" },
-		"lineage":   func(_ *watchClearanceFixture, subject, peer *run.Run) { subject.ParentRunID = &peer.ID },
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := newWatchClearanceFixture(t)
-			subject, peer := f.rr.seedRun(), f.rr.seedRun()
-			setup(f, subject, peer)
-			d := f.decide(grantedSeat(t), subject, codePairs(peer.ID))
-			wantDecision(t, d, watchClearanceActionNone, watchClearanceOutcomeClearance, "")
-			if !watchClearanceSameIDs(d.ExcludedTargets, peer.ID) || len(d.StaleTargets) != 0 || len(d.Targets) != 0 {
-				t.Fatalf("excluded %v stale %v targets %v, want only excluded [%s]", d.ExcludedTargets, d.StaleTargets, d.Targets, peer.ID)
-			}
-		})
+	f := newWatchClearanceFixture(t)
+	subject, peer := f.rr.seedRun(), f.rr.seedRun()
+	subject.ParentRunID = &peer.ID
+	d := f.decide(grantedSeat(t), subject, codePairs(peer.ID))
+	wantDecision(t, d, watchClearanceActionNone, watchClearanceOutcomeClearance, "")
+	if !watchClearanceSameIDs(d.ExcludedTargets, peer.ID) || len(d.StaleTargets) != 0 || len(d.Targets) != 0 {
+		t.Fatalf("excluded %v stale %v targets %v, want only excluded [%s]", d.ExcludedTargets, d.StaleTargets, d.Targets, peer.ID)
 	}
 }
 
@@ -604,4 +598,220 @@ func TestWatchClearanceDecide_OverlapKeyIgnoresReasonAndCounts(t *testing.T) {
 	if held.Reason == recommended.Reason || held.OverlapKey == "" || held.OverlapKey != recommended.OverlapKey {
 		t.Fatalf("keys %q (%q) vs %q (%q): want equal across reason and counts", held.OverlapKey, held.Reason, recommended.OverlapKey, recommended.Reason)
 	}
+}
+
+// Return a different row on a chosen lookup, even though the list and
+// previous reads were valid. All other lookups reach the real fixture.
+type watchClearanceMappingRepo struct {
+	*overlapRunRepo
+	id          uuid.UUID
+	on          int
+	replacement *run.Run
+	calls       int
+	lookups     []uuid.UUID
+}
+
+func (r *watchClearanceMappingRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	r.lookups = append(r.lookups, id)
+	if id == r.id {
+		r.calls++
+		if r.calls == r.on {
+			return r.replacement, nil
+		}
+	}
+	return r.overlapRunRepo.GetRun(ctx, id)
+}
+
+type watchClearanceBoundaryAudit struct {
+	*overlapClassAuditFake
+	reads, holds []uuid.UUID
+}
+
+func (a *watchClearanceBoundaryAudit) ListForRunByCategory(ctx context.Context, id uuid.UUID, category string) ([]*audit.Entry, error) {
+	a.reads = append(a.reads, id)
+	if category == CategoryRunDispatchHoldSet {
+		a.holds = append(a.holds, id)
+	}
+	return a.overlapClassAuditFake.ListForRunByCategory(ctx, id, category)
+}
+
+func TestWatchClearanceTargetBoundary(t *testing.T) {
+	// Without admission, a foreign mapping reaches the PR chain even when
+	// the resolver would later refuse it or the PR is already merged.
+	for _, tc := range []struct {
+		name, account, targetAccount string
+	}{
+		{"foreign account", "a", "b"},
+		{"null target", "a", ""},
+		{"null subject", "", "a"},
+		{"repository", "", ""},
+		{"wrong UUID", "", ""},
+		{"nil row", "", ""},
+		{"zero UUID", "", ""},
+		{"foreign intermediate", "a", "b"},
+		{"foreign stale", "a", "b"},
+		{"foreign excluded", "a", "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchClearanceFixture(t)
+			subject, peer, parent := f.rr.seedRun(), f.rr.seedRun(), f.rr.seedRun()
+			subject.AccountID, peer.AccountID, parent.AccountID = tc.account, tc.account, tc.targetAccount
+			peer.DecomposedFrom = &parent.ID
+			switch tc.name {
+			case "repository":
+				parent.Repo = "other/repo"
+			case "wrong UUID":
+				wrong := f.rr.seedRun()
+				f.s.cfg.RunRepo = &watchClearanceMappingRepo{overlapRunRepo: f.rr, id: parent.ID, on: 1, replacement: wrong}
+			case "nil row":
+				f.s.cfg.RunRepo = &watchClearanceMappingRepo{overlapRunRepo: f.rr, id: parent.ID, on: 1}
+			case "zero UUID":
+				parent.ID = uuid.Nil
+				f.s.cfg.RunRepo = &watchClearanceMappingRepo{overlapRunRepo: f.rr, id: uuid.Nil, on: 1, replacement: parent}
+			case "foreign intermediate":
+				root := f.rr.seedRun()
+				root.AccountID = tc.account
+				parent.DecomposedFrom = &root.ID
+			case "foreign stale":
+				f.seedAuditRow(parent.ID, CategoryPRMerged)
+			case "foreign excluded":
+				subject.ParentRunID = &parent.ID
+			}
+			spy := &watchClearanceBoundaryAudit{overlapClassAuditFake: f.oa}
+			f.s.cfg.AuditRepo = spy
+			pairs := codePairs(peer.ID)
+			d := f.decide(grantedSeat(t), subject, pairs)
+			if len(spy.reads) != 0 {
+				t.Fatalf("PR or hold read before admission: %v", spy.reads)
+			}
+			wantDecision(t, d, "none", "unknown", "", "target_state_unknown")
+			row := watchClearanceAnsweredFrom(subject.ID, "plan_submitted", "", 1, pairs, watchClearanceAdvisory(d), watchClearanceCommitResult{})
+			if len(row.LiveTargets)+len(row.StaleTargets)+len(row.ExcludedTargets) != 0 || len(row.CodeOverlaps) != 1 || row.CodeOverlaps[0].RunID != peer.ID {
+				t.Fatalf("unsafe target mapping %+v", row)
+			}
+		})
+	}
+
+	t.Run("foreign peer on first mapping", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		subject, peer := f.rr.seedRun(), f.rr.seedRun()
+		peer.Repo = "other/repo"
+		spy := &watchClearanceBoundaryAudit{overlapClassAuditFake: f.oa}
+		f.s.cfg.AuditRepo = spy
+		d := f.decide(grantedSeat(t), subject, codePairs(peer.ID))
+		if len(spy.reads) != 0 || len(d.ExcludedTargets) != 0 {
+			t.Fatalf("foreign peer read or excluded: %v, %+v", spy.reads, d)
+		}
+		wantDecision(t, d, "none", "unknown", "", "target_state_unknown")
+	})
+
+	t.Run("missing run store", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		subject, peer := f.rr.seedRun(), f.rr.seedRun()
+		f.s.cfg.RunRepo = nil
+		spy := &watchClearanceBoundaryAudit{overlapClassAuditFake: f.oa}
+		f.s.cfg.AuditRepo = spy
+		d := f.decide(grantedSeat(t), subject, codePairs(peer.ID))
+		if len(spy.reads) != 0 {
+			t.Fatalf("read PR evidence without a run store: %v", spy.reads)
+		}
+		wantDecision(t, d, "none", "unknown", "", "target_state_unknown")
+	})
+
+	t.Run("reciprocity hop limit", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		subject, peer := f.rr.seedRun(), f.rr.seedRun()
+		repo := &watchClearanceMappingRepo{overlapRunRepo: f.rr}
+		cur := peer
+		var want []uuid.UUID
+		for range retryPlanChainDepth {
+			next := f.rr.seedRun()
+			cur.ParentRunID = &next.ID
+			want = append(want, next.ID)
+			cur = next
+		}
+		extra := f.rr.seedRun()
+		cur.ParentRunID = &extra.ID
+		reads := watchClearanceRunReads{Repository: repo, subject: subject}
+		ids, err := reads.watchClearanceAncestors(t.Context(), peer)
+		if err == nil || len(ids) != 0 || !slices.Equal(repo.lookups, want) {
+			t.Fatalf("incomplete walk returned %v, err %v, read %v, want only %v", ids, err, repo.lookups, want)
+		}
+	})
+
+	t.Run("resolver pins checked target", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		subject, peer := f.rr.seedRun(), f.rr.seedRun()
+		changed := *peer
+		changed.Repo = "other/repo"
+		repo := &watchClearanceMappingRepo{overlapRunRepo: f.rr, id: peer.ID, on: 2, replacement: &changed}
+		f.s.cfg.RunRepo = repo
+		d := f.decide(decideSeat(t, watchseat.GrantAllStop), subject, codePairs(peer.ID))
+		if repo.calls != 1 || !watchClearanceSameIDs(d.Targets, peer.ID) {
+			t.Fatalf("resolver looked up target %d times, live %v", repo.calls, d.Targets)
+		}
+		wantDecision(t, d, "none", "hold_recommended", "no_grant")
+	})
+
+	t.Run("resolver foreign ancestor", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		subject, peer, ancestor := f.rr.seedRun(), f.rr.seedRun(), f.rr.seedRun()
+		peer.ParentRunID = &ancestor.ID
+		ancestor.Repo = "other/repo"
+		d := f.decide(decideSeat(t, watchseat.GrantAllStop), subject, codePairs(peer.ID))
+		wantDecision(t, d, "none", "unknown", "", "target_state_unknown")
+	})
+
+	for _, name := range []string{"peer reread", "peer ancestor", "subject ancestor", "missing ancestor", "depth"} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchClearanceFixture(t)
+			subject, peer := f.rr.seedRun(), f.rr.seedRun()
+			// A valid local peer is read once before reciprocity. Its
+			// ordinary parent is read by the merge resolver first.
+			id, on := peer.ID, 2
+			switch name {
+			case "peer ancestor":
+				ancestor := f.rr.seedRun()
+				peer.ParentRunID = &ancestor.ID
+				id = ancestor.ID
+			case "subject ancestor":
+				ancestor := f.rr.seedRun()
+				subject.ParentRunID = &ancestor.ID
+				id, on = ancestor.ID, 4 // resolver, campaign and lineage root first
+			case "missing ancestor":
+				id = uuid.New()
+				peer.ParentRunID = &id
+			case "depth":
+				cur := peer
+				for i := 0; i <= retryPlanChainDepth; i++ {
+					next := f.rr.seedRun()
+					cur.ParentRunID = &next.ID
+					cur = next
+				}
+			}
+			if name != "missing ancestor" && name != "depth" {
+				foreign := &run.Run{ID: id, Repo: subject.Repo, AccountID: "elsewhere"}
+				f.s.cfg.RunRepo = &watchClearanceMappingRepo{overlapRunRepo: f.rr, id: id, on: on, replacement: foreign}
+			}
+			spy := &watchClearanceBoundaryAudit{overlapClassAuditFake: f.oa}
+			f.s.cfg.AuditRepo = spy
+			d := f.decide(grantedSeat(t), subject, codePairs(peer.ID))
+			if len(spy.holds) != 0 || len(d.Reciprocity) != 0 {
+				t.Fatalf("unverified reciprocal hold reads %v, set %v", spy.holds, d.Reciprocity)
+			}
+			wantDecision(t, d, "none", "unknown", "", "peer_hold_unreadable")
+		})
+	}
+
+	t.Run("two peers one live parent", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		subject, parent, one, two := f.rr.seedRun(), f.rr.seedRun(), f.rr.seedRun(), f.rr.seedRun()
+		one.DecomposedFrom, two.DecomposedFrom = &parent.ID, &parent.ID
+		pairs := codePairs(one.ID, two.ID)
+		d := watchClearanceAdvisory(f.decide(grantedSeat(t), subject, pairs))
+		row := watchClearanceAnsweredFrom(subject.ID, "plan_submitted", "", 1, pairs, d, watchClearanceCommitResult{})
+		if len(row.CodeOverlaps) != 2 || !watchClearanceSameIDs(row.LiveTargets, parent.ID) || row.Reason != "automatic_holds_unavailable" {
+			t.Fatalf("expected two peers and one recommended parent: %+v", row)
+		}
+	})
 }
