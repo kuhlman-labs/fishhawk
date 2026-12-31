@@ -281,6 +281,57 @@ All other suites stay outside this pool, including `waitForLock` and
 observer PID probes, timed waits, migration latches, `TestCutoverOneConnection`
 environment changes and the `TestCutoverBoundary` directory change.
 
+## Test clocks
+
+Ordinary trials keep real waits but derive wall time from monotonic elapsed
+time. Each owner budget takes its own first sample. For every sample use
+`wall = first.wall + (instant - first.instant)`, preserving the instant
+and certainty. The observer has its own reader anchored at the owner's
+original pre-dial instant and its `Round(0)` wall time. At handoff, send
+the binding and first projected sample by value. Even after a delayed open,
+the observer uses that sample at sequence 1 and continues from the original
+epoch. It shares no reader, recorder, budget or watchdog with the owner.
+Endpoint error, gap checks and PostgreSQL timestamps remain independent.
+
+These are the only tests that compare successive raw host wall readings.
+
+| Test | Evidence |
+| --- | --- |
+| `TestCutoverBudget/host_clock` | Production reader through acquisition sampling |
+| `TestCutoverHostInstall` | One claim through COMMIT, session exit and durable publication |
+| `TestCutoverHostExpiry/acquisition` | Idle watchdog cancels at the acquisition limit |
+| `TestCutoverHostExpiry/total` | Idle watchdog cancels at the earlier total limit |
+| `TestObserverTime/real-gap` | Loss of coverage across a real pause |
+
+The two expiry probes cover only the budget and its watchdog. Expiries
+that close a connection use derived wall time. Only these two idle probes
+may repeat, only for the bare `errClock` sentinel, at most twice (three
+attempts total). Before each repeat log the failed attempt number, cause,
+previous and current wall times, monotonic offsets, certainty and deltas.
+Start fresh and retain the last failure and diagnostic on exhaustion.
+
+The other three probes run once. The driver prefixes failures with the
+phase and may join a rollback failure. Matching wrapped errors or message
+text to replay an install could hide that evidence. For any of these
+single-shot tests, a failure showing two certain readings with a negative
+wall delta and a nonnegative monotonic delta is the rare host step from
+[#6713](https://github.com/kuhlman-labs/fishhawk/issues/6713), not a
+cutover regression. Compare the previous and current values in the
+diagnostic. An error message alone does not establish a step. Preserve the
+whole failure, including any rollback error.
+
+`TestCutoverBudget/missing_initial_monotonic` runs in `synctest`.
+`TestCutoverLastLock` freezes one reading before explicit advances.
+Single origin samples, scripted owner and observer refusals (including
+`TestObserverReadback/committed/setup-pause`) and database clock checks
+do not compare successive host wall readings. `TestCutoverDefaultClock`
+and `TestObserverDefaultClock` check the projection and replay raw scripted
+samples to verify refusal. `TestCutoverClockInventory` checks the source
+of these clocks. Review the actual clock path before changing its table.
+The rules in [ADR-178 §§2–4](../../../docs/adr/178-receipt-cutover-timeouts.md)
+and [ADR-179 §5](../../../docs/adr/179-receipt-cutover-administrative-command.md)
+are unchanged.
+
 ## Timeout isolation
 
 `TestCutoverTimeouts` overlaps at most four blocking subtests through
