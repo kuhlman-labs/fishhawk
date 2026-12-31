@@ -429,6 +429,14 @@ var stageFixupTransitions = map[StageState]map[StageState]struct{}{
 	},
 }
 
+// ValidStageRejectTransition admits the one edge a person's rejection needs that
+// the normal machine lacks: a stage that is parked for the host ends in one step.
+// FailStage walks through dispatched instead, which is a start, and a start behind
+// an unfinished implement stage is refused; a rejection has to hold.
+func ValidStageRejectTransition(from, to StageState) bool {
+	return from == StageStateAwaitingHostDispatch && to == StageStateFailed
+}
+
 // ErrPlanStageSettled refuses to reopen a plan stage that has succeeded. The
 // fix-up table admits succeeded → pending for implement and review stages; the
 // repository checks the row-locked stage's type. A later stage may rely on it:

@@ -163,6 +163,23 @@ func FailStage(
 	return out, nil
 }
 
+// StageRejecter is the capability to end a stage on a person's rejection in one
+// transaction, by the state it has locked.
+type StageRejecter interface {
+	RejectStage(ctx context.Context, id uuid.UUID, reason string) (*Stage, error)
+}
+
+// RejectStage ends a stage on a person's rejection, category D. FailStage would walk
+// a stage that is parked for the host through dispatched, which is a start and can be
+// refused; a rejection has to hold, so that stage ends in one step
+// (ValidStageRejectTransition).
+func RejectStage(ctx context.Context, repo Repository, stageID uuid.UUID, reason string) (*Stage, error) {
+	if r, ok := repo.(StageRejecter); ok {
+		return r.RejectStage(ctx, stageID, reason)
+	}
+	return FailStage(ctx, repo, stageID, FailureD, reason)
+}
+
 // failStageCASMaxAttempts bounds the re-anchor loop below. Each attempt
 // absorbs one benign concurrent advance; four is far beyond any realistic
 // interleaving (a genuine livelock requires a state flip between every

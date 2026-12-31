@@ -382,7 +382,10 @@ func (s *Server) AutoDriveRunGate(ctx context.Context, runRow *run.Run, id Ident
 			if _, rerr := s.retryStageAs(ctx, id, retryActionParams{
 				StageID:       failed.ID,
 				DelegatedRule: string(d.Condition),
-			}); rerr != nil {
+			}); heldByStageOrder(rerr) {
+				s.logAutoDriveWaits(ctx, runRow.ID, rerr)
+				return AutoDriveOutcome{Action: delegation.ActionRetry, Note: "retry waits: " + rerr.Error()}, nil
+			} else if rerr != nil {
 				return AutoDriveOutcome{Action: delegation.ActionRetry, Note: "retry dispatch failed"}, rerr
 			}
 			return AutoDriveOutcome{Acted: true, Action: delegation.ActionRetry, Note: "auto-retried failed stage"}, nil
@@ -1880,6 +1883,11 @@ func (s *Server) autoFixup(ctx context.Context, id Identity, runRow *run.Run, st
 		RefundedPasses: refunded,
 		DelegatedRule:  rule,
 	}); err != nil {
+		if laterStageAtWork(err) {
+			// Wait: the next pass over the run decides again.
+			s.logAutoDriveWaits(ctx, runRow.ID, err)
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil
@@ -2294,6 +2302,11 @@ func gatedReviewStage(stages []*run.Stage) *run.Stage {
 		}
 	}
 	return gated
+}
+
+func (s *Server) logAutoDriveWaits(ctx context.Context, runID uuid.UUID, err error) {
+	s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo, "auto-drive: waits for another stage of the run; observe-only",
+		slog.String("run_id", runID.String()), slog.String("error", err.Error()))
 }
 
 // implementStage returns the run's implement stage, or nil.

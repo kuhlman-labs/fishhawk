@@ -1021,7 +1021,8 @@ const lockStageForGuardedEdge = `SELECT run_id, dispatched_at FROM stages WHERE 
 // (ADR-140 (#5047) D8, D9). Ordering is LOAD-BEARING and runs in ONE transaction
 // at the server-default READ COMMITTED:
 //
-//  1. Lock the stage row, then the run row (the documented stage -> run order).
+//  1. Take the stage order lock, then lock the stage row, then the run row (the
+//     documented order, see lockStageOrder).
 //     Every chained audit append takes the run row lock, so an append either
 //     committed before this lock was granted or commits after this transaction.
 //     The first stage lock is FOR NO KEY UPDATE, not LockStageForUpdate's FOR
@@ -1050,6 +1051,9 @@ func (r *postgresRepo) TransitionStageFromAttemptGuarded(ctx context.Context, id
 		var current struct {
 			RunID        uuid.UUID
 			DispatchedAt *time.Time
+		}
+		if err := lockStageOrder(ctx, tx, id); err != nil {
+			return err
 		}
 		err := tx.QueryRow(ctx, lockStageForGuardedEdge, id).Scan(&current.RunID, &current.DispatchedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1139,8 +1143,9 @@ func TransitionStageFromTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, from, t
 // first, so drift still answers StageStateChangedError before liveness.
 //
 // The run read is a plain SELECT (no FOR SHARE/UPDATE): it adds no lock edge,
-// so the documented order (admission mutex → group lock → stage row → run row)
-// is unchanged. Under READ COMMITTED each statement sees every commit made
+// so the documented order (admission mutex → group lock → stage order lock →
+// stage row → run row) is unchanged. A caller that locks the stage row itself
+// before this call takes LockStageOrder before that. Under READ COMMITTED each statement sees every commit made
 // before it began, so a run that went terminal before this read is never
 // admitted. A cancel committing after the read linearizes as a cancel of an
 // already-dispatched run (the existing cancel path); FOR SHARE would only
@@ -1340,6 +1345,9 @@ func validateStageCompletion(to StageState, completion *StageCompletion) error {
 func transitionStageTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, to StageState, completion *StageCompletion, expectedFrom *StageState, expectedAttempt string) (*Stage, error) {
 	now := time.Now().UTC()
 	q := rundb.New(tx)
+	if err := lockStageOrder(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	current, err := q.LockStageForUpdate(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -1409,11 +1417,12 @@ func transitionStageTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, to StageSta
 		!ValidStageFixupTransition(from, to) &&
 		!ValidStageFixupRecoveryTransition(from, to) &&
 		!ValidStageReviseTransition(from, to) &&
-		!ValidStageMergeSupersedeTransition(StageType(current.StageType), from, to) {
+		!ValidStageMergeSupersedeTransition(StageType(current.StageType), from, to) &&
+		(!ValidStageRejectTransition(from, to) || completion == nil || completion.FailureCategory == nil || *completion.FailureCategory != FailureD) {
 		return nil, InvalidTransitionError{Kind: "stage", From: string(from), To: string(to)}
 	}
 
-	if err := refuseStartBehindPlan(ctx, tx, id, from, to); err != nil {
+	if err := refuseOutOfOrder(ctx, tx, id, StageType(current.StageType), from, to); err != nil {
 		return nil, err
 	}
 
@@ -1454,17 +1463,14 @@ SELECT p.id, p.state FROM stages p
  ORDER BY p.sequence
  LIMIT 1`
 
-// refuseStartBehindPlan is the one check of the plan hold. Every write that can
-// start a stage calls it in its transaction (TestPlanHold_EveryStageWriter).
+// refuseStartBehindPlan is the one check of the plan hold; refuseOutOfOrder calls
+// it for every write that starts a stage (TestPlanHold_EveryStageWriter).
 //
 // It reads the plan stage without a lock, so it adds nothing to the lock order
 // stage, then run. That is enough because succeeded is
 // final for a plan stage (ErrPlanStageSettled): a plan read as succeeded is
 // still succeeded at the commit. Without that rule it would need the lock.
-func refuseStartBehindPlan(ctx context.Context, tx pgx.Tx, id uuid.UUID, from, to StageState) error {
-	if !startsStage(from, to) {
-		return nil
-	}
+func refuseStartBehindPlan(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	held := PlanNotSucceededError{StageID: id}
 	err := tx.QueryRow(ctx, planStageAhead, id).Scan(&held.PlanStageID, &held.PlanState)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1635,6 +1641,9 @@ func (r *postgresRepo) RevisePlanStageAndAppend(ctx context.Context, stageID uui
 	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
 		var runID uuid.UUID
 		var dispatchedAt *time.Time
+		if err := lockStageOrder(ctx, tx, stageID); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, lockStageForGuardedEdge, stageID).Scan(&runID, &dispatchedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -1699,6 +1708,9 @@ func (r *postgresRepo) decideScopePark(ctx context.Context, stageID uuid.UUID, e
 	}
 	var result *Stage
 	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := lockStageOrder(ctx, tx, stageID); err != nil {
+			return err
+		}
 		// An empty expectedAttempt is the legacy identity, a stage with no
 		// dispatched_at, not a wildcard. transitionStageTx skips its comparison on
 		// empty for its other callers, so compare it here. This takes the row lock
@@ -1749,18 +1761,8 @@ func (r *postgresRepo) decideScopePark(ctx context.Context, stageID uuid.UUID, e
 func (r *postgresRepo) RetryStage(ctx context.Context, id uuid.UUID, to StageState) (*Stage, error) {
 	var result *Stage
 	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
-		q := rundb.New(tx)
-		current, err := q.LockStageForUpdate(ctx, id)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("lock stage: %w", err)
-		}
-		if err := stagepin.Check(ctx, id, int(current.Execution)); err != nil {
-			return err
-		}
-		result, err = retryLockedStage(ctx, tx, current.ID, StageState(current.State), to)
+		var err error
+		result, err = retryStageTx(ctx, tx, id, to)
 		return err
 	})
 	if err != nil {
@@ -1769,12 +1771,30 @@ func (r *postgresRepo) RetryStage(ctx context.Context, id uuid.UUID, to StageSta
 	return result, nil
 }
 
-// retryLockedStage requires the row lock and state read on tx.
-func retryLockedStage(ctx context.Context, tx pgx.Tx, id uuid.UUID, from, to StageState) (*Stage, error) {
+func retryStageTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, to StageState) (*Stage, error) {
+	if err := lockStageOrder(ctx, tx, id); err != nil {
+		return nil, err
+	}
+	current, err := rundb.New(tx).LockStageForUpdate(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock stage: %w", err)
+	}
+	if err := stagepin.Check(ctx, id, int(current.Execution)); err != nil {
+		return nil, err
+	}
+	return retryLockedStage(ctx, tx, current.ID, StageType(current.StageType), StageState(current.State), to)
+}
+
+// retryLockedStage requires the stage order lock, the row lock and the state read
+// on tx.
+func retryLockedStage(ctx context.Context, tx pgx.Tx, id uuid.UUID, typ StageType, from, to StageState) (*Stage, error) {
 	if !ValidStageRetryTransition(from, to) {
 		return nil, InvalidTransitionError{Kind: "stage", From: string(from), To: string(to)}
 	}
-	if err := refuseStartBehindPlan(ctx, tx, id, from, to); err != nil {
+	if err := refuseOutOfOrder(ctx, tx, id, typ, from, to); err != nil {
 		return nil, err
 	}
 

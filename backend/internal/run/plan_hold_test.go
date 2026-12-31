@@ -210,7 +210,7 @@ func TestPlanHold_NoOtherStageWriter(t *testing.T) {
 			} else if write.MatchString(line) {
 				seen[current] = true
 				if callers[current] == "" {
-					t.Errorf("%s: %s writes a stage's state; check refuseStartBehindPlan or name the reason here", rel, current)
+					t.Errorf("%s: %s writes a stage's state; call refuseOutOfOrder or name the reason here", rel, current)
 				}
 			}
 		}

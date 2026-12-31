@@ -70,11 +70,26 @@ func newSupersedeFixture(t *testing.T, stageStates map[run.StageType]run.StageSt
 		if cerr != nil {
 			t.Fatalf("create %s stage: %v", st, cerr)
 		}
+		stages[st] = created
+	}
+	// A stage starts only behind a finished implement stage. A later stage that
+	// waits beside an unfinished one got there before the implement stage was
+	// reopened, so an unfinished implement stage takes that way too.
+	impl := stages[run.StageTypeImplement]
+	implWant, implSeeded := stageStates[run.StageTypeImplement]
+	for _, st := range order {
 		want, ok := stageStates[st]
-		if !ok {
+		if !ok || st == run.StageTypeImplement {
 			want = run.StageStateSucceeded
 		}
-		stages[st] = driveStageTo(t, runRepo, created, want)
+		stages[st] = driveStageTo(t, runRepo, stages[st], want)
+	}
+	if implSeeded && implWant != run.StageStateSucceeded {
+		reopened, rerr := runRepo.TransitionStage(ctx, impl.ID, run.StageStatePending, nil)
+		if rerr != nil {
+			t.Fatalf("reopen implement: %v", rerr)
+		}
+		stages[run.StageTypeImplement] = driveStageTo(t, runRepo, reopened, implWant)
 	}
 	return &supersedeFixture{s: s, runRepo: runRepo, audit: auditRepo, runID: r.ID, stages: stages}
 }

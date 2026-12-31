@@ -1165,3 +1165,39 @@ func TestGroupOccupancyTx(t *testing.T) {
 		t.Fatalf("stage Admit while TryGroupLockTx holds the group = %+v, want contended", adm)
 	}
 }
+
+// Another writer moves the same stage while an admission is between its decision
+// and its CAS. The writer waits and then finds the stage dispatched; neither of
+// them is aborted as a deadlock.
+func TestAdmit_TransitionOfTheSameStage(t *testing.T) {
+	f := newFixture(t)
+	x := f.stage()
+	parked, resume := make(chan struct{}), make(chan struct{})
+	xs := NewPostgresStore(f.pool)
+	xs.afterDecision = func(context.Context, bool) { close(parked); <-resume }
+	type result struct {
+		adm Admission
+		err error
+	}
+	admitted, moved := make(chan result, 1), make(chan error, 1)
+	go func() { adm, err := xs.Admit(context.Background(), req(x, 1)); admitted <- result{adm, err} }()
+	<-parked
+	go func() {
+		_, err := run.NewPostgresRepository(f.pool).(run.StageCASTransitioner).TransitionStageFrom(context.Background(), x.ID, run.StageStateAwaitingHostDispatch, run.StageStateDispatched, nil)
+		moved <- err
+	}()
+	for waiting := false; !waiting && len(moved) == 0; time.Sleep(5 * time.Millisecond) {
+		if err := f.pool.QueryRow(context.Background(), `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	close(resume)
+	if r := <-admitted; r.err != nil || !r.adm.Admitted {
+		t.Errorf("admission: %+v, %v; want it admitted", r.adm, r.err)
+	}
+	if err := <-moved; !errors.As(err, new(run.StageStateChangedError)) {
+		t.Errorf("the other writer: %v; want StageStateChangedError", err)
+	}
+}

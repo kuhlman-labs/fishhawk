@@ -274,7 +274,7 @@ func (s *Server) maybeRecoverConflictResolutionFailure(ctx context.Context, runI
 	// Write the consumption marker BEFORE the restore: it is the ONLY durable
 	// record that this trigger is spent, so a restore we cannot pair with it
 	// must not happen at all.
-	if err := s.writeConflictResolutionFailedAudit(ctx, runID, stageID, trigger, reason); err != nil {
+	if err := s.writeConflictResolutionFailedAudit(ctx, runID, stageID, trigger, reason, false); err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"conflict resolution recovery: consumption marker not persisted — refusing the recovery so the stale trigger cannot be dispatched",
 			slog.String("run_id", runID.String()),
@@ -302,18 +302,23 @@ func (s *Server) maybeRecoverConflictResolutionFailure(ctx context.Context, runI
 }
 
 // writeConflictResolutionFailedAudit appends the stage_conflict_resolution_
-// failed entry and RETURNS the append error. It is not best-effort: the entry
+// failed entry and RETURNS the append error. notStarted marks a pass that never
+// ran, whose budget slot is free again. It is not best-effort: the entry
 // is the trigger's consumption record, and its caller refuses the recovery
 // outright when it cannot be persisted.
-func (s *Server) writeConflictResolutionFailedAudit(ctx context.Context, runID, stageID uuid.UUID, trigger *conflictResolutionTrigger, reason string) error {
-	payload, _ := json.Marshal(map[string]any{
+func (s *Server) writeConflictResolutionFailedAudit(ctx context.Context, runID, stageID uuid.UUID, trigger *conflictResolutionTrigger, reason string, notStarted bool) error {
+	fields := map[string]any{
 		"stage_id":          stageID.String(),
 		"branch":            trigger.Branch,
 		"base_ref":          trigger.BaseRef,
 		"expected_head_sha": trigger.ExpectedHeadSHA,
 		"pass":              trigger.Pass,
 		"reason":            reason,
-	})
+	}
+	if notStarted {
+		fields["not_started"] = true
+	}
+	payload, _ := json.Marshal(fields)
 	systemKind := audit.ActorSystem
 	if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
 		RunID:     runID,
