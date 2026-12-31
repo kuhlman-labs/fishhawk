@@ -1,0 +1,20 @@
+id: scenario:issue-5991/shim-supply
+statement: A child launched by fishhawk-mcp-shim retains the launcher’s FISHHAWK_RUNNER_SPEC_PROVISIONERS setting or its absence even when checkout .env supplies a conflicting value. Checkout FISHHAWK_ACCEPTANCE_PROVISIONER_* registrations still reach the child under existing precedence and the README identifies this support as transitional.
+verify_hint: Inspect the shim’s stdout tools/call echo and stderr in the hermetic TestShim_SpecSupplyLauncherOnly fixture with a real child, and the named resolution in TestShimSourcesProvisionerFamilyFromDotenv. Check the matching transitional note in the shim and MCP READMEs.
+steps: |-
+    At the root of the sanctioned read-only candidate, export GOPROXY=off GOFLAGS=-buildvcs=false. Run the following targeted checks and examine verbose subtest output.
+    cd backend && go test -count=1 -v -run '^Test(Shim_SpecSupplyLauncherOnly|ShimSourcesProvisionerFamilyFromDotenv|ReadDotenv_SpecSupplyExcluded)$' ./cmd/fishhawk-mcp-shim && sed -n '228,248p' cmd/fishhawk-mcp-shim/README.md && sed -n '350,385p;2080,2113p' internal/mcpserver/README.md
+    Verify the following behavior. Only launcher supply reaches the child. Preserve existing named registration precedence during migration.
+assertions:
+    expected: Only launcher supply reaches the child. Preserve existing named registration precedence during migration.
+    observed_at_record: Real child cases absent, empty, zero and one passed, as did named registration and dotenv exclusion. Both READMEs limit legacy support to draining pinned runs and preserve explicit launcher values.
+    repro_handle: |-
+        At the root of the sanctioned read-only candidate, export GOPROXY=off GOFLAGS=-buildvcs=false. Run the following targeted checks and examine verbose subtest output.
+        cd backend && go test -count=1 -v -run '^Test(Shim_SpecSupplyLauncherOnly|ShimSourcesProvisionerFamilyFromDotenv|ReadDotenv_SpecSupplyExcluded)$' ./cmd/fishhawk-mcp-shim && sed -n '228,248p' cmd/fishhawk-mcp-shim/README.md && sed -n '350,385p;2080,2113p' internal/mcpserver/README.md
+        Verify the following behavior. Only launcher supply reaches the child. Preserve existing named registration precedence during migration.
+origin:
+    issue: 5991
+    pr: 6716
+    run_id: b6fa8029-636e-430e-b676-db9571fa6dd3
+    head_sha: 998a543172455ff5d054946d21f5e0d7f862508d
+    recorded_at: 2026-12-31T04:22:21Z
