@@ -744,6 +744,10 @@ func (c *Client) ShipTrace(ctx context.Context, args ShipArgs) (*ShipResult, err
 type FetchPromptArgs struct {
 	StageID    string
 	PrivateKey ed25519.PrivateKey
+	// StageExecution is the StageExecutionHeader value: the number of the attempt
+	// the host started this runner for, StageExecutionManual or
+	// StageExecutionUnknown. Empty sends no header.
+	StageExecution string
 }
 
 // AcceptanceProvision is the runner twin of the backend's
@@ -890,6 +894,11 @@ type FetchedPrompt struct {
 	// byte-identical to the backend's promptResponse.StageAttempt
 	// (backend/internal/server/prompt.go).
 	StageAttempt string `json:"stage_attempt,omitempty"`
+	// StageExecution is the number of the attempt this prompt belongs to. The
+	// runner sends it back with the plan upload. 0 on a backend that predates the
+	// field. The json tag MUST stay byte-identical to the backend's
+	// promptResponse.StageExecution.
+	StageExecution int `json:"stage_execution"`
 	// ScopeFiles is the approved plan's scope.files, echoed by the
 	// backend on implement stages so the runner can bound the commit
 	// to exactly those declared paths instead of `git add -A` (#581).
@@ -1643,6 +1652,9 @@ func (c *Client) FetchPrompt(ctx context.Context, args FetchPromptArgs) (*Fetche
 		// fetch. See RunnerCapabilitiesHeader.
 		req.Header.Set(RunnerCapabilitiesHeader, c.capabilitiesValue())
 		req.Header.Set(childPRHeader, "v1")
+		if args.StageExecution != "" {
+			req.Header.Set(StageExecutionHeader, args.StageExecution)
+		}
 
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
@@ -1670,6 +1682,10 @@ func (c *Client) FetchPrompt(ctx context.Context, args FetchPromptArgs) (*Fetche
 			detail := readBriefBody(resp)
 			_ = resp.Body.Close()
 			return nil, fmt.Errorf("%w: %s", ErrUnsupportedStage, detail)
+		case resp.StatusCode == http.StatusConflict:
+			err := conflictError("fetch prompt", resp)
+			_ = resp.Body.Close()
+			return nil, err
 		case resp.StatusCode >= 500:
 			lastErr = statusError("fetch prompt", resp)
 			_ = resp.Body.Close()
@@ -2198,6 +2214,53 @@ func statusError(op string, resp *http.Response) error {
 	return statusErrorFromBody(op, resp, readBriefBody(resp))
 }
 
+// StageExecutionHeader names the attempt of the stage a prompt request or a plan
+// upload belongs to. Byte-identical to the backend's stageExecutionHeader
+// (backend/internal/server/plan_execution.go), as are the two words a prompt
+// request can send instead of a number.
+const (
+	StageExecutionHeader = "X-Fishhawk-Stage-Execution"
+	// StageExecutionManual: a person started the runner for whatever attempt is
+	// current.
+	StageExecutionManual = "manual"
+	// StageExecutionUnknown: the host named no attempt.
+	StageExecutionUnknown = "unknown"
+)
+
+var (
+	// ErrStageAttemptSuperseded is returned when the stage was reopened after this
+	// runner was started. Nothing the runner still has counts for the stage, its
+	// failure included.
+	ErrStageAttemptSuperseded = errors.New("upload: the stage is in a later attempt")
+
+	// ErrStageAttemptRequired is returned when the backend cannot tell which
+	// attempt this runner belongs to.
+	ErrStageAttemptRequired = errors.New("upload: the backend does not know which attempt of the stage this runner belongs to")
+)
+
+// conflictError renders a 409. The two attempt refusals become their own errors
+// and carry the backend's whole message, because it names the remedy.
+func conflictError(op string, resp *http.Response) error {
+	brief, full := readClassifiableBody(resp)
+	code, _ := errorEnvelopeCode(full)
+	kind := map[string]error{
+		"stage_attempt_superseded": ErrStageAttemptSuperseded,
+		"stage_attempt_required":   ErrStageAttemptRequired,
+	}[code]
+	if kind == nil {
+		return statusErrorFromBody(op, resp, brief)
+	}
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(full), &body) != nil || body.Error.Message == "" {
+		return fmt.Errorf("%w: %s", kind, brief)
+	}
+	return fmt.Errorf("%w: %s: %s", kind, code, body.Error.Message)
+}
+
 // statusErrorFromBody is statusError for a caller that has already read the
 // excerpt, because a response body can be read only once.
 func statusErrorFromBody(op string, resp *http.Response, body string) error {
@@ -2418,6 +2481,9 @@ type ShipPlanArgs struct {
 	// the plan review diff-only. NOT covered by the body signature, like
 	// Reachability.
 	SeedSHA string
+	// StageExecution is the attempt the plan belongs to, from the prompt
+	// response. 0 sends no StageExecutionHeader.
+	StageExecution int
 }
 
 // reachabilityHeaderValue serializes args.Reachability to the compact JSON the
@@ -2550,6 +2616,9 @@ func (c *Client) ShipPlan(ctx context.Context, args ShipPlanArgs) (*ShipPlanResu
 		if args.SeedSHA != "" {
 			req.Header.Set(PlanSeedHeader, args.SeedSHA)
 		}
+		if args.StageExecution > 0 {
+			req.Header.Set(StageExecutionHeader, strconv.Itoa(args.StageExecution))
+		}
 		req.ContentLength = int64(len(args.Plan))
 
 		resp, err := c.HTTP.Do(req)
@@ -2588,6 +2657,11 @@ func (c *Client) ShipPlan(ctx context.Context, args ShipPlanArgs) (*ShipPlanResu
 		case resp.StatusCode == http.StatusNotFound:
 			_ = resp.Body.Close()
 			return nil, ErrNotFound
+		case resp.StatusCode == http.StatusConflict:
+			// Permanent: the same bytes for the same attempt get the same answer.
+			err := conflictError("ship plan", resp)
+			_ = resp.Body.Close()
+			return nil, err
 		case resp.StatusCode >= 500:
 			lastErr = statusError("ship plan", resp)
 			_ = resp.Body.Close()

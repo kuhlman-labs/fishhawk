@@ -708,7 +708,14 @@ func (s *Server) reconcileStageOrphanedReviewsMode(ctx context.Context, runID uu
 	// terminal failed entry regardless of model.
 	reason := orphanedReviewRestartReason
 	if allowRedispatch {
-		ok, slug, eerr := s.redispatchEligibility(ctx, runID, stage, latest, payload)
+		// Read before the decision: a stage reopened after this read is either
+		// found ineligible or refuses the round when it starts.
+		attempt, eerr := s.planAttempt(ctx, stage, latest.StageID)
+		var ok bool
+		var slug string
+		if eerr == nil {
+			ok, slug, eerr = s.redispatchEligibility(ctx, runID, stage, latest, payload)
+		}
 		if eerr != nil {
 			// An undecidable round falls back to today's closure rather than
 			// staying pending until an operator notices.
@@ -720,7 +727,7 @@ func (s *Server) reconcileStageOrphanedReviewsMode(ctx context.Context, runID uu
 			ok, slug = false, redispatchSlugEligibilityCheckFailed
 		}
 		if ok {
-			if s.redispatchOrphanedRound(ctx, runID, stage, latest, payload, landed) {
+			if s.redispatchOrphanedRound(ctx, runID, stage, latest, payload, landed, attempt) {
 				out.Redispatched = true
 				return out, nil
 			}

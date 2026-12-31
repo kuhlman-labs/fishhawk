@@ -15,6 +15,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
@@ -26,10 +27,38 @@ var terminalStageStates = []string{
 	string(run.StageStateCancelled), string(run.StageStateSuperseded),
 }
 
+// coercionTime is the time coercion fills into a plan. Taken from the attempt, a
+// repeat of the upload gives the same bytes and finds the stored plan.
+func coercionTime(stage *run.Stage) time.Time {
+	if stage.DispatchedAt != nil {
+		return stage.DispatchedAt.UTC()
+	}
+	return time.Now().UTC()
+}
+
+// storedPlanHash is the content hash an upload is stored under.
+func storedPlanHash(stage *run.Stage, body []byte) string {
+	var schemaErr *plan.SchemaError
+	if errors.As(plan.Validate(body), &schemaErr) {
+		if coerced, coercions, err := plan.TryCoerce(body, coercionTime(stage)); err == nil && len(coercions) > 0 {
+			body = coerced
+		}
+	}
+	return sha256Hex(body)
+}
+
 // answerTerminalPlanUpload answers an upload to a finished plan stage: a
-// byte-identical repeat is acknowledged, anything else is refused.
-func (s *Server) answerTerminalPlanUpload(w http.ResponseWriter, r *http.Request, stageID uuid.UUID, contentHash, state string) {
-	existing, err := s.cfg.ArtifactRepo.GetByHash(r.Context(), stageID, contentHash)
+// byte-identical repeat within the attempt is acknowledged, anything else is refused.
+func (s *Server) answerTerminalPlanUpload(w http.ResponseWriter, r *http.Request, stage *run.Stage, contentHash, state string) {
+	stageID := stage.ID
+	existing, err := s.planOfAttempt(r.Context(), stageID, stage.Attempt(), contentHash)
+	if errors.Is(err, artifact.ErrNotFound) {
+		// A report carries no attempt number and is repeated by its content alone.
+		existing, err = s.cfg.ArtifactRepo.GetByHash(r.Context(), stageID, contentHash)
+		if err == nil && existing.Kind == artifact.KindPlan {
+			err = artifact.ErrNotFound
+		}
+	}
 	switch {
 	case err == nil:
 		s.writeJSON(w, r, http.StatusOK, planResponse{

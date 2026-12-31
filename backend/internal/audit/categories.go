@@ -963,6 +963,15 @@ var KnownCategories = map[string]struct{}{
 	// ADR-106 registry option B; it takes the mandatory run-bound flag when
 	// #4599 / E89 #4537 lands.
 	"plan_decomposition_with_split_proposal": {},
+	// plan_upload_refused marks a plan upload that was refused because it names an
+	// earlier attempt of the stage, or names none after the first attempt
+	// (server/plan_execution.go). Actor system, INTERNAL: no Notifier method and no
+	// activityCategories entry. Payload {stage_id, reason, sent_attempt,
+	// current_attempt, content_hash, size_bytes}, reason a closed set
+	// {stage_attempt_superseded, stage_attempt_required}; never the upload's text.
+	// Run-bound READABLE: it names only this run's own stage. INTERIM under
+	// ADR-106 like its neighbour above.
+	"plan_upload_refused": {},
 	// #5392 (HH6) added plan_advisory_sweep_skipped, the note a plan-gate
 	// advisory sweep (scope_precheck, surface_sweep, test_sweep or
 	// scope_regression) appends when it skipped because plan.Parse failed. The

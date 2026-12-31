@@ -496,8 +496,8 @@ func TestShipPlan_GeneratedSurfaceRetry_FailureReasonCapped(t *testing.T) {
 	body := decomposedScopePlanBody(t,
 		[]plan.ScopeFile{{Path: "backend/internal/server/upload.go", Operation: plan.FileOpModify}}, subs)
 	wp := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, body, "")
-	if wp.Code != http.StatusCreated {
-		t.Fatalf("plan status = %d, want 201:\n%s", wp.Code, wp.Body.String())
+	if wp.Code != http.StatusConflict { // the fault leaves the stage failed
+		t.Fatalf("plan status = %d, want 409:\n%s", wp.Code, wp.Body.String())
 	}
 	if n := countGeneratedSurfaceRetryEntries(t, au, runRow.ID); n != 1 {
 		t.Fatalf("plan_generated_surface_retry entries = %d, want 1", n)
@@ -551,8 +551,8 @@ func TestShipPlan_GeneratedSurfaceRetry_ReasonSanitizesPlanAuthoredStrings(t *te
 		},
 	)
 	wp := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, body, "")
-	if wp.Code != http.StatusCreated {
-		t.Fatalf("plan status = %d, want 201:\n%s", wp.Code, wp.Body.String())
+	if wp.Code != http.StatusConflict { // the fault leaves the stage failed
+		t.Fatalf("plan status = %d, want 409:\n%s", wp.Code, wp.Body.String())
 	}
 	if n := countGeneratedSurfaceRetryEntries(t, au, runRow.ID); n != 1 {
 		t.Fatalf("plan_generated_surface_retry entries = %d, want 1", n)

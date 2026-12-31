@@ -21,6 +21,7 @@ import (
 	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	rundb "github.com/kuhlman-labs/fishhawk/backend/internal/run/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 )
 
 // RetryChildOnceIndex is the name of the partial unique index (migration 0076,
@@ -1346,6 +1347,11 @@ func transitionStageTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, to StageSta
 	if err != nil {
 		return nil, fmt.Errorf("lock stage: %w", err)
 	}
+	// The attempt comes first: for a result of an earlier attempt the state says
+	// nothing, and FailStage would follow a changed state.
+	if err := stagepin.Check(ctx, id, int(current.Execution)); err != nil {
+		return nil, err
+	}
 	from := StageState(current.State)
 	// Compare-and-swap: when the caller pinned an expected from-state
 	// (TransitionStageFrom), refuse atomically under the row lock if the
@@ -1751,6 +1757,9 @@ func (r *postgresRepo) RetryStage(ctx context.Context, id uuid.UUID, to StageSta
 		if err != nil {
 			return fmt.Errorf("lock stage: %w", err)
 		}
+		if err := stagepin.Check(ctx, id, int(current.Execution)); err != nil {
+			return err
+		}
 		result, err = retryLockedStage(ctx, tx, current.ID, StageState(current.State), to)
 		return err
 	})
@@ -1937,6 +1946,7 @@ func rowToStage(s rundb.Stage) *Stage {
 		GateSLA:          s.GateSla,
 		RequiresApproval: s.RequiresApproval,
 		SelfRetryCount:   int(s.SelfRetryCount),
+		Execution:        int(s.Execution),
 		CreatedAt:        s.CreatedAt.Time,
 		UpdatedAt:        s.UpdatedAt.Time,
 	}

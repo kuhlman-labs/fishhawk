@@ -127,14 +127,14 @@ func (s *Server) handleGroomingReport(w http.ResponseWriter, r *http.Request, ru
 	}
 	systemKind := audit.ActorKind("system")
 	appendEntry := func(artifactID string) error {
-		_, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+		_, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), forCurrentAttempt(r.Context(), audit.ChainAppendParams{
 			RunID:     runID,
 			StageID:   &stageID,
 			Timestamp: time.Now().UTC(),
 			Category:  CategoryGroomingReportRecorded,
 			ActorKind: &systemKind,
 			Payload:   auditPayload(artifactID),
-		})
+		}))
 		return aerr
 	}
 
@@ -181,7 +181,9 @@ func (s *Server) handleGroomingReport(w http.ResponseWriter, r *http.Request, ru
 		// from == to), so a stage already settled on the first POST is unaffected.
 		// The returned settled stage is unused here (grooming does not call
 		// notifyPlanReadyIfReady — see the fresh-create path), so discard it.
-		s.advancePlanStageTerminal(r, runID, stage)
+		if _, ok := s.advancePlanStageTerminal(w, r, runID, stage); !ok {
+			return
+		}
 		s.writeJSON(w, r, http.StatusOK, planResponse{
 			ID:            existing.ID,
 			StageID:       existing.StageID,
@@ -252,7 +254,9 @@ func (s *Server) handleGroomingReport(w http.ResponseWriter, r *http.Request, ru
 	// comment is a candidate follow-up, not built here. The returned settled
 	// stage is unused (no notifyPlanReadyIfReady on the grooming path), so discard
 	// it rather than reassigning `stage`.
-	s.advancePlanStageTerminal(r, runID, stage)
+	if _, ok := s.advancePlanStageTerminal(w, r, runID, stage); !ok {
+		return
+	}
 
 	s.writeJSON(w, r, http.StatusCreated, planResponse{
 		ID:            created.ID,
@@ -416,14 +420,14 @@ func (s *Server) recordGroomingChurn(r *http.Request, runID, stageID uuid.UUID, 
 	systemKind := audit.ActorKind("system")
 	_, herr := s.ensureGovernanceAuditEntry(ctx, runID,
 		workmgmt.GroomingChurnFilteredCategory, artifactID, func() error {
-			_, aerr := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+			_, aerr := s.cfg.AuditRepo.AppendChained(ctx, forCurrentAttempt(ctx, audit.ChainAppendParams{
 				RunID:     runID,
 				StageID:   &stageID,
 				Timestamp: time.Now().UTC(),
 				Category:  workmgmt.GroomingChurnFilteredCategory,
 				ActorKind: &systemKind,
 				Payload:   payload,
-			})
+			}))
 			return aerr
 		})
 	return herr

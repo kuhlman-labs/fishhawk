@@ -259,14 +259,14 @@ func (s *Server) handleUpkeepReport(w http.ResponseWriter, r *http.Request, runI
 	}
 	systemKind := audit.ActorKind("system")
 	appendEntry := func(artifactID string) error {
-		_, aerr := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+		_, aerr := s.cfg.AuditRepo.AppendChained(ctx, forCurrentAttempt(ctx, audit.ChainAppendParams{
 			RunID:     runID,
 			StageID:   &stageID,
 			Timestamp: time.Now().UTC(),
 			Category:  CategoryUpkeepReportRecorded,
 			ActorKind: &systemKind,
 			Payload:   payload(artifactID),
-		})
+		}))
 		return aerr
 	}
 
@@ -284,7 +284,9 @@ func (s *Server) handleUpkeepReport(w http.ResponseWriter, r *http.Request, runI
 				"heal upkeep report audit entry failed", map[string]any{"error": herr.Error()})
 			return
 		}
-		s.advancePlanStageTerminal(r, runID, stage)
+		if _, ok := s.advancePlanStageTerminal(w, r, runID, stage); !ok {
+			return
+		}
 		s.writeJSON(w, r, http.StatusOK, planResponse{
 			ID:            existing.ID,
 			StageID:       existing.StageID,
@@ -319,7 +321,9 @@ func (s *Server) handleUpkeepReport(w http.ResponseWriter, r *http.Request, runI
 
 	// TERMINAL SETTLE, after every 500 return above, so a not-durable report
 	// never reaches an approvable state (the grooming path's #2837 rationale).
-	s.advancePlanStageTerminal(r, runID, stage)
+	if _, ok := s.advancePlanStageTerminal(w, r, runID, stage); !ok {
+		return
+	}
 
 	s.writeJSON(w, r, http.StatusCreated, planResponse{
 		ID:            created.ID,

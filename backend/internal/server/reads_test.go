@@ -1006,6 +1006,7 @@ func (f *fakeArtifactRepo) Create(_ context.Context, p artifact.CreateParams) (*
 		SchemaVersion: p.SchemaVersion,
 		Content:       p.Content,
 		ContentHash:   p.ContentHash,
+		Execution:     p.Execution,
 		CreatedAt:     time.Now().UTC(),
 	}
 	f.all = append(f.all, a)

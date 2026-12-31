@@ -170,14 +170,14 @@ func (s *Server) recordCrewMessagesDelivered(ctx context.Context, runID, stageID
 		return
 	}
 	systemKind := audit.ActorSystem
-	if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+	if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, forCurrentAttempt(ctx, audit.ChainAppendParams{
 		RunID:     runID,
 		StageID:   &stageID,
 		Timestamp: time.Now().UTC(),
 		Category:  CategoryCrewMessageDelivered,
 		ActorKind: &systemKind,
 		Payload:   payload,
-	}); aerr != nil {
+	})); aerr != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "prompt: append crew_message_delivered failed",
 			slog.String("run_id", runID.String()),
 			slog.String("stage_id", stageID.String()),

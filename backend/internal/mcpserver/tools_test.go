@@ -15831,6 +15831,7 @@ func TestReapStage_WireContract(t *testing.T) {
 	fb.mu.Lock()
 	fb.getRunByID[runID] = Run{ID: runID.String(), Repo: "x/y", RunnerKind: "github_actions"}
 	fb.mu.Unlock()
+	seedStrandedStage(fb, runID, stageID.String(), "running")
 
 	raw := callBoundedToolOverSDK(t, srv, nil, registerReapStage, "fishhawk_reap_stage",
 		map[string]any{"run_id": runID.String(), "stage_id": stageID.String()})

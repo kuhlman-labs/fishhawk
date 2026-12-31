@@ -12,14 +12,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
-	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
 // categoryPlanGeneratedSurfaceRetry is the audit-log category for the chained
 // entry tryGeneratedSurfaceRetry writes when it REFUSES a plan that scopes a
 // canonical source without its generated derivative(s) (#3437). Like
-// plan_scope_retry, the entry is BOTH the budget counter (consumeRetryBudget
-// counts them atomically, #2518) and the feedback source:
+// plan_scope_retry, the entry is BOTH the budget counter (counted
+// atomically in reopenPlanStageUnderBudget, #2518) and the feedback source:
 // loadGeneratedSurfaceRestoration reads the newest entry's findings back into
 // the re-dispatched plan prompt's binding restoration section, and
 // required_scope_files enumerates the missing derivatives the corrected plan
@@ -60,19 +59,18 @@ const maxPlanGeneratedSurfaceRetries = 1
 // Preconditions (any false → return false → fall through):
 //   - Orchestrator and AuditRepo are wired (needed to re-dispatch and to
 //     record/count the budget).
-//   - consumeRetryBudget GRANTS the refusal. It declines — and this call
+//   - reopenPlanStageUnderBudget GRANTS the refusal. It declines — and this call
 //     returns false — on exhaustion OR any failure (an unreadable/unwritable
 //     budget is an unbounded one, so it fails CLOSED rather than granting a
 //     refusal on every corrective ship).
 //
 // The per-step return contract mirrors tryScopeRetry's, each leg leaving a
 // DIFFERENT observable state:
-//   - consumeRetryBudget decline → false. Caller's fall-through parks the stage
+//   - a declined budget → false. Caller's fall-through parks the stage
 //     at awaiting_approval with the advisory evidence.
-//   - FailStage failure → false. The entry is committed and the budget consumed,
-//     but the stage never left its state, so the fall-through still parks it.
-//   - RetryStage failure → false. The entry is committed AND the stage is left
-//     at failed (transient category A, operator-recoverable via retry_stage).
+//   - FailStage or RetryStage failure → false. Under postgres both are one
+//     transaction with the entry, so nothing changed and the fall-through still
+//     parks the stage (reopenPlanStageUnderBudget).
 //   - Advance failure → LOG AND RETURN TRUE. The stage is already re-opened to
 //     pending, so returning false would fall through to normal advancement
 //     holding a pending stage — the stranded state. The refusal stands; only
@@ -124,15 +122,6 @@ func (s *Server) tryGeneratedSurfaceRetry(r *http.Request, runID, stageID uuid.U
 			"required_scope_files": required,
 		})
 	}
-	granted, attempt := s.consumeRetryBudget(r.Context(), runID, stageID, categoryPlanGeneratedSurfaceRetry, maxPlanGeneratedSurfaceRetries, stamp)
-	if !granted {
-		// Budget exhausted, or the check-and-consume failed. Fall through to
-		// today's advisory review path (the plan carries the plan_test_sweep
-		// evidence). A refusal must never become a new way to lose a plan.
-		// consumeRetryBudget already emitted its own named log line.
-		return false
-	}
-
 	// Re-open: running/dispatched → failed (transient A) → pending. The reason
 	// names each canonical source, its missing derivative(s) and the generator,
 	// CAPPED at maxSchemaValidationErrorBytes exactly as the sibling scope-retry
@@ -162,33 +151,12 @@ func (s *Server) tryGeneratedSurfaceRetry(r *http.Request, runID, stageID uuid.U
 	if len(reason) > maxSchemaValidationErrorBytes {
 		reason = reason[:maxSchemaValidationErrorBytes] + "...[truncated]"
 	}
-	if _, ferr := run.FailStage(r.Context(), s.cfg.RunRepo, stageID, run.FailureA, reason); ferr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: transition to failed-A for generated-surface retry failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", ferr.Error()))
+	granted, attempt := s.reopenPlanStageUnderBudget(r.Context(), runID, stageID, categoryPlanGeneratedSurfaceRetry, maxPlanGeneratedSurfaceRetries, reason, stamp)
+	if !granted {
+		// Budget exhausted, or the retry could not be completed. Fall through to
+		// today's advisory review path (the plan carries the plan_test_sweep
+		// evidence). A refusal must never become a new way to lose a plan.
 		return false
-	}
-	if _, rerr := s.cfg.RunRepo.RetryStage(r.Context(), stageID, run.StageStatePending); rerr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: re-open stage to pending for generated-surface retry failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", rerr.Error()))
-		return false
-	}
-
-	// Drive the orchestrator to re-dispatch the now-pending plan stage.
-	// Best-effort: a failure here logs but still returns TRUE — the stage is
-	// re-opened and the entry recorded, so the refusal stands. Returning false
-	// would fall through to normal advancement holding a pending stage.
-	if _, aerr := s.cfg.Orchestrator.Advance(r.Context(), runID); aerr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: orchestrator advance after generated-surface retry re-open failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", aerr.Error()))
 	}
 
 	s.cfg.Logger.LogAttrs(r.Context(), slog.LevelInfo,
