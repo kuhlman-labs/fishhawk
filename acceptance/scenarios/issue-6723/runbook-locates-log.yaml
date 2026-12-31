@@ -1,0 +1,18 @@
+id: scenario:issue-6723/runbook-locates-log
+statement: The MCP resources/read response for fishhawk://runbook tells operators to look at the first line of failures or the runner’s merge_candidate_verify_output_saved event, and explains that the file stays on the host and may already have been deleted.
+verify_hint: Read the returned red-verify paragraph in verbose CLI output from the repository-local TestOnboarding_RunbookResourceListedAndReadable in-memory MCP harness. Check both lookup methods and the retention caveat in the served text.
+steps: |-
+    From the designated read-only candidate root run
+    export GOPROXY=off GOFLAGS=-buildvcs=false
+    cd backend && go test -count=1 -v -run '^TestOnboarding_RunbookResourceListedAndReadable$' ./internal/mcpserver
+    At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario":"trace-upload-target"} there. Use runs["target-run"] or the sole run from the 201 response, R=run_id, P=/v0/runs/R. For each signed run POST {} to P/signing-key. Sign exact payload bytes via POST /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key and use signature in X-Fishhawk-Signature. Sign {} and POST it to P/mcp-token. Use token as Bearer. POST /mcp JSON-RPC 2.0 id 1 using resources/read, Content-Type application/json, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method matching method, Mcp-Name matching params.name or params.uri when present. Prefix params._meta keys protocolVersion 2026-07-28, clientCapabilities {} and clientInfo {"name":"acceptance","version":"1"} with io.modelcontextprotocol/. Follow nextCursor via params.cursor for lists. Read fishhawk://runbook via resources/read. Compare its red verify paragraph with the in-memory resource output.
+assertions:
+    expected: Served text names first failures line, save event, host locality and possible prior cleanup.
+    observed_at_record: Live resources/read returned 200. Both live and in-memory paragraphs identify line one of failures and path in merge_candidate_verify_output_saved for the same head. Logs stay only on the runner and can disappear after seven days or earlier above 256 MiB.
+    repro_handle: cd backend && go test -count=1 -v -run '^TestOnboarding_RunbookResourceListedAndReadable$' ./internal/mcpserver
+origin:
+    issue: 6723
+    pr: 6751
+    run_id: 60849f21-9c98-4eef-b29f-a7c834bcc51e
+    head_sha: ccc7f52a432f6ef298dbd18681cdcced7fd72bf6
+    recorded_at: 2026-12-31T15:39:34Z

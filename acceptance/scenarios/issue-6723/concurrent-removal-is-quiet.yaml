@@ -1,0 +1,18 @@
+id: scenario:issue-6723/concurrent-removal-is-quiet
+statement: When another sweep removes the first size victim, runner stderr has no cleanup warning, credits only the next three-byte deletion and still reports one failed check for the same head. The current log and the third candidate remain.
+verify_hint: In the repository-local TestMergeCandidateVerify_OutputRetention driver’s disappearance arms compare verbose CLI survivor output with stderr events. Expect files_deleted=1 and bytes_freed=3, no merge_candidate_verify_output_cleanup_failed, the saved file intact and a single merge_candidate_verify_reported for the original head.
+steps: |-
+    From the designated read-only candidate root run
+    export GOPROXY=off GOFLAGS=-buildvcs=false
+    cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputRetention$' ./cmd/fishhawk-runner
+    Isolate before_stat and before_unlink sections. Compare saved path and survivor map, size_pruned counts, warning absence and reported head against started.expected_head_sha.
+assertions:
+    expected: No cleanup warning, one three-byte deletion, current and third file intact and one failed report for original head.
+    observed_at_record: before_stat and before_unlink each credited 1 file and 3 bytes without cleanup_failed. Both retained 04 (3 bytes) and 06 (FAIL plus newline) at 268435456 total. Each reported failed/verify_failed once for 05f1706d7531bfea142623e2ec582618278820e8.
+    repro_handle: cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputRetention$' ./cmd/fishhawk-runner
+origin:
+    issue: 6723
+    pr: 6751
+    run_id: 60849f21-9c98-4eef-b29f-a7c834bcc51e
+    head_sha: ccc7f52a432f6ef298dbd18681cdcced7fd72bf6
+    recorded_at: 2026-12-31T15:39:34Z

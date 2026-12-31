@@ -1,0 +1,18 @@
+id: scenario:issue-6723/oldest-logs-evicted
+statement: When five new bytes exceed the directory limit after age cleanup, the runner’s stderr records two size deletions totaling five bytes. The oldest unprotected file and the earlier name in the tie are gone, and the new log survives at a total of 256 MiB.
+verify_hint: Inspect verbose CLI output from the repository-local TestMergeCandidateVerify_OutputRetention driver’s normal arm. Compare merge_candidate_verify_output_size_pruned.files_deleted and bytes_freed with the printed removal order, survivor sizes, current contents and saved path. The expired entry must precede A and B and be excluded from both counts.
+steps: |-
+    From the designated read-only candidate root run
+    export GOPROXY=off GOFLAGS=-buildvcs=false
+    cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputRetention$' ./cmd/fishhawk-runner
+    Inspect oldest_first unlink order, saved path, current contents and surviving sizes against size_pruned. Compare exact_limit and unfinished_newest.
+assertions:
+    expected: Age first, two size victims freeing five bytes, current file intact at 256 MiB.
+    observed_at_record: oldest_first unlinked suffixes 01 (expired), 05 (oldest), 03 (earlier tie). Size event counted 2 files and 5 bytes. 04 retained 3 bytes and saved 06 contained FAIL plus newline, 5 bytes. Total 268435456. Unfinished newest 07 also survived its arm.
+    repro_handle: cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputRetention$' ./cmd/fishhawk-runner
+origin:
+    issue: 6723
+    pr: 6751
+    run_id: 60849f21-9c98-4eef-b29f-a7c834bcc51e
+    head_sha: ccc7f52a432f6ef298dbd18681cdcced7fd72bf6
+    recorded_at: 2026-12-31T15:39:34Z
