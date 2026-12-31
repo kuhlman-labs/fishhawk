@@ -334,13 +334,12 @@ skips signing. Unreadable configuration counts as unavailable without
 requesting a signature. When enabled, Git uses its configured format, key
 and program to sign a parentless empty-tree commit with the stage identity.
 The object is unreachable. The check runs no commit hooks and changes no
-refs, index, files or configuration. Git sees system and global configuration
-and only the following environment, plus the runner's non-interactive and
-identity settings.
-
-- `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_*`, `XDG_*`, `GIT_CONFIG_*`
-- `SSH_AUTH_SOCK`, `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`, `GNUPGHOME`, `GPG_TTY`
-- `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`
+refs, index, files or configuration. The probe uses the
+[shared Git environment](../../README.md#runner-git-environment-6704),
+including operator system, global and counted configuration, signing services
+and the runner's non-interactive and identity settings. Inherited
+`GIT_CONFIG_PARAMETERS` is never passed on. It could override counted
+settings. Only the final commit and ordinary push receive hook toolchains.
 
 **Unlocking the signer is enough.** The runner retries automatically.
 Each check has 15 seconds including Git configuration and cleanup. A check
@@ -364,7 +363,10 @@ separately from the terminal upload key. The runner renews that key at
 six minutes left. If renewal fails, it retries one minute later, when
 the five-minute handoff reserve begins. A second failure ends the wait.
 The runner renews the key again before handing off to the commit path,
-even on early recovery.
+even on early recovery. If that renewal fails with five minutes or less
+left on the upload key (including exactly five minutes), the stage ends
+without attempting a commit. With more than five minutes left, the existing
+key remains usable.
 
 During a wait the runner checks run state immediately, every 30 seconds,
 on recovery or cutoff, and again after mint and preparation immediately
@@ -376,7 +378,8 @@ allows a running stage to drain. A review rejection can still require a PR.
 
 Unknown state at the limit or a last probe that timed out fails category C
 without attempting a commit and retains the verify pin. If Git promptly
-refused the last signature and state is known, the runner tries the ordinary
+refused the last signature, state is known and the key has enough time left,
+the runner tries the ordinary
 commit once at cutoff. Signing, hooks, sign-off, scope enforcement, tree
 comparison and strict re-verification remain in effect. The probe timeout
 does not apply to this commit. A signer can lock again after a successful
@@ -737,7 +740,7 @@ ADR-035 lineage/tree-ownership is git-level and remote-shape independent — the
 
 The PAT rides the same `http.<host>.extraheader` basic-auth mechanism, keyed to the RESOLVED host: `gitops.authConfigEnv` derives the config key from the URL's own host via `pushHost` and special-cases no host. Pinned by `TestRemoteURLFor_PerForge` (per-mode, including both fail-closed modes), `TestRun_ImplementStage_GitLabForge_RemoteURL` (cross-boundary, the real `run()` entry point), `TestConflictResolutionStage_RemoteURLPerForge`, `TestAcceptancePersistRemoteURL_PerForge`, and the `TestNoHardcodedForgeHostInRemoteURLConstruction` tripwire.
 
-**Non-interactive git (`gitops.NonInteractiveEnv`).** Every git child the runner spawns carries `GIT_TERMINAL_PROMPT=0` (load-bearing) and `GIT_ASKPASS=/bin/false` (defence in depth), so a git op with no usable credential fails in seconds with a reportable error instead of blocking on a tty prompt. See `runner/README.md` for the full contract and the run f199dcf1 incident it closes.
+**Non-interactive git (`gitops.NonInteractiveEnv`).** Every `gitops.NewCommand` child carries `GIT_TERMINAL_PROMPT=0` (load-bearing) and `GIT_ASKPASS=/bin/false` (defence in depth), so a git op with no usable credential fails in seconds with a reportable error instead of blocking on a tty prompt. See `runner/README.md` for the full contract and the run f199dcf1 incident it closes.
 
 ## Diff-coverage measurement (workflow-v1.6 `diff_coverage`, #1888 / ADR-059)
 
@@ -1082,12 +1085,15 @@ an empty git configuration and cannot inherit the operator's global
 `commit.gpgsign` + `gpg.ssh.program` — whose signing agent may be down, which
 would fail every such commit and misclassify the stage category B (#3102).
 Default-deny alone does NOT achieve this: the loop drops any inherited
-`GIT_CONFIG_*` (neither key is on any allow-list), but `HOME` IS allow-listed, so
+`GIT_CONFIG_*` (neither key is on the gate allow-list), but `HOME` IS allow-listed, so
 git falls back to `$HOME/.gitconfig`; the pin closes that fallback. It is a no-op
 where the config files do not exist (e.g. CI) and matches what `scripts/test` —
-the command the verify gate runs — has exported since #912. It deliberately does
-NOT touch the runner's own git plumbing (worktree/rev-parse/reset/commit/push),
-which keeps the inherited env so push credentials still work.
+the command the verify gate runs — has exported since #912. Runner-owned Git uses `gitops.NewCommand`.
+Clone and build-source commands pin both files separately. The final commit
+and ordinary push reuse the sanitized gate entries accepted by `gateEnvAllowed`
+without the two appended pins, preserving operator signing and transport
+settings. Adding a gate allow-list entry therefore widens both hook
+environments.
 
 The CLI's `verifyEnv*` copy in `cli/cmd/fishhawk/doctor_verify.go` guards the
 `doctor` verify-command rung on the OPERATOR's own machine and is kept in
@@ -1397,7 +1403,7 @@ git stash apply refs/fishhawk/checkpoints/<run_id>/<stage_id>-stash             
 
 **Stranded fix-up commit pin (`pinStrandedFixupCommit`, [#4337](https://github.com/kuhlman-labs/fishhawk/issues/4337)).** A fix-up pass whose `CommitAndPush` created its local commit and THEN failed (the incident: the pushed-tree re-verify, category B) used to leave that commit unreachable, so the pass recovered as "delivered nothing" while its in-scope work survived only as a prunable object. On the same `commit+push` error arm, for a fix-up whose failure armed no #3621 checkpoint (that arm already pinned the commit), the runner pins HEAD at `refs/fishhawk/checkpoints/<run_id>/<stage_id>-fixup-<sha12>` and appends, as the LAST clause of the reason, `; fix-up commit <sha> never reached the PR branch; its work is pinned at <ref> (inspect with `git show <sha>`, recover with `git cherry-pick <sha>`)`. Last placement is load-bearing: `upload.TruncateReason` keeps head+tail, so the clause survives an over-long verify-output reason into `pull_request_failed`, the stage failure reason and `stage_fixup_recovered.source_failure_reason`. Each refusal logs `fixup_stranded_commit_not_pinned {reason}` and pins nothing: `base_unresolved` (no base tip), `head_unresolvable` (HEAD unreadable or empty — checked BEFORE the ancestry probe), `not_descendant` (the base is not an ancestor of HEAD, or the probe failed: a foreign history is never pinned); HEAD equal to the base tip is the common no-commit shape and is silent; a pin failure logs `checkpoint_ref_pin_failed`. Success logs `fixup_stranded_commit_pinned {ref, sha, base_sha}`. With nothing pinned the reason is byte-identical. Lifecycle: the `-fixup-` ref is deliberately NOT released by `releaseCheckpointRefs` — a later pass that succeeds does not make this pass's commit worthless — so the operator decides what to recover (at most one per failed fix-up pass, keyed by the SHA prefix so passes never overwrite each other). The HEAD, ancestry, pin and base-tip reads are package seams (`fixupLocalHead`, `fixupIsAncestor`, `fixupPinRef`, `fixupBaseTipHead`). Pinned by `fixupstrandedpin_test.go` (real temp repositories for the helper; `TestRun_Fixup_CommitFailure_PinsStrandedCommit`, `_NoAdvance_ReasonUnchanged` and `_LongReasonKeepsClause` at the `run()` seam).
 
-**Stage-end snapshot sweep and the process git-config install (ADR-115 D2, #4648).** `CommitAndPush` drops its snapshot ref on success and RETAINS it when the restore conflicts (`BaseRebaseConflictError.SnapshotSHA`, named in `Error()` with `git stash apply <sha>`). `openPRAndShipArtifact` defers `dropStageSnapshot`, which deletes `refs/fishhawk/stash/<stage>` when the attempt returns. That runs AFTER this failure site has pinned a base-fetch snapshot at the `-stash` checkpoint ref, so those edits stay durable. A conflict-retained snapshot stays recoverable only by the SHA in the error and the `base_rebase_conflict_reinvoke` note, until git prunes it. The sweep is log-only: `stage_snapshot_dropped`, `stage_snapshot_drop_failed`, and nothing when the ref is absent. Separately, `run()` calls `gitops.InstallProcessGitConfig` through the `installProcessGitConfig` seam, right after the `version` check and before the `specialist-job` dispatch. It appends `maintenance.auto=false`/`gc.auto=0` to the process env's command-scope `GIT_CONFIG_*` set, so this package's inherited-env git execs never start auto-maintenance under a sibling worktree. A malformed inherited `GIT_CONFIG_COUNT` exits `exitUsage` with `runner_failed` reason `config`. Checkpoint-ref writes and deletes go through `checkpointGit` (`gitops.RetryLockContention` under `LC_ALL=C`), and so does every worktree-admin op. Contract: `runner/README.md` § "Concurrency-safe git".
+**Stage-end snapshot sweep and the process git-config install (ADR-115 D2, #4648).** `CommitAndPush` drops its snapshot ref on success and RETAINS it when the restore conflicts (`BaseRebaseConflictError.SnapshotSHA`, named in `Error()` with `git stash apply <sha>`). `openPRAndShipArtifact` defers `dropStageSnapshot`, which deletes `refs/fishhawk/stash/<stage>` when the attempt returns. That runs AFTER this failure site has pinned a base-fetch snapshot at the `-stash` checkpoint ref, so those edits stay durable. A conflict-retained snapshot stays recoverable only by the SHA in the error and the `base_rebase_conflict_reinvoke` note, until git prunes it. The sweep is log-only: `stage_snapshot_dropped`, `stage_snapshot_drop_failed`, and nothing when the ref is absent. Separately, `run()` calls `gitops.InstallProcessGitConfig` through the `installProcessGitConfig` seam, right after the `version` check and before the `specialist-job` dispatch. It appends `maintenance.auto=false`/`gc.auto=0` to the process env's command-scope `GIT_CONFIG_*` set, and `gitops.NewCommand` preserves the active entries and avoids duplicating the pins. A malformed inherited `GIT_CONFIG_COUNT` exits `exitUsage` with `runner_failed` reason `config`. Checkpoint-ref writes and deletes go through `checkpointGit` (`gitops.RetryLockContention` under `LC_ALL=C`), and so does every worktree-admin op. Contract: `runner/README.md` § "Concurrency-safe git".
 
 **Base-fetch arm (`maybeArmBaseFetchFailureCheckpoint`), child-only.** Silent unless `errors.Is(err, gitops.ErrBaseFetchFailed)`. It pins the stash SHA whenever the error carries one, even with no verified tree. It ARMS a push-kind checkpoint only when every precondition holds, each refusal named on `push_checkpoint_not_armed {reason, source:"base_fetch_failure"}`: a decomposition child that is not a fix-up (`not_decomposed_child`); the backend advertised push-resume (`backend_capability_absent`); a non-empty verified tree (`no_verified_tree`); and `synthesizeVerifiedCommit` succeeds (`synthesis_failed`). The synthesized commit is `git commit-tree <verified tree> -p HEAD` with the stage's commit message plus an explicit `Signed-off-by: <author> <email>` trailer (DCO; `commit-tree` has no `--signoff`) under the App bot identity, re-proved for tree and parent before use. The checkpoint records branch = the slice branch, head = the synthesized commit, base = HEAD. CHILD-ONLY because a standalone run deliberately cuts from a freshly fetched base (ADR-035 / #861 / #797) — on an unpinned stage the commit-time `FreshFetchBase` fetch, and since #3973 on a pinned stage the dispatch-time pin, itself a tip freshly fetched by the #3454 advance — so a commit parented on its ambient HEAD could launder a foreign commit into the branch base — while a child's HEAD is the runner-controlled `child_base_checkout` base the verify ran on. A pinned standalone stage's HEAD at this failure site is the pin, but the arm stays child-only: #3973 did not edit this code (see "#4079 interaction" in the #3973 section).
 

@@ -120,7 +120,12 @@ func TestProvisionAcceptanceTree_HappyPath(t *testing.T) {
 	redirectAcceptanceTreeDir(t)
 	var log strings.Builder
 
-	teardown := provisionAcceptanceTree(context.Background(), dispatch, mcSHA, "run1", "stage1", nil, &log)
+	calls := recordGitChildren(t)
+	teardown := provisionAcceptanceTree(context.Background(), dispatch, mcSHA, "run1", "stage1", func() []string {
+		t.Fatal("provider called for an object present locally")
+		return nil
+	}, &log)
+	assertGitChild(t, calls(), "worktree add", false)
 	target := acceptanceTreePath("run1", "stage1")
 
 	if _, err := os.Stat(target); err != nil {
@@ -576,11 +581,18 @@ func TestProvisionAcceptanceTree_FetchAuthEnv(t *testing.T) {
 	// A syntactically-valid but absent SHA forces the object-fetch path.
 	const missing = "0123456789abcdef0123456789abcdef01234567"
 	var log strings.Builder
+	calls := recordGitChildren(t)
+	providers := 0
 	teardown := provisionAcceptanceTree(context.Background(), dispatch, missing, "run1", "stage1",
 		func() []string {
+			providers++
 			return gitops.AuthEnvForRemote(context.Background(), dispatch, gitops.DefaultRemote, token)
 		}, &log)
 	defer teardown()
+	if providers != 1 {
+		t.Errorf("provider called %d times on miss, want once", providers)
+	}
+	assertGitChild(t, calls(), "fetch origin "+missing, false)
 
 	// The object fetch issued at least one /info/refs GET, and every one carried
 	// EXACTLY the fresh token — the stale pre-planted header was reset, not sent
@@ -599,11 +611,11 @@ func TestProvisionAcceptanceTree_FetchAuthEnv(t *testing.T) {
 		}
 		authed++
 		if len(rq.auth) != 1 {
-			t.Errorf("request %d (%s) carried %d Authorization headers %v, want exactly 1 (stale header not reset → duplicate)", i, rq.path, len(rq.auth), rq.auth)
+			t.Errorf("request %d (%s) carried %d Authorization headers, want exactly 1 (stale header not reset → duplicate)", i, rq.path, len(rq.auth))
 			continue
 		}
 		if rq.auth[0] != wireAuth {
-			t.Errorf("request %d (%s) Authorization = %q, want fresh %q", i, rq.path, rq.auth[0], wireAuth)
+			t.Errorf("request %d (%s) did not carry the fresh header", i, rq.path)
 		}
 	}
 	if authed == 0 {
@@ -612,8 +624,8 @@ func TestProvisionAcceptanceTree_FetchAuthEnv(t *testing.T) {
 }
 
 // TestProvisionAcceptanceTree_CredentialChallengeFailsFast is the DONE-MEANS
-// arm for the non-interactive pin at the one raw remote-touching git exec
-// outside the gitops choke points (E45.80 / #3613): the object fetch meets a
+// arm for the non-interactive pin on the acceptance fetch through NewCommand
+// (E45.80 / #3613): the object fetch meets a
 // listener that CHALLENGES for credentials (401 + WWW-Authenticate) with NO
 // credential supplied, and must return promptly with
 // acceptance_tree_fetch_failed carrying git's `terminal prompts disabled`
