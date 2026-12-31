@@ -196,6 +196,12 @@ func AppendChainedGuardedStampedTx(ctx context.Context, tx pgx.Tx, p ChainAppend
 	if stamp == nil {
 		return nil, ErrNilAppendStamp
 	}
+	// The stage lock comes before the run lock, as everywhere (AppendChainedTx
+	// would take it after).
+	if err := lockCurrentAttempt(ctx, tx, p); err != nil {
+		return nil, err
+	}
+	p.CurrentAttemptOnly = false
 	read, err := lockGuardedRun(ctx, tx, p.RunID)
 	if err != nil {
 		return nil, err

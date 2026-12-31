@@ -1298,6 +1298,26 @@ func TestRun_HeldRedactedUploadFailure_SendsHeldReport(t *testing.T) {
 	}
 }
 
+// A trace refused as an earlier attempt's ends the runner without a push and
+// without a report: the stage is another runner's now.
+func TestRun_SupersededTrace_ReportsNothing(t *testing.T) {
+	for _, variant := range []string{"raw", "redacted"} {
+		t.Run(variant, func(t *testing.T) {
+			repo := gateFailRepo(t)
+			fu := passingGate(t, repo)
+			fu.promptResp.StageAttempt = selfReportAttemptToken
+			fu.traceStageState = "running"
+			fu.shipErrByVariant = map[string]error{variant: fmt.Errorf("%w: earlier attempt", upload.ErrStageAttemptSuperseded)}
+			fp := &fakePusher{}
+			code, log := runGateWith(t, repo, fu, fp, &fakePROpener{}, verifyFixRunArgs(repo, filepath.Join(t.TempDir(), "trace.jsonl.gz")))
+			if code != exitFailure || fp.calls != 0 || len(failedReports(fu)) != 0 || len(fu.runnerFailures()) != 0 {
+				t.Errorf("run = %d, pushes = %d, held reports = %+v, self-reports = %+v; want a failure and none of them:\n%s",
+					code, fp.calls, failedReports(fu), fu.runnerFailures(), log)
+			}
+		})
+	}
+}
+
 // TestRun_PackRefusal_SelfReports (W10): an over-bound policy_event makes Pack
 // refuse; the runner self-reports bundle_pack, ships no trace and fails.
 func TestRun_PackRefusal_SelfReports(t *testing.T) {

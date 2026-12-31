@@ -388,10 +388,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// Concurrency-safe git (ADR-115 D2, #4648): pin git auto-maintenance off
 	// in the runner PROCESS env (maintenance.auto=false, gc.auto=0 as
 	// command-scope GIT_CONFIG_* entries appended after any inherited set), so
-	// every later git child built from os.Environ() — the ~50 inherited-env
-	// execs in this package, not only gitops' choke points — inherits them and
-	// none starts a repository-wide maintenance pass under a sibling worktree's
-	// feet. Installed before the specialist-job dispatch so that subcommand's
+	// inherited Git children and NewCommand share one set of pins.
+	// Installed before the specialist-job dispatch so that subcommand's
 	// git children carry the pins too. A malformed inherited GIT_CONFIG_COUNT
 	// is a config error: git itself would refuse every command under it.
 	if err := installProcessGitConfig(); err != nil {
@@ -3876,6 +3874,12 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				if planPath, ok := retainPlanArtifact(cfg, logSink); ok {
 					detail += "; plan artifact retained at " + planPath
 				}
+				// A trace refused for its attempt is no failure of the current one: both
+				// reports below would fail a stage that another runner works on.
+				if errors.Is(err, upload.ErrStageAttemptSuperseded) {
+					logCompletion(logSink, res, invokeErr)
+					return exitFailure
+				}
 				// Name the pre-trace pin in the self-report too (#5535).
 				detail += preTracePinClause(detail, preTracePin, preTracePinned, false)
 				// Y6: an EARLIER variant (raw) already answered that the stage is
@@ -4564,11 +4568,12 @@ func uploadTrace(ctx context.Context, cfg config, variant string, bundleBytes []
 	}
 
 	args := upload.ShipArgs{
-		RunID:      cfg.runID,
-		StageID:    cfg.stageID,
-		Variant:    variant,
-		Bundle:     bundleBytes,
-		PrivateKey: issued.PrivateKey,
+		RunID:          cfg.runID,
+		StageID:        cfg.stageID,
+		Variant:        variant,
+		Bundle:         bundleBytes,
+		PrivateKey:     issued.PrivateKey,
+		StageExecution: cfg.stageExecution,
 	}
 	if variant == "redacted" {
 		args.ChildPR, args.ChildBundle = cfg.childPR, cfg.childBundle
@@ -5376,8 +5381,7 @@ func computeAndEmitDiff(cfg config, logSink io.Writer) (constraint.Diff, []agent
 		// there's nothing to stage. A failure here means we can't
 		// reliably compute the diff — surface as a stage_failed
 		// policy_event same as a git diff failure.
-		addCmd := exec.CommandContext(context.Background(), "git", "add", "-A")
-		addCmd.Dir = repoDir
+		addCmd := gitops.NewCommand(context.Background(), gitops.CommandOptions{Dir: repoDir}, "add", "-A")
 		if out, err := addCmd.CombinedOutput(); err != nil {
 			return constraint.Diff{}, []agent.Event{{
 				Kind: "policy_event",
@@ -5507,8 +5511,7 @@ func reemitScopedGitDiff(cfg config, logSink io.Writer) []agent.Event {
 			return nil
 		}
 	} else {
-		addCmd := exec.CommandContext(context.Background(), "git", "add", "-A")
-		addCmd.Dir = repoDir
+		addCmd := gitops.NewCommand(context.Background(), gitops.CommandOptions{Dir: repoDir}, "add", "-A")
 		if out, err := addCmd.CombinedOutput(); err != nil {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"git_diff_reemit_skipped","stage_id":%q,"detail":%q}`+"\n",
@@ -5702,7 +5705,7 @@ func makeGitDiffEventStats(baseRef string, d constraint.Diff, patch string, trun
 // longer carries the run's commit (#1137). Best-effort: a git failure logs
 // a degradation line and yields (0, 0) — the diff stats are advisory.
 func computeDiffNumstat(ctx context.Context, baseRef, repoDir string, logSink io.Writer) (insertions, deletions int) {
-	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "diff", "--cached", "--numstat", baseRef).Output()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "diff", "--cached", "--numstat", baseRef).Output()
 	if err != nil {
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"git_diff_numstat_failed","base_ref":%q,"detail":%q}`+"\n",
@@ -9443,7 +9446,7 @@ func verifyHeadJudgedRedThenUnjudged(events []agent.Event) bool {
 // identity + gpgsign=false + --no-verify keep it hermetic and hook-free.
 func commitVerifyWIP(ctx context.Context, cfg config, repoDir string) (committed bool, err error) {
 	// Nothing staged → nothing to gate.
-	if exec.CommandContext(ctx, "git", "-C", repoDir, "diff", "--cached", "--quiet").Run() == nil {
+	if gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "diff", "--cached", "--quiet").Run() == nil {
 		return false, nil
 	}
 	name := cfg.commitAuthorName
@@ -9454,10 +9457,9 @@ func commitVerifyWIP(ctx context.Context, cfg config, repoDir string) (committed
 	if email == "" {
 		email = gitops.DefaultAuthorEmail
 	}
-	out, cerr := exec.CommandContext(ctx, "git", "-C", repoDir,
+	out, cerr := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir,
 		"-c", "user.name="+name,
 		"-c", "user.email="+email,
-		"-c", "commit.gpgsign=false",
 		"commit", "--no-verify", "-m", "fishhawk verify wip").CombinedOutput()
 	if cerr != nil {
 		return false, fmt.Errorf("verify-fix: throwaway commit: %s", strings.TrimSpace(string(out)))
@@ -9481,7 +9483,7 @@ var (
 
 // gitRevParseHEAD returns the current HEAD SHA of repoDir.
 func gitRevParseHEAD(ctx context.Context, repoDir string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "HEAD").Output()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "rev-parse", "HEAD").Output()
 	if err != nil {
 		return "", fmt.Errorf("verify-fix: rev-parse HEAD: %w", err)
 	}
@@ -9495,7 +9497,7 @@ func gitRevParseHEAD(ctx context.Context, repoDir string) (string, error) {
 // are byte-identical trees — the equivalence the verified-SHA invariant
 // (#960) compares on.
 func gitRevParseTreeOf(ctx context.Context, repoDir, rev string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", rev+"^{tree}").Output()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "rev-parse", rev+"^{tree}").Output()
 	if err != nil {
 		return "", fmt.Errorf("verify-gate: rev-parse %s^{tree}: %w", rev, err)
 	}
@@ -9536,7 +9538,7 @@ func gitPatchIDForCommit(ctx context.Context, repoDir, commit string) string {
 	if strings.TrimSpace(commit) == "" {
 		return ""
 	}
-	parentOut, err := exec.CommandContext(ctx, gitPatchIDBinary, "-C", repoDir, "rev-parse", "--verify", commit+"^").Output()
+	parentOut, err := gitops.NewCommand(ctx, gitops.CommandOptions{Binary: gitPatchIDBinary}, "-C", repoDir, "rev-parse", "--verify", commit+"^").Output()
 	if err != nil {
 		// Root/parentless commit, or an unknown rev — no base to diff against.
 		return ""
@@ -9556,13 +9558,13 @@ func gitPatchIDForCommit(ctx context.Context, repoDir, commit string) string {
 	// returns — not even on ctx cancellation, because WaitDelay is unset. That
 	// hung the runner at PR-ship time. Buffering is affordable: an implement diff
 	// is bounded by the stage's max_files_changed cap.
-	diffTree := exec.CommandContext(ctx, gitPatchIDBinary, "-C", repoDir,
+	diffTree := gitops.NewCommand(ctx, gitops.CommandOptions{Binary: gitPatchIDBinary}, "-C", repoDir,
 		"diff-tree", "-p", "--no-color", "--find-renames", "--full-index", parent, commit)
 	diff, err := diffTree.Output()
 	if err != nil {
 		return ""
 	}
-	patchID := exec.CommandContext(ctx, gitPatchIDBinary, "patch-id", "--stable")
+	patchID := gitops.NewCommand(ctx, gitops.CommandOptions{Binary: gitPatchIDBinary}, "patch-id", "--stable")
 	patchID.Stdin = bytes.NewReader(diff)
 	idOut, err := patchID.Output()
 	if err != nil {
@@ -9619,7 +9621,7 @@ var gitDiffTreeBinary = "git"
 // verified_tree_mismatch event (#1821) so a future occurrence names exactly
 // what moved the worktree between gate-verify and commit.
 func gitDiffTreeNameStatus(ctx context.Context, repoDir, treeA, treeB string) ([]string, error) {
-	out, err := exec.CommandContext(ctx, gitDiffTreeBinary, "-C", repoDir,
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{Binary: gitDiffTreeBinary}, "-C", repoDir,
 		"diff-tree", "-r", "--no-commit-id", "--name-status", treeA, treeB).Output()
 	if err != nil {
 		return nil, fmt.Errorf("verify-gate: diff-tree %s %s: %w", treeA, treeB, err)
@@ -9640,7 +9642,7 @@ func gitDiffTreeNameStatus(ctx context.Context, repoDir, treeA, treeB string) ([
 // is what lets each verify-fix iteration re-commit scope-only onto the same
 // base rather than stacking fix commits.
 func gitResetSoftHEAD1(ctx context.Context, repoDir string) error {
-	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "reset", "--soft", "HEAD~1").CombinedOutput()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "reset", "--soft", "HEAD~1").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("verify-fix: reset --soft HEAD~1: %s", strings.TrimSpace(string(out)))
 	}
@@ -9654,7 +9656,7 @@ func gitResetSoftHEAD1(ctx context.Context, repoDir string) error {
 // when a hunk cannot be reconciled, which is the apply-failure fallback signal
 // the deterministic fix-up path treats as "re-derive with the agent instead".
 func gitApply3Way(ctx context.Context, repoDir, patch string) error {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "apply", "--3way", "-")
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Policy: gitops.Materialize}, "-C", repoDir, "apply", "--3way", "-")
 	cmd.Stdin = strings.NewReader(patch)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git apply --3way: %s", strings.TrimSpace(string(out)))
@@ -9669,10 +9671,10 @@ func gitApply3Way(ctx context.Context, repoDir, patch string) error {
 // runs before falling through to the agent, so the agent never inherits a
 // partially-applied tree.
 func gitResetHardClean(ctx context.Context, repoDir, ref string) error {
-	if out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "reset", "--hard", ref).CombinedOutput(); err != nil {
+	if out, err := gitops.NewCommand(ctx, gitops.CommandOptions{Policy: gitops.Materialize}, "-C", repoDir, "reset", "--hard", ref).CombinedOutput(); err != nil {
 		return fmt.Errorf("git reset --hard %s: %s", ref, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "clean", "-fd").CombinedOutput(); err != nil {
+	if out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "clean", "-fd").CombinedOutput(); err != nil {
 		return fmt.Errorf("git clean -fd: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -9816,8 +9818,7 @@ var (
 	// git show-ref; tests swap in a function that reads from a map.
 	remoteBranchExists = func(ctx context.Context, repoDir, branch string) bool {
 		// show-ref exits 0 when the ref exists, non-zero otherwise.
-		cmd := exec.CommandContext(ctx, "git", "show-ref", "--verify", "refs/remotes/origin/"+branch)
-		cmd.Dir = repoDir
+		cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Dir: repoDir}, "show-ref", "--verify", "refs/remotes/origin/"+branch)
 		return cmd.Run() == nil
 	}
 
@@ -10224,11 +10225,11 @@ func verifyCommittedTreeCompiles(ctx context.Context, repoDir, headSHA string, d
 	}
 	wt := filepath.Join(parent, "tree")
 	defer func() {
-		_ = exec.CommandContext(ctx, "git", "-C", repoDir, "worktree", "remove", "--force", wt).Run()
+		_ = gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "worktree", "remove", "--force", wt).Run()
 		_ = os.RemoveAll(parent)
 	}()
 
-	if out, err := exec.CommandContext(ctx, "git", "-C", repoDir,
+	if out, err := gitops.NewCommand(ctx, gitops.CommandOptions{Policy: gitops.Materialize}, "-C", repoDir,
 		"worktree", "add", "--detach", wt, headSHA).CombinedOutput(); err != nil {
 		// A worktree-add failure is itself an *exec.ExitError but is NOT a
 		// compile failure (reviewer concern 1) — treat as infra-skip.
@@ -11065,7 +11066,7 @@ func openHeldCommitPR(ctx context.Context, cfg config, heldSHA, heldBranch, held
 		// — the honest outcome is a NAMED category-C refusal the operator reads,
 		// never a silent wrong push. Permanent: no retry of this resume recreates
 		// a commit that is not there.
-		if err := exec.CommandContext(ctx, "git", "-C", cfg.workingDir, "cat-file", "-e", heldSHA+"^{commit}").Run(); err != nil {
+		if err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", cfg.workingDir, "cat-file", "-e", heldSHA+"^{commit}").Run(); err != nil {
 			return failWithToken("C", refusePushHeldCommitAbsent,
 				fmt.Sprintf("held commit %s is not present in %s: %v", heldSHA, cfg.workingDir, err))
 		}
@@ -11093,7 +11094,7 @@ func openHeldCommitPR(ctx context.Context, cfg config, heldSHA, heldBranch, held
 			// when it is not, and non-zero-other on error. ONLY exit 0 is
 			// permission to push; exit 1 is the moved-branch refusal and anything
 			// else is treated as unreadable.
-			ancErr := exec.CommandContext(ctx, "git", "-C", cfg.workingDir, "merge-base", "--is-ancestor", tip, heldSHA).Run()
+			ancErr := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", cfg.workingDir, "merge-base", "--is-ancestor", tip, heldSHA).Run()
 			if ancErr != nil {
 				var exitErr *exec.ExitError
 				if errors.As(ancErr, &exitErr) && exitErr.ExitCode() == 1 {
@@ -11542,7 +11543,7 @@ func heldResumeObligationProven(cfg config, kind string) bool {
 // object id or an error. A thin wrapper so the arming guards below read as the
 // four checks they are rather than as four copies of exec plumbing.
 func gitRevParseIn(ctx context.Context, repoDir, rev string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", rev)
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "rev-parse", rev)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -12609,11 +12610,21 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 	// edits stay durable; a conflict's stay recoverable by the SHA the error
 	// names until git prunes the unreachable commit. Best-effort and log-only.
 	defer dropStageSnapshot(ctx, repoDir, cfg.runID, cfg.stageID, logSink)
+	// Reuse gate sanitization (including Go URL redaction), excluding the
+	// gate-only global/system Git config overrides so operator signing survives.
+	var hookEnv []string
+	for _, entry := range sanitizedGateEnv() {
+		key, _, _ := strings.Cut(entry, "=")
+		if gateEnvAllowed(key) {
+			hookEnv = append(hookEnv, entry)
+		}
+	}
 	cap, err := newPusher().CommitAndPush(ctx, gitops.CommitAndPushArgs{
-		RepoDir:       repoDir,
-		Branch:        branch,
-		CommitMessage: commitMessage,
-		RemoteURL:     remoteURL,
+		CommitToolchainEnv: hookEnv,
+		RepoDir:            repoDir,
+		Branch:             branch,
+		CommitMessage:      commitMessage,
+		RemoteURL:          remoteURL,
 		// The stage id keys the pre-commit snapshot ref
 		// (refs/fishhawk/stash/<stage>) instead of the SHARED refs/stash stack,
 		// so concurrent stages in sibling worktrees never pop each other's

@@ -117,26 +117,21 @@ func TestParse_RenameMissingDestination(t *testing.T) {
 
 // fakeCmd returns a Cmd builder that re-execs the test binary
 // pretending to be `git`. The helper test below emits canned -z
-// output driven by HELPER_MODE.
+// output driven by a test-only argument.
 func fakeCmd(mode string) func(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-		c := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHelperProcess")
-		c.Env = append(os.Environ(),
-			"GO_HELPER_PROCESS=1",
-			"HELPER_MODE="+mode,
-		)
-		return c
+		return exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperProcess$", "--", mode)
 	}
 }
 
 // TestHelperProcess stands in for the `git` binary in tests.
 func TestHelperProcess(t *testing.T) {
-	if os.Getenv("GO_HELPER_PROCESS") != "1" {
+	if len(os.Args) != 4 || os.Args[2] != "--" {
 		return
 	}
 	defer os.Exit(0)
 
-	switch os.Getenv("HELPER_MODE") {
+	switch os.Args[3] {
 	case "ok":
 		fmt.Print("M\x00a.go\x00A\x00b.go\x00")
 	case "error":
@@ -163,7 +158,7 @@ func TestHelperProcess(t *testing.T) {
 		// Emit more than maxPatchBytes so RunPatch truncates.
 		fmt.Print(strings.Repeat("+", maxPatchBytes+1024))
 	default:
-		fmt.Fprintln(os.Stderr, "unknown HELPER_MODE")
+		fmt.Fprintln(os.Stderr, "unknown helper mode")
 		os.Exit(2)
 	}
 }
@@ -321,12 +316,9 @@ func TestRun_RealGitRecordsRenameWithSource(t *testing.T) {
 	// Neutralize global/system git config on the diff command so the
 	// result reflects git's built-in rename-detection default, not the
 	// operator's environment.
-	hermetic := func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		c := exec.CommandContext(ctx, name, args...)
-		c.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
-		return c
-	}
-	d, err := (&Runner{Cmd: hermetic}).Run(context.Background(), "base", repo)
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	d, err := (&Runner{}).Run(context.Background(), "base", repo)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -489,9 +481,7 @@ func TestMergeBase_ProviderAgnosticArgv(t *testing.T) {
 		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
 			gotName = name
 			gotArgs = append([]string(nil), args...)
-			c := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHelperProcess")
-			c.Env = append(os.Environ(), "GO_HELPER_PROCESS=1", "HELPER_MODE=merge_base")
-			return c
+			return fakeCmd("merge_base")(ctx, name, args...)
 		},
 	}
 	mb, err := r.MergeBase(context.Background(), "origin/main", t.TempDir())
@@ -501,7 +491,7 @@ func TestMergeBase_ProviderAgnosticArgv(t *testing.T) {
 	if gotName != "git" {
 		t.Errorf("binary = %q, want %q (local git, no forge API)", gotName, "git")
 	}
-	want := []string{"merge-base", "origin/main", "HEAD"}
+	want := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.editor=true", "-c", "sequence.editor=true", "-c", "core.pager=cat", "-c", "commit.gpgsign=false", "-c", "core.commentChar=#", "merge-base", "origin/main", "HEAD"}
 	if !reflect.DeepEqual(gotArgs, want) {
 		t.Errorf("argv = %v, want %v (local merge-base, not a forge compare endpoint)", gotArgs, want)
 	}
@@ -739,5 +729,65 @@ func TestRun_ExitErrorWithoutStderr(t *testing.T) {
 	}
 	if !errors.Is(err, err) { // smoke: just make sure non-nil
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestRunPatch_DiffSettings(t *testing.T) {
+	for _, setting := range []string{"color.ui", "diff.external", "diff.fixture.textconv"} {
+		t.Run(setting, func(t *testing.T) {
+			repo := t.TempDir()
+			mustRunGit(t, repo, "init", "-q")
+			file := repo + "/tracked"
+			if err := os.WriteFile(file, []byte("old\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			mustRunGit(t, repo, "add", "tracked")
+			mustRunGit(t, repo, "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+			if err := os.WriteFile(file, []byte("new\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			mustRunGit(t, repo, "add", "tracked")
+			index := mustRunGitOut(t, repo, "write-tree")
+			r := &Runner{Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				if !strings.HasSuffix(strings.Join(args, " "), " diff --no-color --no-ext-diff --no-textconv --cached HEAD") {
+					t.Fatalf("patch argv: %q", args)
+				}
+				return exec.CommandContext(ctx, name, args...)
+			}}
+			capture := func() string {
+				p, truncated, err := r.RunPatch(t.Context(), "HEAD", repo)
+				if err != nil || truncated || !strings.Contains(p, "-old\n+new") || strings.Contains(p, "\x1b") {
+					t.Fatalf("unexpected patch %q, truncated=%t, err=%v", p, truncated, err)
+				}
+				return p
+			}
+			baseline := capture()
+			driver := t.TempDir() + "/driver"
+			if err := os.WriteFile(driver, []byte("#!/bin/sh\necho invoked >> \"$0.log\"\nprintf transformed-\ncat \"$1\" 2>/dev/null || true\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(repo+"/.git/info/attributes", []byte("tracked diff=fixture\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if setting == "color.ui" {
+				mustRunGit(t, repo, "config", setting, "always")
+			} else {
+				mustRunGit(t, repo, "config", setting, driver)
+			}
+			plain := mustRunGitOut(t, repo, "diff", "--cached", "HEAD")
+			if setting == "color.ui" {
+				if !strings.Contains(plain, "\x1b") {
+					t.Fatal("plain diff lacked ANSI color")
+				}
+			} else if err := os.Remove(driver + ".log"); err != nil || !strings.Contains(plain, "transformed") {
+				t.Fatalf("driver not exercised: %v %q", err, plain)
+			}
+			if capture() != baseline || mustRunGitOut(t, repo, "write-tree") != index {
+				t.Fatal("patch or staged input changed")
+			}
+			if _, err := os.Stat(driver + ".log"); !os.IsNotExist(err) {
+				t.Error("patch capture invoked driver")
+			}
+		})
 	}
 }

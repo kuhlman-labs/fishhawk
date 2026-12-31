@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -143,7 +142,7 @@ func reverifyPrecheck(ctx context.Context, h reverifyHeld) (token, detail string
 	if len(scopePaths(h.scopeFiles)) == 0 {
 		return reverifyFallbackScopeUnavailable, "no served scope.files to gate the held commit against"
 	}
-	if err := exec.CommandContext(ctx, "git", "-C", h.repoDir, "cat-file", "-e", h.heldSHA+"^{commit}").Run(); err != nil {
+	if err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", h.repoDir, "cat-file", "-e", h.heldSHA+"^{commit}").Run(); err != nil {
 		return reverifyFallbackHeldCommitAbsent, fmt.Sprintf("held commit %s is not present in %s: %v", h.heldSHA, h.repoDir, err)
 	}
 	parent, err := gitRevParseIn(ctx, h.repoDir, h.heldSHA+"^")
@@ -159,7 +158,7 @@ func reverifyPrecheck(ctx context.Context, h reverifyHeld) (token, detail string
 	}
 	// `git merge-base --is-ancestor A B` exits 0 when A is B or an ancestor of
 	// it, 1 when it is not, anything else on error. ONLY exit 0 passes.
-	if ancErr := exec.CommandContext(ctx, "git", "-C", h.repoDir, "merge-base", "--is-ancestor", parent, tip).Run(); ancErr != nil {
+	if ancErr := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", h.repoDir, "merge-base", "--is-ancestor", parent, tip).Run(); ancErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(ancErr, &exitErr) && exitErr.ExitCode() == 1 {
 			return reverifyFallbackBaseNotOnBase, fmt.Sprintf("held commit parent %s is not on freshly fetched %s/%s (tip %s)", parent, gitops.DefaultRemote, h.baseBranch, tip)
@@ -340,7 +339,7 @@ func synthesizeCommitOnParent(ctx context.Context, repoDir, treeSHA, parentSHA, 
 		authorEmail = gitops.DefaultAuthorEmail
 	}
 
-	trailer := exec.CommandContext(ctx, "git", "-C", repoDir, "interpret-trailers",
+	trailer := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "interpret-trailers",
 		"--if-exists", "addIfDifferent", "--trailer", "Signed-off-by: "+authorName+" <"+authorEmail+">")
 	trailer.Stdin = strings.NewReader(strings.TrimRight(commitMessage, "\n") + "\n")
 	msg, err := trailer.Output()
@@ -348,11 +347,9 @@ func synthesizeCommitOnParent(ctx context.Context, repoDir, treeSHA, parentSHA, 
 		return "", fmt.Errorf("synthesize: add Signed-off-by trailer: %w", err)
 	}
 
-	commit := exec.CommandContext(ctx, "git", "-C", repoDir, "commit-tree", treeSHA, "-p", parentSHA)
+	commit := gitops.NewCommand(ctx, gitops.CommandOptions{Env: gitops.IdentityEnv(authorName, authorEmail)},
+		"-C", repoDir, "commit-tree", treeSHA, "-p", parentSHA)
 	commit.Stdin = strings.NewReader(string(msg))
-	commit.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME="+authorName, "GIT_AUTHOR_EMAIL="+authorEmail,
-		"GIT_COMMITTER_NAME="+authorName, "GIT_COMMITTER_EMAIL="+authorEmail)
 	var stderr strings.Builder
 	commit.Stderr = &stderr
 	out, err := commit.Output()

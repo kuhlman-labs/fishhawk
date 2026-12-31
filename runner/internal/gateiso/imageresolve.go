@@ -10,12 +10,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 )
 
 // This file resolves a declared gate_container (E51.3 / #2136) to an image on
@@ -195,12 +196,12 @@ type GitFunc func(ctx context.Context, stdin io.Reader, stdout io.Writer, args .
 
 // ExecGit returns a GitFunc running `git -C repoDir --literal-pathspecs …`
 // (git from PATH) with the operator's global/system config pinned to
-// /dev/null (#912) and no terminal prompt. The program is a literal so the
-// runner's agent-spawn sweep classifies this site as non-agent (#3945).
+// /dev/null (#912) and no terminal prompt.
 func ExecGit(repoDir string) GitFunc {
 	return func(ctx context.Context, stdin io.Reader, stdout io.Writer, args ...string) error {
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoDir, "--literal-pathspecs"}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_TERMINAL_PROMPT=0")
+		cmd := gitops.NewCommand(ctx, gitops.CommandOptions{
+			Env: []string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null"},
+		}, append([]string{"-C", repoDir, "--literal-pathspecs"}, args...)...)
 		cmd.Stdin = stdin
 		cmd.Stdout = stdout
 		var stderr bytes.Buffer

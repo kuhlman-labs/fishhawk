@@ -972,6 +972,10 @@ var KnownCategories = map[string]struct{}{
 	// Run-bound READABLE: it names only this run's own stage. INTERIM under
 	// ADR-106 like its neighbour above.
 	"plan_upload_refused": {},
+	// trace_upload_refused is the same for a trace upload (server/trace.go). Payload
+	// as above plus variant {raw, redacted}. What the refused runner spent is still
+	// recorded as cost_recorded.
+	"trace_upload_refused": {},
 	// #5392 (HH6) added plan_advisory_sweep_skipped, the note a plan-gate
 	// advisory sweep (scope_precheck, surface_sweep, test_sweep or
 	// scope_regression) appends when it skipped because plan.Parse failed. The

@@ -19198,12 +19198,8 @@ func TestRunVerifyFixLoop_PassedButUnresolvableTree_FailsClosed(t *testing.T) {
 // gate passed (non-empty verifiedTreeSHA), but the REAL staged commit's tree
 // cannot be resolved — the push must be blocked with ErrPushedTreeNotVerified,
 // never attempted with an unprovable tree. CommitAndPush resolves HEAD^{tree}
-// itself before invoking the hook, so the only way the hook's own rev-parse
-// can fail is the commit object vanishing in between — forced here via a
-// post-checkout git hook fired by the compile gate's isolated `git worktree
-// add` (the single script-execution point between the two rev-parses), which
-// deletes the just-committed object. The hook no-ops for main-repo checkouts
-// (FreshFetchBase's checkout -b) so only the worktree-add trigger fires.
+// itself before invoking the hook. Fail only the hook's later full-SHA
+// tree read, after the compile worktree was successfully created.
 func TestOpenPRAndShipArtifact_UnresolvableStagedTree_FailsClosed(t *testing.T) {
 	repo, bare, branch := verifiedTreeRepo(t)
 	fpr := withFakePROpenerOnly(t)
@@ -19232,24 +19228,25 @@ func TestOpenPRAndShipArtifact_UnresolvableStagedTree_FailsClosed(t *testing.T) 
 	runGit("push", "origin", "main")
 	mustWrite(t, filepath.Join(repo, "b.txt"), "out-of-scope edit\n")
 
-	repoReal, err := filepath.EvalSymlinks(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hook := fmt.Sprintf(`#!/bin/sh
-[ "$(pwd -P)" = %q ] && exit 0
-sha="$2"
-rm -f %q/.git/objects/$(printf %%s "$sha" | cut -c1-2)/$(printf %%s "$sha" | cut -c3-)
-exit 0
-`, repoReal, repo)
-	runGit("config", "core.hooksPath", ".git/hooks")
-	if err := os.WriteFile(filepath.Join(repo, ".git", "hooks", "post-checkout"), []byte(hook), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Any non-empty verifiedTreeSHA arms the invariant; the base tree stands
-	// in for a gate pass (running the real gate here would fire the hook on
-	// the gate's own throwaway clone and fail-close there instead).
+	dir := t.TempDir()
+	installGitRecorder(t, dir, `
+case " $* " in
+ *" worktree remove "*) echo "$*" >> "$dir/worktrees" ;;
+ *" worktree add --detach "*)
+   echo "$*" >> "$dir/worktrees"
+   "$real" "$@"
+   for tip do :; done
+   echo "$tip" > "$dir/added"
+   exit 0 ;;
+ *" rev-parse "*)
+   if test -s "$dir/added"; then
+     tip=$(cat "$dir/added")
+     case " $* " in
+       *" rev-parse $tip^{tree} ") echo "$tip" >> "$dir/failed"; exit 77 ;;
+     esac
+   fi ;;
+esac`)
+	// Any non-empty verifiedTreeSHA arms the invariant.
 	verifiedTree, err := gitRevParseTreeOf(context.Background(), repo, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -19257,6 +19254,12 @@ exit 0
 
 	var logSink strings.Builder
 	err = openPRAndShipArtifact(context.Background(), verifiedTreeCfg(repo, "true"), &logSink, fu, issued, "", false, false, nil, false, verifiedTree, "", nil, nil, nil, nil)
+	worktrees := signerFile(t, dir+"/worktrees")
+	assertRecordedGitPolicy(t, worktrees, "worktree add", false, false)
+	assertRecordedGitPolicy(t, worktrees, "worktree remove", false, false)
+	if countLines(t, dir+"/failed") != 1 || strings.TrimSpace(signerFile(t, dir+"/failed")) != tgit(t, repo, "rev-parse", "HEAD") {
+		t.Fatalf("expected one injected tree-read failure for committed HEAD, got %v", err)
+	}
 	if !errors.Is(err, gitops.ErrPushedTreeNotVerified) {
 		t.Fatalf("err = %v, want ErrPushedTreeNotVerified\n%s", err, logSink.String())
 	}
@@ -36263,5 +36266,174 @@ func TestRun_ChildPRReportVectors(t *testing.T) {
 			}
 			p.checkReport(t, name)
 		})
+	}
+}
+
+// installGitRecorder runs the fixture fragment before delegating unchanged
+// argv to the real Git binary. Record only fixture-specific inputs.
+func installGitRecorder(t *testing.T, dir, fragment string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerScript(t, dir+"/git", fmt.Sprintf("real=%q\ndir=%q\n%s\nexec \"$real\" \"$@\"", real, dir, fragment))
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+func assertRecordedGitPolicy(t *testing.T, commands, op string, hooks, signing bool) {
+	t.Helper()
+	found := false
+	for _, line := range strings.Split(commands, "\n") {
+		if !strings.Contains(" "+line, " "+op) {
+			continue
+		}
+		found = true
+		if strings.Contains(line, "core.hooksPath=/dev/null") == hooks || strings.Contains(line, "commit.gpgsign=false") == signing || strings.Contains(line, "credential.helper=") || !strings.Contains(line, "core.fsmonitor=false") {
+			t.Errorf("unexpected git policy for %s: %s", op, line)
+		}
+	}
+	if !found {
+		t.Errorf("missing git %s", op)
+	}
+}
+
+func TestPostAgentGitDiff(t *testing.T) {
+	for _, scoped := range []bool{false, true} {
+		for _, reemit := range []bool{false, true} {
+			t.Run(fmt.Sprintf("scoped=%t/reemit=%t", scoped, reemit), func(t *testing.T) {
+				repo, _, _ := verifiedTreeRepo(t)
+				dir := t.TempDir()
+				t.Setenv("UNLISTED_GIT_TEST", "leak")
+				installGitRecorder(t, dir, `echo "${UNLISTED_GIT_TEST-}|$*" >> "$dir/log"`)
+				cfg := config{workingDir: repo, checkBaseRef: "HEAD"}
+				if scoped {
+					cfg.scopeFiles = []upload.ScopeFile{{Path: "a.txt", Operation: "modify"}}
+				}
+				var events []agent.Event
+				if reemit {
+					events = reemitScopedGitDiff(cfg, io.Discard)
+				} else {
+					d, ev, err := computeAndEmitDiff(cfg, io.Discard)
+					if err != nil || len(d.ChangedFiles) != 1 || d.ChangedFiles[0].Path != "a.txt" {
+						t.Fatalf("diff=%+v err=%v", d, err)
+					}
+					events = ev
+				}
+				var got gitDiffPayload
+				for _, ev := range events {
+					if ev.Kind == "git_diff" {
+						if err := json.Unmarshal(ev.Payload, &got); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if len(got.Files) != 1 || got.Files[0].Path != "a.txt" || !strings.Contains(got.Patch, "+agent change") || got.Insertions != 1 || got.Deletions != 1 {
+					t.Fatalf("event=%+v", got)
+				}
+				log := signerFile(t, dir+"/log")
+				if strings.Contains(log, "leak|") {
+					t.Fatal("post-agent Git inherited canary")
+				}
+				ops := []string{"add ", "diff --cached --name-status", "diff --no-color --no-ext-diff --no-textconv --cached", "diff --cached --numstat"}
+				if scoped {
+					ops = append(ops, "status --porcelain")
+				}
+				for _, op := range ops {
+					assertRecordedGitPolicy(t, log, op, false, false)
+				}
+			})
+		}
+	}
+}
+
+func TestRequiredFilterAndGitlink(t *testing.T) {
+	t.Run("required filter", func(t *testing.T) {
+		repo, _, _ := verifiedTreeRepo(t)
+		tgit(t, repo, "reset", "--hard", "HEAD")
+		mustWrite(t, repo+"/.gitattributes", "data filter=fixture\n")
+		tgit(t, repo, "config", "filter.fixture.required", "true")
+		for _, name := range []string{"first", "second"} {
+			tgit(t, repo, "config", "filter.fixture.clean", "sed s/work/index-"+name+"/")
+			tgit(t, repo, "config", "filter.fixture.smudge", "sed s/index-"+name+"/checkout-"+name+"/")
+			mustWrite(t, repo+"/data", "work\n")
+			if _, err := (&gitops.Pusher{}).StageScoped(t.Context(), repo, []string{"data", ".gitattributes"}); err != nil {
+				t.Fatal(err)
+			}
+			if got := tgit(t, repo, "show", ":data"); got != "index-"+name {
+				t.Fatalf("clean blob = %q", got)
+			}
+			tgit(t, repo, "commit", "-qm", name)
+			if err := os.Remove(repo + "/data"); err != nil {
+				t.Fatal(err)
+			}
+			if err := gitResetHardClean(t.Context(), repo, "HEAD"); err != nil {
+				t.Fatal(err)
+			}
+			if got := signerFile(t, repo+"/data"); got != "checkout-"+name+"\n" {
+				t.Fatalf("smudged file = %q", got)
+			}
+		}
+	})
+	t.Run("gitlink", func(t *testing.T) {
+		repo, _, _ := verifiedTreeRepo(t)
+		tgit(t, repo, "reset", "--hard", "HEAD")
+		sub, _, _ := verifiedTreeRepo(t)
+		tgit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", sub, "module")
+		tgit(t, repo, "commit", "-qm", "link A")
+		a := tgit(t, repo, "rev-parse", "HEAD:module")
+		tgit(t, sub, "commit", "-qam", "B")
+		b := tgit(t, sub, "rev-parse", "HEAD")
+		tgit(t, repo+"/module", "-c", "protocol.file.allow=always", "fetch", "origin")
+		tgit(t, repo+"/module", "checkout", "--detach", b)
+		ctx := t.Context()
+		want := []string{"module"}
+		if paths, err := gitops.DirtyPaths(ctx, repo); err != nil || !slices.Equal(paths, want) {
+			t.Fatalf("dirty=%v err=%v", paths, err)
+		}
+		p := &gitops.Pusher{}
+		if drift, err := p.StageScoped(ctx, repo, []string{"a.txt"}); err != nil || !slices.Equal(drift, want) || tgit(t, repo, "rev-parse", ":module") != a {
+			t.Fatalf("undeclared drift=%v err=%v", drift, err)
+		}
+		if drift, err := p.StageScoped(ctx, repo, want); err != nil || len(drift) != 0 {
+			t.Fatalf("declared drift=%v err=%v", drift, err)
+		}
+		if staged, err := gitops.StagedPaths(ctx, repo); err != nil || !slices.Equal(staged, want) || !strings.HasPrefix(tgit(t, repo, "ls-files", "-s", "module"), "160000 "+b+" ") {
+			t.Fatalf("staged=%v err=%v", staged, err)
+		}
+		r := &gitdiff.Runner{}
+		if d, err := r.Run(ctx, "HEAD", repo); err != nil || len(d.ChangedFiles) != 1 || d.ChangedFiles[0].Path != "module" {
+			t.Fatalf("diff=%+v err=%v", d, err)
+		}
+		if patch, truncated, err := r.RunPatch(ctx, "HEAD", repo); err != nil || truncated || !strings.Contains(patch, "-Subproject commit "+a) || !strings.Contains(patch, "+Subproject commit "+b) {
+			t.Fatalf("patch=%q err=%v", patch, err)
+		}
+		tgit(t, repo, "commit", "-qm", "link B")
+		head := tgit(t, repo, "rev-parse", "HEAD")
+		if outside, err := gitops.OutOfScopePaths(ctx, repo, head, []string{"a.txt"}); err != nil || !slices.Equal(outside, want) {
+			t.Fatalf("outside=%v err=%v", outside, err)
+		}
+		if missing, committed, err := gitops.MissingScopeFiles(ctx, repo, head, want); err != nil || len(missing) != 0 || !slices.Equal(committed, want) {
+			t.Fatalf("missing=%v committed=%v err=%v", missing, committed, err)
+		}
+	})
+}
+
+func TestGitApplyAndResetPolicy(t *testing.T) {
+	repo, _, _ := verifiedTreeRepo(t)
+	patch := tgit(t, repo, "diff", "--full-index") + "\n"
+	dir := t.TempDir()
+	installGitRecorder(t, dir, `echo "$*" >> "$dir/log"`)
+	if err := gitResetHardClean(t.Context(), repo, "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitApply3Way(t.Context(), repo, patch); err != nil {
+		t.Fatal(err)
+	}
+	if got := signerFile(t, repo+"/a.txt"); got != "agent change\n" {
+		t.Fatalf("applied bytes = %q", got)
+	}
+	for _, op := range []string{"reset --hard", "clean -fd", "apply --3way"} {
+		assertRecordedGitPolicy(t, signerFile(t, dir+"/log"), op, false, false)
 	}
 }

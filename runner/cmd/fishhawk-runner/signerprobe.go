@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -26,32 +25,6 @@ const (
 	signerTimedOut
 )
 
-// Keep Git's host configuration and access to the operator's signing agent.
-// In particular, don't pass the stage bearer, forge tokens or other runner
-// secrets through to the configured program.
-func signerEnv(cfg config) ([]string, error) {
-	var env []string
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		switch key {
-		case "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG",
-			"SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GNUPGHOME",
-			"GPG_TTY", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS":
-		default:
-			if !strings.HasPrefix(key, "LC_") && !strings.HasPrefix(key, "XDG_") && !strings.HasPrefix(key, "GIT_CONFIG_") {
-				continue
-			}
-		}
-		env = append(env, entry)
-	}
-	env, err := gitops.AppendConfigEnv(append(env, gitops.NonInteractiveEnv()...))
-	if err != nil {
-		return nil, err
-	}
-	return append(env, gitops.IdentityEnv(cmp.Or(cfg.commitAuthorName, gitops.DefaultAuthorName),
-		cmp.Or(cfg.commitAuthorEmail, gitops.DefaultAuthorEmail))...), nil
-}
-
 // Only a boolean and an object name are ever needed. Drain excess output
 // without retaining it, and never expose diagnostics from the signer.
 type probeOutput []byte
@@ -65,13 +38,10 @@ func probeSigner(parent context.Context, cfg config, budget time.Duration) signe
 	// One deadline across all three commands, including pipe cleanup.
 	ctx, cancel := context.WithTimeout(parent, min(budget, signerProbeBudget)-signerPipeGrace)
 	defer cancel()
-	env, err := signerEnv(cfg)
-	if err != nil {
-		return signerUnavailable
-	}
-	git := func(args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir, cmd.Env = cfg.workingDir, env
+	env := gitops.IdentityEnv(cmp.Or(cfg.commitAuthorName, gitops.DefaultAuthorName),
+		cmp.Or(cfg.commitAuthorEmail, gitops.DefaultAuthorEmail))
+	git := func(policy gitops.CommandPolicy, args ...string) (string, error) {
+		cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Dir: cfg.workingDir, Policy: policy, Env: env}, args...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error {
 			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -82,14 +52,14 @@ func probeSigner(parent context.Context, cfg config, budget time.Duration) signe
 		err := cmd.Run()
 		return strings.TrimSpace(string(out)), err
 	}
-	enabled, err := git("config", "--type=bool", "--default=false", "--get", "commit.gpgsign")
+	enabled, err := git(gitops.SignerProbe, "config", "--type=bool", "--default=false", "--get", "commit.gpgsign")
 	if err == nil && enabled == "true" {
 		var tree string
-		tree, err = git("mktree") // nil stdin reads EOF
+		tree, err = git(gitops.Ordinary, "mktree") // nil stdin reads EOF
 		if err == nil {
 			// Parentless, unreachable, and hook-free. Leave format, key and
 			// program selection entirely to Git.
-			_, err = git("commit-tree", "-S", "-m", "Fishhawk signer availability check", tree)
+			_, err = git(gitops.SignerProbe, "commit-tree", "-S", "-m", "Fishhawk signer availability check", tree)
 		}
 	} else if err == nil && enabled == "false" {
 		return signerReady

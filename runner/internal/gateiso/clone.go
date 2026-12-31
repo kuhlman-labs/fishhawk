@@ -18,9 +18,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 )
 
 // ErrCommitNotFound is returned (wrapped) by MaterializeClone when the
@@ -71,23 +72,23 @@ func MaterializeClone(ctx context.Context, git, repoDir, headSHA, dest string) (
 	if strings.TrimSpace(headSHA) == "" {
 		return rep, errors.New("gateiso: MaterializeClone needs a head commit")
 	}
-	if out, err := runGit(ctx, git, "", "clone", "--quiet", "--no-hardlinks", "--no-checkout", "--", repoDir, dest); err != nil {
+	if out, err := runGit(ctx, git, "", gitops.Ordinary, "clone", "--quiet", "--no-hardlinks", "--no-checkout", "--", repoDir, dest); err != nil {
 		return rep, fmt.Errorf("gateiso: clone %s: %w: %s", repoDir, err, out)
 	}
-	if out, err := runGit(ctx, git, dest, "fetch", "--quiet", "origin", "+refs/remotes/origin/*:refs/remotes/origin/*"); err != nil {
+	if out, err := runGit(ctx, git, dest, gitops.Transport, "fetch", "--quiet", "origin", "+refs/remotes/origin/*:refs/remotes/origin/*"); err != nil {
 		rep.RemoteRefsError = strings.TrimSpace(fmt.Sprintf("%v: %s", err, out))
 	} else {
 		rep.RemoteRefsMirrored = true
 	}
-	out, err := runGit(ctx, git, dest, "rev-parse", "--verify", "--quiet", headSHA+"^{commit}")
+	out, err := runGit(ctx, git, dest, gitops.Ordinary, "rev-parse", "--verify", "--quiet", headSHA+"^{commit}")
 	if err != nil {
 		return rep, fmt.Errorf("%w: %q: %s", ErrCommitNotFound, headSHA, strings.TrimSpace(out))
 	}
 	rep.HeadSHA = strings.TrimSpace(out)
-	if out, err := runGit(ctx, git, dest, "checkout", "--quiet", "--detach", rep.HeadSHA); err != nil {
+	if out, err := runGit(ctx, git, dest, gitops.Materialize, "checkout", "--quiet", "--detach", rep.HeadSHA); err != nil {
 		return rep, fmt.Errorf("gateiso: checkout %s: %w: %s", rep.HeadSHA, err, out)
 	}
-	if out, err := runGit(ctx, git, dest, "config", "--unset", "remote.origin.url"); err != nil {
+	if out, err := runGit(ctx, git, dest, gitops.Ordinary, "config", "--unset", "remote.origin.url"); err != nil {
 		return rep, fmt.Errorf("gateiso: unset remote.origin.url: %w: %s", err, out)
 	}
 	return rep, nil
@@ -110,7 +111,7 @@ func IsIndependentGitDir(ctx context.Context, git, dir string) (bool, error) {
 		// A .git FILE is the gitfile of a linked worktree.
 		return false, nil
 	}
-	out, err := runGit(ctx, git, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	out, err := runGit(ctx, git, dir, gitops.Ordinary, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return false, fmt.Errorf("gateiso: git-common-dir of %s: %w: %s", dir, err, out)
 	}
@@ -129,10 +130,9 @@ func IsIndependentGitDir(ctx context.Context, git, dir string) (bool, error) {
 // combined output. The operator's global/system git config is pinned to
 // /dev/null so a throwaway clone never inherits commit signing or hooks
 // configuration (#912, #3102).
-func runGit(ctx context.Context, git, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, git, args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_TERMINAL_PROMPT=0")
+func runGit(ctx context.Context, git, dir string, policy gitops.CommandPolicy, args ...string) (string, error) {
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Dir: dir, Binary: git, Policy: policy,
+		Env: []string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null"}}, args...)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf

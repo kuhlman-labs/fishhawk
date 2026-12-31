@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -442,11 +441,11 @@ func persistAcceptanceScenarios(ctx context.Context, in acceptancePersistInputs,
 	}
 	msg := fmt.Sprintf("chore(acceptance): record scenario corpus for run %s\n\nScenarios recorded: %d (amended: %d). Retirements merged: %d.\n",
 		in.runID, len(written), len(amended), len(in.retired))
-	commitArgs := append(gitops.HardeningArgs(),
+	commit := gitops.NewCommand(ctx, gitops.CommandOptions{Policy: gitops.Strict}, "-C", in.treeDir,
 		"-c", "user.name="+authorName, "-c", "user.email="+authorEmail,
 		"commit", "--signoff", "-m", msg)
-	if out, err := gitTree(ctx, in.treeDir, commitArgs...); err != nil {
-		return fail("commit: " + strings.TrimSpace(out))
+	if out, err := commit.CombinedOutput(); err != nil {
+		return fail("commit: " + strings.TrimSpace(string(out)))
 	}
 	headOut, err := gitTree(ctx, in.treeDir, "rev-parse", "HEAD")
 	if err != nil {
@@ -473,7 +472,7 @@ func persistAcceptanceScenarios(ctx context.Context, in acceptancePersistInputs,
 
 // gitTree runs git in dir and returns its combined output.
 func gitTree(ctx context.Context, dir string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, append([]string{"-C", dir}, args...)...).CombinedOutput()
 	return string(out), err
 }
 
@@ -635,7 +634,7 @@ func ledgerAt(ctx context.Context, treeDir, rev, ledgerPath string) ([]scenario.
 	if _, err := gitTree(ctx, treeDir, "cat-file", "-e", rev+":"+ledgerPath); err != nil {
 		return nil, nil
 	}
-	raw, err := exec.CommandContext(ctx, "git", "-C", treeDir, "show", rev+":"+ledgerPath).Output()
+	raw, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", treeDir, "show", rev+":"+ledgerPath).Output()
 	if err != nil {
 		return nil, fmt.Errorf("show %s:%s: %w", rev, ledgerPath, err)
 	}

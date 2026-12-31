@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 )
 
 // Stranded fix-up commit pin (#4337).
@@ -69,7 +71,7 @@ var (
 // descendant via `git merge-base --is-ancestor`: exit 0 is true, exit 1 is
 // false, anything else (an unknown object, no repository) is an error.
 func gitIsAncestor(ctx context.Context, repoDir, ancestor, descendant string) (bool, error) {
-	err := exec.CommandContext(ctx, "git", "-C", repoDir, "merge-base", "--is-ancestor", ancestor, descendant).Run()
+	err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "merge-base", "--is-ancestor", ancestor, descendant).Run()
 	if err == nil {
 		return true, nil
 	}

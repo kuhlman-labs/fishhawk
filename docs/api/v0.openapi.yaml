@@ -32637,7 +32637,7 @@ paths:
                   stage_execution:
                     type: integer
                     minimum: 1
-                    description: The number of the attempt this prompt belongs to (see `Stage.stage_execution`). The runner sends it back in `X-Fishhawk-Stage-Execution` with its plan upload.
+                    description: The number of the attempt this prompt belongs to (see `Stage.stage_execution`). The runner sends it back in `X-Fishhawk-Stage-Execution` with its trace and plan uploads.
                   scope_files:
                     type: array
                     description: |
@@ -39863,6 +39863,16 @@ paths:
             description: |
               Hex-encoded 64-byte Ed25519 signature over
               sha256(raw_bundle_bytes).
+        - name: X-Fishhawk-Stage-Execution
+          in: header
+          required: false
+          description: |
+            The `stage_execution` of the runner's prompt response. Without it,
+            the trace of a `plan` stage is accepted only while the stage is in
+            its first attempt. NOT covered by `X-Fishhawk-Signature`.
+          schema:
+            type: integer
+            minimum: 1
       requestBody:
         required: true
         content:
@@ -39942,9 +39952,17 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
-            `review_round_interrupted`: a byte-identical retry reached a process
-            after the stage's gating review round was lost (ADR-140 D8, #5047).
-            Nothing advances and no reviewer runs; recovery is a stage retry.
+            - `stage_attempt_superseded`: the trace belongs to an earlier attempt
+              of the stage. `details` carry `stage_id`, `sent_attempt` (if the
+              upload named one) and `current_attempt`. The new attempt was not
+              changed; do not send it again. A `trace_upload_refused` audit entry
+              records it, and the usage in a raw trace still counts for the run's
+              cost.
+            - `stage_attempt_required`: the trace of a `plan` stage names no
+              attempt and the stage is past its first one. Update the runner.
+            - `review_round_interrupted`: a byte-identical retry reached a process
+              after the stage's gating review round was lost (ADR-140 D8, #5047).
+              Nothing advances and no reviewer runs; recovery is a stage retry.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

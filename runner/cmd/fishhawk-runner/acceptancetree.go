@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -62,7 +61,7 @@ var acceptanceTreeDir = "/tmp"
 // (#4281). var (not func) so tests can stub the git side of a teardown failure.
 var acceptanceTreeGit = func(repoDir string) gitAdminRunner {
 	return func(ctx context.Context, args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "git", append([]string{"-C", repoDir}, args...)...).CombinedOutput()
+		return gitops.NewCommand(ctx, gitops.CommandOptions{}, append([]string{"-C", repoDir}, args...)...).CombinedOutput()
 	}
 }
 
@@ -84,7 +83,7 @@ func acceptanceTreePath(runID, stageID string) string {
 // prints "false" yet exits 0, so an exit-status-only guard would misclassify it
 // as a work tree. Mirrors the AGENTS.md not-a-work-tree guard discipline.
 func isGitWorkTree(ctx context.Context, dir string) bool {
-	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--is-inside-work-tree").Output()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", dir, "rev-parse", "--is-inside-work-tree").Output()
 	if err != nil {
 		return false
 	}
@@ -108,8 +107,8 @@ func isGitWorkTree(ctx context.Context, dir string) bool {
 // auth entries for the object fetch (#1951): it is invoked ONLY when the
 // merge-candidate object is absent locally and a fetch is attempted, so no token
 // is minted on the common already-present path. A nil provider (or one that
-// returns an empty env) leaves the fetch on ambient auth, byte-identical to
-// before. The fetch stays best-effort — a failure warns and proceeds.
+// returns an empty env) uses ambient auth within the Git allow-list.
+// The fetch stays best-effort — a failure warns and proceeds.
 func provisionAcceptanceTree(ctx context.Context, repoDir, headSHA, runID, stageID string, fetchAuthEnv func() []string, logSink io.Writer) (teardown func()) {
 	noop := func() {}
 
@@ -151,27 +150,16 @@ func provisionAcceptanceTree(ctx context.Context, repoDir, headSHA, runID, stage
 	// (it hosts the lineage worktrees that produced the commit); a bare-SHA fetch
 	// covers the case where it is not. A fetch failure is not fatal — it flows
 	// into the (iv) `worktree add` failure, which warns and proceeds.
-	if err := exec.CommandContext(ctx, "git", "-C", repoDir,
+	if err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir,
 		"cat-file", "-e", headSHA+"^{commit}").Run(); err != nil {
-		fetchCmd := exec.CommandContext(ctx, "git", "-C", repoDir,
-			"fetch", "origin", headSHA)
-		// Lazily resolve the env-scoped auth ONLY now that a fetch is actually
-		// needed (#1951): authenticate the object fetch per-invocation and reset
-		// any stale persisted extraheader on the shared config. A nil provider or
-		// an empty env leaves the fetch on ambient auth, unchanged.
-		//
-		// The env is set UNCONDITIONALLY so gitops.NonInteractiveEnv()'s pin
-		// has no hole (E45.80 / #3613): this is the one raw remote-touching git
-		// exec outside the gitops choke points, and an unauthenticated 401 or an
-		// ambient SSH origin here would otherwise open a credential prompt and
-		// wedge the whole process group on SIGTTIN (run f199dcf1). A nil
-		// provider or empty auth env now means "ambient auth, non-interactive"
-		// rather than "inherit unpinned".
+		// Resolve credentials only on a miss (#1951). NewCommand keeps the
+		// ambient fallback non-interactive even without a provider (#3613).
 		var authEnv []string
 		if fetchAuthEnv != nil {
 			authEnv = fetchAuthEnv()
 		}
-		fetchCmd.Env = append(append(os.Environ(), gitops.NonInteractiveEnv()...), authEnv...)
+		fetchCmd := gitops.NewCommand(ctx, gitops.CommandOptions{Policy: gitops.Transport, Env: authEnv},
+			"-C", repoDir, "fetch", "origin", headSHA)
 		if out, ferr := fetchCmd.CombinedOutput(); ferr != nil {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"acceptance_tree_fetch_failed","run_id":%q,"stage_id":%q,"head_sha":%q,"detail":%q}`+"\n",
@@ -183,7 +171,7 @@ func provisionAcceptanceTree(ctx context.Context, repoDir, headSHA, runID, stage
 	// the merge-candidate head at an arbitrary path, moving no branch (the same
 	// pattern provisionLineageWorktree / the verify gate use). A failure warns and
 	// returns a no-op teardown: warn-and-proceed, never a stage failure.
-	if out, err := exec.CommandContext(ctx, "git", "-C", repoDir,
+	if out, err := gitops.NewCommand(ctx, gitops.CommandOptions{Policy: gitops.Materialize}, "-C", repoDir,
 		"worktree", "add", "--detach", target, headSHA).CombinedOutput(); err != nil {
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"acceptance_tree_failed","run_id":%q,"stage_id":%q,"head_sha":%q,"path":%q,"detail":%q}`+"\n",
