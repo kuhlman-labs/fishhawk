@@ -29,20 +29,7 @@ func preflightTrial(t *testing.T, db *fixture, f *claimFixture) *lockTrial {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &lockTrial{}
-	a.configure = func(cfg *pgx.ConnConfig) { cfg.Tracer = a }
-	a.s, err = a.factory().open(migrationURL(t, db), c, startBudget(t.Context(), c.attempt))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if !a.s.conn.IsClosed() {
-			if err := a.s.release(a.tx); err != nil {
-				t.Error(err)
-			}
-		}
-	})
-	return a
+	return openLockTrial(t, db, c, readClock)
 }
 
 func lockedPreflight(t *testing.T, db *fixture, f *claimFixture) *lockTrial {
@@ -79,7 +66,7 @@ func checkPreflight(t *testing.T, db *fixture, a *lockTrial, before dbSnapshot, 
 		"FROM ONLY public.receipt_cutover_observation", "FROM ONLY public.operator_action_receipts",
 		"FROM ONLY public.run_terminal_clocks", relationQuery, keyQuery, trackingQuery}
 	for i, query := range queries {
-		if a.deadlines[offset+i].IsZero() || i/2 >= len(steps) ||
+		if a.deadlineAt(offset+i).IsZero() || i/2 >= len(steps) ||
 			(i%2 == 1 && query != refreshQuery) || (i%2 == 0 && !strings.Contains(query, steps[i/2])) {
 			t.Fatalf("unexpected or unbounded preflight statement %d: %.60q", i, query)
 		}
@@ -108,7 +95,7 @@ func checkPreflight(t *testing.T, db *fixture, a *lockTrial, before dbSnapshot, 
 			t.Fatal("deadline did not close transport")
 		}
 		if err := a.s.release(a.tx); err == nil || err.Error() != "cutover rollback unconfirmed" ||
-			a.queries[len(a.queries)-1] != "rollback" || a.closes.Load() != 1 {
+			lastQuery(a.queries) != "rollback" || a.closes.Load() != 1 {
 			t.Fatalf("expected unconfirmed rollback on the expired socket, got %v", err)
 		}
 		requireSessionExit(t, db, a.s)
@@ -144,7 +131,7 @@ func TestCutoverPreflight(t *testing.T) {
 		a := newLockTrial(t, db, readClock)
 		const lock = "LOCK TABLE ONLY public.schema_migrations IN SHARE MODE"
 		if err := a.acquire(); err == nil || err.Error() != "cutover lock failed: "+lock ||
-			a.queries[len(a.queries)-1] != lock || a.s.budget.acquisitionEvidence().Complete {
+			lastQuery(a.queries) != lock || a.s.budget.acquisitionEvidence().Complete {
 			t.Fatalf("missing journal crossed lock boundary: %v", err)
 		}
 		a.finish(t, db)
@@ -454,8 +441,8 @@ func checkPreflightFaults(t *testing.T, tip int) {
 				a.cancelAt = len(a.queries) + 3
 			case "late":
 				a.afterQuery = func() {
-					if a.queries[len(a.queries)-1] == trackingQuery {
-						atElapsed(a.s.budget, f.want.Total)
+					if lastQuery(a.queries) == trackingQuery {
+						a.clock.atElapsed(a.s.budget, f.want.Total)
 					}
 				}
 			default:

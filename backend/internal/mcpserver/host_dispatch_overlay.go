@@ -646,6 +646,13 @@ func observeHostDispatch(p hostDispatchProbe, runID, stageID string, now time.Ti
 				NextStep: fmt.Sprintf("The run's lineage lock has held this stage (%s) since %s, longer than %s, so its holder may be wedged%s. Once the holder exits, the dispatcher spawns the stage on the first tick that evaluates the run after the lock frees; if it is an orphaned runner, cancel its run or kill the pid by hand.",
 					obs.RefusalCode, obs.RefusalFirstAt, hostDispatchLineageLockStuckAfter, detail),
 			}
+		case isSpecProvisionRefusal(ref.Code):
+			obs.State = hostDispatchStateRefusing
+			return obs, hostDispatchVerdict{
+				Kind: hostDispatchAwaitKindHuman, Reason: hostDispatchReasonRefused,
+				NextStep: "The host dispatcher refuses target.provision (" + ref.Code + "). " +
+					hdSpecProvisionRepair(ref.Code) + " Wait for the dispatcher to reevaluate the stage on its next tick.",
+			}
 		case hostDispatchWaitingRefusals[ref.Code]:
 			provisional = hostDispatchStateWaiting
 		default:

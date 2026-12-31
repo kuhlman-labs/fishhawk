@@ -1190,3 +1190,58 @@ func TestScanEvidence_MatchesSharedGolden(t *testing.T) {
 		}
 	}
 }
+
+// A clone's config must not start a signature program in the job's host Git.
+func TestSpecialistMerge_IgnoresCloneSigner(t *testing.T) {
+	for name, set := range map[string][2]string{
+		"config":          {"merge.verifySignatures", "true"},
+		"branch-verify":   {"branch.main.mergeOptions", "--verify-signatures"},
+		"branch-sign":     {"branch.main.mergeOptions", "-S"},
+		"detached-verify": {"branch.HEAD.mergeOptions", "--verify-signatures"},
+		"detached-sign":   {"branch.HEAD.mergeOptions", "-S"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, _, _ := verifiedTreeRepo(t)
+			dir := installTestSigner(t, repo, `exec ssh-keygen "$@"`)
+			tgit(t, repo, "checkout", "-q", "-b", "side")
+			tgit(t, repo, "commit", "-q", "--allow-empty", "-m", "signed side")
+			side := gitHead(t, repo)
+			tgit(t, repo, "checkout", "-q", "main")
+			tgit(t, repo, "config", "commit.gpgsign", "false")
+			tgit(t, repo, "commit", "-q", "--allow-empty", "-m", "diverge")
+			if strings.HasPrefix(name, "detached") {
+				tgit(t, repo, "checkout", "-q", "--detach")
+			}
+			base := gitHead(t, repo)
+			signerScript(t, dir+"/planted", "echo ran >> '"+dir+"/ran'\nexit 1")
+			for k, v := range map[string]string{"gpg.ssh.program": dir + "/planted", "gpg.ssh.allowedSignersFile": os.DevNull,
+				"log.showSignature": "true", set[0]: set[1]} {
+				tgit(t, repo, "config", k, v)
+			}
+			ran := func() bool {
+				_, err := os.Stat(dir + "/ran")
+				_ = os.Remove(dir + "/ran")
+				return err == nil
+			}
+			_ = exec.Command("git", "-C", repo, "-c", "gpg.ssh.program="+dir+"/planted", "merge", "--no-ff", "-m", "x", side).Run()
+			if !ran() {
+				t.Fatal("fixture didn't run the planted program")
+			}
+			tgit(t, repo, "reset", "-q", "--hard", base)
+			out, code, err := hostJobGitRun(t.Context(), repo, []string{"log", "-1", "--format=%H", side})
+			if err != nil || code != 0 || strings.TrimSpace(out) != side {
+				t.Fatalf("log = %q, %d, %v", out, code, err)
+			}
+			if ran() {
+				t.Fatal("log ran the clone's program")
+			}
+			r := &specialistJobRun{git: &jobGit{parent: filepath.Dir(repo), run: hostJobGitRun, tainted: map[string]bool{}}}
+			if out, _, broken := r.mergeOne(t.Context(), repo, sjFaninSlice{Name: "side", HeadSHA: side}); out != faninSliceMerged || broken {
+				t.Fatalf("merge outcome %s", out)
+			}
+			if ran() {
+				t.Fatal("merge ran the clone's program")
+			}
+		})
+	}
+}

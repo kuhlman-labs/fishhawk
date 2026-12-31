@@ -3,8 +3,12 @@ package receiptcutover
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -87,7 +91,7 @@ type timeoutTrace struct {
 }
 
 func (p *timeoutTrace) TraceQueryEnd(_ context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
-	switch p.queries[len(p.queries)-1] {
+	switch lastQuery(p.queries) {
 	case lastHeapLock:
 		p.lock = d
 	case "rollback":
@@ -103,13 +107,114 @@ func (p *timeoutTrace) TraceQueryEnd(_ context.Context, _ *pgx.Conn, d pgx.Trace
 	}
 }
 
-func TestCutoverAcquisitionTimeout(t *testing.T) {
-	// Start both independent waits before joining either one. Keep the
-	// driver's return time separate from the time spent inspecting its peer.
-	deadline := blockLastHeap(t, false)
-	capped := blockLastHeap(t, true)
-	t.Run("deadline", deadline)
-	t.Run("tighter-lock-timeout", capped)
+// The slot covers the blocking t.Run call, including all child cleanups.
+// Join even unselected calls before the parent returns.
+func runTimeouts(n int, run func(int)) {
+	slots := make(chan struct{}, 4)
+	var group sync.WaitGroup
+	for i := range n {
+		slots <- struct{}{}
+		group.Go(func() {
+			defer func() { <-slots }()
+			run(i)
+		})
+	}
+	group.Wait()
+}
+
+type timeoutScenario struct {
+	name string
+	run  func(*testing.T)
+}
+
+func timeoutScenarios() []timeoutScenario {
+	return []timeoutScenario{
+		{"acquisition/deadline", func(t *testing.T) { blockLastHeap(t, false)(t) }},
+		{"acquisition/tighter-lock-timeout", func(t *testing.T) { blockLastHeap(t, true)(t) }},
+		{"total", func(t *testing.T) { waitAfterObservation(t, false) }},
+		{"past-acquisition", func(t *testing.T) { waitAfterObservation(t, true) }},
+	}
+}
+
+func TestCutoverTimeouts(t *testing.T) {
+	cases := timeoutScenarios()
+	var mu sync.Mutex
+	var seen, active, peak int
+	runTimeouts(len(cases), func(i int) {
+		tc := cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			seen++
+			active++
+			peak = max(peak, active)
+			mu.Unlock()
+			// Register first so the count includes dropping the clone.
+			t.Cleanup(func() {
+				mu.Lock()
+				active--
+				mu.Unlock()
+			})
+			tc.run(t)
+		})
+	})
+	t.Logf("timeout cases=%d active=%d peak=%d", seen, active, peak)
+	requireTimeoutCounts(t, active, peak)
+}
+
+func requireTimeoutCounts(t traceReporter, active, peak int) {
+	t.Helper()
+	if active != 0 || peak > 4 {
+		t.Fatalf("timeout cases still active=%d peak=%d, want zero active and at most four live (see README.md timeout isolation)", active, peak)
+	}
+}
+
+func TestCutoverTimeoutSchedule(t *testing.T) {
+	t.Run("accounting", func(t *testing.T) {
+		requireTimeoutCounts(t, 0, 0)
+		requireTimeoutCounts(t, 0, 4)
+		requireDiagnostic(t, "active=1", "peak=4", func(f traceReporter) { requireTimeoutCounts(f, 1, 4) })
+		requireDiagnostic(t, "active=0", "peak=5", func(f traceReporter) { requireTimeoutCounts(f, 0, 5) })
+	})
+	t.Run("names", func(t *testing.T) {
+		var names []string
+		for _, tc := range timeoutScenarios() {
+			names = append(names, tc.name)
+		}
+		want := []string{"acquisition/deadline", "acquisition/tighter-lock-timeout", "total", "past-acquisition"}
+		if !slices.Equal(names, want) {
+			t.Errorf("timeout scenarios %v, want %v (review README.md filter map and both selectors, late_commit_test.go)", names, want)
+		}
+	})
+	t.Run("bound", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{}, 1)
+			done := make(chan struct{}, 1)
+			var started, finished atomic.Int32
+			go func() {
+				runTimeouts(5, func(int) {
+					started.Add(1)
+					<-release // child cleanup still running
+					finished.Add(1)
+				})
+				done <- struct{}{}
+			}()
+			for i := range 2 {
+				synctest.Wait()
+				if started.Load() != int32(4+i) || finished.Load() != int32(i) || len(done) != 0 {
+					t.Errorf("after %d releases: started=%d finished=%d returned=%t, want four held (see README.md timeout isolation)",
+						i, started.Load(), finished.Load(), len(done) != 0)
+				}
+				if i == 0 {
+					release <- struct{}{}
+				}
+			}
+			close(release)
+			<-done
+			if finished.Load() != 5 {
+				t.Errorf("scheduler returned with %d finished, want five", finished.Load())
+			}
+		})
+	})
 }
 
 func blockLastHeap(t *testing.T, serverFirst bool) func(*testing.T) {
@@ -181,14 +286,6 @@ func blockLastHeap(t *testing.T, serverFirst bool) func(*testing.T) {
 		t.Logf("acquisition stop=%s outcome=%s cause=%v", elapsed, r.Outcome, err)
 		writer.check(t, db, before, false)
 	}
-}
-
-func TestCutoverTotalTimeout(t *testing.T) {
-	waitAfterObservation(t, false)
-}
-
-func TestCutoverPastAcquisition(t *testing.T) {
-	waitAfterObservation(t, true)
 }
 
 // budgetCharge adds up the budget's clock readings independently of the budget:
@@ -293,7 +390,7 @@ func waitAfterObservation(t *testing.T, pastAcquisition bool) {
 	select {
 	case <-trace.inserted:
 	case <-call.done:
-		t.Fatalf("stopped before INSERT returned one observation: %v", call.err)
+		t.Fatalf("stopped before INSERT returned one observation: %s", a.completed.Load())
 	case <-ctx.Done():
 		t.Fatal("no observation reply")
 	}
@@ -310,7 +407,7 @@ func waitAfterObservation(t *testing.T, pastAcquisition bool) {
 		select {
 		case <-time.After(time.Until(ev.Started.Add(acquisition))):
 		case <-call.done:
-			t.Fatalf("stopped while holding INSERT: %v", call.err)
+			t.Fatalf("stopped while holding INSERT: %s", a.completed.Load())
 		}
 		checkGranted(t, reader, a.id.PID, true, locks)
 	} else {

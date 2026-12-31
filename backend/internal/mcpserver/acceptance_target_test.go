@@ -640,3 +640,177 @@ func TestCheckAcceptanceTarget_RendersTheAdmissionsCurrentHead(t *testing.T) {
 		}
 	}
 }
+
+func TestSpecProvisionSupply(t *testing.T) {
+	const key = "FISHHAWK_RUNNER_SPEC_PROVISIONERS="
+	const repo = "Acme/Widgets"
+	dir := specProvisionCheckout(t, repo)
+	host, hits := countingHealthz(t, probeExpectedSHA)
+	adm := &AcceptanceAdmissionResult{NeedsTarget: true, TargetHosts: []string{host}, ExpectedHeadSHA: probeExpectedSHA}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{"absent", []string{"OTHER=" + key + "1"}, "off"},
+		{"observed_empty", []string{}, "off"},
+		{"empty", []string{key}, "off"},
+		{"off", []string{key + "0"}, "off"},
+		{"true", []string{key + "true"}, "off"},
+		{"padded", []string{key + " 1 "}, "off"},
+		{"exact", []string{key + "1", "OTHER=0"}, "on"},
+		{"last_off", []string{key + "1", key + "0"}, "off"},
+		{"last_on", []string{key + "0", key + "1"}, "on"},
+		{"future", nil, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := resolveStageProvisioning(specProvisionStage("enabled"), repo, tc.env, nil)
+			if prov.supply != tc.want {
+				t.Fatalf("supply = %q, want %q", prov.supply, tc.want)
+			}
+			got, refusal, warning := (&runResolver{}).checkAcceptanceDispatch(t.Context(), adm, acceptanceTargetOpts{workingDir: dir, dirProvided: true, provisioning: prov})
+			if tc.want == "on" {
+				if got != dir || refusal != nil || warning != "" {
+					t.Fatalf("enabled checkout: %q %+v %q", got, refusal, warning)
+				}
+			} else if got != "" || refusal == nil || refusal.Code != "spec_provisioner_capability_missing" {
+				t.Fatalf("want capability refusal, got dir=%q refusal=%+v", got, refusal)
+			}
+		})
+	}
+	t.Run("unknown_verdict", func(t *testing.T) {
+		prov := resolveStageProvisioning(specProvisionStage("UNKNOWN_CANARY"), repo, []string{key + "1"}, nil)
+		if prov.supply != "on" || prov.entitlement != "not_enabled" {
+			t.Errorf("expected independent supply and denial, got %+v", prov)
+		}
+	})
+	if atomic.LoadInt64(hits) != 0 {
+		t.Fatal("spec provisioning probed /healthz")
+	}
+}
+
+func TestSpecProvisionOrder(t *testing.T) {
+	const repo = "Acme/Widgets"
+	dir := specProvisionCheckout(t, repo)
+	host, hits := countingHealthz(t, probeExpectedSHA)
+	for _, tc := range []struct {
+		name, supply, verdict, host, head string
+		provided                          bool
+		want, repair                      string
+	}{
+		{"all_faults", "0", "not_enabled", "", "", false, "spec_provisioner_capability_missing", "compatible runner"},
+		{"supply_fixed", "1", "not_enabled", "", "", false, "acceptance_provisioner_not_enabled", "Enable the run repository"},
+		{"entitled", "1", "enabled", "", "", false, "acceptance_target_unverifiable", "target host"},
+		{"host_fixed", "1", "enabled", host, "", false, "acceptance_expected_head_unresolved", "head"},
+		{"head_fixed", "1", "enabled", host, probeExpectedSHA, false, "acceptance_provisioner_checkout_mismatch", "working_dir"},
+		{"off_only", "0", "enabled", host, probeExpectedSHA, true, "spec_provisioner_capability_missing", "compatible runner"},
+		{"denied_only", "1", "not_enabled", host, probeExpectedSHA, true, "acceptance_provisioner_not_enabled", "Enable the run repository"},
+		{"unknown_verdict", "1", "UNKNOWN_CANARY", host, probeExpectedSHA, true, "acceptance_provisioner_not_enabled", "Enable the run repository"},
+		{"success", "1", "enabled", host, probeExpectedSHA, true, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.supply != "1" || tc.verdict != "enabled" {
+				forbidCheckoutGit(t)
+			}
+			st := specProvisionStage(tc.verdict)
+			st.AcceptanceProvisioner = "sandbox"
+			p := resolveStageProvisioning(st, repo, []string{"FISHHAWK_RUNNER_SPEC_PROVISIONERS=" + tc.supply}, func(string) string { return "HOOK_CANARY" })
+			opts := acceptanceTargetOpts{workingDir: dir, dirProvided: tc.provided, provisioning: p, autoPreview: true}
+			adm := &AcceptanceAdmissionResult{NeedsTarget: true, TargetHosts: []string{tc.host}, ExpectedHeadSHA: tc.head}
+			r := &runResolver{}
+			got, refusal, warning := r.checkAcceptanceDispatch(t.Context(), adm, opts)
+			if tc.want == "" {
+				if got != dir || refusal != nil || warning != "" {
+					t.Fatalf("want checked checkout, got %q %+v %q", got, refusal, warning)
+				}
+				return
+			}
+			if got != "" || refusal == nil || refusal.Code != tc.want || !strings.HasPrefix(refusal.Detail, tc.want+": ") {
+				t.Fatalf("want %s, got dir=%q refusal=%+v", tc.want, got, refusal)
+			}
+			if !isSpecProvisionRefusal(tc.want) {
+				t.Errorf("missing spec refusal classification for %s", tc.want)
+			}
+			if !strings.Contains(refusal.Remediation, tc.repair) || !strings.Contains(refusal.Remediation, tc.want) {
+				t.Errorf("missing repair for %s: %s", tc.want, refusal.Remediation)
+			}
+			assertSpecProvisionSetup(t, refusal.Remediation, repo)
+			if refusal.PreviewAction == nil || refusal.PreviewAction.Action != "run_preview" {
+				t.Fatalf("missing preview: %+v", refusal)
+			}
+			params := refusal.PreviewAction.Params
+			if params["provisioner_source"] != "spec_argv" || params["runner_supply"] != p.supply || params["acceptance_provision_entitlement"] != p.entitlement ||
+				params["target_host"] != tc.host || params["expected_head_sha"] != tc.head || (params["working_dir"] == dir) != tc.provided {
+				t.Errorf("wrong preview params: %v", params)
+			}
+			raw := string(mustMarshal(t, refusal)) + warning
+			for _, bad := range []string{"HOOK_CANARY", "UNKNOWN_CANARY", "sandbox", "_CMD", "register", "target.provisioner"} {
+				if strings.Contains(raw, bad) {
+					t.Errorf("refusal leaked %q: %s", bad, raw)
+				}
+			}
+			if !tc.provided && strings.Contains(raw, dir) {
+				t.Error("advertised implicit cwd")
+			}
+			compat, _ := r.checkAcceptanceTarget(t.Context(), adm, opts)
+			if compat == nil || compat.Code != tc.want {
+				t.Errorf("two-result gate returned %+v", compat)
+			}
+		})
+	}
+	if atomic.LoadInt64(hits) != 0 {
+		t.Fatal("spec provisioning probed /healthz")
+	}
+	for _, code := range []string{"", "preview_unconfigured", "acceptance_provisioner_unregistered", "unknown"} {
+		if isSpecProvisionRefusal(code) {
+			t.Errorf("classified %q as spec", code)
+		}
+	}
+}
+
+func TestSpecProvisionAdmission(t *testing.T) {
+	const repo = "Acme/Widgets"
+	dir := specProvisionCheckout(t, repo)
+	host, hits := countingHealthz(t, probeExpectedSHA)
+	r := &runResolver{}
+	for _, tc := range []struct {
+		name string
+		adm  *AcceptanceAdmissionResult
+		want string
+	}{
+		{"positive", &AcceptanceAdmissionResult{NeedsTarget: true, TargetHosts: []string{host}, ExpectedHeadSHA: probeExpectedSHA}, ""},
+		{"nil", nil, ""},
+		{"no_op", &AcceptanceAdmissionResult{}, ""},
+		{"empty_hosts", &AcceptanceAdmissionResult{NeedsTarget: true, ExpectedHeadSHA: probeExpectedSHA}, "acceptance_target_unverifiable"},
+		{"blank_first", &AcceptanceAdmissionResult{NeedsTarget: true, TargetHosts: []string{"  ", host}, ExpectedHeadSHA: probeExpectedSHA}, "acceptance_target_unverifiable"},
+		{"no_head", &AcceptanceAdmissionResult{NeedsTarget: true, TargetHosts: []string{host}}, "acceptance_expected_head_unresolved"},
+		{"blank_head", &AcceptanceAdmissionResult{NeedsTarget: true, TargetHosts: []string{host}, ExpectedHeadSHA: "  "}, "acceptance_expected_head_unresolved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := acceptanceTargetOpts{workingDir: dir, dirProvided: true, provisioning: resolveStageProvisioning(specProvisionStage("enabled"), repo, []string{"FISHHAWK_RUNNER_SPEC_PROVISIONERS=1"}, nil)}
+			check := func(want string) {
+				t.Helper()
+				got, refusal, warning := r.checkAcceptanceDispatch(t.Context(), tc.adm, opts)
+				if want == "" {
+					if got != dir || refusal != nil || warning != "" {
+						t.Fatalf("want checkout, got %q %+v %q", got, refusal, warning)
+					}
+				} else if got != "" || refusal == nil || refusal.Code != want {
+					t.Fatalf("want %s, got dir=%q refusal=%+v", want, got, refusal)
+				}
+			}
+			check(tc.want)
+			if tc.want == "" {
+				opts.dirProvided = false
+				check("acceptance_provisioner_checkout_mismatch")
+				opts.provisioning.entitlement = "not_enabled"
+				check("acceptance_provisioner_not_enabled")
+				opts.provisioning.supply = "off"
+				check("spec_provisioner_capability_missing")
+			}
+		})
+	}
+	if atomic.LoadInt64(hits) != 0 {
+		t.Fatal("spec provisioning probed /healthz")
+	}
+}

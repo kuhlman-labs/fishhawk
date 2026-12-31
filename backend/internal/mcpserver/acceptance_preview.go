@@ -22,7 +22,8 @@ import (
  * _TEARDOWN_CMD / _TIMEOUT_SECS / _READY_TIMEOUT_SECS, which the spawned runner
  * inherits from this process's environment and resolves itself.
  *
- * resolveAcceptanceProvisioning is the ONE resolver every verb uses:
+ * A target.provision verdict takes precedence over every host hook (ADR-160).
+ * Only in its absence does resolveAcceptanceProvisioning apply:
  * declared provisioner -> legacy runner-host FISHHAWK_ACCEPTANCE_PREVIEW_CMD ->
  * otherwise unconfigured. There is NO built-in default: an unconfigured stage
  * under auto_preview (and on the host dispatcher) refuses preview_unconfigured.
@@ -38,6 +39,7 @@ import (
 // acceptance_provisioner_resolved source vocabulary
 // (runner/cmd/fishhawk-runner/previewprobe.go).
 const (
+	acceptanceProvisionerSourceSpecArgv     = "spec_argv"
 	acceptanceProvisionerSourceSpec         = "spec"
 	acceptanceProvisionerSourceLegacyEnv    = "legacy_env"
 	acceptanceProvisionerSourceNone         = "none"
@@ -53,7 +55,7 @@ const acceptanceProvisionerNone = "none"
 // _TEARDOWN_CMD, _TIMEOUT_SECS, _READY_TIMEOUT_SECS).
 const acceptanceProvisionerVarPrefix = "FISHHAWK_ACCEPTANCE_PROVISIONER_"
 
-// The two structured refusal codes this file's resolution feeds.
+// The two structured refusals for legacy provisioning.
 // acceptanceProvisionerUnregisteredCode byte-mirrors the runner's category-C
 // reason of the same name, so a dispatch that bypasses this verb fails for the
 // same named reason.
@@ -84,10 +86,10 @@ func acceptanceProvisionerRegistryVar(name string) string {
 	return acceptanceProvisionerVarPrefix + strings.ToUpper(name) + "_CMD"
 }
 
-// acceptanceProvisioning is the resolved provisioning of an acceptance stage.
-// It deliberately carries NO command: only the name, the source, and the name
-// of the variable that registers it.
+// acceptanceProvisioning carries source and consent metadata, never a command.
 type acceptanceProvisioning struct {
+	// Only spec_argv uses these. The repository comes from the run record.
+	repo, entitlement, supply string
 	// Provisioner is the declared name (or `none`); empty when undeclared AND
 	// when the declaration is not a valid name (NameInvalid), whose raw value
 	// is never kept, so no renderer can echo it.
@@ -102,12 +104,50 @@ type acceptanceProvisioning struct {
 	// provisioner's _CMD variable for a valid declared name, the legacy
 	// FISHHAWK_ACCEPTANCE_PREVIEW_CMD for legacy_env, else empty.
 	RegistryVar string
-	// Registered is true when the spawned runner will provision: a valid
+	// Registered is true only for a configured host hook: a valid
 	// declared name whose _CMD variable is set, or legacy_env.
 	Registered bool
 	// LegacyShadowed is true when a declaration (a name or `none`) coexists
 	// with a set FISHHAWK_ACCEPTANCE_PREVIEW_CMD, which the declaration beats.
 	LegacyShadowed bool
+}
+
+func isSpecProvisionStage(st Stage) bool {
+	return st.Type == "acceptance" && st.AcceptanceProvisionEntitlement != ""
+}
+
+const specProvisionersEnv = "FISHHAWK_RUNNER_SPEC_PROVISIONERS"
+
+// nil describes a future launcher. An observed empty environment is off.
+// Like os/exec, use the last assignment if a key occurs more than once.
+func specProvisionSupply(env []string) string {
+	if env == nil {
+		return "unknown"
+	}
+	for i := len(env) - 1; i >= 0; i-- {
+		if value, ok := strings.CutPrefix(env[i], specProvisionersEnv+"="); ok {
+			if value == "1" {
+				return "on"
+			}
+			return "off"
+		}
+	}
+	return "off"
+}
+
+func resolveStageProvisioning(st Stage, repo string, env []string, getenv func(string) string) acceptanceProvisioning {
+	if st.Type != "acceptance" {
+		return acceptanceProvisioning{}
+	}
+	if isSpecProvisionStage(st) {
+		return acceptanceProvisioning{
+			Source:      acceptanceProvisionerSourceSpecArgv,
+			repo:        repo,
+			entitlement: provisionEntitlement(st.AcceptanceProvisionEntitlement),
+			supply:      specProvisionSupply(env),
+		}
+	}
+	return resolveAcceptanceProvisioning(getenv, st.AcceptanceProvisioner)
 }
 
 // resolveAcceptanceProvisioning is the PURE resolver. getenv is this process's
@@ -176,12 +216,16 @@ func (p acceptanceProvisioning) quotedName() string {
 // acceptance stage row, "" when there is none (the same first-acceptance-stage
 // match the server's acceptanceProvisionerFromSpec uses).
 func acceptanceProvisionerOf(stages []Stage) string {
+	return firstAcceptanceStage(stages).AcceptanceProvisioner
+}
+
+func firstAcceptanceStage(stages []Stage) Stage {
 	for _, st := range stages {
 		if st.Type == "acceptance" {
-			return st.AcceptanceProvisioner
+			return st
 		}
 	}
-	return ""
+	return Stage{}
 }
 
 // acceptancePreviewActionName is the next_actions / refusal action name for the
@@ -202,10 +246,46 @@ var acceptancePreviewSHAShape = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 // (approval condition H7).
 const acceptancePreviewNoneHint = "for an externally managed target, declare `target: {provisioner: none}` instead; the host dispatcher keeps refusing an undeclared acceptance stage with preview_unconfigured until one of these is in place"
 
+const (
+	specProvisionCapabilityMissing = "spec_provisioner_capability_missing"
+	specProvisionNotEnabled        = "acceptance_provisioner_not_enabled"
+	specProvisionUnverifiable      = "acceptance_target_unverifiable"
+	specProvisionCheckoutMismatch  = "acceptance_provisioner_checkout_mismatch"
+)
+
+var specProvisionRepairs = map[string]string{
+	specProvisionCapabilityMissing: "Use a compatible runner and enable its launch switch.",
+	specProvisionNotEnabled:        "Enable the run repository on fishhawkd.",
+	specProvisionUnverifiable:      "Declare a nonblank first acceptance target host.",
+	acceptanceReasonHeadUnresolved: "Wait for a reported merge-candidate head or record the fan-in commits.",
+	specProvisionCheckoutMismatch:  "Set working_dir to an allowed checkout whose origin matches the run repository.",
+}
+
+func isSpecProvisionRefusal(code string) bool {
+	_, ok := specProvisionRepairs[code]
+	return ok
+}
+
+// Only run metadata and fixed instructions belong here. Queued failures can
+// carry this remedy even when the interactive diagnosis must stay local.
+func specProvisionRemedy(code, repo string) string {
+	prefix := "If live validation is needed, confirm both settings before dispatch. "
+	if repair, ok := specProvisionRepairs[code]; ok {
+		prefix = code + ": " + repair + " "
+	}
+	entry := "the run repository"
+	if repo != "" {
+		entry = quoteCheckoutValue(repo)
+	}
+	return prefix + "For target.provision, include " + entry + " in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS on fishhawkd and set " + specProvisionersEnv + "=1 in the runner launcher configuration."
+}
+
 // acceptancePreviewReason renders the per-source remediation. It never carries
 // command text: only names, the source and registry variable names.
 func acceptancePreviewReason(prov acceptanceProvisioning) string {
 	switch prov.Source {
+	case acceptanceProvisionerSourceSpecArgv:
+		return specProvisionRemedy("", prov.repo)
 	case acceptanceProvisionerSourceSpec:
 		if prov.NameInvalid {
 			return acceptanceProvisionerInvalidNameText + "; correct the declaration, then re-dispatch"
@@ -230,7 +310,10 @@ func acceptancePreviewReason(prov acceptanceProvisioning) string {
 // working_dir and target_host are omitted when empty.
 func acceptancePreviewAction(prov acceptanceProvisioning, sha, workingDir, targetHost string) SuggestedAction {
 	params := map[string]string{"provisioner_source": prov.Source}
-	if prov.Provisioner != "" {
+	if prov.Source == acceptanceProvisionerSourceSpecArgv {
+		params["acceptance_provision_entitlement"] = prov.entitlement
+		params["runner_supply"] = prov.supply
+	} else if prov.Provisioner != "" {
 		params["provisioner"] = prov.Provisioner
 	}
 	if prov.Source == acceptanceProvisionerSourceSpec && prov.RegistryVar != "" {
@@ -459,9 +542,12 @@ func walkPreviewBaseMerges(ordered []AuditEntry, seed string) string {
 // No-op arms, leaving na.Actions deep-equal to its unfolded value: a nil
 // run/na, an actions list carrying NO acceptance dispatch, and a provisioning
 // the spawned runner performs itself (a registered declared provisioner, or
-// legacy_env), because then there is no manual or configuration step to name.
+// legacy_env, or spec_argv with both consents confirmed for this launcher).
 func foldAcceptancePreviewAdvisory(run *Run, prov acceptanceProvisioning, sha string, na *NextActions) {
 	if run == nil || na == nil || prov.Registered {
+		return
+	}
+	if prov.Source == acceptanceProvisionerSourceSpecArgv && prov.supply == "on" && prov.entitlement == "enabled" {
 		return
 	}
 	idx := -1

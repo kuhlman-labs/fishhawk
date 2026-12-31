@@ -3,6 +3,7 @@ package receiptcutover
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -175,10 +176,14 @@ func (c *driftCounter) check(dispatched int) error {
 		return errors.New("serial drift overlapped another case")
 	case c.peak > 3:
 		return fmt.Errorf("drift peak %d exceeds three", c.peak)
-	case c.peak == 0:
-		return errors.New("no live drift observed")
 	case c.seen != dispatched:
 		return fmt.Errorf("observed %d of %d drift cases", c.seen, dispatched)
+	case c.seen > 0 && c.peak == 0:
+		return errors.New("no live drift observed")
+	case c.seen == 0 && c.peak != 0:
+		return fmt.Errorf("drift peak %d without selected cases", c.peak)
+	case c.serial:
+		return errors.New("serial drift still active")
 	case c.active != 0:
 		return fmt.Errorf("%d drift cases still active", c.active)
 	}
@@ -298,6 +303,11 @@ func checkWorkerExit(t *testing.T) {
 	}
 }
 
+// Scan the whole batch, including comments and routine bodies. Prefer a
+// false positive to overlooking an explicit privilege or role change.
+// DROP OWNED affects a role, while CREATE SEQUENCE ... OWNED BY is local.
+var privilegedDDL = regexp.MustCompile(`(?is)\b(role|user|group|owner|authorization|privileges|grant|revoke|reassign)\b|\bdrop(\s|/\*.*?\*/|--[^\n]*\n)+owned\b`)
+
 func checkDriftInventory(t *testing.T) {
 	want := make(map[string]int)
 	include := func(projection string, cases []relationDrift, count int) {
@@ -325,34 +335,68 @@ func checkDriftInventory(t *testing.T) {
 			serial = append(serial, p+"named-execute", p+"result", p+"language")
 		}
 	}
-	var mu sync.Mutex
-	got := make(map[string]int)
-	var alone []string
-	err := dispatchDrifts(refusalCases(t), func(job refusalDrift, serial bool) {
-		mu.Lock()
-		defer mu.Unlock()
-		got[job.name()]++
-		if serial {
-			alone = append(alone, job.name())
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, n := range want {
-		if got[name] != n {
-			t.Errorf("%s dispatched %d times, want %d", name, got[name], n)
-		}
-	}
-	for name := range got {
-		if want[name] == 0 {
-			t.Errorf("unexpected dispatch %s", name)
-		}
-	}
 	slices.Sort(serial)
-	slices.Sort(alone)
-	if !slices.Equal(alone, serial) {
-		t.Errorf("serial cases %v, want %v (review README.md, Refusal fixture isolation)", alone, serial)
+	inspect := func(jobs []refusalDrift) []string {
+		t.Helper()
+		var mu sync.Mutex
+		got := make(map[string]int)
+		var alone []string
+		var rejected []string
+		err := dispatchDrifts(jobs, func(job refusalDrift, serial bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			got[job.name()]++
+			if serial {
+				alone = append(alone, job.name())
+			} else if privilegedDDL.MatchString(job.tc.ddl) {
+				rejected = append(rejected, job.name())
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, n := range want {
+			if got[name] != n {
+				t.Errorf("%s dispatched %d times, want %d", name, got[name], n)
+			}
+		}
+		for name := range got {
+			if want[name] == 0 {
+				t.Errorf("unexpected dispatch %s", name)
+			}
+		}
+		slices.Sort(alone)
+		if !slices.Equal(alone, serial) {
+			t.Errorf("serial cases %v, want %v (review README.md, Refusal fixture isolation)", alone, serial)
+		}
+		return rejected
+	}
+	jobs := refusalCases(t)
+	if bad := inspect(jobs); len(bad) != 0 {
+		t.Errorf("explicit role or privilege SQL in pool: %v (review README.md, Refusal fixture isolation)", bad)
+	}
+
+	// Change only SQL, keeping the admitted name, refusal and full inventory.
+	// Nothing in this inspection executes the copied DDL.
+	const admitted = "relations/missing"
+	i := slices.IndexFunc(jobs, func(job refusalDrift) bool { return job.name() == admitted })
+	if i < 0 || jobs[i].tc.want == "" || jobs[i].tc.ddl == "" {
+		t.Fatal("missing pooled refusal control")
+	}
+	for _, sql := range []string{
+		"CrEaTe/* gap */RoLe suspect", "ALTER -- gap\n USER suspect NOLOGIN",
+		"DROP GROUP suspect", "ALTER GROUP suspect ADD USER member",
+		"SET LOCAL /* gap */ ROLE suspect", "SET SESSION AUTHORIZATION suspect",
+		"ALTER TABLE public.runs OWNER\nTO suspect", "REASSIGN OWNED BY suspect TO another",
+		"DROP /* gap */ OWNED BY suspect", "ALTER DEFAULT PRIVILEGES FOR CURRENT_USER",
+		"GRANT suspect TO member", "gRaNt\nSELECT ON public.runs TO PUBLIC",
+		"REVOKE /* gap */ SELECT ON public.runs FROM PUBLIC",
+	} {
+		modified := slices.Clone(jobs)
+		modified[i].tc.ddl += "; " + sql
+		if bad := inspect(modified); !slices.Equal(bad, []string{admitted}) {
+			t.Errorf("inventory accepted %q in %s, rejected %v", sql, admitted, bad)
+		}
 	}
 }
 
@@ -368,7 +412,13 @@ func checkDriftAccounting(t *testing.T) {
 		}
 	}
 	var clean driftCounter
-	require(&clean, 0, "no live drift observed")
+	require(&clean, 0, "")
+	require(&clean, 1, "observed 0 of 1 drift cases")
+	require(&driftCounter{seen: 1}, 1, "no live drift observed")
+	require(&driftCounter{peak: 1}, 0, "drift peak 1 without selected cases")
+	require(&driftCounter{serial: true}, 0, "serial drift still active")
+	require(&driftCounter{active: 1}, 0, "1 drift cases still active")
+	require(&driftCounter{overlap: true}, 0, "serial drift overlapped another case")
 	release := []func(){clean.enter(false), clean.enter(false), clean.enter(false)}
 	require(&clean, 3, "3 drift cases still active")
 	for _, leave := range release {

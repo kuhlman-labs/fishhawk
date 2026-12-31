@@ -99,7 +99,7 @@ func (w *commitWire) Read(p []byte) (int, error) {
 }
 
 func (w *commitWire) TraceQueryEnd(_ context.Context, c *pgx.Conn, d pgx.TraceQueryEndData) {
-	switch w.queries[len(w.queries)-1] {
+	switch lastQuery(w.queries) {
 	case installedQuery:
 		w.cleanup = c.PgConn().CleanupDone()
 		if w.mode == "disconnect" && d.Err == nil {
@@ -123,7 +123,7 @@ func (w *commitWire) TraceQueryEnd(_ context.Context, c *pgx.Conn, d pgx.TraceQu
 		if w.mode == "ack-first" && w.ack {
 			// pgx has decoded the positive reply. Move the next elapsed
 			// reading past total without dispatching the watchdog first.
-			atElapsed(w.b, w.want.Total+time.Second)
+			w.clock.atElapsed(w.b, w.want.Total+time.Second)
 		}
 	}
 }
@@ -195,7 +195,7 @@ func TestCutoverLostReply(t *testing.T) {
 					refusalTrace(t, a, installedQuery, sessionQuery)
 				case "disconnect":
 					if len(a.queries) < 3 || !slices.Equal(a.queries[len(a.queries)-3:], []string{installedQuery, refreshQuery, "rollback"}) {
-						t.Fatal("disconnect missed final wait refresh")
+						t.Fatalf("disconnect missed final wait refresh: %s", a.completed.Load())
 					}
 				default:
 					refusalTrace(t, a, "COMMIT", sessionQuery)
@@ -218,7 +218,7 @@ func TestCutoverLostReply(t *testing.T) {
 			}
 			afterTag := tc.name == "expire-after-tag" || tc.name == "cancel-after-tag"
 			if tc.name == "watchdog-first" || tc.name == "ack-first" || afterTag {
-				a.driver.start = trialBudget
+				a.clock.read = virtualReading
 				a.afterConnect = func() { time.Sleep(timescale.D(time.Second)) }
 				synctest.Test(t, run)
 			} else {

@@ -227,7 +227,24 @@ see [Acceptance provisioner registrations](#acceptance-provisioner-registrations
 
 ### Acceptance provisioner registrations (#5885)
 
-`fishhawk_dispatch_stage(acceptance)` resolves a declared
+**Migration to `target.provision` (ADR-160).** Upgrade fishhawkd first and
+list the run's `owner/name` in `FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`.
+Update MCP and every eligible runner. Before declaring the block, set
+`FISHHAWK_RUNNER_SPEC_PROVISIONERS=1` in each launcher's environment,
+including the shim's parent for interactive dispatch. The shim passes that
+switch through unchanged, even when empty. It never sources the switch or
+`FISHHAWK_ACCEPTANCE_PREVIEW_*` from the checkout `.env`, including on
+respawn. Only the exact value `1` enables supply.
+
+Check `fishhawk_doctor.acceptance_provisioning` for the interactive and
+dispatcher settings separately. Its warnings name each deprecated family
+present, `FISHHAWK_ACCEPTANCE_PREVIEW_*` or
+`FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_*`. Keep existing registrations
+and legacy settings until pinned runs drain. The shim continues sourcing
+missing named registrations for those runs, with explicit launcher settings
+winning per key.
+
+For a pinned named stage, `fishhawk_dispatch_stage(acceptance)` resolves a declared
 `target: {provisioner: <name>}` from the `fishhawk-mcp` process environment,
 and the runner it spawns inherits that environment and runs the registered
 command. So every set `FISHHAWK_ACCEPTANCE_PROVISIONER_*` line in the `.env`
@@ -245,10 +262,10 @@ here can tell an operator's file from one a repository put there.
 **There is no `dev_preview` default.** `scripts/dev` defaults the
 `dev_preview` pair (and the legacy `FISHHAWK_ACCEPTANCE_PREVIEW_*` pair) into
 the host dispatcher only; this released binary embeds no repository's command
-text. For the interactive session, set the two lines in `.env` (the quoted
-examples in `.env.example`); without them an interactive acceptance dispatch
-refuses `acceptance_provisioner_unregistered`, while the host dispatcher keeps
-its default.
+text. For a pinned `dev_preview` stage in an interactive session, set the two
+lines in `.env` (the quoted examples in `.env.example`). Without a registration,
+dispatch that needs this provisioner refuses `acceptance_provisioner_unregistered`.
+The host dispatcher keeps its default.
 
 An edit to these lines reaches the session at the next child spawn (startup,
 hot-swap or crash-respawn). A rebuilt shim binary itself needs one `/mcp`
@@ -283,6 +300,6 @@ A separate binary built from the **backend module**, sibling to `fishhawk-mcp` p
 - **Claude Code's client is not the go-sdk client.** How it handles an unsolicited or subscription-tagged `tools/list_changed` under 2026-07-28 cannot be observed from this repository, so the operator-visible confirmation of a swap stays what it was: a version-returning tool call reflecting the new GitSHA, **re-reading the tool description** rather than relying on a cached one (a cached description is exactly what a missed notification leaves behind).
 - **The default `.env` is the shim binary's checkout, not the session's** (#5592). A session registered against one checkout's `bin/fishhawk-mcp-shim` reads that checkout's `.env`, whichever directory it works in. `--env-file` points elsewhere.
 - **The `.env` checks are a stat before zsh opens the path** (#5592). A file swapped between the two is not caught; the file and its directory are the operator's own.
-- **No provisioner default in the interactive session** (#5885). `scripts/dev` defaults the `dev_preview` pair into the host dispatcher; the shim sources only what `.env` sets, so a `.env` without those lines leaves interactive acceptance dispatch refusing `acceptance_provisioner_unregistered`. See [Acceptance provisioner registrations](#acceptance-provisioner-registrations-5885).
+- **No provisioner default in the interactive session** (#5885). `scripts/dev` defaults the `dev_preview` pair into the host dispatcher. A pinned stage needing that named hook still requires an interactive registration. The shim sources missing keys only when `.env` sets them. See [Acceptance provisioner registrations](#acceptance-provisioner-registrations-5885).
 - **Sourcing needs zsh** (#5592). A host without it gets one warning per spawn and no sourcing; register with `--env-file=` to silence it.
 - **Shim-binary changes still need one manual `/mcp`.** The shim swaps the *child*; a rebuild of the shim itself is still owned by the harness, so a change to `fishhawk-mcp-shim` needs a one-time `/mcp` reconnect like any MCP server change.

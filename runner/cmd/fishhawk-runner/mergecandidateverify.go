@@ -33,11 +33,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
 )
@@ -192,6 +195,36 @@ var ensureMergeCandidateDiffBase = gitops.EnsureCommit
 // gitIsAncestor (`git merge-base --is-ancestor`).
 var mergeCandidateIsAncestor = gitIsAncestor
 
+// Linux and Darwin install the directory-relative implementation at init.
+var (
+	verifyOutputBase string
+	saveVerifyOutput = verifyOutputUnavailable
+)
+
+func verifyOutputUnavailable(_, _ string) (path string, writeErr, cleanupErr error) {
+	return "", errors.New("verify output store unavailable"), nil
+}
+
+func shouldSaveVerifyOutput(result string, event agent.Event, disp gateDisposition) bool {
+	return result == mergeCandidateFailed && verifyOutputExecuted(event, disp)
+}
+
+// A failed host start also returns gateExecuted. Only a confirmed process
+// exit authorizes touching the store, including retention cleanup.
+func verifyOutputExecuted(event agent.Event, disp gateDisposition) bool {
+	var status struct {
+		ExitCode *int `json:"exit_code"`
+	}
+	return disp == gateExecuted && json.Unmarshal(event.Payload, &status) == nil &&
+		status.ExitCode != nil && *status.ExitCode >= 0
+}
+
+func logVerifyOutputError(sink io.Writer, kind, head string, err error) {
+	detail, _ := redactString(err.Error())
+	detail, _ = capSignalLine(detail)
+	logEvent(sink, kind, map[string]string{"head_sha": head, "error": detail})
+}
+
 // mergeCandidateOutcome is the pass's report: the result, a reason for a
 // non-pass, the redacted, bounded output tail and — for a non-passed result —
 // the redacted failure-signal excerpt and its parsed failing-name summary
@@ -268,7 +301,7 @@ func runMergeCandidateVerifyStage(ctx context.Context, cfg config, req mergeCand
 }
 
 // mergeCandidateVerify performs the pass and returns its outcome. It never
-// writes to any working tree, branch or remote: the only side effects are the
+// writes to any working tree, branch or remote: the only Git side effects are the
 // remote-tracking-ref refresh of the run-branch fetch and the transient private
 // ref that fetch creates and drops before returning.
 func mergeCandidateVerify(ctx context.Context, cfg config, req mergeCandidateVerifyRequest,
@@ -348,17 +381,34 @@ func mergeCandidateVerify(ctx context.Context, cfg config, req mergeCandidateVer
 	// FULL form: a nil scope set leaves FISHHAWK_VERIFY_PACKAGES absent. The
 	// merge candidate is the combined tree, so no package narrowing applies.
 	// A train pass adds the one FISHHAWK_DIFF_BASE entry, after sanitization.
-	_, out, outcome, disp := mergeCandidateVerifyFn(ctx, cfg.verifyCmd, dispatchDir, tip, timeout, nil, extraEnv...)
+	event, out, outcome, disp := mergeCandidateVerifyFn(ctx, cfg.verifyCmd, dispatchDir, tip, timeout, nil, extraEnv...)
 
 	result, reason := classifyMergeCandidateVerify(outcome, disp, out)
 	ev := mergeCandidateEvidence(out, result)
 	res := mergeCandidateOutcome{HeadSHA: tip, Result: result, Reason: reason,
-		OutputTail: ev.tail, Failures: ev.failures, FailureSummary: ev.summary}
+		OutputTail: ev.tail, FailureSummary: ev.summary}
 	// Only an executed verdict (passed / failed) is attested: a not_executed
 	// gate never judged the tree, so it records nothing. The pass is always
 	// the full form and never absorbed.
 	if result == mergeCandidatePassed || result == mergeCandidateFailed {
 		res.PatchCoverage = patchCoverageFromVerify(verifyFormFull, nonce, out, false)
+	}
+	var path string
+	if shouldSaveVerifyOutput(result, event, disp) {
+		var writeErr, cleanupErr error
+		path, writeErr, cleanupErr = saveVerifyOutput(verifyOutputBase, ev.redacted)
+		if cleanupErr != nil {
+			logVerifyOutputError(logSink, "merge_candidate_verify_output_cleanup_failed", tip, cleanupErr)
+		}
+		if writeErr != nil {
+			logVerifyOutputError(logSink, "merge_candidate_verify_output_write_failed", tip, writeErr)
+			res.Failures = ev.failures("")
+			return res // Preserve the gate verdict on a local write error.
+		}
+		logEvent(logSink, "merge_candidate_verify_output_saved", map[string]string{"head_sha": tip, "path": path})
+	}
+	if result != mergeCandidatePassed {
+		res.Failures = ev.failures(path)
 	}
 	return res
 }
@@ -415,7 +465,7 @@ func classifyMergeCandidateVerify(outcome string, disp gateDisposition, _ string
 // verify output.
 type mergeCandidateOutputEvidence struct {
 	tail     string
-	failures string
+	redacted string
 	summary  *upload.MergeCandidateFailureSummary
 }
 
@@ -439,17 +489,25 @@ type mergeCandidateOutputEvidence struct {
 // path, so the pass redacts it explicitly.
 func mergeCandidateEvidence(out, result string) mergeCandidateOutputEvidence {
 	redacted, _ := redactString(out)
-	ev := mergeCandidateOutputEvidence{tail: mergeCandidateTailOf(redacted)}
+	ev := mergeCandidateOutputEvidence{redacted: redacted, tail: mergeCandidateTailOf(redacted)}
 	if result == mergeCandidatePassed {
 		return ev
 	}
-	ev.failures = failureSignalExcerpt(redacted, upload.MaxMergeCandidateFailuresBytes)
 	if f := parseVerifyFailures(redacted); len(f.pkgs) > 0 || len(f.tests) > 0 || len(f.buildFailed) > 0 {
 		ev.summary = &upload.MergeCandidateFailureSummary{
 			Packages: f.pkgs, Tests: f.tests, BuildFailed: f.buildFailed, Lossy: f.lossy,
 		}
 	}
 	return ev
+}
+
+// Select once the save result is known. The first line survives even when
+// there are no failure signals, including a silent nonzero exit.
+func (ev mergeCandidateOutputEvidence) failures(path string) string {
+	if path != "" {
+		path += "\n"
+	}
+	return path + failureSignalExcerpt(ev.redacted, upload.MaxMergeCandidateFailuresBytes-len(path))
 }
 
 // mergeCandidateTailOf keeps the last upload.MaxMergeCandidateOutputTailBytes

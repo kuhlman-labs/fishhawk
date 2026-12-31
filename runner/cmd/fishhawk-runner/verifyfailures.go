@@ -256,8 +256,8 @@ func retainFailureSignalLines(region string, budget int) (block string, retained
 // retainSignalLines is retainFailureSignalLines over an arbitrary signal
 // predicate. retainFailureSignalLines passes isFailureSignalLine and no
 // deferred class, so the verify-fix prompt's #4036 selection is byte-identical;
-// failureSignalExcerpt passes the wider isMergeCandidateSignalLine and
-// isHarnessFailRow as the deferred class.
+// failureSignalExcerpt reuses the window pass for output without test
+// bodies, with harness rows deferred.
 //
 // isDeferred (nil = none) names a signal class that yields to every other
 // signal line AND its context (#5529). The budget is then spent in this order:
@@ -271,10 +271,18 @@ func retainFailureSignalLines(region string, budget int) (block string, retained
 // block keeps source order (it is sorted by line index), and a deferred row
 // that did not fit is counted in omitted like any other.
 func retainSignalLines(region string, budget int, isSignal, isDeferred func(string) bool) (block string, retainedSrcBytes, kept, omitted int) {
+	return retainSignalWindows(signalLines(region), budget, isSignal, isDeferred)
+}
+
+func signalLines(region string) []string {
 	lines := strings.SplitAfter(region, "\n")
 	if n := len(lines); n > 0 && lines[n-1] == "" {
 		lines = lines[:n-1]
 	}
+	return lines
+}
+
+func retainSignalWindows(lines []string, budget int, isSignal, isDeferred func(string) bool) (block string, retainedSrcBytes, kept, omitted int) {
 	type pick struct {
 		rendered string
 		srcBytes int
@@ -414,44 +422,258 @@ func failureSignalExcerptMarker(omitted, budget int) string {
 	return fmt.Sprintf("[... %d more failure-signal line(s) omitted over the %d-byte budget ...]\n", omitted, budget)
 }
 
-// failureSignalExcerpt extracts, from the WHOLE (already-redacted) verify
-// output, every failure-signal line plus its context, within budget bytes
-// (#4250). The signal set is the shared go-test set — `--- FAIL:`,
-// `FAIL<TAB><pkg>`, `panic:`, `WARNING: DATA RACE` — widened by a column-0
-// compiler/vet diagnostic and a column-0 harness `FAIL: <case>` row
-// (isMergeCandidateSignalLine, #5529), each with
-// verifyFixSignalContextBefore (2) lines of context before and
-// verifyFixSignalContextAfter (4) after, which captures the
-// `<file>_test.go:NN:` assertion lines go test prints immediately after a
-// non-verbose `--- FAIL:` line. Selection is retainSignalLines (#4036):
-// signals in order until the budget is spent, then context. Harness `FAIL: `
-// rows are the deferred class (isHarnessFailRow): they fill only the budget the
-// go-test and compiler signal lines AND their context left, so many harness
-// rows cannot evict a `--- FAIL:` / `panic:` line or its assertion lines
-// (#5529).
-//
-// When signal lines did not all fit, the excerpt ends with a marker naming how
-// many were omitted. The marker's worst case (every signal line omitted) is
-// RESERVED out of the budget before selection, and retainSignalLines' block
-// never exceeds what it was given (it reserves one worst-case separator per
-// kept signal line), so the result is always <= budget; it fills the budget
-// exactly only when every reserved separator is rendered. The omitted count
-// is an upper bound: an omitted signal line that falls inside a kept line's
-// context window is still shown, as context.
-//
-// It returns "" when the output carries no signal line.
-func failureSignalExcerpt(out string, budget int) string {
-	signals := 0
-	for _, line := range strings.Split(out, "\n") {
-		if isMergeCandidateSignalLine(line) {
-			signals++
+var (
+	testMessageStart = regexp.MustCompile(`^[ \t]+\S+\.go:\d+:`)
+	testTransition   = regexp.MustCompile(`^[ \t]*(--- (PASS|SKIP|FAIL):|=== (RUN|PAUSE|CONT|NAME|ATTR)\b)`)
+)
+
+const preferredTestMessages = 5
+
+// Physical line ranges are half-open. Initially the gap spans the body.
+// After each selection only the gap adjacent to the remaining messages
+// can change. Other gaps are final and already paid for.
+type failureRange struct{ start, end int }
+
+type failureBlock struct {
+	gap      failureRange
+	messages []failureRange
+}
+
+type failureExcerpt struct {
+	lines              []string
+	cost               []int                 // prefix sum of capped line lengths including LF
+	blocks             map[int]*failureBlock // by header index
+	primary, harness   []int
+	body, kept, signal []bool
+	substantive        bool
+	room               int
+}
+
+func indexFailures(out string) *failureExcerpt {
+	lines := signalLines(out)
+	x := &failureExcerpt{
+		lines:  lines,
+		blocks: make(map[int]*failureBlock),
+		body:   make([]bool, len(lines)),
+		signal: make([]bool, len(lines)),
+	}
+	var block *failureBlock
+	located := false
+	for i, raw := range lines {
+		line := strings.TrimSuffix(raw, "\n")
+		x.signal[i] = isMergeCandidateSignalLine(line)
+		if x.signal[i] {
+			if isHarnessFailRow(line) {
+				x.harness = append(x.harness, i)
+			} else {
+				x.primary = append(x.primary, i)
+			}
+		}
+		if x.signal[i] && signalTestFailRe.MatchString(line) {
+			block = &failureBlock{gap: failureRange{start: i + 1}}
+			located = false
+		} else if block != nil {
+			blank := strings.TrimSpace(line) == ""
+			switch {
+			case x.signal[i] || (!blank && line[0] != ' ' && line[0] != '\t') || testTransition.MatchString(line):
+				block = nil
+			default:
+				// Before the first location each unlocated line stands alone.
+				// After it, even blank lines continue the preceding message.
+				start := testMessageStart.MatchString(line)
+				if start || !located {
+					block.messages = append(block.messages, failureRange{start: i})
+				}
+				located = located || start
+				block.messages[len(block.messages)-1].end = i + 1
+				block.gap.end = i + 1
+				x.body[i] = true
+				x.substantive = x.substantive || !blank
+				if i == block.gap.start {
+					x.blocks[i-1] = block
+				}
+			}
 		}
 	}
-	room := budget - len(failureSignalExcerptMarker(signals, budget))
-	if room <= 0 {
+	return x
+}
+
+func omission(n int) string { return fmt.Sprintf("... [%d lines omitted] ...\n", n) }
+
+// A short gap can cost less to reproduce verbatim than to count.
+func (x *failureExcerpt) gap(lo, hi int) int {
+	if lo == hi {
+		return 0
+	}
+	return min(x.cost[hi]-x.cost[lo], len(omission(hi-lo)))
+}
+
+// reserve includes the cheapest representation of the entire body. Treat
+// it as contiguous with the header for separator accounting. Inserting an
+// isolated range adds one separator, bridging two ranges refunds one.
+func (x *failureExcerpt) reserve(i int, anyKept bool) bool {
+	if x.kept[i] {
+		return true
+	}
+	end := i + 1
+	if b := x.blocks[i]; b != nil {
+		end = b.gap.end
+	}
+	cost := x.cost[i+1] - x.cost[i] + x.gap(i+1, end)
+	if anyKept {
+		cost += len(verifyFixSignalSeparator)
+	}
+	if i > 0 && x.kept[i-1] {
+		cost -= len(verifyFixSignalSeparator)
+	}
+	if end < len(x.lines) && x.kept[end] {
+		cost -= len(verifyFixSignalSeparator)
+	}
+	if cost > x.room {
+		return false
+	}
+	x.room -= cost
+	for j := i; j < end; j++ {
+		x.kept[j] = true
+	}
+	return true
+}
+
+func (x *failureExcerpt) windows(indices []int) {
+	for _, i := range indices {
+		if !x.kept[i] || x.blocks[i] != nil {
+			continue
+		}
+		for j := max(0, i-verifyFixSignalContextBefore); j <= min(len(x.lines)-1, i+verifyFixSignalContextAfter); j++ {
+			if !x.body[j] && !x.signal[j] {
+				x.reserve(j, true)
+			}
+		}
+	}
+}
+
+func (x *failureExcerpt) offer(b *failureBlock, round int, selected []bool) {
+	messages := b.messages
+	msg := messages[len(messages)-1-round]
+	gap := &b.gap
+	available := x.room + x.gap(gap.start, gap.end) - x.gap(gap.start, msg.start)
+	// In the preferred rounds preserve the location and the longest
+	// possible prefix of an oversized message. Never skip into its middle.
+	for end := msg.end; end > msg.start; end-- {
+		cost := x.cost[end] - x.cost[msg.start] + x.gap(end, gap.end)
+		if cost <= available {
+			x.room = available - cost
+			if msg.start == gap.start {
+				gap.start = end
+			} else {
+				gap.end = msg.start
+			}
+			for j := msg.start; j < end; j++ {
+				selected[j] = true
+			}
+			return
+		}
+		if round >= preferredTestMessages {
+			return
+		}
+	}
+}
+
+func (x *failureExcerpt) selectLines() (string, int) {
+	x.kept = make([]bool, len(x.lines))
+	x.cost = make([]int, len(x.lines)+1)
+	for i, raw := range x.lines {
+		x.lines[i], _ = capSignalLine(strings.TrimSuffix(raw, "\n"))
+		x.cost[i+1] = x.cost[i] + len(x.lines[i]) + 1
+	}
+	var active []*failureBlock
+	signals := 0
+	for _, i := range x.primary {
+		if !x.reserve(i, signals > 0) {
+			break
+		}
+		signals++
+		if b := x.blocks[i]; b != nil {
+			active = append(active, b)
+		}
+	}
+	selected := make([]bool, len(x.lines))
+	// Retire exhausted blocks so each message is offered only once.
+	rounds := func(first, limit int) {
+		for round := first; round < limit && len(active) > 0; round++ {
+			next := active[:0]
+			for _, b := range active {
+				x.offer(b, round, selected)
+				if round+1 < len(b.messages) {
+					next = append(next, b)
+				}
+			}
+			active = next
+		}
+	}
+	rounds(0, preferredTestMessages)
+	x.windows(x.primary[:signals])
+	for _, i := range x.harness {
+		if !x.reserve(i, signals > 0) {
+			break
+		}
+		signals++
+	}
+	x.windows(x.harness)
+	rounds(preferredTestMessages, len(x.lines))
+	return x.render(selected), len(x.primary) + len(x.harness) - signals
+}
+
+func (x *failureExcerpt) render(selected []bool) string {
+	var out strings.Builder
+	for i := 0; i < len(x.lines); {
+		if !x.kept[i] {
+			i++
+			continue
+		}
+		if i > 0 && !x.kept[i-1] && out.Len() != 0 {
+			out.WriteString(verifyFixSignalSeparator)
+		}
+		if x.body[i] && !selected[i] {
+			end := i + 1
+			for end < len(x.lines) && x.body[end] && !selected[end] {
+				end++
+			}
+			if marker := omission(end - i); len(marker) < x.cost[end]-x.cost[i] {
+				out.WriteString(marker)
+			} else {
+				for _, line := range x.lines[i:end] {
+					out.WriteString(line)
+					out.WriteByte('\n')
+				}
+			}
+			i = end
+			continue
+		}
+		out.WriteString(x.lines[i])
+		out.WriteByte('\n')
+		i++
+	}
+	return out.String()
+}
+
+// failureSignalExcerpt shares the same whole-output selection between gate
+// evidence and merge-candidate reports. Reserve the worst signal footer before
+// selecting anything. With no substantive test body keep the #5529 windows
+// (including their separator allowance and exact-fill behavior).
+func failureSignalExcerpt(out string, budget int) string {
+	x := indexFailures(out)
+	x.room = budget - len(failureSignalExcerptMarker(len(x.primary)+len(x.harness), budget))
+	if x.room <= 0 {
 		return ""
 	}
-	block, _, _, omitted := retainSignalLines(out, room, isMergeCandidateSignalLine, isHarnessFailRow)
+	var block string
+	var omitted int
+	if !x.substantive {
+		block, _, _, omitted = retainSignalWindows(x.lines, x.room, isMergeCandidateSignalLine, isHarnessFailRow)
+	} else {
+		block, omitted = x.selectLines()
+	}
 	if omitted == 0 {
 		return block
 	}

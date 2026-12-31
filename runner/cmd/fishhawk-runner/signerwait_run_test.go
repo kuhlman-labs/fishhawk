@@ -148,6 +148,8 @@ func TestRun_SignerRecovery(t *testing.T) {
 	tgit(t, r.repo, "config", "--global", "maintenance.auto", "false")
 	tgit(t, r.repo, "config", "--global", "commit.gpgsign", "true")
 	tgit(t, r.repo, "config", "--unset", "commit.gpgsign")
+	// A signer named by the repository is reported once, by setting only.
+	tgit(t, r.repo, "config", "gpg.ssh.program", r.dir+"/planted-program")
 	t.Setenv("UNLISTED_SIGNER_TEST", "canary")
 	t.Setenv("GH_TOKEN", "synthetic")
 	t.Setenv("GOBIN", r.dir)
@@ -187,6 +189,10 @@ esac`)
 	if n := r.count(t, "hooks"); n != 1 {
 		t.Fatalf("pre-commit calls = %d, want 1", n)
 	}
+	const ignored = "Repository setting gpg.ssh.program ignored. Name the signing program in your global Git config."
+	if log := r.log.String(); strings.Count(log, ignored) != 1 || strings.Contains(log, "planted-program") {
+		t.Fatalf("ignored signer setting not reported once by name: %s", log)
+	}
 	remote := tgit(t, r.bare, "rev-list", "--all", "^main")
 	if len(strings.Fields(remote)) != 1 || tgit(t, r.bare, "rev-parse", remote+"^{tree}") != strings.TrimSpace(signerFile(t, r.dir+"/gates")) ||
 		!strings.Contains(tgit(t, r.bare, "log", "-1", "--format=%B", remote), "Signed-off-by: "+gitops.DefaultAuthorName) {
@@ -197,7 +203,7 @@ esac`)
 	if !strings.Contains(tgit(t, r.bare, "cat-file", "commit", remote), "gpgsig -----BEGIN SSH SIGNATURE-----") {
 		t.Fatal("published commit missing SSH signature")
 	}
-	tgit(t, r.bare, "-c", "gpg.ssh.allowedSignersFile="+allowed, "verify-commit", remote)
+	tgit(t, r.bare, "-c", "gpg.ssh.program=ssh-keygen", "-c", "gpg.ssh.allowedSignersFile="+allowed, "verify-commit", remote)
 	if r.count(t, "leaks") != 0 {
 		t.Fatal("signer or hook saw a secret, or other Git children received hook tools")
 	}
@@ -336,7 +342,7 @@ func TestRun_SignerExpiry(t *testing.T) {
 					r.expireProgress()
 				}
 				r.onProbe = func(int) signerResult { r.mc.advance(15 * time.Second); return signerTimedOut }
-				hooks, reason = 0, "commit signer didn't answer. Nothing was committed. Unlock or restart the signer"
+				hooks, reason = 0, "commit signer didn't answer. Nothing was committed. Unlock or restart the signer. "+signerProgramHint
 				// An accidental commit would succeed; no actual wedged real commit.
 				mustWrite(t, r.dir+"/unlocked", "")
 			case "timeout then refusal":
