@@ -444,6 +444,32 @@ func TestOnboarding_RunbookResourceListedAndReadable(t *testing.T) {
 		t.Fatal("runbook content is empty")
 	}
 	assertAmendmentGuidance(t, c.Text)
+	// Check the served paragraph itself so unrelated sections cannot supply
+	// missing recovery guidance. Ignore Markdown line wrapping.
+	_, red, found := strings.Cut(c.Text, "**A red verify pass")
+	if !found {
+		t.Fatal("missing red verify guidance in served runbook.md")
+	}
+	red, _, _ = strings.Cut(red, "\n\n")
+	red = strings.Join(strings.Fields("**A red verify pass"+red), " ")
+	t.Log(red)
+	for _, anchor := range []string{
+		// #5529 / approval condition K4: the red-verify paragraph names the
+		// failing-row evidence locations and the flake procedure, so a red pass
+		// is diagnosed from the row, not from the pass count.
+		"read the failing row",
+		"merge_candidate_verified",
+		"merge_candidate_verify_failure_signal",
+		"`failures` field",
+		"rerun_failed_verify",
+		"bounded excerpt", "first line of `failures`", "`path`", "merge_candidate_verify_output_saved",
+		"same head", "before upload", "redacted", "at most 8 MiB", "only on the runner host",
+		"seven days", "256 MiB", "oldest logs first",
+	} {
+		if !strings.Contains(red, anchor) {
+			t.Errorf("red verify paragraph missing %q (update runbook.md and runner README)", anchor)
+		}
+	}
 	// Edge-case anchors the binding conditions require the runbook to carry.
 	for _, anchor := range []string{
 		"runner_kind:local",
@@ -467,14 +493,6 @@ func TestOnboarding_RunbookResourceListedAndReadable(t *testing.T) {
 		"acceptance_undecidable",
 		"succeeded_acceptance_undecidable",
 		"**nothing to arbitrate**",
-		// #5529 / approval condition K4: the red-verify paragraph names the
-		// failing-row evidence locations and the flake procedure, so a red pass
-		// is diagnosed from the row, not from the pass count.
-		"read the failing row",
-		"merge_candidate_verified",
-		"merge_candidate_verify_failure_signal",
-		"`failures` field",
-		"rerun_failed_verify",
 		// E34.4 refinement intake loop anchors (incl. the rejection/re-draft path).
 		"Refinement intake loop",
 		"Rejection / re-draft path",

@@ -3026,10 +3026,9 @@ type ShipPullRequestArgs struct {
 	MergeCandidateReason     string
 	MergeCandidateOutputTail string
 	// MergeCandidateFailures is the failure-signal excerpt of a non-passed
-	// pass (#4250): every go-test failure-signal line with its context,
-	// extracted from the WHOLE redacted output, so an early module's FAIL that
-	// scrolled out of the tail still ships. The caller REDACTS it;
-	// ShipPullRequest bounds it to its HEAD (MaxMergeCandidateFailuresBytes).
+	// pass (#4250), selected from the whole redacted output so it can
+	// include early failures absent from the tail. A saved path leads the
+	// excerpt and takes priority when budgeting the marshalled report.
 	// MergeCandidateFailureSummary is the parsed failing package / test /
 	// build-failed names over the same whole output (#4250 approval condition
 	// C2), so a consumer never re-parses the excerpt and the names survive its
@@ -3171,21 +3170,16 @@ func boundMergeCandidateFailures(s string, max int) string {
 	return strings.ToValidUTF8(s[:max], "")
 }
 
-// shrinkMergeCandidateBodyFields is the merge-candidate sibling of
-// shrinkFailureBodyFields (#4250): it shrinks the report in place until its
-// MARSHALLED form fits maxBytes, returning false only when even the
-// emptied-field envelope does not fit. The ladder yields the least valuable
-// field first, each text field keeping its largest fitting cut measured as
-// marshalled bytes (shrinkMergeCandidateText):
-//
-//  1. the failure excerpt, keeping its HEAD (the earliest failures);
-//  2. the output tail, keeping its TAIL (the end of the verify output);
-//  3. the summary's tests, then build_failed, then packages lists, each drop
-//     marking the summary lossy (the caller's summary is copied, never
-//     mutated);
-//  4. the reason, keeping its HEAD.
-//
-// The verdict fields (outcome, branch, head SHA, result) are never touched.
+// A formatting hint only. Output can imitate a saved path. Never open it.
+var savedVerifyPathRE = regexp.MustCompile(`^/(.*/)?verify-v1-[0-9A-Fa-f]{32}\.log$`)
+
+// shrinkMergeCandidateBodyFields measures the marshalled report after each
+// cut. Keep the earliest failures, then the end of the tail, then drop tests,
+// build_failed and packages on a lossy summary copy, then trim the reason's
+// end. A saved path on line one (up to 512 bytes) and a complete truncation
+// note take priority over all of those. Sacrifice the note, LF and finally
+// path bytes only after exhausting the ordinary cuts. Never cut the verdict,
+// train anchors or patch coverage. Return false if even that envelope is too big.
 func shrinkMergeCandidateBodyFields(body *pullRequestMergeCandidateBody, maxBytes int) bool {
 	fits := func() bool {
 		over, ok := marshalOverflow(body, maxBytes)
@@ -3194,8 +3188,28 @@ func shrinkMergeCandidateBodyFields(body *pullRequestMergeCandidateBody, maxByte
 	if fits() {
 		return true
 	}
-	if shrinkMergeCandidateText(&body.MergeCandidateFailures, boundMergeCandidateFailures, fits) {
-		return true
+	failures := &body.MergeCandidateFailures
+	first, excerpt, hasLF := strings.Cut(*failures, "\n")
+	protected := len(first) <= 512 && savedVerifyPathRE.MatchString(first)
+	if !protected {
+		if shrinkMergeCandidateText(failures, boundMergeCandidateFailures, fits) {
+			return true
+		}
+	} else if excerpt != "" {
+		prefix := first + "\n[failures truncated]"
+		*failures = excerpt
+		cut := func(s string, n int) string {
+			head := boundMergeCandidateFailures(s, n)
+			if head == "" {
+				return prefix
+			}
+			return prefix + "\n" + head
+		}
+		if shrinkMergeCandidateText(failures, cut, func() bool {
+			return len(*failures) <= MaxMergeCandidateFailuresBytes && fits()
+		}) {
+			return true
+		}
 	}
 	if shrinkMergeCandidateText(&body.MergeCandidateOutputTail, boundMergeCandidateTail, fits) {
 		return true
@@ -3217,6 +3231,13 @@ func shrinkMergeCandidateBodyFields(body *pullRequestMergeCandidateBody, maxByte
 	if shrinkMergeCandidateText(&body.MergeCandidateReason, boundMergeCandidateFailures, fits) {
 		return true
 	}
+	if protected {
+		*failures = first
+		if hasLF {
+			*failures += "\n"
+		}
+		return fits() || shrinkMergeCandidateText(failures, boundMergeCandidateFailures, fits)
+	}
 	return fits()
 }
 
@@ -3224,11 +3245,11 @@ func shrinkMergeCandidateBodyFields(body *pullRequestMergeCandidateBody, maxByte
 // fits() holds with *field = cut(original, n), found by binary search (the
 // marshalled size is non-decreasing in n, and escape expansion is too
 // non-uniform to predict from raw lengths). It reports whether the body now
-// fits; when even the empty field does not fit it leaves *field empty and
-// reports false so the caller moves to the next rung.
+// fits. If even cut(original, 0) is too large, leave that minimum (possibly
+// a fixed prefix) in place and move to the next rung.
 func shrinkMergeCandidateText(field *string, cut func(string, int) string, fits func() bool) bool {
 	original := *field
-	*field = ""
+	*field = cut(original, 0)
 	if original == "" || !fits() {
 		return false
 	}
@@ -4700,7 +4721,7 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		// Merge-candidate verify report (ADR-090 D3): the verified head plus
 		// the result. The reason keeps its HEAD (it names the cause first),
 		// the output its TAIL (the end names the failure) and the failure
-		// excerpt its HEAD (the earliest failures first, #4250); all are
+		// excerpt its HEAD (optional path, then earliest failures). All are
 		// raw-bounded, then the marshalled body is budgeted below so it stays
 		// under MaxPullRequestReportBytes whatever the verify command printed.
 		reason := args.MergeCandidateReason

@@ -195,14 +195,20 @@ var ensureMergeCandidateDiffBase = gitops.EnsureCommit
 // gitIsAncestor (`git merge-base --is-ancestor`).
 var mergeCandidateIsAncestor = gitIsAncestor
 
+// Size evictions only. Age cleanup and files removed by peers earn no credit.
+type verifyOutputPruned struct {
+	files int
+	bytes int64
+}
+
 // Linux and Darwin install the directory-relative implementation at init.
 var (
 	verifyOutputBase string
 	saveVerifyOutput = verifyOutputUnavailable
 )
 
-func verifyOutputUnavailable(_, _ string) (path string, writeErr, cleanupErr error) {
-	return "", errors.New("verify output store unavailable"), nil
+func verifyOutputUnavailable(_, _ string) (path string, pruned verifyOutputPruned, writeErr, cleanupErr error) {
+	return "", pruned, errors.New("verify output store unavailable"), nil
 }
 
 func shouldSaveVerifyOutput(result string, event agent.Event, disp gateDisposition) bool {
@@ -396,7 +402,13 @@ func mergeCandidateVerify(ctx context.Context, cfg config, req mergeCandidateVer
 	var path string
 	if shouldSaveVerifyOutput(result, event, disp) {
 		var writeErr, cleanupErr error
-		path, writeErr, cleanupErr = saveVerifyOutput(verifyOutputBase, ev.redacted)
+		var pruned verifyOutputPruned
+		path, pruned, writeErr, cleanupErr = saveVerifyOutput(verifyOutputBase, ev.redacted)
+		if pruned.files > 0 {
+			logEvent(logSink, "merge_candidate_verify_output_size_pruned", map[string]string{
+				"head_sha": tip, "files_deleted": fmt.Sprint(pruned.files), "bytes_freed": fmt.Sprint(pruned.bytes),
+			})
+		}
 		if cleanupErr != nil {
 			logVerifyOutputError(logSink, "merge_candidate_verify_output_cleanup_failed", tip, cleanupErr)
 		}
@@ -474,8 +486,8 @@ type mergeCandidateOutputEvidence struct {
 //
 //   - tail: its last upload.MaxMergeCandidateOutputTailBytes bytes;
 //   - failures (#4250): failureSignalExcerpt over the WHOLE redacted output,
-//     bounded to upload.MaxMergeCandidateFailuresBytes, so a FAIL in an early
-//     module (backend runs first) that scrolled out of the tail still ships.
+//     sharing upload.MaxMergeCandidateFailuresBytes with the saved path.
+//     Early failures can survive even after scrolling out of the tail.
 //     Its signal set includes a shell / Python harness's column-0 `FAIL: `
 //     row (#5529), so a harness-only red pass is no longer empty;
 //   - summary (#4250 approval condition C2): parseVerifyFailures over the same
