@@ -25,24 +25,113 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
+// Keep the returned pair intact, including any deferred rollback error.
+// A driver publishes this once. Cleanup may run after a failed live witness,
+// so it must never consult a partially populated trial.
+type trialCompletion struct {
+	outcome outcome
+	err     error
+	clock   string
+}
+
+func (c trialCompletion) String() string {
+	return fmt.Sprintf("outcome=%s error=%v%s", c.outcome, c.err, c.clock)
+}
+
+// After the first sample, budget.mu serializes reads by owner and watchdog.
+// A failed budget takes no more samples. Report monotonic offsets from the
+// first instant since Go does not expose an absolute monotonic timestamp.
+type trialClock struct {
+	read       func() clockSample
+	prev, last clockSample
+}
+
+func (c *trialClock) start(ctx context.Context, v attempt) *budget {
+	return startBudgetWithClock(ctx, v, func() clockSample {
+		now := c.read()
+		c.prev, c.last = c.last, now
+		return now
+	})
+}
+
+// Keep scripted advances inside the same recorder as ordinary reads.
+func (c *trialClock) atElapsed(b *budget, elapsed time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.evidence.Started.Add(elapsed)
+	c.read = func() clockSample { return clockSample{certain: true, instant: now, wall: now.Round(0)} }
+}
+
+func (c *trialClock) diagnostic(b *budget) string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !errors.Is(b.failure, errClock) {
+		return ""
+	}
+	sample := func(s clockSample) string {
+		return fmt.Sprintf("wall=%+dns monotonic=%+dns certain=%t", s.wall.UnixNano(), s.instant.Sub(b.evidence.Started).Nanoseconds(), s.certain)
+	}
+	return fmt.Sprintf(" previous=(%s) current=(%s) delta=(wall=%+dns monotonic=%+dns)",
+		sample(c.prev), sample(c.last), c.last.wall.Sub(c.prev.wall).Nanoseconds(), c.last.instant.Sub(c.prev.instant).Nanoseconds())
+}
+
+// As in trialBudget, synctest supplies one virtual clock for both domains.
+func virtualReading() clockSample {
+	now := time.Now()
+	return clockSample{certain: true, instant: now, wall: now}
+}
+
+func lastQuery(queries []string) string {
+	if len(queries) == 0 {
+		return ""
+	}
+	return queries[len(queries)-1]
+}
+
+// Treat a missing deadline like the zero deadline recorded for an
+// unbounded context. Never index a trace on the strength of its SQL alone.
+func (p *sessionProbe) deadlineAt(i int) time.Time {
+	if i < 0 || i >= len(p.deadlines) {
+		return time.Time{}
+	}
+	return p.deadlines[i]
+}
+
+type traceReporter interface {
+	Helper()
+	Fatalf(string, ...any)
+}
+
 // Keep all wiring local to a single call, including the external ledger,
 // transport counters and independent witness of the connected backend.
 type driverTrial struct {
 	*claimFixture
 	sessionProbe
-	driver   driver
-	dsn      string
-	b        *budget
-	id       sessionIdentity
-	proofs   int
-	started  time.Time
-	verified func(sessionIdentity, time.Time)
+	completed atomic.Pointer[trialCompletion]
+	clock     trialClock
+	driver    driver
+	dsn       string
+	b         *budget
+	id        sessionIdentity
+	proofs    int
+	started   time.Time
+	verified  func(sessionIdentity, time.Time)
 }
 
 func newDriverTrial(t *testing.T, db *fixture) *driverTrial {
 	t.Helper()
 	_, tip := migrationSource(t)
 	a := &driverTrial{claimFixture: newClaimFixture(t, db, tip), driver: newDriver(), dsn: migrationURL(t, db)}
+	a.clock.read = readClock
+	a.driver.start = a.clock.start
+	t.Cleanup(func() {
+		if done := a.completed.Load(); t.Failed() && done != nil {
+			t.Logf("driver trial %p: %s", a, done)
+		}
+	})
 	a.driver.source = a.src
 	a.driver.sessions = a.factory()
 	a.proof.Owner = a
@@ -74,53 +163,78 @@ func (a *driverTrial) run(ctx context.Context) (result, error) {
 		a.started = a.b.acquisitionEvidence().Started
 		return a.b
 	}
-	return d.run(ctx, a.dsn, a.input, a.proof)
+	r, err := d.run(ctx, a.dsn, a.input, a.proof)
+	a.completed.Store(&trialCompletion{r.Outcome, err, a.clock.diagnostic(a.b)})
+	return r, err
+}
+
+func (a *driverTrial) exitSession(t traceReporter) *ownerSession {
+	t.Helper()
+	if a.b == nil {
+		t.Fatalf("driver returned without a budget: %s", a.completed.Load())
+	}
+	return &ownerSession{budget: a.b, identity: a.id}
 }
 
 func (a *driverTrial) checkExit(t *testing.T, db *fixture, r result, complete bool, commits, rollbacks int) {
 	t.Helper()
-	requireSessionExit(t, db, &ownerSession{budget: a.b, identity: a.id})
+	requireSessionExit(t, db, a.exitSession(t))
 	requireLocks(t, db.reader, a.id.PID)
-	if a.dials.Load() != 1 || a.closes.Load() != 1 || a.auth.claims.Load() != 1 || a.auth.grants.Load() != 1 {
-		t.Fatalf("dials=%d closes=%d claims=%d grants=%d", a.dials.Load(), a.closes.Load(), a.auth.claims.Load(), a.auth.grants.Load())
-	}
+	a.checkCounters(t)
 	ev := r.Acquisition
 	if r.PID == 0 || r.PID != a.id.PID || r.BackendStart.IsZero() || !r.BackendStart.Equal(a.id.BackendStart) ||
 		ev.Started.IsZero() || ev != a.b.acquisitionEvidence() || ev.Complete != complete ||
 		(complete && (ev.Elapsed <= 0 || ev.Elapsed >= min(a.want.Total, a.want.Acquisition))) {
-		t.Fatalf("lost connection or acquisition evidence: pid=%d start=%v acquisition=%+v", r.PID, r.BackendStart, ev)
+		t.Fatalf("lost connection or acquisition evidence: pid=%d start=%v acquisition=%+v, %s", r.PID, r.BackendStart, ev, a.completed.Load())
 	}
 	state, err := a.auth.ledger(nil)
 	stored := state.Consumed[a.want.ObservationID]
 	if err != nil || !stored.Consumed || !stored.Unresolved || stored.Attempt != a.want || state.Last[a.want.Service] != a.want.ObservationID {
-		t.Fatalf("missing durable unresolved consumption: %v", err)
+		t.Fatalf("missing durable unresolved consumption: %v, %s", err, a.completed.Load())
 	}
+	a.checkTerminal(t, ev.Started.Add(a.want.Total), commits, rollbacks)
+}
+
+func (a *driverTrial) checkCounters(t traceReporter) {
+	t.Helper()
+	if a.dials.Load() != 1 || a.closes.Load() != 1 || a.auth.claims.Load() != 1 || a.auth.grants.Load() != 1 {
+		t.Fatalf("dials=%d closes=%d claims=%d grants=%d, %s", a.dials.Load(), a.closes.Load(), a.auth.claims.Load(), a.auth.grants.Load(), a.completed.Load())
+	}
+}
+
+func (a *driverTrial) checkTerminal(t traceReporter, deadline time.Time, commits, rollbacks int) {
+	t.Helper()
 	var sent, undone int
 	for i, q := range a.queries {
 		switch strings.ToUpper(q) {
 		case "COMMIT":
 			sent++
 			if i != len(a.queries)-1 || i < 2 || a.queries[i-2] != installedQuery || a.queries[i-1] != refreshQuery ||
-				a.deadlines[i].IsZero() || a.deadlines[i].After(ev.Started.Add(a.want.Total)) {
-				t.Fatalf("COMMIT must follow bounded final check and be the last call on the original deadline: index=%d of %d", i+1, len(a.queries))
+				a.deadlineAt(i).IsZero() || a.deadlineAt(i).After(deadline) {
+				t.Fatalf("COMMIT must follow bounded final check and be the last call on the original deadline: index=%d of %d, %s", i+1, len(a.queries), a.completed.Load())
 			}
 		case "ROLLBACK":
 			undone++
 		}
 	}
 	if sent != commits || undone != rollbacks {
-		t.Fatalf("COMMIT calls=%d ROLLBACK calls=%d, want %d/%d", sent, undone, commits, rollbacks)
+		t.Fatalf("COMMIT calls=%d ROLLBACK calls=%d, want %d/%d, %s", sent, undone, commits, rollbacks, a.completed.Load())
 	}
 }
 
 func requireOutcome(t *testing.T, r result, err error, want outcome, problem string) {
+	t.Helper()
+	checkOutcome(t, r, err, want, problem)
+}
+
+func checkOutcome(t traceReporter, r result, err error, want outcome, problem string) {
 	t.Helper()
 	got := ""
 	if err != nil {
 		got = err.Error()
 	}
 	if r.Outcome != want || got != problem {
-		t.Fatalf("outcome=%s error=%q, want %s %q", r.Outcome, got, want, problem)
+		t.Fatalf("%s, want %s %q", trialCompletion{outcome: r.Outcome, err: err}, want, problem)
 	}
 }
 
@@ -165,7 +279,7 @@ func TestCutoverAbort(t *testing.T) {
 	r, err := a.run(t.Context())
 
 	if !p.witnessed || slices.Contains(a.queries, permitClocks) || slices.Contains(a.queries, createTracker) {
-		t.Fatal("installation did not stop at completed insert")
+		t.Fatalf("installation did not stop at completed insert: %s", a.completed.Load())
 	}
 	a.checkExit(t, db, r, true, 0, 1)
 	requireOutcome(t, r, err, aborted, "install: cutover observation insert failed")
@@ -252,7 +366,7 @@ func (p *outcomeTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.C
 		case "reply-first":
 			// The transport has supplied the positive reply. Advance only
 			// the reading, keeping timer dispatch frozen until acceptance.
-			atElapsed(a.b, a.want.Total+time.Second)
+			a.clock.atElapsed(a.b, a.want.Total+time.Second)
 		}
 	}
 	return tag, err
@@ -278,7 +392,7 @@ func TestCutoverOutcome(t *testing.T) {
 		a.dsn = "postgres://secret@localhost/"
 		r, err := a.run(t.Context())
 		requireOutcome(t, r, err, refused, "connect: "+errTarget.Error())
-		requireSessionExit(t, db, &ownerSession{budget: a.b})
+		requireSessionExit(t, db, a.exitSession(t))
 		if a.dials.Load() != 0 || len(a.queries) != 0 || r.PID != 0 || r.Acquisition.Started.IsZero() || r.Acquisition.Complete {
 			t.Fatal("invalid target reached a backend or lost the original start")
 		}
@@ -332,7 +446,7 @@ func TestCutoverOutcome(t *testing.T) {
 					if len(a.queries) < 2 || a.queries[len(a.queries)-2] != installedQuery || a.queries[len(a.queries)-1] != refreshQuery {
 						return
 					}
-					atElapsed(a.b, a.want.Total)
+					a.clock.atElapsed(a.b, a.want.Total)
 					select {
 					case <-a.b.done:
 					case <-time.After(timescale.D(5 * time.Second)):
@@ -340,9 +454,7 @@ func TestCutoverOutcome(t *testing.T) {
 					}
 				}
 			case "rollback-failure":
-				a.driver.transaction = func(tx pgx.Tx) pgx.Tx {
-					return &lostRollback{&installProbe{Tx: tx, beforeFinal: func() error { return errors.New("secret") }}}
-				}
+				a.driver.transaction = failRollback
 			default:
 				a.driver.transaction = func(tx pgx.Tx) pgx.Tx {
 					return &installProbe{Tx: tx, beforeFinal: func() error {
@@ -369,13 +481,13 @@ func TestCutoverOutcome(t *testing.T) {
 			}
 			if tracer != nil {
 				if advanced || len(tracer.queries) != 10 || tracer.queries[9] != "rollback" {
-					t.Fatal("continued after partial acquisition")
+					t.Fatalf("continued after partial acquisition: %s", a.completed.Load())
 				}
 				a.queries = tracer.queries
 				a.deadlines = tracer.deadlines
 			}
 			if (tc.name == "startup" && len(a.queries) != 1) || (tc.name == "preflight" && slices.Contains(a.queries, permitObservation)) {
-				t.Fatalf("crossed refused startup or preflight: statements=%d", len(a.queries))
+				t.Fatalf("crossed refused startup or preflight: statements=%d, %s", len(a.queries), a.completed.Load())
 			}
 			a.checkExit(t, db, r, tc.complete, 0, tc.rollbacks)
 			requireOutcome(t, r, err, tc.want, tc.problem)
@@ -431,7 +543,7 @@ func TestCutoverOutcome(t *testing.T) {
 				a.checkExit(t, db, r, true, 1, 0)
 			}
 			if strings.HasSuffix(tc.name, "-first") {
-				a.driver.start = trialBudget
+				a.clock.read = virtualReading
 				a.afterConnect = func() { time.Sleep(timescale.D(time.Second)) }
 				synctest.Test(t, run)
 			} else {
@@ -445,6 +557,10 @@ func TestCutoverOutcome(t *testing.T) {
 			}
 		})
 	}
+}
+
+func failRollback(tx pgx.Tx) pgx.Tx {
+	return &lostRollback{&installProbe{Tx: tx, beforeFinal: func() error { return errors.New("secret") }}}
 }
 
 type lostRollback struct{ pgx.Tx }
@@ -462,7 +578,7 @@ type failRefresh struct {
 }
 
 func (p *failRefresh) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	if sql == refreshQuery && p.a.queries[len(p.a.queries)-1] == installedQuery {
+	if sql == refreshQuery && lastQuery(p.a.queries) == installedQuery {
 		return pgconn.CommandTag{}, errors.New("secret")
 	}
 	return p.Tx.Exec(ctx, sql, args...)
@@ -528,7 +644,7 @@ func TestCutoverAtomic(t *testing.T) {
 	ready, gate := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
 	a.afterQuery = func() {
-		if a.queries[len(a.queries)-1] == installedQuery {
+		if lastQuery(a.queries) == installedQuery {
 			close(ready)
 			select {
 			case <-gate:
@@ -559,7 +675,7 @@ func TestCutoverAtomic(t *testing.T) {
 	select {
 	case <-ready:
 	case <-call.done:
-		t.Fatalf("driver exited before final check: %v", call.err)
+		t.Fatalf("driver exited before final check: %s", a.completed.Load())
 	case <-ctx.Done():
 		t.Fatal("missing final installation check")
 	}
@@ -802,5 +918,119 @@ func checkProtections(t *testing.T, db *fixture, args pgx.NamedArgs) {
 			})
 		}
 		before.requireChanges(t, snapshot(t, db))
+	})
+}
+
+// Stop at the first fatal assertion, just like testing.T. Only intercept
+// this reporter's sentinel so an indexing panic still fails the test.
+type traceFailure struct{ message string }
+
+func (*traceFailure) Helper() {}
+func (f *traceFailure) Fatalf(format string, args ...any) {
+	f.message = fmt.Sprintf(format, args...)
+	panic(f)
+}
+
+func requireDiagnostic(t *testing.T, symptom, pair string, check func(traceReporter)) {
+	t.Helper()
+	f := &traceFailure{}
+	defer func() {
+		if v := recover(); v != nil && v != f {
+			panic(v)
+		}
+		if !strings.Contains(f.message, symptom) || !strings.Contains(f.message, pair) {
+			t.Errorf("diagnostic %q, want both %q and %q", f.message, symptom, pair)
+		}
+	}()
+	check(f)
+	t.Error("expected a fatal assertion")
+}
+
+func TestCutoverTraceDiagnostics(t *testing.T) {
+	t.Run("rollback", func(t *testing.T) {
+		a := newDriverTrial(t, newFixture(t))
+		a.driver.transaction = failRollback
+		r, err := a.run(t.Context())
+		requireOutcome(t, r, err, unknown, "install: cutover final query failed\ncutover rollback unconfirmed")
+		if got := a.completed.Load(); got == nil || got.outcome != r.Outcome || got.err != err || got.clock != "" {
+			t.Fatalf("lost returned outcome or joined error: %v", got)
+		}
+	})
+	t.Run("clock", func(t *testing.T) {
+		a := newDriverTrial(t, newFixture(t))
+		start := time.Now()
+		first := clockSample{instant: start, wall: time.Unix(0, 100), certain: true}
+		second := clockSample{instant: start.Add(3), wall: time.Unix(0, 98), certain: true}
+		next := first
+		a.clock.read = func() clockSample {
+			now := next
+			next = second
+			return now
+		}
+		r, err := a.run(t.Context())
+		requireOutcome(t, r, err, refused, "connect: "+errClock.Error())
+		const want = "outcome=refused error=connect: unreliable cutover clock previous=(wall=+100ns monotonic=+0ns certain=true) current=(wall=+98ns monotonic=+3ns certain=true) delta=(wall=-2ns monotonic=+3ns)"
+		if got := a.completed.Load(); got == nil || got.String() != want {
+			t.Fatalf("clock diagnostic %v, want %s", got, want)
+		}
+	})
+	t.Run("cleanup", checkTrialCleanup)
+	const pair = "outcome=unknown error=preflight: failed\ncutover rollback unconfirmed"
+	err := errors.Join(errors.New("preflight: failed"), errors.New("cutover rollback unconfirmed"))
+	now := time.Now()
+	a := &driverTrial{claimFixture: &claimFixture{auth: &testAuthority{}}}
+	a.completed.Store(&trialCompletion{outcome: unknown, err: err})
+	for _, tc := range []struct {
+		name, second, symptom string
+		deadlines             []time.Time
+	}{
+		{"short", refreshQuery, "stopped after 2 statements", []time.Time{now, now}},
+		{"wrong", "unexpected", "unexpected or unbounded statement 2", []time.Time{now, now}},
+		{"missing", refreshQuery, "unexpected or unbounded statement 2", []time.Time{now}},
+		{"zero", refreshQuery, "unexpected or unbounded statement 2", []time.Time{now, {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a.queries, a.deadlines = []string{sessionQuery, tc.second}, tc.deadlines
+			requireDiagnostic(t, tc.symptom, pair, func(f traceReporter) { refusalTrace(f, a, journalLock, sessionQuery) })
+		})
+	}
+	t.Run("exit", func(t *testing.T) {
+		requireDiagnostic(t, "without a budget", pair, func(f traceReporter) { a.exitSession(f) })
+		requireDiagnostic(t, "dials=0", pair, a.checkCounters)
+	})
+	t.Run("empty-trace", func(t *testing.T) {
+		var p sessionProbe
+		if lastQuery(p.queries) != "" || !p.deadlineAt(0).IsZero() || !p.deadlineAt(-1).IsZero() {
+			t.Fatal("empty trace supplied a statement or deadline")
+		}
+	})
+	t.Run("terminal", func(t *testing.T) {
+		a.queries = []string{"COMMIT", "rollback"}
+		requireDiagnostic(t, "COMMIT must follow", pair, func(f traceReporter) { a.checkTerminal(f, now, 1, 1) })
+		a.queries = []string{installedQuery, refreshQuery, "COMMIT"}
+		a.deadlines = []time.Time{now, now}
+		requireDiagnostic(t, "COMMIT must follow", pair, func(f traceReporter) { a.checkTerminal(f, now, 1, 0) })
+		a.deadlines = append(a.deadlines, now)
+		requireDiagnostic(t, "COMMIT calls=1 ROLLBACK calls=0", pair, func(f traceReporter) { a.checkTerminal(f, now, 0, 1) })
+	})
+	t.Run("outcome", func(t *testing.T) {
+		requireDiagnostic(t, "want aborted", pair, func(f traceReporter) {
+			checkOutcome(f, result{Outcome: unknown}, err, aborted, err.Error())
+		})
+		requireDiagnostic(t, "want committed", "outcome=committed error=<nil>", func(f traceReporter) {
+			checkOutcome(f, result{Outcome: committed}, nil, committed, "expected error")
+		})
+	})
+	t.Run("install", func(t *testing.T) {
+		owner := &lockTrial{s: &ownerSession{}}
+		probe := &sessionProbe{queries: []string{refreshQuery, permitObservation}, deadlines: []time.Time{now}}
+		owner.recordInstall(errors.New("insert failed"))
+		requireDiagnostic(t, "unbounded installation operation 1", "outcome=install-failed error=insert failed", func(f traceReporter) {
+			requireInstallTrace(f, probe, 0, installedQuery, owner.installation)
+		})
+		owner.recordInstall(nil)
+		requireDiagnostic(t, "missing installation trace", "outcome=install-succeeded error=<nil>", func(f traceReporter) {
+			requireInstallTrace(f, probe, 3, installedQuery, owner.installation)
+		})
 	})
 }
