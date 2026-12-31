@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -970,6 +971,9 @@ func TestComparePatch(t *testing.T) {
 	if res.HeadSHA != "headsha" {
 		t.Errorf("HeadSHA = %q, want headsha", res.HeadSHA)
 	}
+	if res.FilesComplete {
+		t.Error("FilesComplete = true for timed-out comparison")
+	}
 	if !res.Truncated || res.TruncationReason == "" {
 		t.Errorf("Truncated=%v reason=%q, want a compare_timeout truncation", res.Truncated, res.TruncationReason)
 	}
@@ -1006,6 +1010,126 @@ func TestComparePatch(t *testing.T) {
 	// A file with no diff body (the deletion here) contributes no patch hunk.
 	if strings.Contains(res.Patch, "gone.go") {
 		t.Errorf("patch should omit a file with no diff body:\n%s", res.Patch)
+	}
+}
+
+func TestComparePatch_FilesComplete(t *testing.T) {
+	const (
+		ahead   = `{"commit":{"id":"head"},"commits":[{"id":"head"}]`
+		success = ahead + `,"compare_timeout":false`
+		rename  = `{"old_path":"old","new_path":"new","renamed_file":true,"diff":"@@ -1 +1 @@\n-x\n+y"}`
+		patch   = "diff --git a/old b/new\n@@ -1 +1 @@\n-x\n+y\n"
+		self    = "gitlab.example.org"
+	)
+	compare := func(t *testing.T, host, body string) *forge.ComparePatchResult {
+		t.Helper()
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/v4/projects/5/repository/compare", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, body)
+		})
+		// Choose the opposite deployment default to catch a limit derived
+		// from anything except the resolved installation.
+		base := "https://" + self
+		if host == self {
+			base = "https://gitlab.com"
+		}
+		f := forgegitlab.New(base, staticToken{}, forgegitlab.WithHTTPClient(&muxDoer{
+			t: t, mux: mux, wantScheme: "https", wantHost: host,
+		}), forgegitlab.WithResolveBaseURL(func(context.Context, string) (string, error) {
+			return "https://" + host + "/", nil
+		}))
+		got, err := f.ComparePatch(context.Background(), gitlabScope("5"), forge.RepoRef{}, "main", "run/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	check := func(t *testing.T, got *forge.ComparePatchResult, complete bool, head, reason string) {
+		t.Helper()
+		if got.FilesComplete != complete {
+			t.Errorf("FilesComplete = %v, want %v (check forge/README.md)", got.FilesComplete, complete)
+		}
+		if got.HeadSHA != head || got.CommitsTruncated {
+			t.Errorf("HeadSHA = %q, CommitsTruncated = %v, want %q, false", got.HeadSHA, got.CommitsTruncated, head)
+		}
+		if got.Truncated != (reason != "") || got.TruncationReason != reason {
+			t.Errorf("Truncated = %v, reason = %q, want %v, %q", got.Truncated, got.TruncationReason, reason != "", reason)
+		}
+	}
+	renamed := []forge.ComparePatchFile{{Path: "new", PreviousPath: "old", Status: "renamed"}}
+	modified := []forge.ComparePatchFile{{Path: "a", Status: "modified"}}
+	withRename := `,"diffs":[` + rename + `]}`
+	for _, tc := range []struct {
+		name, body   string
+		files        []forge.ComparePatchFile
+		patch        string
+		complete     bool
+		head, reason string
+	}{
+		{"complete", success + withRename, renamed, patch, true, "head", ""},
+		{"complete_list_omitted_patch_body", success + `,"diffs":[` + rename + `,{"new_path":"a"}]}`,
+			[]forge.ComparePatchFile{renamed[0], modified[0]}, patch, false, "head", ""},
+		{"timeout", ahead + `,"compare_timeout":true` + withRename, renamed, patch, false, "head", "gitlab compare_timeout: the diff was capped server-side"},
+		{"missing_timeout", ahead + withRename, renamed, patch, false, "head", ""},
+		{"null_timeout", ahead + `,"compare_timeout":null` + withRename, renamed, patch, false, "head", ""},
+		{"collapsed", success + `,"diffs":[{"collapsed":true,` + rename[1:] + `]}`, renamed, patch, false, "head", ""},
+		{"too_large", success + `,"diffs":[{"too_large":true,` + rename[1:] + `]}`, renamed, patch, false, "head", ""},
+		{"omitted_diff", success + `,"diffs":[{"new_path":"a"}]}`, modified, "", false, "head", ""},
+		{"null_diff", success + `,"diffs":[{"new_path":"a","diff":null}]}`, modified, "", false, "head", ""},
+		{"empty_diff", success + `,"diffs":[{"new_path":"a","diff":""}]}`, modified, "", false, "head", ""},
+		{"pure_rename", success + `,"diffs":[{"old_path":"old","new_path":"new","renamed_file":true,"diff":""}]}`, renamed, "", false, "head", ""},
+		{"missing_diffs", success + `}`, nil, "", false, "head", ""},
+		{"null_diffs", success + `,"diffs":null}`, nil, "", false, "head", ""},
+		{"empty_diffs", success + `,"diffs":[]}`, nil, "", true, "head", ""},
+		{"target_contains_head", `{"commit":null,"commits":[],"compare_timeout":false,"diffs":[]}`, nil, "", true, "", ""},
+		{"blank_path", success + `,"diffs":[{"new_path":" ","diff":"+x"}]}`,
+			[]forge.ComparePatchFile{{Path: " ", Status: "modified"}}, "diff --git a/ b/ \n+x\n", false, "head", ""},
+		{"deleted_old_path", success + `,"diffs":[{"old_path":"gone","deleted_file":true,"diff":"-x"}]}`,
+			[]forge.ComparePatchFile{{Path: "gone", Status: "removed"}}, "diff --git a/gone b/\n-x\n", true, "head", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := compare(t, self, tc.body)
+			check(t, got, tc.complete, tc.head, tc.reason)
+			if !slices.Equal(got.Files, tc.files) || got.Patch != tc.patch {
+				t.Errorf("Files = %+v, Patch = %q, want %+v, %q", got.Files, got.Patch, tc.files, tc.patch)
+			}
+		})
+	}
+	t.Run("display_omission", func(t *testing.T) {
+		got := compare(t, self, success+withRename)
+		if got.Patch != patch {
+			t.Fatalf("expected a visible hunk before display omission, got %q", got.Patch)
+		}
+		got.Patch = ""
+		if !got.FilesComplete || !slices.Equal(got.Files, renamed) {
+			t.Errorf("display omission lost proven inventory: %+v", got)
+		}
+	})
+	for _, tc := range []struct {
+		name, host string
+		count      int
+		complete   bool
+	}{
+		{"self_managed_below_limit", self, 999, true},
+		{"self_managed_at_limit", self, 1000, false},
+		{"dotcom_below_limit", "gitlab.com", 2999, true},
+		{"dotcom_at_limit", "gitlab.com", 3000, false},
+		{"dotcom_default_port", "gitlab.com:443", 1000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []string{rename}
+			files := []forge.ComparePatchFile{renamed[0]}
+			for i := 1; i < tc.count; i++ {
+				path := "f" + strconv.Itoa(i)
+				rows = append(rows, `{"old_path":"`+path+`","new_path":"`+path+`","diff":"@@ -1 +1 @@\n-x\n+y"}`)
+				files = append(files, forge.ComparePatchFile{Path: path, Status: "modified"})
+			}
+			got := compare(t, tc.host, success+`,"diffs":[`+strings.Join(rows, ",")+`]}`)
+			check(t, got, tc.complete, "head", "")
+			if !slices.Equal(got.Files, files) || strings.Count(got.Patch, "diff --git ") != tc.count {
+				t.Errorf("want all %d rows with hunks, got %d rows and %d hunks", tc.count, len(got.Files), strings.Count(got.Patch, "diff --git "))
+			}
+		})
 	}
 }
 

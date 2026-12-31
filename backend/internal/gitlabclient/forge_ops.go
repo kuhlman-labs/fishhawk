@@ -146,6 +146,8 @@ type CompareDiff struct {
 	NewFile     bool   `json:"new_file"`
 	RenamedFile bool   `json:"renamed_file"`
 	DeletedFile bool   `json:"deleted_file"`
+	Collapsed   bool   `json:"collapsed"`
+	TooLarge    bool   `json:"too_large"`
 	Diff        string `json:"diff"`
 }
 
@@ -157,8 +159,10 @@ type Comparison struct {
 	Commit         *Commit       `json:"commit"`
 	Commits        []Commit      `json:"commits"`
 	Diffs          []CompareDiff `json:"diffs"`
-	CompareTimeout bool          `json:"compare_timeout"`
+	CompareTimeout *bool         `json:"compare_timeout"` // nil when absent or null
 	CompareSameRef bool          `json:"compare_same_ref"`
+	// DiffFileLimit is the local ceiling for the resolved installation.
+	DiffFileLimit int `json:"-"`
 }
 
 // ProjectInfo is the subset of a GET /projects/:id response the adapter
@@ -849,6 +853,11 @@ func (c *Client) Compare(ctx context.Context, projectID int, from, to string, st
 	var out Comparison
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("gitlabclient: decode compare: %w", err)
+	}
+	// Use the self-managed default unless this client resolved to GitLab.com.
+	out.DiffFileLimit = 1000
+	if strings.EqualFold(c.baseURL, "https://gitlab.com") || strings.EqualFold(c.baseURL, "https://gitlab.com:443") {
+		out.DiffFileLimit = 3000
 	}
 	return &out, nil
 }

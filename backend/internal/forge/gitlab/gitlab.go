@@ -796,6 +796,9 @@ func (f *Forge) ComparePatch(ctx context.Context, scope forge.CredentialScope, _
 	if cmp.Commit != nil {
 		res.HeadSHA = cmp.Commit.ID
 	}
+	// A missing timeout flag cannot establish a complete comparison.
+	res.FilesComplete = cmp.CompareTimeout != nil && !*cmp.CompareTimeout &&
+		cmp.Diffs != nil && len(cmp.Diffs) < cmp.DiffFileLimit
 	var patch strings.Builder
 	res.Files = make([]forge.ComparePatchFile, 0, len(cmp.Diffs))
 	for i := range cmp.Diffs {
@@ -803,6 +806,11 @@ func (f *Forge) ComparePatch(ctx context.Context, scope forge.CredentialScope, _
 		file := forge.ComparePatchFile{
 			Path:   changedPath(d),
 			Status: diffStatus(d),
+		}
+		// Even a legitimate bodyless rename is indistinguishable from
+		// an omitted diff. Keep all reported rows and any visible hunks.
+		if strings.TrimSpace(file.Path) == "" || d.Collapsed || d.TooLarge || d.Diff == "" {
+			res.FilesComplete = false
 		}
 		// A renamed_file entry's old_path is the rename SOURCE; on every
 		// other entry old_path equals new_path (or is the deletion's only
@@ -820,7 +828,7 @@ func (f *Forge) ComparePatch(ctx context.Context, scope forge.CredentialScope, _
 		}
 	}
 	res.Patch = patch.String()
-	if cmp.CompareTimeout {
+	if cmp.CompareTimeout != nil && *cmp.CompareTimeout {
 		res.Truncated = true
 		res.TruncationReason = "gitlab compare_timeout: the diff was capped server-side"
 	}

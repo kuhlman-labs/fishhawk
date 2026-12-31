@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1085,11 +1086,52 @@ func TestCompare_RequestShapeAndResult(t *testing.T) {
 	if cmp.Commit == nil || cmp.Commit.ID != "headsha" {
 		t.Errorf("commit = %+v", cmp.Commit)
 	}
-	if len(cmp.Diffs) != 1 || cmp.Diffs[0].NewPath != "a.go" {
+	if len(cmp.Diffs) != 1 || cmp.Diffs[0].OldPath != "a.go" || cmp.Diffs[0].NewPath != "a.go" {
 		t.Errorf("diffs = %+v", cmp.Diffs)
 	}
-	if cmp.CompareTimeout {
-		t.Error("compare_timeout = true, want false")
+	if cmp.CompareTimeout == nil || *cmp.CompareTimeout {
+		t.Error("want explicit compare_timeout=false")
+	}
+}
+
+func TestCompare_DiffMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, timeout string
+	}{
+		{"missing_timeout", ""},
+		{"null_timeout", `"compare_timeout":null,`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := clientWith(t, func(*opRequest) (*http.Response, error) {
+				return jsonResponse(http.StatusOK, `{`+tc.timeout+`
+					"DiffFileLimit":9000,
+					"diffs":[
+						{"old_path":"old","new_path":"new","renamed_file":true,"collapsed":true,"diff":"+a"},
+						{"new_path":"big","too_large":true,"diff":"+b"}
+					]}`), nil
+			})
+			cmp, err := c.Compare(context.Background(), 42, "main", "run/x", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cmp.CompareTimeout != nil {
+				t.Errorf("compare_timeout = %v, want unknown", *cmp.CompareTimeout)
+			}
+			want := []CompareDiff{
+				{OldPath: "old", NewPath: "new", RenamedFile: true, Collapsed: true, Diff: "+a"},
+				{NewPath: "big", TooLarge: true, Diff: "+b"},
+			}
+			if !slices.Equal(cmp.Diffs, want) {
+				t.Errorf("diffs = %+v, want %+v", cmp.Diffs, want)
+			}
+			data, err := json.Marshal(cmp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cmp.DiffFileLimit != 1000 || strings.Contains(string(data), "DiffFileLimit") {
+				t.Errorf("want a local-only self-managed limit of 1000, got %d, JSON %s", cmp.DiffFileLimit, data)
+			}
+		})
 	}
 }
 
@@ -1101,7 +1143,7 @@ func TestCompare_TimeoutFlagDecoded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compare: %v", err)
 	}
-	if !cmp.CompareTimeout {
+	if cmp.CompareTimeout == nil || !*cmp.CompareTimeout {
 		t.Error("compare_timeout = false, want true (adapter maps to Truncated)")
 	}
 }
