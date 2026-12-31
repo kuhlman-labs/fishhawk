@@ -1165,9 +1165,10 @@ func checkCallbackProof(t *testing.T, pool *pgxpool.Pool, accountID uuid.UUID, s
 	var grantHost *string
 	var grantUserID *int64
 	if err := pool.QueryRow(t.Context(), `SELECT s.forge_host,m.forge_host,m.forge_user_id
-		FROM sessions s JOIN account_members m ON m.account_id=s.account_id
+		FROM sessions s JOIN account_members m ON m.account_id=s.account_id AND m.id=s.admitted_grant_id
+		AND m.provider || ':' || m.member_ref = s.forge_subject
 		WHERE s.account_id=$1 AND s.forge_subject=$2 AND s.forge_user_id=$3`, accountID, subject, id).Scan(&sessionHost, &grantHost, &grantUserID); err != nil {
-		t.Fatalf("read session observation and grant: %v", err)
+		t.Fatalf("read session observation and linked grant: %v", err)
 	}
 	if bound {
 		if grantHost == nil || *grantHost != sessionHost || grantUserID == nil || *grantUserID != id {
@@ -2108,9 +2109,10 @@ func TestForgeCallbackSessionIdentity_Postgres(t *testing.T) {
 			if _, err := pool.Exec(ctx, `INSERT INTO accounts (id,provider,account_key) VALUES ($1,$2,'acme')`, acct, provider); err != nil {
 				t.Fatal(err)
 			}
+			grantID := uuid.New()
 			if name != "denied-membership" {
 				if _, err := pool.Exec(ctx, `INSERT INTO account_members (id,account_id,provider,member_ref,origin,role)
-					VALUES (gen_random_uuid(),$1,$2,'alice','invited','member')`, acct, provider); err != nil {
+					VALUES ($3,$1,$2,'alice','invited','member')`, acct, provider, grantID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -2254,8 +2256,9 @@ func TestForgeCallbackSessionIdentity_Postgres(t *testing.T) {
 				var subject, host *string
 				var id *int64
 				var uid, sid uuid.UUID
-				if err := read.QueryRow(ctx, `SELECT forge_subject,forge_host,forge_user_id,user_id,id FROM sessions WHERE token_hash=$1 AND account_id=$2`, hash, acct).Scan(&subject, &host, &id, &uid, &sid); err != nil {
-					t.Fatalf("session hash or account binding: %v", err)
+				if err := read.QueryRow(ctx, `SELECT forge_subject,forge_host,forge_user_id,user_id,id FROM sessions
+					WHERE token_hash=$1 AND account_id=$2 AND admitted_grant_id=$3`, hash, acct, grantID).Scan(&subject, &host, &id, &uid, &sid); err != nil {
+					t.Fatalf("session hash, account or grant binding: %v", err)
 				}
 				var want identity.ForgeUser
 				if verified {
