@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -571,5 +575,68 @@ func TestProgressTee_SlowPhaseReportsAreNotChargedToGateBudget(t *testing.T) {
 				t.Errorf("stage_progress_report_failed lines = %d, want %d", got, wantFailures)
 			}
 		})
+	}
+}
+
+func TestProgressTee_Signer(t *testing.T) {
+	var sink syncBuf
+	type report struct {
+		Event     string `json:"last_event"`
+		Turns     int    `json:"turns_this_attempt"`
+		Tokens    int    `json:"tokens_this_attempt"`
+		Verifying bool   `json:"gate_verifying"`
+		Remaining int    `json:"gate_remaining_seconds"`
+	}
+	wire := make(chan report, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body report
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer fhm_refreshed_"+itoa(len(wire)+1) {
+			t.Errorf("bearer %q", got)
+		}
+		wire <- body
+		if body.Event == "outage" {
+			w.WriteHeader(503)
+		}
+	}))
+	defer server.Close()
+	client := &upload.Client{BaseURL: server.URL, HTTP: server.Client()}
+	clock, mc := newTestPhaseClock(time.Hour, time.Minute)
+	tee := newProgressTee(&sink, client, "run", "stage", "old", &sink)
+	tee.tokens, _ = newExpiredTokenSource()
+	tee.phases, tee.now = clock, mc.now
+	clock.report = tee.reportPhase
+	_, _ = tee.Write([]byte(testHeartbeat))
+	clock.beginGate()
+	s := newSignerWait(tee, nil)
+	s.probe = func(context.Context, config, time.Duration) signerResult { return signerUnavailable }
+	s.beforeVerify(t.Context(), config{})
+	clock.startVerify()
+	mc.advance(time.Second)
+	clock.endVerify()
+	s.afterVerify()
+	mc.advance(time.Minute)
+	s.status(signerWaiting, true)
+	if !tee.acknowledged().Equal(mc.now()) {
+		t.Fatal("wait report not acknowledged")
+	}
+	mc.advance(time.Minute)
+	s.status("outage", true)
+	if mc.now().Sub(tee.acknowledged()) != time.Minute || !strings.Contains(sink.String(), "stage_progress_report_failed") {
+		t.Fatal("failed POST refreshed progress or lost diagnostic")
+	}
+	const warning = "Signer unavailable before verification. Unlock or restart the signer."
+	var events []string
+	for len(wire) > 0 {
+		r := <-wire
+		if r.Turns != 9 || r.Tokens != 13402 || r.Verifying != (len(events) == 3) || (len(events) >= 4 && r.Remaining != 1019) {
+			t.Fatalf("report %d: %+v", len(events), r)
+		}
+		events = append(events, r.Event)
+	}
+	if !slices.Equal(events, []string{"assistant", "gate", warning, warning, warning, "gate", "Waiting for the commit signer. Unlock or restart the signer.", "outage"}) {
+		t.Fatalf("server received %q", events)
 	}
 }

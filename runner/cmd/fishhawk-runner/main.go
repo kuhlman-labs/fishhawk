@@ -1459,6 +1459,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		tee.tokens = cfg.mcpTokens
 		tee.phases = phaseClock
 		phaseClock.report = tee.reportPhase
+		if stageType == "implement" && cfg.uploadTrace && cfg.verifyCmd != "" && !cfg.noPR {
+			cfg.signer = newSignerWait(tee, client)
+		}
 		inv.ProgressSink = tee
 	})
 	if stageType != "implement" {
@@ -3249,6 +3252,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 	}
 
+	cfg.signer.afterVerify()
+
 	// Unused approved mid-stage grant (#3390). An operator APPROVED a scope
 	// amendment for this stage, the fold put its paths into cfg.scopeFiles,
 	// and yet the agent never touched the granted file — run faf4cf76's shape,
@@ -4365,6 +4370,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 						prErr = rerr
 					}
 				}
+			}
+			cancelledWait := cfg.signer != nil && cfg.signer.waited && ctx.Err() != nil && errors.Is(prErr, ctx.Err())
+			if errors.Is(prErr, errSignerCancelled) || cancelledWait {
+				stop() // use the ordinary runner_cancelled terminator and retain the verify pin
+				return exitCancelled
 			}
 			if err := prErr; err != nil {
 				res.OK = false
@@ -6758,6 +6768,8 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 			break
 		}
 
+		cfg.signer.beforeVerify(ctx, *cfg)
+
 		// (b) Resolve the throwaway commit's SHA. HEAD has now moved, so any undo
 		// failure from here on is FATAL (see (d)).
 		headSHA, err := verifyGateRevParseHEADFn(ctx, repoDir)
@@ -7847,6 +7859,8 @@ func runVerifyGateCommittedImpl(ctx context.Context, cfg config, logSink io.Writ
 		}
 		return []agent.Event{verifyRunEvent(cfg.verifyCmd, "", "", 0, "no scope-only changes to gate", "skipped")}, "", nil
 	}
+
+	cfg.signer.beforeVerify(ctx, cfg)
 
 	// (c) Resolve the throwaway commit's SHA. HEAD has now moved, so any undo
 	// failure from here on is FATAL (see (e)).
@@ -11687,6 +11701,12 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 		return nil
 	}
 
+	if verifiedTreeSHA != "" {
+		if err := cfg.signer.beforeMint(ctx, cfg, issued); err != nil {
+			return err
+		}
+	}
+
 	// Always mint a fresh App installation token at this point in
 	// the stage, even if the auth pre-step's OIDC-minted token is
 	// available via FISHHAWK_GITHUB_TOKEN. App tokens have a ~1-hour
@@ -11699,15 +11719,16 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 	// post-verify refresh below is what makes it fresh right when
 	// it needs to push (#3443).
 	//
-	// Audit gets three `installation_token_issued` events per
+	// The baseline path has three `installation_token_issued` events per
 	// implement stage: the OIDC one at workflow start (used by
 	// actions/checkout), the Ed25519 one here, and the Ed25519
 	// post-verify refresh below (#3443, used by the lease ls-remote +
 	// push + PR). All attribute to the App; auth_method on each entry
-	// identifies which path served. (#201.)
+	// identifies which path served. An uncertain final run read after a
+	// signer wait discards this mint and requires a new one. (#201, #6695)
 	//
 	// MINTING HERE IS NOT SUFFICIENT — two layers close the gap. This mint
-	// is at the TOP of the function, but every authenticated write happens
+	// follows any signer wait, but every authenticated write happens
 	// far below, AFTER CommitAndPush's VerifyCommit hook — the committed-tree
 	// gate plus, on verified_tree_mismatch, the FULL pushed-tree re-verify —
 	// which can hold the token for 25-30 minutes. The backend cache only
@@ -12573,6 +12594,10 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 	remoteURL, err := remoteURLFor(cfg, owner, repoName)
 	if err != nil {
 		return fmt.Errorf("upload: resolve push remote: %w", err)
+	}
+
+	if err := cfg.signer.beforeCommit(ctx, cfg, issued, remintImplementToken, &token, &tokenHeldSince); err != nil {
+		return err
 	}
 
 	// Stage-end sweep of this stage's pre-commit snapshot ref
