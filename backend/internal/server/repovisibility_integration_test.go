@@ -26,14 +26,16 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	authpkg "github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
-	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/refinement"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/repoacl"
 	runpkg "github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -80,23 +82,12 @@ type visibilityFixture struct {
 func newVisibilityFixture(t *testing.T) *visibilityFixture {
 	t.Helper()
 	ctx := context.Background()
-	pool := pgtest.NewPool(t)
-
-	accountID := uuid.New()
-	if _, err := pool.Exec(ctx,
-		`INSERT INTO accounts (id, account_key, provider) VALUES ($1, 'acme', 'github')`,
-		accountID); err != nil {
-		t.Fatalf("insert account: %v", err)
-	}
-	// alice is a plain member (filtered); bob is a workspace admin (bypass).
-	for _, m := range []struct{ ref, role string }{{"alice", "member"}, {"bob", "admin"}} {
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO account_members (id, account_id, provider, member_ref, origin, role)
-			 VALUES ($1, $2, 'github', $3, 'invited', $4)`,
-			uuid.New(), accountID, m.ref, m.role); err != nil {
-			t.Fatalf("insert member %s: %v", m.ref, err)
-		}
-	}
+	// The paired TLS callback supplies the real admission links. Alice is
+	// filtered and Bob bypasses the mirror through his own admin grant.
+	browser := newCaptainHTTP(t)
+	pool, accountID := browser.pool, browser.account
+	roleExec(t, browser, "UPDATE accounts SET account_key='acme' WHERE id=$1", accountID)
+	roleExec(t, browser, "UPDATE account_members SET role='admin' WHERE member_ref='bob'")
 
 	runRepo := runpkg.NewPostgresRepository(pool)
 	campRepo := campaign.NewPostgresRepository(pool)
@@ -180,24 +171,15 @@ func newVisibilityFixture(t *testing.T) *visibilityFixture {
 		RepoVisibility: repoacl.NewMirror(repoacl.NewPostgresStore(pool), forge, repoacl.DefaultTTL, nil),
 	})
 
-	// Mint one real session per member. The middleware derives
-	// Subject="github:<login>" and AccountID from the session row, which is
-	// exactly what repoFilterFor keys on.
-	signIn := func(githubID int64, login string) *http.Cookie {
-		t.Helper()
-		_, sess, err := authRepo.SignIn(ctx, "github",
-			authpkg.GitHubProfile{ID: githubID, Login: login, Name: login}, accountID)
-		if err != nil {
-			t.Fatalf("sign in %s: %v", login, err)
-		}
-		return &http.Cookie{Name: authpkg.SessionCookieName, Value: sess.PlainText}
+	signIn := func(code string) *http.Cookie {
+		return &http.Cookie{Name: authpkg.SessionCookieName, Value: browser.login(t, code).session}
 	}
 
 	return &visibilityFixture{
 		srv: srv, forge: forge, accountID: accountID,
 		visRun: visRun, hidRun: hidRun,
 		visCamp: visCamp, hidCamp: hidCamp, hidSess: hidSess,
-		alice: signIn(1, "alice"), bob: signIn(2, "bob"),
+		alice: signIn("a"), bob: signIn("b"),
 	}
 }
 
@@ -212,11 +194,7 @@ func (f *visibilityFixture) get(t *testing.T, target string, cookie *http.Cookie
 	return w
 }
 
-// getAs is the ONE case a real cookie cannot express: bearerAuth derives every
-// cookie session's subject as "github:<login>" (there is no GitLab browser
-// sign-in flow yet — seam-first delivery, E44.8), so a cross-forge caller has
-// to be injected and the handler called directly. Everything else above goes
-// through the full chain.
+// getAs injects a cross-forge caller into this GitHub-only fixture.
 func (f *visibilityFixture) getAs(t *testing.T, target string, id Identity, h http.HandlerFunc) *httptest.ResponseRecorder {
 	t.Helper()
 	req := withIdentity(httptest.NewRequest(http.MethodGet, target, nil), id)
@@ -420,4 +398,298 @@ func TestRepoVisibility_Integration_MirrorMemoizesAcrossRequests(t *testing.T) {
 		t.Errorf("forge calls grew %d → %d across requests; the mirrored rows are not being read back",
 			after, f.forge.calls)
 	}
+}
+
+func roleExec(t *testing.T, f *captainHTTP, query string, args ...any) {
+	t.Helper()
+	tag, err := f.pool.Exec(t.Context(), query, args...)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("role fixture %s: %v (%v)", query, err, tag)
+	}
+}
+
+type roleHTTP struct {
+	*captainHTTP
+	runID string
+}
+
+func newRoleHTTP(t *testing.T, role string) *roleHTTP {
+	t.Helper()
+	f := newCaptainHTTP(t)
+	roleExec(t, f, "UPDATE accounts SET account_key='acme' WHERE id=$1", f.account)
+	roleExec(t, f, "UPDATE account_members SET role=$1, forge_host=$2, forge_user_id=71 WHERE member_ref='alice'", role, f.host)
+	runID := uuid.NewString()
+	roleExec(t, f, `INSERT INTO runs (id,account_id,repo,workflow_id,workflow_sha,trigger_source,state,runner_kind)
+		VALUES ($1,$2,$3,'feature_change','sha','cli','succeeded','local')`, runID, f.account, hiddenRepo)
+	f.srv.cfg.RepoProviders = account.NewResolver(accountdb.New(f.pool))
+	f.srv.cfg.RepoVisibility = repoacl.NewMirror(repoacl.NewPostgresStore(f.pool), &fakeForge{}, repoacl.DefaultTTL, nil)
+	f.srv.cfg.AllStopStore = allstop.NewStore(f.pool)
+	return &roleHTTP{captainHTTP: f, runID: runID}
+}
+
+const hiddenStatus = "/v0/all-stop?repo=" + hiddenRepo
+
+// Use the router for reads and the same authentication, CSRF and account
+// wrappers around a harmless write sentinel. Check both status and dispatch.
+func (f *roleHTTP) check(t *testing.T, c captainClient, path string, want int, code string) {
+	t.Helper()
+	h := f.srv.Handler()
+	method := http.MethodGet
+	reached := false
+	write := path == "admin" || path == "member"
+	if write {
+		method = http.MethodPost
+		tier := adminWrite
+		if path == "member" {
+			tier = memberWrite
+		}
+		path = "/v0/runs/" + f.runID + "/sentinel"
+		h = f.srv.bearerAuth(f.srv.cfg.APITokenRepo, nil, f.srv.cfg.AuthRepo)(
+			f.srv.csrf(f.srv.requireRunAccount(tier, nextReached(&reached))))
+	}
+	req := httptest.NewRequest(method, path, nil)
+	req.SetPathValue("run_id", f.runID)
+	if c.session != "" {
+		req.AddCookie(&http.Cookie{Name: authpkg.SessionCookieName, Value: c.session})
+		req.AddCookie(&http.Cookie{Name: CSRFCookieName, Value: c.csrf})
+		req.Header.Set(CSRFHeaderName, c.csrf)
+	}
+	if c.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearer)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var body struct{ Error struct{ Code string } }
+	if code != "" {
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+	}
+	if w.Code != want || body.Error.Code != code || reached != (write && want == 200) {
+		t.Errorf("%s %s = %d %q reached=%t, want %d %q. If the role contract changed, update "+
+			"middleware.go, server.go Config.AccountRoles, fishhawkd/serve.go, server/docs/auth.md and docs/deploy/self-hosted.md",
+			method, path, w.Code, body.Error.Code, reached, want, code)
+	}
+}
+
+func (f *roleHTTP) checkTier(t *testing.T, c captainClient, admin bool) {
+	t.Helper()
+	f.check(t, c, "/v0/auth/me", 200, "")
+	f.check(t, c, "member", 200, "")
+	if admin {
+		f.check(t, c, hiddenStatus, 200, "")
+		f.check(t, c, "admin", 200, "")
+	} else {
+		f.check(t, c, hiddenStatus, 403, "repo_forbidden")
+		f.check(t, c, "admin", 403, "insufficient_role")
+	}
+}
+
+func TestSessionGrantRole_Postgres(t *testing.T) {
+	for _, name := range []string{"legacy-hidden-stop", "observed-legacy", "promote"} {
+		t.Run(name, func(t *testing.T) {
+			role := account.RoleAdmin
+			if name == "promote" {
+				role = account.RoleMember
+			}
+			f := newRoleHTTP(t, role)
+			old := f.login(t, "a")
+			hash, err := authpkg.HashPlaintext(old.session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "legacy-hidden-stop":
+				roleExec(t, f.captainHTTP, `UPDATE sessions SET admitted_grant_id=NULL,
+					forge_host=NULL, forge_subject=NULL, forge_user_id=NULL WHERE token_hash=$1`, hash)
+			case "observed-legacy":
+				// Keep an exact observation on a pre-deploy cookie. Only the
+				// link distinguishes it from a new admin session.
+				roleExec(t, f.captainHTTP, `UPDATE sessions SET admitted_grant_id=NULL
+					WHERE token_hash=$1 AND forge_host=$2 AND forge_subject='github:alice' AND forge_user_id=71`, hash, f.host)
+			case "promote":
+				f.checkTier(t, old, false)
+				roleExec(t, f.captainHTTP, "UPDATE account_members SET role='admin' WHERE member_ref='alice'")
+			}
+			f.checkTier(t, old, false)
+			f.checkTier(t, f.login(t, "a"), true)
+			f.checkTier(t, old, false)
+		})
+	}
+	t.Run("admin-write", func(t *testing.T) {
+		f := newRoleHTTP(t, account.RoleAdmin)
+		c := f.login(t, "a")
+		f.checkTier(t, c, true)
+		f.checkTier(t, f.login(t, "b"), false)
+	})
+	t.Run("linked-unbound", func(t *testing.T) {
+		f := newRoleHTTP(t, account.RoleAdmin)
+		roleExec(t, f.captainHTTP, "UPDATE account_members SET forge_host=NULL,forge_user_id=NULL WHERE member_ref='alice'")
+		f.checkTier(t, f.login(t, "legacy"), true)
+	})
+	t.Run("unwired-roles", func(t *testing.T) {
+		f := newRoleHTTP(t, account.RoleMember)
+		c := f.login(t, "a")
+		f.srv.cfg.AccountRoles = nil
+		f.checkTier(t, c, false)
+	})
+	t.Run("rename", func(t *testing.T) {
+		f := newRoleHTTP(t, account.RoleMember)
+		// The new name is also an admin slot, already live before issuance.
+		roleExec(t, f.captainHTTP, "UPDATE account_members SET role='admin' WHERE member_ref='bob'")
+		c := f.login(t, "a")
+		roleExec(t, f.captainHTTP, "UPDATE users SET github_login='bob' WHERE github_user_id=71")
+		f.checkTier(t, c, false)
+	})
+	t.Run("recycled-login", func(t *testing.T) {
+		f := newRoleHTTP(t, account.RoleAdmin)
+		c := f.login(t, "a")
+		// Keep the exact link and freshness. A different numeric holder
+		// behind the same login invalidates the cookie's verified evidence.
+		roleExec(t, f.captainHTTP, "UPDATE users SET github_user_id=93 WHERE github_login='alice'")
+		f.checkTier(t, c, false)
+	})
+	t.Run("tenant-fault", func(t *testing.T) {
+		for name, value := range map[string]string{"missing": "NULL", "wrong": "gen_random_uuid()"} {
+			t.Run(name, func(t *testing.T) {
+				f := newRoleHTTP(t, account.RoleAdmin)
+				c := f.login(t, "a")
+				f.checkTier(t, c, true)
+				// Limit the broken readback to the role pool. Authentication,
+				// run resolution and the status store all remain healthy.
+				_, err := f.pool.Exec(t.Context(), "CREATE FUNCTION public.current_setting(text,boolean) RETURNS text LANGUAGE SQL AS $$ SELECT "+value+"::text $$")
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg := f.pool.Config()
+				cfg.ConnConfig.RuntimeParams["search_path"] = "public,pg_catalog"
+				pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(pool.Close)
+				f.srv.cfg.AccountRoles = account.NewStore(accountdb.New(pool))
+				f.check(t, c, hiddenStatus, 503, "service_unavailable")
+				f.check(t, c, "admin", 503, "service_unavailable")
+				f.check(t, c, "member", 503, "service_unavailable")
+			})
+		}
+	})
+	t.Run("bearer", func(t *testing.T) {
+		f := newRoleHTTP(t, account.RoleMember)
+		tok, err := f.srv.cfg.APITokenRepo.IssueForAccount(t.Context(), "github:alice", []string{"read:runs"}, f.account.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.srv.cfg.AccountRoles = account.NewStore(nil)
+		c := captainClient{bearer: tok.PlainText}
+		f.check(t, c, hiddenStatus, 200, "")
+		f.check(t, c, "admin", 200, "")
+	})
+	t.Run("cookie-evidence", testRoleCookieEvidence)
+}
+
+func testRoleCookieEvidence(t *testing.T) {
+	f := newRoleHTTP(t, account.RoleAdmin)
+	c := f.login(t, "a")
+	u, sess, err := f.srv.cfg.AuthRepo.Authenticate(t.Context(), c.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := account.CookieEvidence{SessionID: uuid.MustParse(sess.ID), UserID: uuid.MustParse(u.ID), AccountID: f.account,
+		ForgeUser: identity.ForgeUser{Provider: "github", Subject: "github:alice", Host: f.host, UserID: 71}}
+	bearer := f.bearer(t, "alice")
+	mcp := &stubMCPAuthenticator{token: &mcptoken.Token{ID: uuid.New(), RunID: uuid.MustParse(f.runID)}}
+	capture := func(t *testing.T, parent context.Context, sessions sessionAuthenticator, token string) context.Context {
+		t.Helper()
+		var ctx context.Context
+		h := f.srv.bearerAuth(f.srv.cfg.APITokenRepo, mcp, sessions)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { ctx = r.Context() }))
+		r := httptest.NewRequestWithContext(parent, "GET", "/", nil)
+		if sessions != nil {
+			r.AddCookie(&http.Cookie{Name: authpkg.SessionCookieName, Value: c.session})
+		}
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 || ctx == nil {
+			t.Fatalf("capture status = %d", w.Code)
+		}
+		return ctx
+	}
+	ctx := capture(t, t.Context(), f.srv.cfg.AuthRepo, bearer.bearer)
+	if got := account.CookieEvidenceFrom(ctx); got != want {
+		t.Fatalf("winning cookie evidence = %+v, want %+v", got, want)
+	}
+	empty := func(t *testing.T, ctx context.Context) {
+		t.Helper()
+		if got := account.CookieEvidenceFrom(ctx); got != (account.CookieEvidence{}) {
+			t.Errorf("inherited browser evidence %+v", got)
+		}
+	}
+	for name, token := range map[string]string{"bearer": bearer.bearer, "mcp": mcptoken.TokenPrefix + "test", "anonymous": ""} {
+		t.Run(name, func(t *testing.T) {
+			next := capture(t, ctx, nil, token)
+			id := IdentityFrom(next)
+			if id.IsAnonymous() != (token == "") || (token != "" && id.TokenID == "") {
+				t.Fatalf("unexpected principal %+v", id)
+			}
+			empty(t, next)
+		})
+	}
+	for _, name := range []string{"subject", "session", "user", "account", "binding", "token", "observation"} {
+		t.Run("substituted-"+name, func(t *testing.T) {
+			id := IdentityFrom(ctx)
+			switch name {
+			case "subject":
+				id.Subject = "github:bob"
+			case "session":
+				id.SessionID = uuid.NewString()
+			case "user":
+				id.UserID = uuid.NewString()
+			case "account":
+				id.AccountID = uuid.NewString()
+			case "binding":
+				id.cookieAccount = nil
+			case "token":
+				id.TokenID = uuid.NewString()
+			case "observation":
+				id.cookieForgeUser.UserID++
+			}
+			empty(t, context.WithValue(ctx, ctxKeyIdentity, id))
+		})
+	}
+	for _, name := range []string{"invalid-account", "zero-account", "invalid-user", "invalid-session", "zero-user", "zero-session", "fenced"} {
+		t.Run(name, func(t *testing.T) {
+			user, session := *u, *sess
+			switch name {
+			case "invalid-account":
+				session.AccountID = "invalid"
+			case "zero-account":
+				session.AccountID = uuid.Nil.String()
+			case "invalid-user":
+				user.ID = u.ID[:35] + "z"
+			case "invalid-session":
+				session.ID = sess.ID[:35] + "z"
+			case "zero-user":
+				user.ID = uuid.Nil.String()
+			case "zero-session":
+				session.ID = uuid.Nil.String()
+			case "fenced":
+				user.Provider = "watch/test"
+			}
+			next := capture(t, ctx, stubSessionAuth{user: &user, sess: &session}, "")
+			if IdentityFrom(next).IsAnonymous() != (name == "fenced") {
+				t.Fatal("unexpected cookie resolution")
+			}
+			empty(t, next)
+		})
+	}
+	t.Run("deleted-account", func(t *testing.T) {
+		roleExec(t, f.captainHTTP, "DELETE FROM accounts WHERE id=$1", f.account)
+		next := capture(t, ctx, f.srv.cfg.AuthRepo, "")
+		if id := IdentityFrom(next); id.SessionID != sess.ID || id.AccountID != "" {
+			t.Fatalf("deleted account identity %+v", id)
+		}
+		empty(t, next)
+	})
 }

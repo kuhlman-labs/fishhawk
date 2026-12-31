@@ -566,6 +566,7 @@ func (s *Server) bearerAuth(tokens apitokenAuthenticator, mcpTokens mcptokenAuth
 			}
 
 			ctx := withWatchSeat(context.WithValue(r.Context(), ctxKeyIdentity, id), watch)
+			ctx = account.WithCookieEvidence(ctx, id.cookieEvidence)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -582,10 +583,26 @@ func (s *Server) writeDBUnavailable(w http.ResponseWriter, r *http.Request) {
 
 // --- Account-ownership authorization (ADR-057 / E44.5, #1829) ---
 
+// cookieEvidence is bound to the final identity after credential selection
+// and seat fences. A replacement principal cannot inherit a browser grant.
+func (id Identity) cookieEvidence(ctx context.Context) account.CookieEvidence {
+	current := IdentityFrom(ctx)
+	if id.cookieAccount == nil || current.cookieAccount != id.cookieAccount ||
+		current.TokenID != "" || current.SessionID != id.SessionID || current.UserID != id.UserID ||
+		current.Subject != id.Subject || current.AccountID != id.AccountID || current.cookieForgeUser != id.cookieForgeUser {
+		return account.CookieEvidence{}
+	}
+	session, sessionErr := uuid.Parse(id.SessionID)
+	user, userErr := uuid.Parse(id.UserID)
+	if sessionErr != nil || userErr != nil || session == uuid.Nil || user == uuid.Nil {
+		return account.CookieEvidence{}
+	}
+	return account.CookieEvidence{SessionID: session, UserID: user, AccountID: *id.cookieAccount, ForgeUser: id.cookieForgeUser}
+}
+
 // AccountRoles resolves a cookie-session caller's role within its tenant
 // account. Satisfied by *account.Store (accountdb-backed) in production and a
-// fake in tests. Kept as an interface here so the middleware never imports the
-// account package directly.
+// fake in tests. Both consumers pass the authenticated request context.
 type AccountRoles interface {
 	MemberRole(ctx context.Context, accountID, provider, subject string) (string, error)
 }
@@ -632,12 +649,10 @@ func providerFromSubject(subject string) string {
 //
 // (b) COOKIE ROLE-BOUNDING (write tiers only, resolved OAuth cookie only —
 // SessionID != "" && TokenID == ""): an empty AccountID on a write is 403
-// account_unresolved (a pre-gate / de-tenanted session must not write). With a
-// role provider wired, an adminWrite tier requires the admin role (else 403
-// insufficient_role); memberWrite admits member/admin/NULL-role. Bearer and mcp
-// identities carry a TokenID, so role-bounding never fires for them — they are
-// bounded by ownership alone. A nil AccountRoles is the untenanted-allow
-// posture: role-bounding is skipped (ownership still applies).
+// account_unresolved (a pre-gate / de-tenanted session must not write).
+// adminWrite requires a positive admin decision even if AccountRoles is
+// unwired. memberWrite admits any account-bound session. Bearer and MCP
+// identities carry a TokenID and remain bounded by ownership alone here.
 func (s *Server) enforceAccount(w http.ResponseWriter, r *http.Request, tier accountTier, runRow *run.Run) bool {
 	id := IdentityFrom(r.Context())
 
@@ -691,16 +706,16 @@ func (s *Server) enforceAccount(w http.ResponseWriter, r *http.Request, tier acc
 			"session is not bound to a workspace account; sign in again", nil)
 		return false
 	}
-	if s.cfg.AccountRoles == nil {
-		// No role provider wired (untenanted-allow): skip role-bounding.
-		return true
-	}
-	role, err := s.cfg.AccountRoles.MemberRole(r.Context(), id.AccountID,
-		providerFromSubject(id.Subject), id.Subject)
-	if err != nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, "service_unavailable",
-			"could not resolve workspace account role; retry shortly", nil)
-		return false
+	var role string
+	if s.cfg.AccountRoles != nil {
+		var err error
+		role, err = s.cfg.AccountRoles.MemberRole(r.Context(), id.AccountID,
+			providerFromSubject(id.Subject), id.Subject)
+		if err != nil {
+			s.writeError(w, r, http.StatusServiceUnavailable, "service_unavailable",
+				"could not resolve workspace account role; retry shortly", nil)
+			return false
+		}
 	}
 	if tier == adminWrite && role != account.RoleAdmin {
 		s.writeError(w, r, http.StatusForbidden, "insufficient_role",
