@@ -33,6 +33,13 @@ def workflow(name):
 
 
 CI = workflow("ci.yml")
+
+
+def matches(path, glob):
+    """A path glob as far as frontend/outside-inputs.txt uses it: * doesn't cross a slash."""
+    return re.fullmatch("[^/]*".join(map(re.escape, glob.split("*"))), path) is not None
+
+
 SPEC = importlib.util.spec_from_file_location("deploy_guard", ROOT / "scripts/check-deploy-environment.py")
 GUARD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUARD)
@@ -134,6 +141,30 @@ class WorkflowContracts(unittest.TestCase):
         # A routine module dependency bump still gets static pin validation,
         # but must not rebuild both toolchain images.
         self.assertFalse(any(fnmatch.fnmatchcase("backend/go.mod", glob) for glob in filters["gate-image"]))
+
+    def test_files_the_frontend_checks_read_start_them(self):
+        filter_step = next(s for s in CI["jobs"]["detect"]["steps"] if s.get("id") == "filter")
+        ts = yaml.load(filter_step["with"]["filters"], Loader=yaml.BaseLoader)["ts"]
+        own = ["frontend/**", ".github/workflows/ci.yml"]
+        listed = [line for line in (ROOT / "frontend/outside-inputs.txt").read_text().splitlines()
+                  if line and not line.startswith("#")]
+        self.assertEqual(sorted(ts), sorted(own + listed),
+                         "ci.yml's ts filter must list the files of frontend/outside-inputs.txt")
+        for path, wanted in {
+            ".editorconfig": True,
+            ".gitignore": True,
+            "backend/internal/audit/categories.go": True,
+            "backend/internal/captainrequest/testdata/render/action.txt.golden": True,
+            "docs/spec/plan-standard-v1.schema.json": True,
+            "testdata/wire/attention_list.json": True,
+            "backend/internal/audit/audit.go": False,
+            "backend/internal/captainrequest/testdata/render/action.md.golden": False,
+            "docs/spec/workflow-v2.schema.json": False,
+            "testdata/policy/agent-instruction-paths.json": False,
+            "testdata/wire/nested/attention_list.json": False,
+        }.items():
+            with self.subTest(path=path):
+                self.assertEqual(any(matches(path, glob) for glob in ts), wanted)
 
     def test_test_matrix_matches_partition_authority(self):
         legs = subprocess.check_output([str(ROOT / "scripts/ci-test-leg"), "--list"], text=True).split()

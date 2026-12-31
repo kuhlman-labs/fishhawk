@@ -9,8 +9,9 @@ Read the [style guide](STYLE_GUIDE.md) before adding or changing a screen.
 Existing screens predate it.
 
 This directory is its own pnpm package, decoupled from the Go modules
-above it. CI's TS lane is path-filtered to `frontend/**` so backend-only
-changes don't pay the install/test cost.
+above it. CI's TS lane runs for `frontend/**` and for the files in
+[`outside-inputs.txt`](outside-inputs.txt). Other backend changes don't pay the
+install/test cost.
 
 ## Layout
 
