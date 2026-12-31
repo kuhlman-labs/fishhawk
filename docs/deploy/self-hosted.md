@@ -9,21 +9,15 @@ self-managed GitLab). For **Mode 2**, the multi-region hosted service, see
 Mode 1 is not a separate build or a separate code path. It is the same
 multi-tenant core (E44.1–E44.8) with tenancy **short-circuited to one implicit
 tenant**: a single `accounts` row, created at startup from deployment config,
-carrying an `auto_join_role`. Every member of the customer's enterprise / org /
-group auto-joins that one account through the existing login gate. There is no
-Mode-1 admission logic — the same E44.3 / E44.8 walk runs, with exactly one
-account to match.
+carrying an `auto_join_role`. The usual login gate checks grants and auto-join
+policy for that account. For an upgrade, follow the
+[0144 rollout](#rolling-out-migration-0144) before opening sign-in.
 
 ## Why the profile exists
 
-`auth.MembershipResolver` admits a sign-in only against an EXISTING `accounts`
-row and denies when none matches. Nothing else in the product creates that first
-row, so without the profile a fresh install has **no admitting account**: every
-sign-in is denied. The single-tenant profile is the supported way to create it,
-and the `fishhawkd account` / `fishhawkd member` verbs (see
-[Bootstrapping without the auto-join profile](#bootstrapping-without-the-auto-join-profile))
-are the supported way to admit a specific human — neither requires hand-written
-SQL, which used to be the only way out.
+Browser sign-in requires an existing workspace. The profile creates it on
+startup. To create it manually or invite a specific person, see
+[Bootstrapping without the auto-join profile](#bootstrapping-without-the-auto-join-profile).
 
 ## Enablement: the account key, and only the account key
 
@@ -54,7 +48,7 @@ second account, and it never writes `home_region` — the regional pin
 | Granularity outside `enterprise` / `organization` / `group` / `user` | startup error naming `--single-tenant-granularity` and the accepted set (rather than a raw SQLSTATE 23514 from `accounts_granularity_check`) |
 | `user`-granularity account key whose casing differs from the authenticated login | **sign-in denied** at the login gate — the `login == account_key` comparison is byte-exact, with NO case normalization. Set the account key to the login EXACTLY, including case (see the personal-namespace section below) |
 | Provider outside `github` / `gitlab` | startup error naming `--single-tenant-provider` |
-| Empty auto-join role (direct construction only; the flag path defaults to `member`) | startup error — `ListAutoJoinAccountsByKeys` selects only accounts whose `auto_join_role IS NOT NULL`, so a NULL role is invisible to the login gate and the account would admit nobody |
+| Empty auto-join role (direct construction only; the flag path defaults to `member`) | startup error — `ListAutoJoinAccountsByKeys` selects only accounts whose `auto_join_role IS NOT NULL`, so a NULL role disables auto-join |
 | Account key set, `FISHHAWKD_DATABASE_URL` unset | startup error — a configured profile with no database is never a silent skip |
 | Bootstrap write fails | startup error carrying the DB error |
 
@@ -157,30 +151,48 @@ cluster walkthrough: [kubernetes.md](kubernetes.md).
 
 Verify after the rollout: the startup log line
 `single-tenant profile bootstrapped` names the resolved account id, key,
-granularity, and auto-join role. A sign-in by a member of that
-enterprise/org/group then mints an `origin='auto_join'` `account_members` row.
+granularity, and auto-join role. After a first successful auto-join,
+`fishhawkd member list` shows the new `origin=auto_join` row.
 
 ## How admission ends up scoped to the customer
 
-1. The user signs in through the deployment's OAuth app (the GHES/EMU host, if
-   overridden).
-2. The login gate reads the user's grants. An `origin='invited'` row admits
-   **DB-only** — no forge call at all. That is the forge-independent fallback:
-   an operator can invite a specific member (an outside collaborator, a
-   contractor) whose enterprise/org membership the forge would not report.
-3. With no invited grant, the auto-join path runs one live forge read and
-   intersects it with accounts whose `auto_join_role` is set — under Mode 1,
-   exactly the bootstrapped account. A match mints an audited
-   `origin='auto_join'` grant and admits.
-4. Every derived membership key stays BOUND to the granularity it was derived
-   from, so an org key never admits an enterprise-granularity account of the
-   same name. A Mode-1 profile configured at `enterprise` granularity therefore
-   requires EMU posture for the enterprise short code to be derivable; on a
-   github.com-style posture use `organization` granularity.
+1. The browser signs in through the deployment's OAuth app. A bound grant
+   requires the current login and the same provider, canonical host (including
+   an explicit port) and numeric user ID observed on that sign-in. A rename
+   needs operator action. A revoked grant stays revoked even under matching
+   auto-join policy. Occupied logins and reserved identities, including retired
+   holders, block conflicting admission in that workspace.
+2. An eligible active invitation admits without a live organization or group
+   list. This covers contractors and other people outside those groups.
+3. Otherwise the gate checks the exact personal login, then combines it with
+   eligible live organization or group memberships and EMU short codes. Keys
+   only match their own granularity. Enterprise auto-join requires an EMU
+   login with the matching short code. Use `organization` for a GitHub org.
+4. Auto-join requires an enabled policy and rechecks membership on later
+   sign-ins. Losing membership prevents automatic admission and leaves the
+   grant on file. Sign-in never repairs, enrolls or renews an existing row.
 
-Auto-join grants are re-verified against their predicate at every subsequent
-login: a user who leaves the org stops being admitted, and the row is kept for
-audit rather than deleted.
+**When a binding is possible.** A new supported automatic grant uses the
+direct OAuth exchange and profile observation. For a list-derived grant the
+list must also come directly from the paired authority. The public GitHub
+API maps to `github.com`. Enterprise auto-join always stays unbound, even
+when proof is possible. Enterprise invitations follow ordinary invitation rules.
+
+**Unsupported authority.** A complete configuration that can never supply
+proof, such as a self-managed forge without HTTPS or OAuth issuer and profile
+endpoints on different hosts, still supports ordinary invitations
+(`--unbound`) and auto-join. Both stay unbound. This also applies to a
+coherent GitHub data-residency issuer and API pair. An unreadable or
+incomplete configuration is refused for creating grants.
+
+**Uncertain sign-in.** A redirect during an individual exchange or profile
+read supplies no proof. It creates or renews nothing. An otherwise eligible
+existing unbound invitation or automatic grant can still admit without an
+upgrade. A redirected list cannot support a new list-derived grant.
+Unbound grants are ineligible for ratification and **a recycled login can
+transfer access**, including admin. Restrict auto-join if that risk is
+unacceptable. Browser admission and repository permissions do not establish
+approval eligibility or change manual ratification or the human gate.
 
 ## Personal-namespace install
 
@@ -197,12 +209,8 @@ helm upgrade --install fishhawk deploy/helm/fishhawk \
 ```
 
 The `user` tier's membership predicate is `authenticated login == account_key`.
-Unlike the enterprise/EMU caveat in step 4 of the admission walk above — where
-the enterprise short code must be *derivable* from an EMU login and a
-github.com-style posture cannot supply one — the `user` tier needs **no live
-forge membership read at all**: the login is already authenticated by the OAuth
-handshake, so the owner is admitted even when the forge's org/group listing API
-is unreachable, rate-limited, or (for a bare personal account) simply empty.
+It needs no live organization or group list. An otherwise eligible owner
+can still sign in when that list is unavailable or empty.
 
 Two consequences to plan for:
 
@@ -214,41 +222,242 @@ Two consequences to plan for:
   `login` fields the denial log now prints side by side (see [If sign-in shows
   "Access denied"](#if-sign-in-shows-access-denied)). Set the profile from the
   `FISHHAWKD_SINGLE_TENANT_*` variables in [`.env.example`](../../.env.example).
-- **Admission does not depend on the forge, but a healthy forge is still read**
-  for a login that *also* belongs to auto-join orgs/groups: the user-tier
-  admission and the forge-derived admissions are unioned, so configuring `user`
-  granularity never *narrows* what the owner can reach.
+- A healthy list can also admit the owner to other eligible workspaces.
+  The browser selects the first admitting account in UUID order.
 
 ## Bootstrapping without the auto-join profile
 
-The auto-join profile covers the common case: every member of the customer's
-enterprise / org / group signs in and auto-joins. It does **not** cover an
-outside collaborator or contractor whose membership the forge would not report,
-nor a posture where the enterprise short code is not derivable (a github.com-style
-deployment configured at `enterprise` granularity). For those, admit the human
-directly with the supported CLI verbs instead of hand-written SQL — they write
-the same `origin='invited'` grant step 2 of the admission walk above admits
-**DB-only**:
+Use the database operator's CLI for a first user or an outside collaborator.
+Set `FISHHAWKD_DATABASE_URL` and mirror the effective `serve` endpoints as
+[described above](#ghes--emu-endpoints), including any command-line overrides.
+The offline command uses those GitHub API, upload and four OAuth variables or
+`FISHHAWKD_GITLAB_BASE_URL`. It cannot discover the running server's flags,
+fetch credentials or ask the forge who owns a login.
+
+Independently confirm the exact login, canonical host and positive decimal
+numeric ID with a trusted forge administrator and the intended person.
+A lookup of today's login alone cannot establish continuity. Use the login
+as `--member-ref` and the host without scheme or path as `--forge-host`,
+including any explicit port. Substitute verified values throughout. This
+example assumes public GitHub and a new account. Skip creation for an
+existing workspace.
 
 ```sh
-# Create the admitting account (skip if the single-tenant profile already did).
 fishhawkd account create --db "$FISHHAWKD_DATABASE_URL" \
   --provider github --account-key acme-corp
-
-# Invite the member — --member-ref is their forge LOGIN, not a numeric id/email.
 fishhawkd member invite --db "$FISHHAWKD_DATABASE_URL" \
-  --provider github --account-key acme-corp --member-ref outside-collaborator --role member
-
-# Confirm the roster (origin distinguishes invited from auto_join).
+  --provider github --account-key acme-corp --member-ref outside-collaborator \
+  --role member --forge-host github.com --forge-user-id 42
 fishhawkd member list --db "$FISHHAWKD_DATABASE_URL"
 ```
 
-`member invite` **fails closed** naming the `account create` remedy when the
-account does not exist — it never materializes it. `--role` defaults to `member`
-(least privilege) and must be `admin` or `member`. Re-inviting an existing
-`auto_join` member upgrades that grant to `invited`, making the member's
-admission forge-independent. Full flag / exit-code contract:
-[`backend/cmd/fishhawkd/README.md`](../../backend/cmd/fishhawkd/README.md).
+Confirm `role=member origin=invited status=active forge_host=github.com forge_user_id=42`
+before sign-in. A missing account requires `account create`. Only on a
+recognized unsupported authority replace both proof flags with `--unbound`.
+Review the transfer risk before doing so.
+
+## Managing workspace grants
+
+Use `fishhawkd member bind --help` for shared syntax. All examples below
+use `FISHHAWKD_DATABASE_URL`. Run `member list` before **each** operation and
+again afterwards. Copy `id` and `revision` from the same current row into
+`GRANT_ID` and `REVISION`. Check the provider, account key, login, role,
+origin, status and binding. Stop on conflicting or uncertain identity.
+A stale selection fails. Refresh the roster and review it again. See the
+[command contract](../../backend/cmd/fishhawkd/README.md) for exit codes.
+
+```sh
+fishhawkd member list --provider github --account-key acme-corp
+fishhawkd member list --provider github --account-key acme-corp --member-ref alice \
+  --grant-id "$GRANT_ID" --revision "$REVISION"
+```
+
+An unfiltered list includes all workspaces. Either filter works alone.
+Exact lookup requires all five flags. A revoked row still occupies its
+login. A retired row shows `retired_member_ref` as history and retains the
+old identity reservation. Use the current row for changes.
+
+Choose **one** operation below. Each example assumes a separate reviewed
+selection and independently verified proof. Sign in again after enrollment,
+rename, renewal or a role change to use the updated grant.
+
+- **Enroll** an unbound grant of either origin on a supported authority.
+  Preserve its UUID, role, origin and revocation. Enterprise automatic
+  grants cannot be bound, including during removal.
+
+  ```sh
+  fishhawkd member bind --provider github --account-key acme-corp --member-ref alice \
+    --grant-id "$GRANT_ID" --revision "$REVISION" --forge-host github.com --forge-user-id 42
+  ```
+
+- **Rename** a bound holder to a free login on the same host and ID. Verify
+  the new login. A rename preserves the grant and any revocation.
+
+  ```sh
+  fishhawkd member bind --provider github --account-key acme-corp --member-ref alice \
+    --grant-id "$GRANT_ID" --revision "$REVISION" --new-member-ref alice-new \
+    --forge-host github.com --forge-user-id 42
+  ```
+
+- **Renew** a revoked current grant for the same verified holder. This is
+  the only way to reactivate it. A supported unbound row requires proof too.
+  For an unbound row on an unsupported authority or enterprise auto-join,
+  use `--renew --unbound` without proof. Automatic policy still applies.
+
+  ```sh
+  fishhawkd member bind --provider github --account-key acme-corp --member-ref alice \
+    --grant-id "$GRANT_ID" --revision "$REVISION" --renew \
+    --forge-host github.com --forge-user-id 42
+  ```
+
+- **Re-invite** an active holder to set `--role member` (the default) or
+  `--role admin`. This deliberately converts an automatic grant into an
+  invitation that skips membership listing. It cannot change the binding.
+  Without UUID and revision, invite only creates a new row.
+
+  ```sh
+  fishhawkd member invite --provider github --account-key acme-corp --member-ref alice \
+    --grant-id "$GRANT_ID" --revision "$REVISION" --role member \
+    --forge-host github.com --forge-user-id 42
+  ```
+
+## Removing access
+
+**First remove the person's permission on the operator repository to prevent fresh login tokens.**
+Review login reuse and identify all current and former subjects before acting.
+
+1. **Revoke the workspace grant.** Use the stored binding even if forge
+   configuration is unavailable. For an unbound grant, supply both verified
+   proof flags to enroll and revoke together. If proof is unavailable, use
+   `--acknowledge-login-only` instead, even with unusable configuration.
+   Never combine acknowledgement and proof. Repeat against the current
+   revoked selection to sweep again without changing the first revocation time.
+
+   ```sh
+   fishhawkd member revoke --provider github --account-key acme-corp --member-ref alice \
+     --grant-id "$GRANT_ID" --revision "$REVISION"
+   ```
+
+2. **Replace only for a verified new holder of that login.** For a login-only
+   revocation independently verify and bind the old holder first. If that is
+   impossible, stop. Select the revoked bound row again. Supply a different
+   verified ID on the same host. Replacement sweeps again, retires the old
+   row and creates a new invited UUID with role `member`. No role override
+   or renewal of a displaced holder is possible.
+
+   ```sh
+   fishhawkd member bind --provider github --account-key acme-corp --member-ref alice \
+     --grant-id "$GRANT_ID" --revision "$REVISION" --replace \
+     --forge-host github.com --forge-user-id 43
+   ```
+
+3. **Check the workspace and committed `ended_sessions` count**, including
+   zero. Enrollment ends sessions admitted through this grant with conflicting
+   identities. Revoke and replacement end every session linked to this grant
+   and matching unlinked sessions in this workspace in the same transaction.
+   Other grants' sessions stay untouched. Login-only revocation cannot
+   identify a renamed holder's unlinked sessions or reserve an unknown ID.
+   Remaining sessions can retain member access until expiry (24-hour idle
+   and seven-day absolute limits).
+
+4. **Inventory and revoke API tokens separately.** Membership changes neither
+   API nor OAuth tokens. For all reviewed current and previous subjects check
+   account-bound, accountless and separate dedicated tokens. A reused subject
+   can include another person's credentials. Use a separate valid owner
+   credential for each subject. Set `BASE` to the backend origin and
+   `TOKEN_ID` to each reviewed ID. Expect HTTP 204 for DELETE.
+
+   ```sh
+   curl -fsS -H "Authorization: Bearer $OWNER_TOKEN" "$BASE/v0/tokens"
+   curl -fsS -X DELETE -H "Authorization: Bearer $OWNER_TOKEN" "$BASE/v0/tokens/$TOKEN_ID"
+   ```
+
+   If the owner is unavailable, use authorized database access. Check the
+   [accountless inventory](../../backend/internal/apitoken/README.md#inventory-pre-existing-untenanted-tokens-held-by-tenanted-members)
+   and review account-bound rows separately. Run this update once per reviewed API token ID.
+
+   ```sql
+   UPDATE api_tokens SET revoked_at = now() WHERE id = '<reviewed-id>' AND revoked_at IS NULL;
+   ```
+
+5. **Review OAuth grants separately.** Inventory `oauth_access_tokens` and
+   `oauth_refresh_tokens` by qualified subject and client with authorized
+   database access. Revocation is subject-wide across all clients and covers
+   refresh and access tokens. Omit the client filter and substitute each
+   reviewed qualified subject for `github:alice`.
+
+   ```sh
+   fishhawkd oauth token revoke --db "$FISHHAWKD_DATABASE_URL" --subject 'github:alice'
+   ```
+
+   Re-inventory after outstanding exchanges and remove the cleanup credential last.
+
+## Rolling out migration 0144
+
+Ship one verified release. Review the operator's read-only
+`fishhawkd token migrate --db "$FISHHAWKD_DATABASE_URL"` summary without
+`--apply`. If `migrated` is nonzero, review the affected credentials and
+agree on migration or reissue and timing before declaring readiness.
+No bearer scopes change.
+
+1. Rehearse on a disposable restore. Drain older sign-in and member writers,
+   keep sign-in closed and take a fresh tested backup on the deployment.
+   Apply `fishhawkd migrate up --db "$FISHHAWKD_DATABASE_URL"` once from the
+   verified release. Deploy matching server and operator binaries together.
+2. **Before reopening sign-in or changing grants**, run the following exact
+   check with full visibility (superuser or BYPASSRLS) in
+   `psql -X -v ON_ERROR_STOP=1 "$FISHHAWKD_DATABASE_URL"`. Require one clean
+   journal row (`version=144`, `dirty=false`) and four zero counts. Stop
+   on errors, unexpected data or a missing row. Old grants start active and
+   unbound. Old sessions have no admission link, even with a forge observation.
+
+   ```sql
+   BEGIN READ ONLY;
+   SET LOCAL row_security = off;
+   SELECT version, dirty FROM public.schema_migrations;
+   SELECT count(*) FILTER (WHERE forge_user_id IS NOT NULL) AS bindings,
+          count(*) FILTER (WHERE revoked_at IS NOT NULL) AS revocations,
+          count(*) FILTER (WHERE retired_member_ref IS NOT NULL) AS retirements,
+          (SELECT count(*) FROM public.sessions
+            WHERE admitted_grant_id IS NOT NULL) AS admission_links
+     FROM public.account_members;
+   COMMIT;
+   ```
+
+3. Inventory existing grants, independently verify each intended holder,
+   [bind eligible grants](#managing-workspace-grants) and list again. Stop
+   on uncertain enrollment. For grants that must remain unbound, review the
+   risk of login reuse before continuing. Reopen sign-in with matching binaries only.
+   **The first new sign-in stores a grant link, after which reversal is
+   refused**, even for an unbound admission. Any binding, revocation or
+   retirement also blocks reversal.
+4. **Everyone must sign in again to use admin. Captains and admins must do
+   so immediately after deployment.** Every otherwise valid pre-deploy
+   browser session keeps member-level access until expiry or revocation.
+   Admin writes and the repository visibility bypass require a fresh session
+   linked to the exact active admin grant. Without the bypass, repository
+   filtering can hide runs, campaigns, audit, Captain and all-stop reads.
+   Authority to release a stop is independent.
+5. **Deployment is incomplete until at least one Captain or admin has signed
+   in again and successfully read `GET /v0/all-stop?repo=owner/name`** with
+   that browser session for the actual repository. Record the HTTP 200 and
+   stop status without engaging or releasing a stop. Stop rollout on a failed
+   read or failed admin access.
+
+**Production recovery** follows [ADR-006](../adr/006-db-migration-tool.md).
+Keep sign-in and old writers stopped. Fix forward with compatible writers or
+restore the backup before reopening sign-in. Reconcile later revocations,
+session endings and token removals before reopening. Never run a login-only
+binary over protected data. Repeat the fresh sign-in and all-stop read after
+recovery.
+
+**Disposable copies only.** With 0144 at the tip, writers stopped, full
+visibility and the clean check above, rehearse `fishhawkd migrate down` once.
+Verify clean 0143, preserved grants, roles and observations, then reapply and
+check 0144. Even expired, revoked or orphaned admission links block reversal.
+On refusal or uncertain commit, stop, record the file and direction, inspect
+the actual schema, evidence and dirty journal independently, and keep access
+restricted. Never force the version, erase evidence or retry down.
 
 ## If sign-in shows "Access denied"
 
@@ -261,7 +470,7 @@ nothing else.
 | `reason` | What happened | Remedy |
 |---|---|---|
 | `no_membership_resolver` | The login gate has no membership resolver wired at all — most often no database configured — so **every** sign-in is denied. A deployment-configuration fault, not a per-user one. | Configure `FISHHAWKD_DATABASE_URL`, then the single-tenant profile (`FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY`, above). |
-| `no_admitting_account` | The resolver ran and no workspace account admits this login: no `invited` `account_members` row, and no auto-join policy matched. | Set `FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY` to this login or its org (watch the byte-exact casing rule above), **or** have an existing workspace admin run `fishhawkd member invite`. |
+| `no_admitting_account` | No eligible grant or automatic policy admits this sign-in. A revoked row, reserved ID, changed login or missing proof can block an otherwise matching policy. | Compare the denial log with the profile and have the database operator inspect [the roster](#managing-workspace-grants) and verify the holder before changing access. |
 
 **Neither page names the login, in any topology.** In the split-origin layout
 (the SPA served on its own origin — Vite dev, or a self-host that does not

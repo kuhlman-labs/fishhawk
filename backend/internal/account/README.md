@@ -5,17 +5,13 @@ The persistence surface for the ADR-057 / ADR-058 tenancy identity tables:
 `0055` (#1825) on top of `0052`'s (#1854) `accounts` + `installations`
 foundation.
 
-This package **adds no reader or writer** into the server. It carries only the
-sqlc surface (`accountdb`) — `Account` / `Installation` / `AccountMember` models
-plus basic upsert/get queries — that later E44 children build on: endpoint
-resolution (#1826), handler authz (#1829), and RLS (#1830). Like the other
-`internal/*/db` packages, sqlc is **not regenerated locally** (established
-convention); `db/*.go` is hand-written to match sqlc's output shape. Since
-#2880 the package's `queries.sql` PARSES under the full `backend/sqlc.yaml`
-(the two-argument `unnest` it used to carry was the one construct sqlc's
-catalog rejects), so a throwaway full-config `sqlc generate` can be used to
-check a hand-mirrored constant against the generator's output — but the
-`db/*.go` here is still hand-maintained, not copied back from that run.
+The package owns account registration, grant changes, admission rechecks and
+browser role reads. Keep SQL, projections and scans in the hand-maintained
+`accountdb` mirror of `queries.sql`. **Keep the hand-written
+`(*Queries).DBTX()` accessor in `db/queries.sql.go`** when comparing against a
+disposable full-config `sqlc generate` run. It exposes the wrapped handle so
+`grants.go` can require a pool and construct transaction-local queries.
+Transaction, tenant and authorization decisions belong outside `db`.
 
 ## The three identity tables
 
@@ -30,8 +26,8 @@ check a hand-mirrored constant against the generator's output — but the
   the relocated `forge_base_url` / `oauth_base_url` endpoint columns (see
   Amendment A1 below).
 - **`account_members`** — forge-neutral membership grants, the login-gate source
-  (materialized from GitHub Enterprise / GitLab group membership by a later
-  child). `member_ref TEXT` is the member key; `role TEXT` is nullable.
+  for invitations and auto-join. `member_ref` holds the current forge login.
+  Only a retired row has NULL here (0144). `role TEXT` remains nullable.
   `UNIQUE (account_id, provider, member_ref)`, the same composite FK as
   installations with `ON DELETE CASCADE` (a grant has no meaning without its
   account), and a `BEFORE UPDATE` trigger reusing the shared
@@ -52,7 +48,7 @@ independent predicates whose cartesian product would admit a user who is merely
 an org member of "acme" into an `enterprise`-granularity account keyed "acme"
 (and a derived enterprise short code into an `organization` account of the same
 key) — unauthorized admission in the login gate. The caller
-(`auth.MembershipResolver`) derives each key already bound to the granularity it
+(`auth.AdmissionResolver`) derives each key already bound to the granularity it
 came from (`organization` / `enterprise` / `group` / `user`); see
 `backend/internal/auth/README.md`. The `user` tier (E44.35 / #2925) is the
 personal-namespace pair `{login, "user"}` — bound to the login itself, so an
@@ -202,12 +198,10 @@ two-plane topology.
 
 ## Single-tenant deployment profile (ADR-057 Mode 1, E44.9 / #1833)
 
-`singletenant.go` is the boot-time bootstrap that gives a self-hosted install
-its ONE implicit tenant. It exists because the rest of the tenancy stack only
-*reads* accounts: `auth.MembershipResolver` admits a sign-in against an existing
-`accounts` row and denies when none matches, and nothing else creates the first
-row — so without this a fresh install denies every sign-in with hand-written SQL
-as the only remedy.
+`singletenant.go` bootstraps the implicit account for a self-hosted install.
+The admission resolver needs an existing account. Without this profile the
+operator can use `fishhawkd account create` and `fishhawkd member invite`
+to admit the first user.
 
 `EnsureSingleTenantAccount(ctx, q, cfg, logger)` upserts a single row through
 `UpsertSingleTenantAccount`, the only query that writes `auto_join_role`. The
@@ -255,7 +249,7 @@ effective profiles.
 | Partial configuration (above) | `ErrSingleTenantMissingAccountKey` |
 | Granularity outside `enterprise` / `organization` / `group` / `user` | error naming the flag + accepted set (mirrors `accounts_granularity_check`, so the operator sees a message instead of SQLSTATE 23514) |
 | Provider outside `github` / `gitlab` | error naming the flag (mirrors `accounts_provider_check`) |
-| Empty `AutoJoinRole` on a directly-constructed config | error — `ListAutoJoinAccountsByKeys` selects only `auto_join_role IS NOT NULL`, so a NULL role is invisible to the login gate and the account would admit nobody. Unreachable through the flag path, where `resolveDefaults` fills `member`; `Validate` is the guard for direct construction |
+| Empty `AutoJoinRole` on a directly-constructed config | error — `ListAutoJoinAccountsByKeys` selects only `auto_join_role IS NOT NULL`, so a NULL role disables auto-join. Unreachable through the flag path, where `resolveDefaults` fills `member`; `Validate` is the guard for direct construction |
 | Configured profile, nil query surface (no `FISHHAWKD_DATABASE_URL`) | error — never a silent skip |
 | Upsert fails | wrapped error; no id, no partial success |
 
@@ -378,57 +372,84 @@ through to the shipped `gitLabProjectRegistry`) live in
 `backend/cmd/fishhawkd/{account,installation}_test.go`. Operator guide:
 `docs/deploy/gitlab.md`.
 
-## Operator membership surface (`members.go`, E44.34 / #2924)
+## Workspace grants and browser roles (#6656)
 
-`members.go` is the membership half of the operator registry: it admits the first
-human on a fresh self-hosted install by writing an `account_members` row with
-`origin='invited'`, which the login-gate admission walk (`backend/internal/auth/membership.go`)
-already honors **DB-only** — an invited grant is checked BEFORE the sole live-forge
-auto-join read (ADR-057 Amendment A2), so it admits with no forge round-trip at all.
-`InviteMember` / `ListMembers` back the `fishhawkd member invite|list` subcommands,
-composing with the shipped `account create` verb: the operator creates the account,
-then invites the member into it. This replaces the hand-written SQL
-`docs/deploy/self-hosted.md` used to point operators at.
+Migration 0144 keeps every old grant active and unbound at revision 1. It never
+infers a holder from users or sessions. A populated `(forge_host, forge_user_id)`
+reserves the canonical authority (including an explicit port) and positive
+numeric ID within the workspace and provider, across **all** states. Revocation
+keeps the login occupied. Only replacement moves it to `retired_member_ref`,
+retaining the revoked row and its identity reservation.
 
-### The verb pins `origin='invited'` rather than parameterizing it
+`MemberInventory` lists all states. `ChangeMember` in `member_lifecycle.go`
+takes a `MemberChange` with provider, account key and exact login. Existing
+rows require the listed UUID and positive revision. Invalid input wraps
+`ErrValidation`, a missing account wraps `ErrAccountNotFound` with the
+`account create` remedy, and a stale selection returns a grant conflict.
+The legacy upserts are compatibility queries. Neither sign-in nor the operator
+commands use them.
 
-`UpsertInvitedAccountMember` writes the literal `'invited'` — there is no `--origin`
-flag. An operator verb that could mint `origin='auto_join'` would assert a
-forge-derived provenance no forge ever reported, and the login gate re-verifies
-`auto_join` grants against the live forge on each subsequent login, so such a row
-would be silently revoked later. Consequence, asserted as committed state in
-`members_test.go`: an existing `auto_join` grant re-invited by an operator is
-**upgraded** to `invited` (forge-independent) — the `ON CONFLICT … DO UPDATE SET
-origin = EXCLUDED.origin` is deliberate, not incidental.
+- An invitation without a grant UUID and revision only creates. A selected active re-invite
+  must preserve the binding. It can set the role (`member` by default, or
+  `admin`) and deliberately convert automatic membership to literal
+  `invited`. Invitations skip the live membership list at sign-in.
+- Enrollment records independently verified proof, including on a revoked
+  row. Rename requires the same host and ID and a free login. Both preserve
+  UUID, origin, role and revocation. Only explicit renewal reactivates a
+  revoked current grant. Automatic grants still require their policy.
+  Enterprise auto-join stays unbound, even during removal.
+- Revoke retains the first revocation time and can repeat the session sweep.
+  Replacement requires a revoked, bound predecessor and a different verified
+  ID on the same authority. It sweeps again, retires the predecessor and
+  inserts a fresh invited member at the same login, without inheriting admin.
 
-### The role allow-list exists because there is no DB `CHECK`
+### Transactions and sessions
 
-`account_members.role` is nullable `TEXT` with **no** database `CHECK` (migration
-`0055`), and `Store.MemberRole` (`roles.go`) resolves every non-`admin` value —
-including a typo like `admn` — to member-tier (least privilege). So a mis-typed
-`--role` would be accepted by the database and silently produce a member-tier grant
-with no error at any layer. `InviteMemberRequest.Validate` is the ONLY guard: it
-rejects any role outside `{admin, member}` (`memberRoles`) with `ErrValidation`
-naming the value and the accepted set. `member_ref` is the forge **login** the
-resolver matches on (`ListMemberGrants(ctx, provider, profile.Login)`), not a numeric
-id or email.
+`WithGrantTransaction` uses READ COMMITTED, sets and verifies the nonzero
+`app.account_id` even with RLS bypass, then locks the account before the
+grant. Keep explicit tenant predicates. Recheck the selected state, reservations
+and applicable policy after waits. Forge calls stay outside locks.
+`AutoJoinGrant` conditionally inserts under the enabled policy. A concurrent
+winner must match the automatic grant and evidence. Sign-in never overwrites
+or renews a grant. Issuance rechecks the snapshot before writing the user,
+session and exact `sessions.admitted_grant_id` together.
 
-### Fail-closed branches
+Material changes increment the revision. A no-op preserves `updated_at`.
+An update leaving an active admin must be strictly newer than every live
+linked session's `issued_at`. On timestamp collision roll back and retry once
+in a fresh transaction with the original selection, then report conflict.
+Revocation and retirement can still proceed.
 
-| Branch | Result |
-|---|---|
-| Empty `--member-ref` / provider not in `accountProviders` / role not in `memberRoles` | error wrapping `ErrValidation`, naming the offending value |
-| Named account does not exist | error wrapping `ErrAccountNotFound`, naming the `account create` remedy; membership write never reached |
-| Any other DB fault from `GetAccountByKey` | propagated verbatim (neither validation nor not-found), so the CLI maps it to a failure exit |
+Enrollment ends conflicting sessions linked to this grant. Revoke and
+replacement end **all** its linked sessions, including conflicting holders,
+and matching unlinked sessions in this workspace, even idle ones. For unlinked
+sessions use provider, host and ID across renames, or provider and numeric
+user ID when all observation fields are NULL. Without a known holder use the
+exact qualified observed subject, falling back to provider and current login
+only without an observation. These fallbacks apply only to termination.
+Never follow another grant's link. Lock the target IDs, compare the returned
+and re-read sets and revocation state, and report the count only after commit.
+A partial sweep or failed grant write rolls back the whole operation.
 
-`ErrValidation` / `ErrAccountNotFound` are reused from `registry.go` so the CLI's
-usage-vs-failure exit-code split is by error KIND. `members_test.go` pins one case
-per branch plus committed-state / idempotence / auto_join-upgrade reads; the
-cross-boundary seam test (CLI → domain → sqlc → Postgres → the resolver with an
-**empty lister registry**, proving DB-only admission) lives in
-`backend/cmd/fishhawkd/member_test.go`. Operator guide: `docs/deploy/self-hosted.md`.
+### Browser admin
 
-### `RegisterInstallation` requires a `ProjectPath` for gitlab (E45.26 / #2877)
+`Store.MemberRole` serves write authorization and repository visibility.
+Authenticated cookie evidence belongs only to the original valid user,
+session and workspace. The tenant-scoped read requires the exact live session,
+both expiries, matching provider and current qualified login, active linked
+grant, `issued_at >= updated_at`, local automatic policy where applicable and
+explicit `admin`. A binding must match both the stored observation and verified
+cookie identity. An unbound grant still requires the exact admission and can
+transfer with a recycled login. No live forge lookup runs here. A missing,
+orphaned or stale link gives no admin privileges, even with a 0142
+observation. NULL and unknown roles also confer only member access.
+Database and tenant errors propagate as 503.
+
+See the [operator guide](../../../docs/deploy/self-hosted.md#managing-workspace-grants)
+and the transaction, lifecycle and role cases in `grants_test.go`,
+`members_test.go` and `roles_test.go`.
+
+## `RegisterInstallation` requires a `ProjectPath` for gitlab (E45.26 / #2877)
 
 The GitLab authorization gate now admits a trigger only when the payload's
 `path_with_namespace` equals the installation's recorded `project_path`
