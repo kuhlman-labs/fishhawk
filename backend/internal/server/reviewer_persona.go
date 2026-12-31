@@ -389,14 +389,15 @@ func (s *Server) resolveParsedReviewPersonaInvocations(ctx context.Context, runR
 }
 
 // reviewChangePaths returns the paths a review round's change touches for
-// decision-record selection (E78.5 / #3756): paths.plan UNION paths.diff,
-// de-duplicated and sorted, nil when both are empty
+// escalation matching and decision-record selection (E78.5 / #3756).
+// Include the same supplemental parent paths for static and escalated
+// personas, de-duplicated and sorted, nil when all sources are empty
 // (personaprompt.ChangePaths). At plan review that is the scope of the plan
 // under review; at implement review the approved plan's scope union every path
 // the diff touched, so a record governing a path the implementation drifted
 // into is still selected.
 func reviewChangePaths(paths reviewPaths) []string {
-	return personaprompt.ChangePaths(paths.plan, paths.diff)
+	return personaprompt.ChangePaths(paths.plan, unionPaths(paths.diff, paths.supplemental))
 }
 
 // workflowAttachesPersonas reports whether any stage of wf attaches a persona

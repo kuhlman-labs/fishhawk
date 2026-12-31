@@ -74,7 +74,7 @@ func TestReviewRoundContext_Helpers(t *testing.T) {
 		t.Error("bare ctx: reviewRedispatchFrom ok = true, want false")
 	}
 
-	want := reviewRoundSource{Origin: reviewRoundOriginFixupPush, BaseSHA: "base1"}
+	want := reviewRoundSource{Origin: reviewRoundOriginConsolidated, BaseSHA: "base1", FilesComplete: true}
 	if got, ok := reviewRoundSourceFrom(withReviewRoundSource(ctx, want)); !ok || got != want {
 		t.Errorf("round source round-trip = %+v ok=%v, want %+v ok=true", got, ok, want)
 	}
@@ -322,6 +322,10 @@ func TestDispatchConsolidatedReview_RecordsConsolidatedRoundSource(t *testing.T)
 	got := startedPayloads(t, au, parent.ID)
 	if len(got) != 1 {
 		t.Fatalf("implement_review_started rounds = %d, want 1", len(got))
+	}
+	raw := startedPayloadsRaw(t, au, parent.ID, "implement_review_started")[0]
+	if bytes.Contains([]byte(raw), []byte("files_complete")) || bytes.Contains([]byte(raw), []byte("FilesComplete")) {
+		t.Errorf("in-memory inventory proof leaked: %s", raw)
 	}
 	if got[0].RoundOrigin != reviewRoundOriginConsolidated || got[0].RoundBaseSHA != "consolidated-base" {
 		t.Errorf("consolidated round source = origin %q base %q, want consolidated / consolidated-base", got[0].RoundOrigin, got[0].RoundBaseSHA)

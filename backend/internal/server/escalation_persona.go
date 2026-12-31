@@ -32,8 +32,8 @@ import (
 //   - plan review: the scope union of the plan UNDER REVIEW (no approved plan
 //     exists yet) — path_source plan_scope.
 //   - implement review: the APPROVED plan's scope union UNION every path the
-//     reviewed diff changed (the pass diff AND the stage-cumulative evaluation
-//     diff, rename/copy sources included) — path_source
+//     pass, stage and consolidated comparisons identify, including partial
+//     parent results and rename/copy sources (#6044) — path_source
 //     approved_plan_scope_and_diff. The diff half is load-bearing: scope drift
 //     into a sensitive path the plan never named still attaches the persona,
 //     and an attachment reachable ONLY through the diff is recorded
@@ -85,6 +85,8 @@ type reviewPaths struct {
 	// diff is every path the reviewed change touched (diffReviewPaths); empty
 	// at plan review.
 	diff []string
+	// supplemental retains stage and partial comparison paths for reviewers only.
+	supplemental []string
 	// source is the escalationPathSource* value recorded on the audit entry.
 	source string
 	// headSHA is the reviewed head, recorded when known (implement review).
@@ -152,7 +154,7 @@ func resolveEscalationPersonas(runRow *run.Run, parsed *spec.Spec, wf spec.Workf
 		return escalationPersonaResolution{}
 	}
 	change := escalationAdmissionChange(runRow)
-	change.Paths = unionPaths(paths.plan, paths.diff)
+	change.Paths = reviewChangePaths(paths)
 	res, err := escalation.Evaluate(wf.Escalations, change)
 	if err != nil {
 		// A Match error is a declaration we cannot evaluate; treating it as
@@ -165,7 +167,7 @@ func resolveEscalationPersonas(runRow *run.Run, parsed *spec.Spec, wf spec.Workf
 		return escalationPersonaResolution{}
 	}
 	viaDiffOnly := map[string]bool{}
-	if len(paths.diff) > 0 {
+	if len(paths.diff)+len(paths.supplemental) > 0 {
 		planOnly := escalationAdmissionChange(runRow)
 		planOnly.Paths = unionPaths(paths.plan, nil)
 		planRes, perr := escalation.Evaluate(wf.Escalations, planOnly)

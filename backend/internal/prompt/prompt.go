@@ -1509,26 +1509,21 @@ type GateEvidence struct {
 	// never contradict. False keeps the render byte-identical.
 	OperatorScopeUndeliveredIndeterminate bool
 	// OperatorScopeUndeliveredStageCumulative reports that the undelivered set
-	// was evaluated against the implement stage's CUMULATIVE committed state —
-	// every commit the stage has pushed, OperatorScopeUndeliveredCumulativeBaseSHA
-	// .. OperatorScopeUndeliveredCumulativeHeadSHA — rather than only the current
-	// pass's committed diff (#3029). True licenses the machine-verified
+	// was evaluated against cumulative delivery (#3029) or the net
+	// consolidated change on a parent (#6044). True licenses the machine-verified
 	// high-priority framing; FALSE renders the hedged branch, which names the set
 	// explicitly, drops the machine-verified framing and tells the reviewer to
 	// verify against the cumulative PR diff before raising it.
 	OperatorScopeUndeliveredStageCumulative bool
 	// OperatorScopeUndeliveredIncompleteReason is the BACKEND machine literal
 	// (never agent text) naming why the cumulative state could not be
-	// established — push_ledger_unreadable, stage_push_ledger_empty,
-	// stage_base_sha_unavailable, stage_base_equals_head,
-	// forge_compare_unavailable, cumulative_compare_failed,
-	// cumulative_compare_truncated. Rendered inside the hedged branch; empty
+	// established (see server/docs/review.md). Rendered on the hedged branch. Empty
 	// omits the reason clause.
 	OperatorScopeUndeliveredIncompleteReason string
 	// OperatorScopeUndeliveredCumulativeBaseSHA and
 	// OperatorScopeUndeliveredCumulativeHeadSHA are the span the cumulative
-	// compare covered, printed as "base <sha> .. head <sha>" so the reviewer can
-	// reproduce the set. Populated only on the stage-cumulative branch.
+	// compare covered when known. Parent comparisons omit the merge base.
+	// A history gap can still carry the review head.
 	OperatorScopeUndeliveredCumulativeBaseSHA string
 	OperatorScopeUndeliveredCumulativeHeadSHA string
 	// FixupCounterfactuals carries the agent's VALIDATED counterfactual
@@ -1601,6 +1596,9 @@ type GateEvidence struct {
 	// stability). writeGateEvidence renders it as the "Declared-scope
 	// provenance" subsection and rewrites the binding scope-divergence bullet.
 	ScopeProvenance *GateScopeProvenance
+	// ParentScope selects integrated-delivery wording (including uncertain
+	// parentage). Only the backend sets this, never the bundle.
+	ParentScope bool `json:"-"`
 	// ApprovalConditionResponses carries the `Approval conditions:` section the
 	// implement agent wrote at the end of its PROPOSED commit-message sidecar
 	// (#3400), mapped from the bundle's gate_evidence
@@ -1733,9 +1731,8 @@ type GateScopeProvenance struct {
 	// False for a determinable diff, keeping the prompt byte-identical.
 	RenameProvenanceIndeterminate bool
 	// CommittedSetStageCumulative reports that every TOUCHED/UNTOUCHED label in
-	// this block was derived from the implement stage's CUMULATIVE committed
-	// state (every commit the stage has pushed), not merely the current pass's
-	// committed diff (#3029). writeGateEvidence names the set either way, so an
+	// this block was derived from cumulative delivery (including integrated
+	// slices for a parent). writeGateEvidence names the set either way, so an
 	// UNTOUCHED label is never handed to the reviewer without saying which set
 	// it is absent from.
 	CommittedSetStageCumulative bool
@@ -7582,7 +7579,7 @@ func buildImplementReview(t Trigger) string {
 	b.WriteString("3. **Untested error / edge / concurrency paths**: Does the change add happy-path code plus a " +
 		"happy-path test that silently skips the error branch, a boundary condition, or a race / concurrency " +
 		"path the change introduces? Flag the specific untested path.\n\n")
-	if t.GateEvidence == nil {
+	if t.GateEvidence == nil || (t.GateEvidence.ParentScope && !holdsHeadLevelGateEvidence(t.GateEvidence) && len(t.GateEvidence.SliceVerify) == 0) {
 		// Correctness lens — enabled ONLY on the no-evidence branch (ADR-059
 		// / #1883). Rendered as an unnumbered entry adjacent to lenses 1-3 so
 		// the numbered lenses and standing criteria 4-7 keep byte-identical
@@ -8179,15 +8176,13 @@ func writeSecurityFindings(b *strings.Builder, t Trigger) {
 // break to be. That would be a regression dressed as an improvement: more
 // evidence in the prompt, a weaker lens over it.
 //
-// Every other shape is unchanged, so an ordinary run's prompt stays
-// byte-identical: a nil GateEvidence is false as before, and any evidence
-// carrying a parent-level verify run or summary — or carrying no SliceVerify at
-// all — is true as before.
+// Parent scope evidence alone also proves nothing about verification.
+// Ordinary runs keep the original nil/non-nil distinction.
 func holdsHeadLevelGateEvidence(ev *GateEvidence) bool {
 	if ev == nil {
 		return false
 	}
-	if len(ev.SliceVerify) > 0 && len(ev.VerifyRuns) == 0 && ev.VerifySummary == nil {
+	if (len(ev.SliceVerify) > 0 || ev.ParentScope) && len(ev.VerifyRuns) == 0 && ev.VerifySummary == nil {
 		return false
 	}
 	return true
@@ -8519,18 +8514,24 @@ func writeGateEvidence(b *strings.Builder, ev *GateEvidence) {
 	// keeps the prompt byte-identical to the pre-change render.
 	if len(ev.OperatorScopeUndelivered) > 0 {
 		switch {
+		case ev.ParentScope && ev.OperatorScopeUndeliveredIndeterminate:
+			b.WriteString("- The `operator_scope_path_undelivered` block below is INDETERMINATE. Check for missing rename sources in the full change before raising it.\n")
+		case ev.ParentScope && !ev.OperatorScopeUndeliveredStageCumulative:
+			b.WriteString("- The `operator_scope_path_undelivered` block covers THIS PASS ONLY. Integrated delivery could not be verified. Check the full change before raising a miss.\n")
 		case ev.OperatorScopeUndeliveredIndeterminate:
 			b.WriteString("- The `operator_scope_path_undelivered` block below is INDETERMINATE under this diff mode " +
 				"(the diff carries rename rows with no source path, so an absent path cannot be distinguished from a " +
 				"rename source). Do NOT treat the listed paths as definitively undelivered; verify each against the " +
 				"changed-file list before raising it.\n")
 		case ev.OperatorScopeUndeliveredStageCumulative:
-			// The machine-verified framing is licensed ONLY here: the set spans
-			// every commit the implement stage has pushed, so absence from it is
-			// a real miss rather than an artifact of which pass is being reviewed.
-			b.WriteString("- An `operator_scope_path_undelivered` warning below (an operator-added scope path left " +
-				"UNTOUCHED across the WHOLE implement stage) is a high-priority miss — a likely dropped " +
-				"operator-required edit. Treat it as outranking stylistic findings and name it before them.")
+			// Only determinate cumulative delivery supports a definitive miss.
+			if ev.ParentScope {
+				b.WriteString("- An `operator_scope_path_undelivered` warning below names a path absent from " + consolidatedScopeSet + ". Treat it as a high-priority miss and name it before stylistic findings.")
+			} else {
+				b.WriteString("- An `operator_scope_path_undelivered` warning below (an operator-added scope path left " +
+					"UNTOUCHED across the WHOLE implement stage) is a high-priority miss — a likely dropped " +
+					"operator-required edit. Treat it as outranking stylistic findings and name it before them.")
+			}
 			if ev.ApprovalConditionResponses != nil {
 				// #3400: the responses block may already explain the untouched
 				// path (`no action required because …`); read it first.
@@ -8751,7 +8752,16 @@ func writeGateEvidence(b *strings.Builder, ev *GateEvidence) {
 		// derived from. On a fix-up re-review the pass diff is the fix-up DELTA,
 		// so an UNTOUCHED label derived from it says nothing about earlier passes
 		// — state that rather than letting the label read as stage-wide.
-		if p.CommittedSetStageCumulative {
+		if ev.ParentScope && p.CommittedSetStageCumulative {
+			b.WriteString("- TOUCHED/UNTOUCHED reflect " + consolidatedScopeSet + ".\n")
+			if !p.RenameProvenanceIndeterminate {
+				b.WriteString("- Concrete plan paths not listed below are TOUCHED.\n")
+			}
+		} else if ev.ParentScope {
+			b.WriteString("- TOUCHED/UNTOUCHED reflect THIS PASS ONLY. Integrated delivery could not be verified" +
+				operatorScopeIncompleteReasonClause(p.CommittedSetIncompleteReason) +
+				". Check the full change before raising a finding.\n")
+		} else if p.CommittedSetStageCumulative {
 			b.WriteString("- TOUCHED/UNTOUCHED below are evaluated against the STAGE-CUMULATIVE committed file set " +
 				"(every commit this implement stage has pushed), NOT merely this pass's delta.\n")
 		} else {
@@ -8764,8 +8774,9 @@ func writeGateEvidence(b *strings.Builder, ev *GateEvidence) {
 		fmt.Fprintf(b, "- plan scope.files: %d entries\n", p.PlanFiles)
 		// Declared paths TOUCHED as the SOURCE side of a rename (#2398). git
 		// records a single R row keyed on the destination, so the old path has
-		// no standalone changed-file row of its own — but it IS visible as the
-		// source side of the "R <old> -> <new>" row in the changed-file list
+		// no standalone changed-file row of its own. On a parent the
+		// consolidated move may be outside the displayed repair delta.
+		// The ordinary line describes the source side of the "R <old> -> <new>" row in the changed-file list
 		// above. Both facts are stated plainly so the two never read as a
 		// contradiction (binding condition 1): no keyed row of its own, yet
 		// present as the rename source — NOT an untouched declared path. The
@@ -8776,6 +8787,10 @@ func writeGateEvidence(b *strings.Builder, ev *GateEvidence) {
 			prov := rn.Provenance
 			if prov == "" {
 				prov = "plan scope"
+			}
+			if ev.ParentScope && p.CommittedSetStageCumulative {
+				fmt.Fprintf(b, "  - %s (%s, TOUCHED as the SOURCE side of a rename -> %s in the consolidated change. The rename need not appear in the changed-file list above.)\n", rn.OldPath, prov, rn.NewPath)
+				continue
 			}
 			fmt.Fprintf(b, "  - %s (%s, TOUCHED as the SOURCE side of a rename -> %s; git recorded a "+
 				"single R row for the move, so %s has no standalone changed-file row of its own but IS shown as "+
@@ -8793,6 +8808,8 @@ func writeGateEvidence(b *strings.Builder, ev *GateEvidence) {
 				fmt.Fprintf(b, "  - %s (plan scope — UNTOUCHED label NOT DETERMINABLE under this diff mode: the "+
 					"diff carries rename/copy rows with no source path, so an absent path cannot be distinguished "+
 					"from a rename source; do NOT assert this as an untouched declared path)\n", pu)
+			} else if ev.ParentScope {
+				fmt.Fprintf(b, "  - %s (plan scope, UNTOUCHED in the evaluated file set — reviewer judgment)\n", pu)
 			} else {
 				fmt.Fprintf(b, "  - %s (plan scope, UNTOUCHED — reviewer judgment: an approved-plan file the commit "+
 					"left unchanged; not machine-classified either way)\n", pu)
@@ -8863,6 +8880,17 @@ func writeGateEvidence(b *strings.Builder, ev *GateEvidence) {
 		// (#3029 Done-means): an unqualified "absent from the committed file set"
 		// is what let a fix-up delta masquerade as the stage's whole history.
 		switch {
+		case ev.ParentScope:
+			b.WriteString("operator_scope_path_undelivered (operator-added scope paths absent from " + operatorScopeEvaluatedSetPhrase(ev) + "):\n\n")
+			if !ev.OperatorScopeUndeliveredStageCumulative {
+				b.WriteString("Integrated delivery could not be verified" + operatorScopeIncompleteReasonClause(ev.OperatorScopeUndeliveredIncompleteReason) +
+					". This is NOT a machine-verified miss. Check the full change before raising it.\n\n")
+			}
+			if ev.OperatorScopeUndeliveredIndeterminate {
+				b.WriteString("Delivery is NOT DETERMINABLE. A missing rename source could account for an absent path. Do NOT assert these as definitively undelivered.\n\n")
+			} else if ev.OperatorScopeUndeliveredStageCumulative {
+				b.WriteString("Treat absence as a HIGH-priority miss. File presence alone cannot establish content correctness.\n\n")
+			}
 		case ev.OperatorScopeUndeliveredIndeterminate:
 			b.WriteString("operator_scope_path_undelivered (INDETERMINATE — operator-added scope path possibly left " +
 				"UNTOUCHED):\n\n")
@@ -10928,17 +10956,24 @@ func quoteRepo(repo string) string {
 	return "`" + repo + "`"
 }
 
+const consolidatedScopeSet = "the net changes at the consolidated head, including slices and parent fixes"
+
 // operatorScopeEvaluatedSetPhrase names, in prose, the file set the
 // operator-scope-undelivered decision was measured against (#3029). The
-// stage-cumulative branch prints the span so the reviewer can reproduce the set;
-// every other branch says plainly that only the current pass was evaluated. It
-// is never empty, so no branch can assert absence from an unnamed set.
+// ordinary cumulative branch prints the span when available. A parent names
+// the net consolidated change. Incomplete evidence identifies only this pass.
 //
 // The empty-SHA fallback below is load-bearing, not defensive: a cumulative
 // evaluation whose SHAs did not propagate would otherwise print "base  .. head )"
 // — an empty span that READS reproducible. It is pinned by
 // TestWriteGateEvidence_OperatorScopeUndelivered/stage_cumulative_without_span_names_the_set_span_less.
 func operatorScopeEvaluatedSetPhrase(ev *GateEvidence) string {
+	if ev.ParentScope {
+		if ev.OperatorScopeUndeliveredStageCumulative {
+			return consolidatedScopeSet
+		}
+		return "THIS PASS ONLY"
+	}
 	if !ev.OperatorScopeUndeliveredStageCumulative {
 		return "THIS PASS's committed diff"
 	}

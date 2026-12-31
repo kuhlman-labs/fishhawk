@@ -59,6 +59,7 @@ type reviewRoundSource struct {
 	BaseSHA              string
 	HeadSHA              string
 	HeadUnresolvedReason string
+	FilesComplete        bool // In-memory proof for this consolidated comparison only.
 }
 
 // reviewRedispatch is the re-dispatch marker: Of is the audit sequence of the

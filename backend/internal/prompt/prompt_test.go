@@ -21681,3 +21681,91 @@ func TestBuild_ImplementReview_SliceReportLoss(t *testing.T) {
 		})
 	}
 }
+
+// Keep the delivery label independent of the displayed patch and of the
+// rename-source hedge. Ordinary history text is replay-sensitive.
+func TestWriteGateEvidence_ParentScope(t *testing.T) {
+	const net = "the net changes at the consolidated head, including slices and parent fixes"
+	const pass = "THIS PASS ONLY"
+	const ordinary = "- TOUCHED/UNTOUCHED below are evaluated against the STAGE-CUMULATIVE committed file set (every commit this implement stage has pushed), NOT merely this pass's delta.\n"
+	const planLine = "- plan scope.files: 1 entries\n"
+	const ordinaryHedge = "- TOUCHED/UNTOUCHED below are evaluated against THIS PASS's committed diff ONLY (reason: stage_push_ledger_empty); earlier passes of this implement stage, if any, were NOT evaluated, so a path labelled UNTOUCHED may have been delivered by a pass this evaluation could not see. Verify against the PR's cumulative base..head diff before raising an untouched label as a finding.\n"
+	for _, name := range strings.Fields("complete hedged all_touched rename indeterminate ordinary_complete ordinary_incomplete ordinary_rename ordinary_omitted") {
+		t.Run(name, func(t *testing.T) {
+			p := &GateScopeProvenance{PlanFiles: 1, CommittedSetStageCumulative: true}
+			ev := &GateEvidence{ScopeProvenance: p, ParentScope: !strings.HasPrefix(name, "ordinary"), OperatorScopeUndeliveredStageCumulative: true}
+			if name == "rename" || name == "ordinary_rename" {
+				p.Renames = []GateScopeRename{{OldPath: "old.go", NewPath: "new.go", Provenance: "plan scope"}}
+			}
+			if !ev.ParentScope {
+				want := ordinary + planLine
+				switch name {
+				case "ordinary_omitted":
+					ev.ScopeProvenance = nil
+				case "ordinary_incomplete":
+					p.CommittedSetStageCumulative = false
+					p.CommittedSetIncompleteReason = "stage_push_ledger_empty"
+					want = ordinaryHedge + planLine
+				case "ordinary_rename":
+					want += "  - old.go (plan scope, TOUCHED as the SOURCE side of a rename -> new.go; git recorded a single R row for the move, so old.go has no standalone changed-file row of its own but IS shown as the source side of the \"R old.go -> new.go\" row in the changed-file list above — this is NOT an untouched declared path)\n"
+				}
+				_, got, ok := strings.Cut(renderGateEvidence(ev), "Declared-scope provenance (decomposition of the declared scope.files count — makes \"fully explained\" machine-derived on both sides of the divergence):\n\n")
+				if ev.ScopeProvenance == nil {
+					if ok {
+						t.Error("unexpected provenance")
+					}
+					return
+				}
+				got, _, _ = strings.Cut(got, "\n\n")
+				if !ok || got+"\n" != want {
+					t.Errorf("ordinary block changed: %q", got)
+				}
+				return
+			}
+			if name != "all_touched" {
+				ev.OperatorScopeUndelivered = []string{"grant.go"}
+			}
+			phrase := net
+			switch name {
+			case "hedged":
+				p.CommittedSetStageCumulative, ev.OperatorScopeUndeliveredStageCumulative = false, false
+				p.CommittedSetIncompleteReason, ev.OperatorScopeUndeliveredIncompleteReason = "parentage_unavailable", "parentage_unavailable"
+				phrase = pass
+			case "indeterminate":
+				p.RenameProvenanceIndeterminate, ev.OperatorScopeUndeliveredIndeterminate = true, true
+				p.PlanUntouched = []string{"absent.go"}
+			}
+			got := renderGateEvidence(ev)
+			if !strings.Contains(got, "TOUCHED/UNTOUCHED reflect "+phrase+".") || operatorScopeEvaluatedSetPhrase(ev) != phrase {
+				t.Error("wrong evaluation span")
+			}
+			if strings.Contains(got, "Concrete plan paths not listed below are TOUCHED.") != (name != "indeterminate" && name != "hedged") {
+				t.Error("wrong unlisted-path assertion")
+			}
+			switch name {
+			case "all_touched":
+				if strings.Contains(got, "operator_scope_path_undelivered") || holdsHeadLevelGateEvidence(ev) || !strings.Contains(implementReviewWithGateEvidence(t, ev), "Correctness on the paths the diff touches (enabled") {
+					t.Error("provenance alone must leave the correctness lens enabled")
+				}
+			case "indeterminate":
+				for _, want := range []string{"block below is INDETERMINATE. Check for missing rename sources in the full change", "absent.go (plan scope — UNTOUCHED label NOT DETERMINABLE", "Delivery is NOT DETERMINABLE"} {
+					if !strings.Contains(got, want) {
+						t.Errorf("missing %s", want)
+					}
+				}
+			case "hedged":
+				if strings.Count(got, "Integrated delivery could not be verified (reason: parentage_unavailable)") != 2 || !strings.Contains(got, "block covers THIS PASS ONLY") || strings.Contains(got, "HIGH-priority miss") {
+					t.Error("history gap missing from labels, warning or binding bullet")
+				}
+			case "rename":
+				if !strings.Contains(got, "rename -> new.go in the consolidated change. The rename need not appear in the changed-file list above.") || strings.Contains(got, "IS shown") {
+					t.Error("slice rename misrepresented as displayed")
+				}
+			default:
+				if !strings.Contains(got, "warning below names a path absent from "+net) || !strings.Contains(got, "operator-added scope paths absent from "+net) || !strings.Contains(got, "HIGH-priority miss") {
+					t.Error("complete warning and binding bullet must name net delivery")
+				}
+			}
+		})
+	}
+}

@@ -1092,27 +1092,23 @@ Notes:
   E23.9 never-created case is caught here, the E23.10 wrong-content case is a
   review catch.) Payload `{undelivered_paths, undelivered_count,
   operator_added_count, indeterminate, evaluated_against, history_complete,
-  incomplete_reason, cumulative_base_sha, head_sha}`. Since #3029 the file set is
-  the implement stage's CUMULATIVE committed state (`stage_base..head`, resolved
-  by a second forge compare) rather than the current pass's delta — so a grant
-  delivered by an EARLIER pass of the same stage is no longer reported
-  undelivered. `evaluated_against` is `stage-cumulative` or `this-pass` and
-  `history_complete` its boolean twin; when the cumulative state cannot be
-  established the entry FAILS CLOSED to the per-pass set with
-  `history_complete:false` and a machine `incomplete_reason` (one of
-  `push_ledger_unreadable`, `stage_push_ledger_empty`,
-  `stage_base_sha_unavailable`, `stage_base_equals_head`,
-  `forge_compare_unavailable`, `cumulative_compare_failed`,
-  `cumulative_compare_truncated`), and the reviewer wording downgrades with it.
-  The check is STAGE-scoped: a grant delivered in a DIFFERENT implement stage
-  still fires. Older rows decode with `evaluated_against` empty and
+  incomplete_reason, cumulative_base_sha, head_sha}`. Ordinary stages use the oldest stage push base
+  through the reviewed head (#3029). Decomposed parents use net changes at
+  the consolidated head, including slices and parent fixes (#6044). A later
+  repair compares the integration target ref to the pushed SHA. Parent
+  entries omit `cumulative_base_sha` because no merge-base SHA is known.
+  File-list proof is independent of the displayed patch and its truncation.
+  `evaluated_against` is `stage-cumulative` with `history_complete: true`
+  or `this-pass` with `history_complete: false` and a machine reason.
+  The [reason table](../backend/internal/server/docs/review.md#operator-scope-undelivered-pre-review-signal-1407)
+  includes parentage, round, integration, comparison and empty-inventory gaps.
+  Older rows decode with `evaluated_against` empty and
   `history_complete` false, which is the honest reading — they were computed
   per-pass. Advisory + best-effort — a nil `ScopeAmendmentRepo` or
   a `ListByRun` error contributes nothing and never blocks the review, and the
   entry is written only when the undelivered set is non-empty (an all-delivered
-  commit keeps the prompt byte-identical and emits no entry). The same set is
-  rendered into the implement-review prompt's gate-evidence section as a
-  high-priority `operator_scope_path_undelivered` warning. The complementary
+  parent retains provenance without a miss warning). The prompt reserves
+  high-priority wording for determinate misses on complete evidence. The complementary
   BLOCKING gate for a FULLY-untouched concrete DECLARED scope path is the
   runner's #1151/#1231 scope-completeness park; this signal is the advisory
   pre-review surface for the partial / operator-added case. Listed here only so a
