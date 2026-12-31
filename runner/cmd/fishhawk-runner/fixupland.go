@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"slices"
 	"strings"
 
@@ -106,7 +105,7 @@ var (
 // odd pre-existing operator entry never turns the pre-push snapshot into a
 // fail-closed fixupSnapshotErr; an exec failure of the parent read is.
 func gitStashList(ctx context.Context, repoDir string) ([]stashEntry, error) {
-	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "stash", "list", "--format=%H %gs").Output()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "stash", "list", "--format=%H %gs").Output()
 	if err != nil {
 		return nil, fmt.Errorf("gitops: stash list: %w", err)
 	}
@@ -118,7 +117,7 @@ func gitStashList(ctx context.Context, repoDir string) ([]stashEntry, error) {
 	for _, e := range entries {
 		args = append(args, e.SHA)
 	}
-	pout, err := exec.CommandContext(ctx, "git", args...).Output()
+	pout, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, args...).Output()
 	if err != nil {
 		return nil, fmt.Errorf("gitops: stash parents: %w", err)
 	}

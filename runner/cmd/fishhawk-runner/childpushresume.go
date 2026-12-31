@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
@@ -77,8 +75,8 @@ func checkpointStashRef(runID, stageID string) string {
 // failure carries the untranslated message gitops.IsLockContention matches. A
 // package-level seam so a test can inject or observe an attempt.
 var checkpointGitRun = func(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoDir}, args...)...)
-	cmd.Env = append(os.Environ(), gitops.LockRetryLocaleEnv()...)
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Env: gitops.LockRetryLocaleEnv()},
+		append([]string{"-C", repoDir}, args...)...)
 	return cmd.CombinedOutput()
 }
 
@@ -117,7 +115,7 @@ var dropSnapshotRef = func(ctx context.Context, repoDir, key string) error {
 // and neither ever changes the stage outcome.
 func dropStageSnapshot(ctx context.Context, repoDir, runID, stageID string, logSink io.Writer) {
 	ref := gitops.SnapshotRef(stageID)
-	if exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--verify", "--quiet", ref).Run() != nil {
+	if gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "rev-parse", "--verify", "--quiet", ref).Run() != nil {
 		return // absent (or no stage id: the bare prefix is no ref): nothing to sweep
 	}
 	if err := dropSnapshotRef(ctx, repoDir, stageID); err != nil {
@@ -150,7 +148,7 @@ func releaseCheckpointRefs(ctx context.Context, repoDir, runID, stageID string, 
 func releaseRefs(ctx context.Context, repoDir, runID, stageID string, refs []string, logSink io.Writer) {
 	var released []string
 	for _, ref := range refs {
-		if exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--verify", "--quiet", ref).Run() != nil {
+		if gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "rev-parse", "--verify", "--quiet", ref).Run() != nil {
 			continue // absent: nothing to release
 		}
 		if out, err := checkpointGit(ctx, repoDir, "update-ref", "-d", ref); err != nil {
@@ -349,7 +347,7 @@ func pinPushFailureCheckpoint(ctx context.Context, cfg config, logSink io.Writer
 // commits directly. Best-effort and advisory, like childPushFilesChanged: a
 // failure returns 0 and emits child_push_files_changed_unavailable.
 func heldCommitFilesChanged(ctx context.Context, repoDir, baseSHA, headSHA, runID, stageID string, logSink io.Writer) int {
-	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "diff", "--name-only", "-z", baseSHA, headSHA).Output()
+	out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, "-C", repoDir, "diff", "--name-only", "-z", baseSHA, headSHA).Output()
 	if err != nil {
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"child_push_files_changed_unavailable","run_id":%q,"stage_id":%q,"base":%q,"detail":%q}`+"\n",

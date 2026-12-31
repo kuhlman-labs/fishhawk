@@ -224,16 +224,17 @@ var gateEnvDenyPrefix = []string{"GOOGLE_"}
 // (#3102, run 34252f17 / #2929).
 //
 // Default-deny alone does NOT achieve this: the allow-list loop drops any
-// inherited GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM (neither key is on any
-// allow-list), but HOME IS allow-listed, so with GIT_CONFIG_GLOBAL unset git
+// inherited GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM (neither key is on the
+// gate allow-list), but HOME IS allow-listed, so with GIT_CONFIG_GLOBAL unset git
 // falls back to $HOME/.gitconfig and picks the operator's settings back up. The
 // pin closes that fallback. It is a no-op on CI, where neither config file
 // exists, and matches the mitigation scripts/test — the very command the
 // runner's verify gate runs — has exported since #912.
 //
-// It deliberately does NOT affect the runner's OWN git plumbing
-// (worktree/rev-parse/reset/commit/push), which keeps the inherited env so push
-// credentials still work and never assigns this sanitized slice.
+// NewCommand filters runner Git separately. Clone and build-source reads
+// pin both files themselves. The final commit and ordinary push also take
+// sanitized gate entries accepted by gateEnvAllowed, excluding these pins.
+// Adding a gate allow-list entry therefore widens both hook environments.
 //
 // Kept IDENTICAL to cli/cmd/fishhawk/doctor_verify.go's verifyEnvGitConfigPins
 // by TestGateEnvListsMatchCLICopy — editing one copy fails the runner suite.
@@ -276,7 +277,7 @@ func sanitizeEnv(base []string) []string {
 		}
 	}
 	// Pin git config-file env to /dev/null AFTER the allow-list loop. GIT_CONFIG_*
-	// is on no allow-list, so the loop already dropped any inherited value — the
+	// is outside the gate allow-list, so the loop dropped inherited values. The
 	// append therefore REPLACES rather than duplicates it, and cannot produce a
 	// second entry the platform's undocumented Cmd.Env dedup could resolve to the
 	// ambient value. Do NOT add these keys to gateEnvAllowExact: admitting the
