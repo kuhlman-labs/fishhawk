@@ -9,11 +9,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
@@ -54,6 +56,10 @@ type planRevision struct {
 	priv       ed25519.PrivateKey
 	bearer     string
 	reviewer   *heldReviewer
+	pool       *pgxpool.Pool
+	// number is what the current runner's prompt named as its attempt. It goes
+	// with the runner's uploads.
+	number int
 }
 
 // heldReviewer waits in every review until hold is closed; without one it does
@@ -61,11 +67,16 @@ type planRevision struct {
 type heldReviewer struct {
 	*fakePlanReviewer
 	hold chan struct{}
+	// during runs inside every review, before its verdict.
+	during func()
 }
 
 func (h *heldReviewer) Review(ctx context.Context, p string) (*planreview.ReviewVerdict, string, error) {
 	if h.hold != nil {
 		<-h.hold
+	}
+	if h.during != nil {
+		h.during()
 	}
 	return h.fakePlanReviewer.Review(ctx, p)
 }
@@ -82,11 +93,13 @@ func (a *afterSubmit) Submit(ctx context.Context, p approval.SubmitParams) (*app
 	return out, err
 }
 
-func newPlanRevision(t *testing.T) *planRevision {
+func newPlanRevision(t *testing.T) *planRevision { return newPlanRevisionFor(t, planRevisionSpec) }
+
+func newPlanRevisionFor(t *testing.T, workflow string) *planRevision {
 	t.Helper()
 	pool := pgtest.NewPool(t)
 	runs, sigs := run.NewPostgresRepository(pool), signing.NewPostgresRepository(pool)
-	arts, tok := artifact.NewPostgresRepository(pool), stubToken("write:approvals", "write:runs", "read:runs")
+	arts, tok := artifact.NewPostgresRepository(pool), stubToken("write:approvals", "write:runs", "read:runs", "write:stages")
 	reviewer := &heldReviewer{fakePlanReviewer: &fakePlanReviewer{verdict: &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove}, model: "m"}}
 	s := New(Config{Addr: "127.0.0.1:0", RunRepo: runs, SigningRepo: sigs, ArtifactRepo: arts,
 		AuditRepo: audit.NewPostgresRepository(pool), ApprovalRepo: approval.NewPostgresRepository(pool),
@@ -94,11 +107,11 @@ func newPlanRevision(t *testing.T) *planRevision {
 		Orchestrator: &orchestrator.Orchestrator{Runs: runs, Artifacts: arts}})
 	ctx := t.Context()
 	r, err := runs.CreateRun(ctx, run.CreateRunParams{Repo: "x/y", WorkflowID: "feature_change", WorkflowSHA: "abc",
-		TriggerSource: run.TriggerCLI, WorkflowSpec: []byte(planRevisionSpec)})
+		TriggerSource: run.TriggerCLI, WorkflowSpec: []byte(workflow)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &planRevision{t: t, s: s, reviewer: reviewer, runs: runs, run: r.ID, bearer: tok.tok.PlainText}
+	f := &planRevision{t: t, s: s, reviewer: reviewer, pool: pool, runs: runs, run: r.ID, bearer: tok.tok.PlainText}
 	for i, typ := range []run.StageType{run.StageTypePlan, run.StageTypeImplement} {
 		st, err := runs.CreateStage(ctx, run.CreateStageParams{RunID: r.ID, Sequence: i, Type: typ,
 			ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code", RequiresApproval: i == 0})
@@ -126,6 +139,20 @@ func newPlanRevision(t *testing.T) *planRevision {
 // with the operator's token.
 func (f *planRevision) call(method, path string, signed []byte, body string, want int) string {
 	f.t.Helper()
+	return f.callAs("", method, path, signed, body, want)
+}
+
+// callAs is call with an attempt header; an empty one is not sent.
+func (f *planRevision) callAs(attempt, method, path string, signed []byte, body string, want int) string {
+	f.t.Helper()
+	w := f.serve(attempt, method, path, signed, body)
+	if w.Code != want {
+		f.t.Fatalf("%s %s = %d, want %d:\n%s", method, path, w.Code, want, w.Body.String())
+	}
+	return w.Body.String()
+}
+
+func (f *planRevision) serve(attempt, method, path string, signed []byte, body string) *httptest.ResponseRecorder {
 	payload := []byte(body)
 	req := httptest.NewRequest(method, path, bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
@@ -134,17 +161,41 @@ func (f *planRevision) call(method, path string, signed []byte, body string, wan
 	} else {
 		req.Header.Set("Authorization", "Bearer "+f.bearer)
 	}
+	if attempt != "" {
+		req.Header.Set(stageExecutionHeader, attempt)
+	}
 	w := httptest.NewRecorder()
 	f.s.Handler().ServeHTTP(w, req)
-	if w.Code != want {
-		f.t.Fatalf("%s %s = %d, want %d:\n%s", method, path, w.Code, want, w.Body.String())
-	}
-	return w.Body.String()
+	return w
 }
 
+// prompt is asked for by a runner that was started for the stage's current
+// attempt.
 func (f *planRevision) prompt(stage uuid.UUID) string {
 	f.t.Helper()
-	return f.call(http.MethodGet, "/v0/stages/"+stage.String()+"/prompt", []byte("prompt:"+stage.String()), "", http.StatusOK)
+	got := f.promptAs(strconv.Itoa(f.stage(stage).Attempt()), stage, http.StatusOK)
+	var resp struct {
+		StageExecution int `json:"stage_execution"`
+	}
+	if err := json.Unmarshal([]byte(got), &resp); err != nil || resp.StageExecution < 1 {
+		f.t.Fatalf("the prompt names no attempt (%v): %s", err, got)
+	}
+	f.number = resp.StageExecution
+	return got
+}
+
+func (f *planRevision) promptAs(attempt string, stage uuid.UUID, want int) string {
+	f.t.Helper()
+	return f.callAs(attempt, http.MethodGet, "/v0/stages/"+stage.String()+"/prompt", []byte("prompt:"+stage.String()), "", want)
+}
+
+func (f *planRevision) stage(id uuid.UUID) *run.Stage {
+	f.t.Helper()
+	st, err := f.runs.GetStage(context.Background(), id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return st
 }
 
 func (f *planRevision) state(want run.StageState) {
@@ -157,15 +208,34 @@ func (f *planRevision) state(want run.StageState) {
 
 func (f *planRevision) trace() {
 	f.t.Helper()
-	for _, variant := range []string{"raw", "redacted"} {
-		f.call(http.MethodPost, "/v0/runs/"+f.run.String()+"/trace?stage_id="+f.plan.String()+"&variant="+variant,
-			[]byte("bundle"), "bundle", http.StatusAccepted)
+	attempt := ""
+	if f.number > 0 {
+		attempt = strconv.Itoa(f.number)
 	}
+	for _, variant := range []string{"raw", "redacted"} {
+		f.traceAs(attempt, f.plan, variant, []byte("bundle"), http.StatusAccepted)
+	}
+}
+
+// traceAs sends one trace; an empty attempt names none.
+func (f *planRevision) traceAs(attempt string, stage uuid.UUID, variant string, bundle []byte, want int) string {
+	f.t.Helper()
+	return f.callAs(attempt, http.MethodPost, "/v0/runs/"+f.run.String()+"/trace?stage_id="+stage.String()+"&variant="+variant,
+		bundle, string(bundle), want)
 }
 
 func (f *planRevision) upload(body []byte, want int) string {
 	f.t.Helper()
-	return f.call(http.MethodPost, "/v0/runs/"+f.run.String()+"/plan?stage_id="+f.plan.String(), body, string(body), want)
+	return f.uploadAs(strconv.Itoa(f.number), body, want)
+}
+
+func (f *planRevision) uploadAs(attempt string, body []byte, want int) string {
+	f.t.Helper()
+	return f.callAs(attempt, http.MethodPost, f.uploadPath(), body, string(body), want)
+}
+
+func (f *planRevision) uploadPath() string {
+	return "/v0/runs/" + f.run.String() + "/plan?stage_id=" + f.plan.String()
 }
 
 // ship is one planning attempt without the wait for its reviews: it returns the
@@ -265,12 +335,12 @@ func TestPlanRevision_RunnerOrderOnPostgres(t *testing.T) {
 		f := newPlanRevision(t)
 		a := f.attempt(validPlanBytes(t))
 		f.revise()
-		f.prompt(f.plan)
-		f.trace()
-		if got := f.upload(validPlanBytes(t), http.StatusOK); !strings.Contains(got, a) {
-			t.Errorf("the repeat does not name plan A: %s", got)
+		b := f.attempt(validPlanBytes(t))
+		if a == b {
+			t.Errorf("the new attempt got the earlier attempt's plan %s", a)
 		}
-		f.call(http.MethodPost, approvals(f), nil, approve, http.StatusOK)
+		f.call(http.MethodPost, approvals(f), nil, named(a), http.StatusConflict)
+		f.call(http.MethodPost, approvals(f), nil, named(b), http.StatusOK)
 		f.state(run.StageStateSucceeded)
 	})
 	// The decision was made on attempt A. It must not be recorded for plan B, and

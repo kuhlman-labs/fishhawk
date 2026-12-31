@@ -672,7 +672,7 @@ func TestAutoDriveE2E_SpecProvision(t *testing.T) {
 				spawn := h.spawner.recorded()[2]
 				dir, err := filepath.EvalSymlinks(h.workDir)
 				if err != nil || spawn.RunID != runID.String() || argvValue(spawn.Argv, "--working-dir") != dir ||
-					argvValue(spawn.Argv, "--stage-id") != accID.String() || !slices.Equal(spawn.Env, wantEnv) {
+					argvValue(spawn.Argv, "--stage-id") != accID.String() || !slices.Equal(spawn.Env, append(slices.Clone(wantEnv), stageExecutionEnv+"=1")) {
 					t.Fatalf("wrong acceptance arguments or launch environment (checkout error %v)", err)
 				}
 			} else {

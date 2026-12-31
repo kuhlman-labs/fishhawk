@@ -38,11 +38,12 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 )
 
 // recordingOrchestratorRepo wraps orchestratorRepo to record every
-// successful TransitionStage target, so a sequence test can assert that a
+// successful TransitionStage and TransitionStageFrom target, so a sequence test can assert that a
 // plan stage never passed through awaiting_approval. The embedded repo
 // validates the stage/run transition tables and mutates state, and a real
 // orchestrator.Orchestrator can drive it, so the run advances exactly as
@@ -54,6 +55,14 @@ type recordingOrchestratorRepo struct {
 
 func (r *recordingOrchestratorRepo) TransitionStage(ctx context.Context, id uuid.UUID, to run.StageState, c *run.StageCompletion) (*run.Stage, error) {
 	st, err := r.orchestratorRepo.TransitionStage(ctx, id, to, c)
+	if err == nil {
+		r.stageTransitions = append(r.stageTransitions, to)
+	}
+	return st, err
+}
+
+func (r *recordingOrchestratorRepo) TransitionStageFrom(ctx context.Context, id uuid.UUID, from, to run.StageState, c *run.StageCompletion) (*run.Stage, error) {
+	st, err := r.orchestratorRepo.TransitionStageFrom(ctx, id, from, to, c)
 	if err == nil {
 		r.stageTransitions = append(r.stageTransitions, to)
 	}
@@ -924,8 +933,12 @@ func TestShipPlan_ScopeRetry_FailOpenLegs(t *testing.T) {
 			s, rr, au, runRow, planStage, priv := tc.build(t)
 			narrowed := removalPlanBody(t, []string{"b/a.go", "b/b.go"}, nil)
 			wp := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, narrowed, "")
-			if wp.Code != http.StatusCreated {
-				t.Fatalf("plan status = %d, want 201:\n%s", wp.Code, wp.Body.String())
+			wantCode := http.StatusCreated
+			if tc.want.wantState == run.StageStateFailed {
+				wantCode = http.StatusConflict
+			}
+			if wp.Code != wantCode {
+				t.Fatalf("plan status = %d, want %d:\n%s", wp.Code, wantCode, wp.Body.String())
 			}
 			if n := countScopeRetryEntries(t, au, runRow.ID); n != tc.want.wantEntries {
 				t.Errorf("plan_scope_retry entries = %d, want %d", n, tc.want.wantEntries)
@@ -1467,8 +1480,8 @@ func TestShipPlan_ScopeRetry_FailureReasonCapped(t *testing.T) {
 	seedReviseBase(t, art, au, runRow.ID, planStage.ID, removalPlanBody(t, many, nil))
 
 	wp := shipPlanRequest(t, s, runRow.ID, planStage.ID, priv, removalPlanBody(t, many[:1], nil), "")
-	if wp.Code != http.StatusCreated {
-		t.Fatalf("plan status = %d, want 201:\n%s", wp.Code, wp.Body.String())
+	if wp.Code != http.StatusConflict { // the fault leaves the stage failed
+		t.Fatalf("plan status = %d, want 409:\n%s", wp.Code, wp.Body.String())
 	}
 	got := rr.stagesByID[planStage.ID]
 	if got.State != run.StageStateFailed {
@@ -5690,6 +5703,49 @@ func TestPlanReviewLoop_BlankNoteBackfilled(t *testing.T) {
 	if rows[0].StageKind != concern.StageKindPlan {
 		t.Errorf("stage kind = %q, want %q", rows[0].StageKind, concern.StageKindPlan)
 	}
+}
+
+// A round that is refused because the stage was reopened delivered nothing, so
+// the message stays available to the next reviewer.
+func TestRunPlanReviews_RefusedRoundDeliversNothing(t *testing.T) {
+	f := newCrewPG(t)
+	runID, stageID := uuid.New(), uuid.New()
+	s, _, _, au, _ := newPlanServerWithReviewer(t, runID, stageID, &fakePlanReviewer{model: "m"}, specPlanReviewers(1, 0))
+	wireCrewIntoReviewServer(t, s, f, au, runID, stageID)
+	seedCrewMail(t, f, runID, crewmessage.TypeFinding, crewmessage.RoleReviewer, "x")
+	s.cfg.AuditRepo = overtakenAt(s.cfg.AuditRepo, "plan_review_started", stageID)
+	s.runPlanReviews(stagepin.With(t.Context(), stageID, 1), runID, stageID, validPlanBytes(t), nil, nil, nil, nil, nil)
+	s.waitBackgroundReviews()
+	if got := deliveredEntries(t, f, runID); len(got) != 0 {
+		t.Errorf("deliveries = %+v, want none", got)
+	}
+}
+
+// A delivery is appended for the attempt it was rendered for; the audit
+// repository compares it under the stage lock.
+func TestRecordCrewMessagesDelivered_ComparesTheAttempt(t *testing.T) {
+	au := &capturedAppends{}
+	s, runID, stageID := New(Config{Addr: "127.0.0.1:0", AuditRepo: au}), uuid.New(), uuid.New()
+	for _, pinned := range []bool{true, false} {
+		ctx := t.Context()
+		if pinned {
+			ctx = stagepin.With(ctx, stageID, 1)
+		}
+		s.recordCrewMessagesDelivered(ctx, runID, stageID, run.StageTypePlan, "plan", []int64{1})
+		if n := len(au.got); n == 0 || au.got[n-1].Category != CategoryCrewMessageDelivered || au.got[n-1].CurrentAttemptOnly != pinned {
+			t.Errorf("pinned %v: appends = %+v", pinned, au.got)
+		}
+	}
+}
+
+type capturedAppends struct {
+	audit.BaseFake
+	got []audit.ChainAppendParams
+}
+
+func (c *capturedAppends) AppendChained(_ context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	c.got = append(c.got, p)
+	return &audit.Entry{}, nil
 }
 
 // TestRunPlanReviews_DeliversCrewFindingOncePerRound (E77.7 / #3741): an OPEN

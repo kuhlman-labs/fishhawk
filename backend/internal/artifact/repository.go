@@ -29,6 +29,19 @@ type CreateParams struct {
 	// nothing and returns a *StageSettledError. The lock is the one every
 	// stage transition takes, so an insert cannot slip in behind a transition.
 	RefuseStageStates []string
+
+	// Execution is the attempt a plan belongs to. When set, Create locks the
+	// stage row and, if that attempt already stored this content, inserts nothing
+	// and returns a *DuplicateError: two simultaneous uploads get one plan.
+	Execution *int
+}
+
+// DuplicateError is Create's answer when the attempt named by
+// CreateParams.Execution already stored the same content.
+type DuplicateError struct{ Existing *Artifact }
+
+func (e *DuplicateError) Error() string {
+	return "artifact: this attempt already stored the content as " + e.Existing.ID.String()
 }
 
 // StageSettledError is Create's refusal under CreateParams.RefuseStageStates.
@@ -37,6 +50,9 @@ type StageSettledError struct{ State string }
 func (e *StageSettledError) Error() string {
 	return "artifact: stage no longer accepts this artifact (state " + e.State + ")"
 }
+
+// A context pinned to an attempt of the stage (package stagepin) makes Create
+// refuse with a stagepin.SupersededError once the stage is in another attempt.
 
 // Repository persists artifacts and resolves them by id, by stage,
 // or by content hash within a stage.
@@ -48,6 +64,7 @@ type Repository interface {
 	// GetByHash returns an existing artifact in the given stage that
 	// has the given content hash, or ErrNotFound. Used to dedup the
 	// re-upload case during retry, where an idempotent runner ships
-	// identical plan bytes a second time.
+	// identical plan bytes a second time. Not for plans: an earlier attempt's
+	// plan with the same bytes is another plan. Compare Artifact.Execution.
 	GetByHash(ctx context.Context, stageID uuid.UUID, contentHash string) (*Artifact, error)
 }

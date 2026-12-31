@@ -691,6 +691,8 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 		warnings = append(warnings, markerWarning)
 	}
 
+	env = withStageExecution(env, hdRes)
+
 	// (5)+(6)+(7) Spawn the runner in its own process group, parse its
 	// JSONL stream, watch ctx for cancellation (SIGTERM→grace→SIGKILL the
 	// group), and wait for exit — the whole spawn-to-exit core, extracted
@@ -731,6 +733,23 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 	}(); fetchErr != nil {
 		warnings = append(warnings,
 			fmt.Sprintf("post-run stage fetch failed: %v", fetchErr))
+	}
+
+	// A runner the backend refused before it started leaves the stage dispatched.
+	// The detached paths report every failed exit; this one reports only that one,
+	// for the admission it was started from. An unread state is reported too: the
+	// backend compares the state and the attempt.
+	if (stageState == "dispatched" || stageState == "") && exitCode != 0 && promptRefusedForAttempt(events) {
+		repCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		res, rerr := r.api.ReportStageFailureFrom(repCtx, runUUID, stageUUID, "dispatched", hdRes.execution(), "C",
+			"runner_start_refused", "the backend refused the runner's prompt request: "+stageAttemptRequiredCode, exitCode)
+		cancel()
+		if rerr != nil {
+			warnings = append(warnings, fmt.Sprintf("reporting the refused runner start failed: %v", rerr))
+		} else {
+			stageState = res.StageState
+			warnings = append(warnings, "the backend refused the runner's start because it does not name its attempt; the stage was reported failed. Update fishhawk-runner, then use fishhawk_retry_stage")
+		}
 	}
 
 	if stageState == "dispatched" || stageState == "running" {
@@ -1212,14 +1231,27 @@ func (r *runResolver) queueRunStageForSlot(in RunStageInput, resolvedStage Stage
 		argv, _ = markerSpawnArgv(argv, admit)
 		return slotSpawnInputs{binary: binary, argv: argv, env: env}, nil
 	}
-	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
-		_, rerr := r.api.ReportStageFailure(ctx, runUUID, stageUUID, category, reason, detail, exitCode)
-		return rerr
+	report := func(admit *HostDispatchResult) detachedFailureReporter {
+		return r.api.failureReporter(runUUID, stageUUID, admit)
 	}
 	spec := newQueuedSlotSpec(runUUID, stageUUID, q, r.api, prepare, dispatchSpawnDetached, report, r.stageStateProbe(runUUID, stageID))
 	slot, queuedWarning := startQueuedSlotWaiter(q, spec, "fishhawk_run_stage")
 	warnings = append(warnings, queuedWarning)
 	return r.runStageQueuedOutput(in, runUUID, stageUUID, slot, warnings)
+}
+
+// promptRefusedForAttempt reports whether the runner ended because the backend
+// did not know which attempt it belongs to: an older runner, or this process
+// gave it no number.
+func promptRefusedForAttempt(events []RunnerEvent) bool {
+	for _, ev := range events {
+		p, _ := ev.Payload.(map[string]any)
+		detail, _ := p["detail"].(string)
+		if p["event"] == "runner_failed" && p["reason"] == "fetch_prompt" && strings.Contains(detail, stageAttemptRequiredCode) {
+			return true
+		}
+	}
+	return false
 }
 
 // runStageQueuedOutput is the awaiting_concurrency_slot return shared by the
@@ -1875,6 +1907,11 @@ func reportDetachedFailureWithRetry(runID, stageID, reason, detail string, exitC
 		reportErr = report(ctx, "C", reason, detail, exitCode)
 		cancel()
 		if reportErr == nil {
+			return
+		}
+		if isStageAttemptRefused(reportErr) {
+			fmt.Fprintf(os.Stderr,
+				"fishhawk-mcp: detached runner failure report refused (run=%s stage=%s): %v\n", runID, stageID, reportErr)
 			return
 		}
 		if attempt < len(reapReportBackoff) {

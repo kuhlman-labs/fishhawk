@@ -1072,9 +1072,8 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			// take precedence over ordinary admission. Only #1955 stale recovery
 			// can proceed here on a successful idempotent marker.
 			hdRes, hderr := r.api.HostDispatchStage(ctx, runUUID, stageUUID)
-			report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
-				_, e := r.api.ReportStageFailure(ctx, runUUID, stageUUID, category, reason, detail, exitCode)
-				return e
+			report := func(admit *HostDispatchResult) detachedFailureReporter {
+				return r.api.failureReporter(runUUID, stageUUID, admit)
 			}
 			probe := r.stageStateProbe(runUUID, disp.ID)
 			if q, queued := asConcurrencySlotQueued(hderr); queued {
@@ -1130,7 +1129,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			if markerWarning != "" {
 				out.Warnings = append(out.Warnings, markerWarning)
 			}
-			if _, spwErr := spawn(binary, argv, env, runUUID.String(), disp.ID, report, probe); spwErr != nil {
+			if _, spwErr := spawn(binary, argv, withStageExecution(env, hdRes), runUUID.String(), disp.ID, report(hdRes), probe); spwErr != nil {
 				out.StoppedReason = stoppedStageFailed
 				out.Warnings = append(out.Warnings,
 					fmt.Sprintf("spawn of %s stage failed for run %s stage %s: %v. No report was sent. %s", disp.Type, runUUID, stageUUID, spwErr, hostDispatchInspection))

@@ -135,7 +135,7 @@ func TestFixupGitAuthSeam_RunnerFailedReapedToRenderedRemedy(t *testing.T) {
 	}
 	// Shaped exactly like dispatch_stage.go's production reporter closure.
 	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
-		_, rerr := r.api.ReportStageFailure(ctx, rn.ID, impl.ID, category, reason, detail, exitCode)
+		_, rerr := r.api.ReportStageFailure(ctx, rn.ID, impl.ID, 0, category, reason, detail, exitCode)
 		return rerr
 	}
 	reapDetachedRunner(startedShellCmd(t, "exit 1"), logPath, rn.ID.String(), impl.ID.String(), report, nil)

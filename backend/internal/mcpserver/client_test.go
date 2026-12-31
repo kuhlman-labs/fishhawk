@@ -955,7 +955,7 @@ func TestReportStageFailure_OversizedReasonDetail_FitsCap(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(ReapFailureResult{Transitioned: true, StageState: "failed"})
 	})
 
-	res, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(), "C",
+	res, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(), 0, "C",
 		strings.Repeat("r", 100*1024), strings.Repeat("d", 200*1024), 1)
 	if err != nil {
 		t.Fatalf("ReportStageFailure: %v", err)
@@ -987,7 +987,7 @@ func TestReportStageFailure_413ThenAggressiveRetry(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(ReapFailureResult{Transitioned: true, StageState: "failed"})
 	})
 
-	if _, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(), "C",
+	if _, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(), 0, "C",
 		"short reason", strings.Repeat("d", 200*1024), 2); err != nil {
 		t.Fatalf("ReportStageFailure: %v", err)
 	}
@@ -1016,7 +1016,7 @@ func TestReportStageFailure_Persistent413_NoLoop(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "body_too_large"}})
 	})
 
-	_, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(), "C",
+	_, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(), 0, "C",
 		"reason", strings.Repeat("d", 200*1024), 1)
 	if err == nil {
 		t.Fatal("expected an error after a persistent 413")
@@ -1042,7 +1042,7 @@ func TestReportStageFailure_5xx_NotRescuedByAggressiveRetry(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "internal"}})
 	})
 
-	_, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(), "C",
+	_, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(), 0, "C",
 		"reason", strings.Repeat("d", 200*1024), 1)
 	if err == nil {
 		t.Fatal("expected an error on 5xx")
@@ -2909,7 +2909,7 @@ func TestReportStageFailureFrom_WritesGoldenConditionalBody(t *testing.T) {
 	})
 
 	if _, err := c.ReportStageFailureFrom(context.Background(), uuid.New(), uuid.New(),
-		"dispatched", "C", "operator_reap_stranded_stage", "runner exited 7 without settling", 7); err != nil {
+		"dispatched", 0, "C", "operator_reap_stranded_stage", "runner exited 7 without settling", 7); err != nil {
 		t.Fatalf("ReportStageFailureFrom: %v", err)
 	}
 	want := readReapConditionalGolden(t)
@@ -2935,7 +2935,7 @@ func TestReportStageFailureFrom_OmitsExpectedStateWhenUnconditional(t *testing.T
 	// The DELEGATION path — ReportStageFailure, the signature every unconditional
 	// caller still uses — so this is a regression control on those callers too.
 	if _, err := c.ReportStageFailure(context.Background(), uuid.New(), uuid.New(),
-		"C", "runner_failed", "exit 2", 2); err != nil {
+		0, "C", "runner_failed", "exit 2", 2); err != nil {
 		t.Fatalf("ReportStageFailure: %v", err)
 	}
 	if bytes.Contains(got, []byte("expected_state")) {
@@ -2974,7 +2974,7 @@ func TestReportStageFailureFrom_413RetryKeepsPrecondition(t *testing.T) {
 	})
 
 	if _, err := c.ReportStageFailureFrom(context.Background(), uuid.New(), uuid.New(),
-		"running", "C", "short reason", strings.Repeat("d", 200*1024), 2); err != nil {
+		"running", 0, "C", "short reason", strings.Repeat("d", 200*1024), 2); err != nil {
 		t.Fatalf("ReportStageFailureFrom: %v", err)
 	}
 	if len(bodies) != 2 {

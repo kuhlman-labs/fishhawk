@@ -48,8 +48,8 @@ const maxCheckoutDirtyPathsNamed = 5
 // config the enumeration did not read. Residuals: (1) an included config file
 // (include.path) rewritten between the enumeration and the status call could
 // name a driver the enumeration missed; (2) the runner's own later git calls in
-// the same checkout are not hardened at all (runner/internal/gitops
-// HardeningArgs is per-pass), so a planted filter there runs at those calls;
+// the same checkout use a filtered environment and fixed Git settings
+// (#6704), but still allow configured filters, including a planted driver;
 // (3) checkoutProbeTarget confines the directory git is pointed at, not what
 // git reads: a checkout whose config sets core.worktree to an ancestor, or
 // whose .git is a gitfile naming a git dir elsewhere, makes status report path

@@ -2507,7 +2507,7 @@ func TestSpawnRunnerStageDetached_ReaperReportsOverHTTP(t *testing.T) {
 	api := newAPIClient(config{backendURL: srv.URL, apiToken: "tok-test"})
 	runID, stageID := uuid.New(), uuid.New()
 	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
-		_, err := api.ReportStageFailure(ctx, runID, stageID, category, reason, detail, exitCode)
+		_, err := api.ReportStageFailure(ctx, runID, stageID, 0, category, reason, detail, exitCode)
 		return err
 	}
 

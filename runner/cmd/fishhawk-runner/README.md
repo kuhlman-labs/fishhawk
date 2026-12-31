@@ -317,6 +317,74 @@ against a stage the backend already failed) is worse. Retiring it is an operator
 decision, available once no flat-`{"code":…}` producers remain; it is not a
 change to make from the runner side alone.
 
+## Commit signer availability (#6695)
+
+When an uploading implement stage will push after a committed-tree gate,
+the runner checks the configured Git signer after its first throwaway commit.
+This covers the single-shot and verify-fix paths, decomposition children,
+agent fix-ups and deterministic apply (including fallback) on either forge.
+A failed check warns once and verification continues. After a green gate
+with a verified tree and the trace checks, the runner checks again immediately
+before minting the push token, even if the pre-gate check hung or the last
+progress acknowledgement expired. A stage without a committed gate, including
+`--no-pr`, skips both checks.
+
+Each check reads `commit.gpgsign` in the prepared worktree. False or unset
+skips signing. Unreadable configuration counts as unavailable without
+requesting a signature. When enabled, Git uses its configured format, key
+and program to sign a parentless empty-tree commit with the stage identity.
+The object is unreachable. The check runs no commit hooks and changes no
+refs, index, files or configuration. The probe uses the
+[shared Git environment](../../README.md#runner-git-environment-6704),
+including operator system, global and counted configuration, signing services
+and the runner's non-interactive and identity settings. Inherited
+`GIT_CONFIG_PARAMETERS` is never passed on. It could override counted
+settings. Only the final commit and ordinary push receive hook toolchains.
+
+**Unlocking the signer is enough.** The runner retries automatically.
+Each check has 15 seconds including Git configuration and cleanup. A check
+can open a dialog. The runner terminates only its own probe process group.
+A shared signing agent can leave a dialog on screen after the probe ends,
+and another request may open a new one. During the post-gate wait, retries
+start one minute after a refusal for the first ten minutes, then five
+minutes later. If a probe times out during that wait, the runner waits
+five minutes before retrying.
+
+The waiting stage keeps its build slot for up to **two hours**, including
+the first post-gate check and time reserved for the cutoff read, progress
+report and key renewal. A base-rebase retry shares this limit. The wait is
+outside the verify lock, the agent invocation timeout and the 17 × verify
+execution budget. A hosted job with its own time limit can end sooner.
+The runner reserves five minutes before a parent deadline. Without a
+current progress acknowledgement it skips retries. During a reporting
+outage, retries stop within 40 minutes of the last acknowledged report,
+ahead of the 45-minute holder expiry. The progress bearer refreshes
+separately from the terminal upload key. The runner renews that key at
+six minutes left. If renewal fails, it retries one minute later, when
+the five-minute handoff reserve begins. A second failure ends the wait.
+The runner renews the key again before handing off to the commit path,
+even on early recovery. If that renewal fails with five minutes or less
+left on the upload key (including exactly five minutes), the stage ends
+without attempting a commit. With more than five minutes left, the existing
+key remains usable.
+
+During a wait the runner checks run state immediately, every 30 seconds,
+on recovery or cutoff, and again after mint and preparation immediately
+before handing off to Git. Each read has five seconds. A failed final read
+discards the token. The runner waits for known state under the same limit,
+renews credentials and mints again. A cancelled run exits **130** with no
+commit, push or success report and keeps the inspection pin. All-stop
+allows a running stage to drain. A review rejection can still require a PR.
+
+Unknown state at the limit or a last probe that timed out fails category C
+without attempting a commit and retains the verify pin. If Git promptly
+refused the last signature, state is known and the key has enough time left,
+the runner tries the ordinary
+commit once at cutoff. Signing, hooks, sign-off, scope enforcement, tree
+comparison and strict re-verification remain in effect. The probe timeout
+does not apply to this commit. A signer can lock again after a successful
+probe, and cancellation after the last read can race the commit.
+
 ## Committed-tree verify-fix loop (#651)
 
 `main.go::runVerifyFixLoop` — the bounded evaluator-optimizer fix loop on the implement push path, enabled by `executor.verify.max_iterations > 0` (default 0 = the single-shot #441 working-tree gate behavior).
@@ -560,7 +628,8 @@ ADR-157 D2(b) asks, for a head a runner verified, whether the patch-coverage gat
 - **Clip and exhaustion.** At each chokepoint `gateVerifyTimeout(timeout)` returns `min(timeout, remaining)`. A spent budget returns the `gateTimedOut` disposition WITHOUT materializing the clone or spawning the command. A clipped verify that times out appends `gateBudgetTimeoutTrailer` instead of `verifyTimeoutTrailer`, and its `verify_run` carries the additive keys `gate_budget_seconds` and `gate_budget_exhausted: true`. The five timed-out reason sites (working-tree gate, the fix loop's `verify_summary` detail and `FailureReason`, the single-shot gate, the strict re-verify) render `gateTimedOutReason`, which BEGINS with `verifyGateTimedOutLead` so `failuresig.AnchorVerifyGateTimedOut` keeps matching, and names the gate budget and its derivation when the clock reports it exhausted. Classification still reads only the out-of-band `gateTimedOut` / `errVerifyGateTimedOut`, never text (#3448): an exhausted gate budget is category C, retryable in place.
 - **N = `gateBudgetVerifyForms` = 17.** The maximum number of verify executions one gate phase runs without verify-lock contention, walked from `main.go` and enumerated in `stagephase.go` with each call site: the fix loop's iteration (scoped + full), its #3983 skipped re-run, its two #4022 temp-fail re-runs, its #972 infra absorb and its #3316 auto-format absorb (each scoped + full), the #4229 outside-only flake absorb (scoped), then the #960 strict re-verify, its two temp-fail re-runs and its #2645 / #3948 absorb re-run. The single-shot committed gate's own branches (initial, two temp-fail re-runs, infra absorb, skipped re-run) plus the strict re-verify total 9, under 17. Deliberately over-counted: an undercount newly fails a passing tree. `TestStagePhaseClock_GateBudgetVerifyFormsEnumeration` re-derives the sum from `gateBudgetVerifyFormTable`.
 - **Verify-lock re-runs.** Excluded from N. Their admission (`verifyLockRerunFits`) reads the gate budget, so a contended re-run the budget cannot cover is refused category C `verify_lock_contended` (`budget_short`) instead of being started and killed mid-wait. Because a re-run needs `600s + executor.verify.timeout` left, a project whose `executor.verify.timeout` is under ~38s (`16 x timeout < 600s`) is never admitted a contended re-run.
-- **Phase reports.** `clock.report` is wired to `progressTee.reportPhase`: every transition posts one synchronous, ordered progress report (`last_event` `agent_start`, `gate` or `gate:verify`), and every heartbeat carries the clock's snapshot, on the existing stage-progress ingest as the optional `phase`, `phase_elapsed_seconds`, `gate_budget_seconds`, `gate_remaining_seconds` and `gate_verifying` fields. A pass-through tee (no MCP token, e.g. the acceptance stage) posts nothing. A phase report is NOT bounded by `progressReportTimeout` (5s) alone: it first waits for the single-in-flight slot, which can cover an in-flight heartbeat's bearer refresh (`mcpTokenRefreshTimeout`, 15s) and POST (5s), then pays its own refresh and POST, so one transition can block the gate path ~40s against a wedged backend. That latency is never charged to the gate budget: `startVerify` re-stamps its in-flight mark after the `gate:verify` report returns, and `endVerify` charges before its report (`TestStagePhaseClock_ReportLatencyIsNotCharged`, `TestProgressTee_SlowPhaseReportsAreNotChargedToGateBudget`). The MCP stage-wait status derives the current phase's remaining budget from them (`backend/internal/mcpserver/README.md`).
+- **Phase reports.** `clock.report` is wired to `progressTee.reportPhase`: every transition posts one synchronous, ordered progress report (normally `last_event` `agent_start`, `gate` or `gate:verify`), and every heartbeat carries the clock's snapshot, on the existing stage-progress ingest as the optional `phase`, `phase_elapsed_seconds`, `gate_budget_seconds`, `gate_remaining_seconds` and `gate_verifying` fields. A pass-through tee (no MCP token, e.g. the acceptance stage) posts nothing. A phase report is NOT bounded by `progressReportTimeout` (5s) alone: it first waits for the single-in-flight slot, which can cover an in-flight heartbeat's bearer refresh (`mcpTokenRefreshTimeout`, 15s) and POST (5s), then pays its own refresh and POST, so one transition can block the gate path ~40s against a wedged backend. That latency is never charged to the gate budget: `startVerify` re-stamps its in-flight mark after the `gate:verify` report returns, and `endVerify` charges before its report (`TestStagePhaseClock_ReportLatencyIsNotCharged`, `TestProgressTee_SlowPhaseReportsAreNotChargedToGateBudget`). The MCP stage-wait status derives the current phase's remaining budget from them (`backend/internal/mcpserver/README.md`).
+- **Signer progress (#6695).** A pre-gate warning sets `last_event` to “Signer unavailable before verification. Unlock or restart the signer.” Gate transitions preserve it through verification, then the runner clears it. While waiting, the runner sends “Waiting for the commit signer. Unlock or restart the signer.” immediately and every minute between checks. A run-state outage gets a separate message. Recovery or a cutoff replaces the waiting text. These ordered reports preserve the phase and counters. The local `commit_signer` log also records the reason when a report cannot be delivered within the remaining time.
 - **Tests.** `verifytimeout_test.go` `TestGateBudget_*`: the agent-near-timeout and fix-reinvoke-near-timeout done-means (a long verify still passes), exhaustion at each of the fix loop, single-shot gate, strict re-verify and working-tree gate (category C, gate-budget reason and trailer, killed at the budget), a spent budget that spawns nothing, and the fix loop's gate → agent → gate reports. `stagephase_run_test.go` `TestRun_ReportsAgentThenGatePhase` drives `run()` and asserts the agent → gate → verifying → gate report order.
 
 ## Verify-lock contention is category C ([#3948](https://github.com/kuhlman-labs/fishhawk/issues/3948))
@@ -671,7 +740,7 @@ ADR-035 lineage/tree-ownership is git-level and remote-shape independent — the
 
 The PAT rides the same `http.<host>.extraheader` basic-auth mechanism, keyed to the RESOLVED host: `gitops.authConfigEnv` derives the config key from the URL's own host via `pushHost` and special-cases no host. Pinned by `TestRemoteURLFor_PerForge` (per-mode, including both fail-closed modes), `TestRun_ImplementStage_GitLabForge_RemoteURL` (cross-boundary, the real `run()` entry point), `TestConflictResolutionStage_RemoteURLPerForge`, `TestAcceptancePersistRemoteURL_PerForge`, and the `TestNoHardcodedForgeHostInRemoteURLConstruction` tripwire.
 
-**Non-interactive git (`gitops.NonInteractiveEnv`).** Every git child the runner spawns carries `GIT_TERMINAL_PROMPT=0` (load-bearing) and `GIT_ASKPASS=/bin/false` (defence in depth), so a git op with no usable credential fails in seconds with a reportable error instead of blocking on a tty prompt. See `runner/README.md` for the full contract and the run f199dcf1 incident it closes.
+**Non-interactive git (`gitops.NonInteractiveEnv`).** Every `gitops.NewCommand` child carries `GIT_TERMINAL_PROMPT=0` (load-bearing) and `GIT_ASKPASS=/bin/false` (defence in depth), so a git op with no usable credential fails in seconds with a reportable error instead of blocking on a tty prompt. See `runner/README.md` for the full contract and the run f199dcf1 incident it closes.
 
 ## Diff-coverage measurement (workflow-v1.6 `diff_coverage`, #1888 / ADR-059)
 
@@ -1016,12 +1085,15 @@ an empty git configuration and cannot inherit the operator's global
 `commit.gpgsign` + `gpg.ssh.program` — whose signing agent may be down, which
 would fail every such commit and misclassify the stage category B (#3102).
 Default-deny alone does NOT achieve this: the loop drops any inherited
-`GIT_CONFIG_*` (neither key is on any allow-list), but `HOME` IS allow-listed, so
+`GIT_CONFIG_*` (neither key is on the gate allow-list), but `HOME` IS allow-listed, so
 git falls back to `$HOME/.gitconfig`; the pin closes that fallback. It is a no-op
 where the config files do not exist (e.g. CI) and matches what `scripts/test` —
-the command the verify gate runs — has exported since #912. It deliberately does
-NOT touch the runner's own git plumbing (worktree/rev-parse/reset/commit/push),
-which keeps the inherited env so push credentials still work.
+the command the verify gate runs — has exported since #912. Runner-owned Git uses `gitops.NewCommand`.
+Clone and build-source commands pin both files separately. The final commit
+and ordinary push reuse the sanitized gate entries accepted by `gateEnvAllowed`
+without the two appended pins, preserving operator signing and transport
+settings. Adding a gate allow-list entry therefore widens both hook
+environments.
 
 The CLI's `verifyEnv*` copy in `cli/cmd/fishhawk/doctor_verify.go` guards the
 `doctor` verify-command rung on the OPERATOR's own machine and is kept in
@@ -1331,7 +1403,7 @@ git stash apply refs/fishhawk/checkpoints/<run_id>/<stage_id>-stash             
 
 **Stranded fix-up commit pin (`pinStrandedFixupCommit`, [#4337](https://github.com/kuhlman-labs/fishhawk/issues/4337)).** A fix-up pass whose `CommitAndPush` created its local commit and THEN failed (the incident: the pushed-tree re-verify, category B) used to leave that commit unreachable, so the pass recovered as "delivered nothing" while its in-scope work survived only as a prunable object. On the same `commit+push` error arm, for a fix-up whose failure armed no #3621 checkpoint (that arm already pinned the commit), the runner pins HEAD at `refs/fishhawk/checkpoints/<run_id>/<stage_id>-fixup-<sha12>` and appends, as the LAST clause of the reason, `; fix-up commit <sha> never reached the PR branch; its work is pinned at <ref> (inspect with `git show <sha>`, recover with `git cherry-pick <sha>`)`. Last placement is load-bearing: `upload.TruncateReason` keeps head+tail, so the clause survives an over-long verify-output reason into `pull_request_failed`, the stage failure reason and `stage_fixup_recovered.source_failure_reason`. Each refusal logs `fixup_stranded_commit_not_pinned {reason}` and pins nothing: `base_unresolved` (no base tip), `head_unresolvable` (HEAD unreadable or empty — checked BEFORE the ancestry probe), `not_descendant` (the base is not an ancestor of HEAD, or the probe failed: a foreign history is never pinned); HEAD equal to the base tip is the common no-commit shape and is silent; a pin failure logs `checkpoint_ref_pin_failed`. Success logs `fixup_stranded_commit_pinned {ref, sha, base_sha}`. With nothing pinned the reason is byte-identical. Lifecycle: the `-fixup-` ref is deliberately NOT released by `releaseCheckpointRefs` — a later pass that succeeds does not make this pass's commit worthless — so the operator decides what to recover (at most one per failed fix-up pass, keyed by the SHA prefix so passes never overwrite each other). The HEAD, ancestry, pin and base-tip reads are package seams (`fixupLocalHead`, `fixupIsAncestor`, `fixupPinRef`, `fixupBaseTipHead`). Pinned by `fixupstrandedpin_test.go` (real temp repositories for the helper; `TestRun_Fixup_CommitFailure_PinsStrandedCommit`, `_NoAdvance_ReasonUnchanged` and `_LongReasonKeepsClause` at the `run()` seam).
 
-**Stage-end snapshot sweep and the process git-config install (ADR-115 D2, #4648).** `CommitAndPush` drops its snapshot ref on success and RETAINS it when the restore conflicts (`BaseRebaseConflictError.SnapshotSHA`, named in `Error()` with `git stash apply <sha>`). `openPRAndShipArtifact` defers `dropStageSnapshot`, which deletes `refs/fishhawk/stash/<stage>` when the attempt returns. That runs AFTER this failure site has pinned a base-fetch snapshot at the `-stash` checkpoint ref, so those edits stay durable. A conflict-retained snapshot stays recoverable only by the SHA in the error and the `base_rebase_conflict_reinvoke` note, until git prunes it. The sweep is log-only: `stage_snapshot_dropped`, `stage_snapshot_drop_failed`, and nothing when the ref is absent. Separately, `run()` calls `gitops.InstallProcessGitConfig` through the `installProcessGitConfig` seam, right after the `version` check and before the `specialist-job` dispatch. It appends `maintenance.auto=false`/`gc.auto=0` to the process env's command-scope `GIT_CONFIG_*` set, so this package's inherited-env git execs never start auto-maintenance under a sibling worktree. A malformed inherited `GIT_CONFIG_COUNT` exits `exitUsage` with `runner_failed` reason `config`. Checkpoint-ref writes and deletes go through `checkpointGit` (`gitops.RetryLockContention` under `LC_ALL=C`), and so does every worktree-admin op. Contract: `runner/README.md` § "Concurrency-safe git".
+**Stage-end snapshot sweep and the process git-config install (ADR-115 D2, #4648).** `CommitAndPush` drops its snapshot ref on success and RETAINS it when the restore conflicts (`BaseRebaseConflictError.SnapshotSHA`, named in `Error()` with `git stash apply <sha>`). `openPRAndShipArtifact` defers `dropStageSnapshot`, which deletes `refs/fishhawk/stash/<stage>` when the attempt returns. That runs AFTER this failure site has pinned a base-fetch snapshot at the `-stash` checkpoint ref, so those edits stay durable. A conflict-retained snapshot stays recoverable only by the SHA in the error and the `base_rebase_conflict_reinvoke` note, until git prunes it. The sweep is log-only: `stage_snapshot_dropped`, `stage_snapshot_drop_failed`, and nothing when the ref is absent. Separately, `run()` calls `gitops.InstallProcessGitConfig` through the `installProcessGitConfig` seam, right after the `version` check and before the `specialist-job` dispatch. It appends `maintenance.auto=false`/`gc.auto=0` to the process env's command-scope `GIT_CONFIG_*` set, and `gitops.NewCommand` preserves the active entries and avoids duplicating the pins. A malformed inherited `GIT_CONFIG_COUNT` exits `exitUsage` with `runner_failed` reason `config`. Checkpoint-ref writes and deletes go through `checkpointGit` (`gitops.RetryLockContention` under `LC_ALL=C`), and so does every worktree-admin op. Contract: `runner/README.md` § "Concurrency-safe git".
 
 **Base-fetch arm (`maybeArmBaseFetchFailureCheckpoint`), child-only.** Silent unless `errors.Is(err, gitops.ErrBaseFetchFailed)`. It pins the stash SHA whenever the error carries one, even with no verified tree. It ARMS a push-kind checkpoint only when every precondition holds, each refusal named on `push_checkpoint_not_armed {reason, source:"base_fetch_failure"}`: a decomposition child that is not a fix-up (`not_decomposed_child`); the backend advertised push-resume (`backend_capability_absent`); a non-empty verified tree (`no_verified_tree`); and `synthesizeVerifiedCommit` succeeds (`synthesis_failed`). The synthesized commit is `git commit-tree <verified tree> -p HEAD` with the stage's commit message plus an explicit `Signed-off-by: <author> <email>` trailer (DCO; `commit-tree` has no `--signoff`) under the App bot identity, re-proved for tree and parent before use. The checkpoint records branch = the slice branch, head = the synthesized commit, base = HEAD. CHILD-ONLY because a standalone run deliberately cuts from a freshly fetched base (ADR-035 / #861 / #797) — on an unpinned stage the commit-time `FreshFetchBase` fetch, and since #3973 on a pinned stage the dispatch-time pin, itself a tip freshly fetched by the #3454 advance — so a commit parented on its ambient HEAD could launder a foreign commit into the branch base — while a child's HEAD is the runner-controlled `child_base_checkout` base the verify ran on. A pinned standalone stage's HEAD at this failure site is the pin, but the arm stays child-only: #3973 did not edit this code (see "#4079 interaction" in the #3973 section).
 
@@ -1610,7 +1682,7 @@ Two producer sites, both stamping ONE id per gated commit via `stampVerifyRunCha
 
 ## PR-open credential re-authentication (E67.62 / [#2730](https://github.com/kuhlman-labs/fishhawk/issues/2730))
 
-An implement stage that runs the full hour could reach PR-open holding a dead GitHub App installation token and fail the WHOLE stage `401 Bad credentials` — after the gate-verified commit was already pushed. The credential is minted at the top of `openPRAndShipArtifact`, but the forge write happens after `CommitAndPush`, whose committed-tree verify (plus the verify-fix loop) can run for minutes; App installation tokens live ~1 hour and the backend's `githubapp.CachedProvider` only guarantees `RefreshLeadTime` (5m) of remaining life at mint. So the push succeeds on that token and the PR-open 401s.
+An implement stage that runs the full hour could reach PR-open holding a dead GitHub App installation token and fail the WHOLE stage `401 Bad credentials` — after the gate-verified commit was already pushed. The credential is minted in `openPRAndShipArtifact` after any signer wait, but the forge write happens after `CommitAndPush`, whose committed-tree verify (plus the verify-fix loop) can run for minutes; App installation tokens live ~1 hour and the backend's `githubapp.CachedProvider` only guarantees `RefreshLeadTime` (5m) of remaining life at mint. So the push succeeds on that token and the PR-open 401s.
 
 **The trigger is empirical, not a heuristic refresh.** `gitops` classifies a 401 on the PR create POST, the list-by-head GET, and the GitLab MR create by wrapping `gitops.ErrUnauthorized` into each error (the existing status + body text is retained verbatim; the sentinel rides as a trailing wrap). `openChangeRequestWithReauth` wraps BOTH PR-open call sites — the ordinary open-PR push and the held-commit / `pr_open` resume — and keys off `errors.Is(err, gitops.ErrUnauthorized)`: it re-mints the installation token and re-attempts **exactly once**. Three parts of that are load-bearing:
 
@@ -1630,7 +1702,7 @@ An implement stage that runs the full hour could reach PR-open holding a dead Gi
 
 ## Post-verify push-token refresh (E68.67 / [#3443](https://github.com/kuhlman-labs/fishhawk/issues/3443))
 
-The #2730 re-auth only covered the FORGE write. The GIT ops had the same fault one step earlier: the token is minted at the top of `openPRAndShipArtifact`, then held across `gitops.CommitAndPush`'s `VerifyCommit` hook — the #802 committed-tree gate and, on `verified_tree_mismatch`, the FULL pushed-tree re-verify, which runs 25-30 minutes — and the very first authenticated post-verify git op, the `--force-with-lease` `ls-remote` in `observeRemoteHead`, failed `exit status 128 (remote: Invalid username or token)` category-C on a token the backend's `githubapp.CachedProvider` had served with as little as `RefreshLeadTime` (5m) of life. The verified commit was stranded locally.
+The #2730 re-auth only covered the FORGE write. The GIT ops had the same fault one step earlier: the token is minted in `openPRAndShipArtifact` after any signer wait, then held across `gitops.CommitAndPush`'s `VerifyCommit` hook — the #802 committed-tree gate and, on `verified_tree_mismatch`, the FULL pushed-tree re-verify, which runs 25-30 minutes — and the very first authenticated post-verify git op, the `--force-with-lease` `ls-remote` in `observeRemoteHead`, failed `exit status 128 (remote: Invalid username or token)` category-C on a token the backend's `githubapp.CachedProvider` had served with as little as `RefreshLeadTime` (5m) of life. The verified commit was stranded locally.
 
 **The fix is at the gitops seam.** `gitops.CommitAndPushArgs.RefreshPushToken func(ctx) (string, error)` is optional; when set, `CommitAndPush` calls it EXACTLY ONCE, AFTER the `VerifyCommit` hook returns and BEFORE the first post-verify authenticated op, and rebuilds the process-scoped `authConfigEnv` from the fresh token. The ordering is mint → verify hook (possibly 30 min) → refresh → lease `ls-remote` → push → PR-open. The pre-verify `FreshFetchBase` / `RebaseFromRemote` fetches deliberately keep the initial token — they run seconds after the mint. A nil hook keeps the single-token behavior byte-identical. The runner wires the hook to `mintImplementToken` and rebinds the held `token` + `tokenHeldSince`, so the later PR-open also uses the freshest credential.
 
@@ -1640,7 +1712,7 @@ The #2730 re-auth only covered the FORGE write. The GIT ops had the same fault o
 
 **Env pins on the retried ops.** Every git invocation `authedRemoteOp` runs carries `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C` and `LANG=C` appended after the auth entries (later entries win in exec's environment): the prompt pin makes a rejected credential fail fast instead of blocking on a tty, and the locale pins keep git's client-side wording the English text the classifier matches regardless of the host locale. Nothing is persisted to any config file on either token (#1933).
 
-**Two new log events.** `push_token_refreshed` (`token_held_seconds`, `changed`) on success and `push_token_refresh_failed` (`token_held_seconds`, `detail`) on a mint error or empty token. `token_held_seconds` keeps its #2730 lower-bound meaning: wall time since THIS runner obtained the credential, which `CachedProvider` may already have aged. Each refresh adds one `POST /v0/runs/{id}/installation-token` (2-8 ms on a cache hit) and one `installation_token_issued` audit row per implement push — three per stage with the OIDC pre-step and the top-of-function mint.
+**Two new log events.** `push_token_refreshed` (`token_held_seconds`, `changed`) on success and `push_token_refresh_failed` (`token_held_seconds`, `detail`) on a mint error or empty token. `token_held_seconds` keeps its #2730 lower-bound meaning: wall time since THIS runner obtained the credential, which `CachedProvider` may already have aged. Each refresh adds one `POST /v0/runs/{id}/installation-token` (2-8 ms on a cache hit) and one `installation_token_issued` audit row per implement push — the OIDC pre-step, initial push mint and post-verify refresh account for three. A failed final run-state read can require another push mint.
 
 **What stays out.** Backend changes — `expires_at` on the installation-token response, a minimum-remaining-lifetime guarantee — are deliberately deferred: with the runner re-minting immediately before the push, `CachedProvider`'s existing ≥5-minute-at-mint guarantee covers the seconds the `ls-remote` + push + PR-open take. The operator files the follow-up.
 
@@ -2022,6 +2094,8 @@ inside the write's row-locked predicate, so a superseded attempt can never reap 
 - **Client.** Every input is validated locally (an empty attempt never dials); reason/detail are truncated under the
   32 KiB body cap; transport errors and 5xx retry up to 3 attempts with doubling backoff; a 4xx returns after ONE
   attempt (retrying a 409 `stage_attempt_superseded` would retry exactly what the anchor refuses).
+- **No report for a superseded plan.** A plan upload refused with `stage_attempt_superseded` belongs to an earlier
+  attempt, so its loss is no failure of the current one (`runner/README.md` § "Local invocation").
 - **Plan artifact retained.** At the `trace_upload` / `plan_upload` sites, an existing `--plan-out` file is named in
   one `plan_artifact_retained` line (`path`, `bytes`) and folded into the report's `detail`, so the agent's plan is
   recoverable from disk. A log event only — no backend surface.

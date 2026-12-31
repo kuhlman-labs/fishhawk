@@ -54,6 +54,9 @@ type config struct {
 	// nil-tolerant), so every un-armed path behaves exactly as before.
 	handoff *agentHandoff
 
+	// Shared across verify retries, deterministic fallback and both ship attempts.
+	signer *signerWait
+
 	// Runtime only. Keep the upload receipt independent of pushCheckpoint:
 	// either failure arm may replace that struct, including after a conflict.
 	childPrompt childPRPrompt
@@ -67,6 +70,7 @@ type config struct {
 	// backend advertised review-obligation resume. Same runtime-set idiom as
 	// agentBinary/agentVersion above. The zero values match an old backend.
 	stageAttempt                    string
+	stageExecution                  int
 	heldReviewObligation            *upload.ReviewObligation
 	backendSupportsReviewObligation bool
 

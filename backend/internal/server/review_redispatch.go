@@ -20,6 +20,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/policy"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 )
 
@@ -408,7 +409,10 @@ func (s *Server) stageEntryAfter(ctx context.Context, runID uuid.UUID, category 
 // Returns false, having done nothing, when the audit append fails: without the
 // record a crash could re-dispatch the round on every boot, so the caller
 // closes it failed instead.
-func (s *Server) redispatchOrphanedRound(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, latest *audit.Entry, payload planreview.ReviewStartedPayload, landed int) bool {
+//
+// attempt is the plan stage's attempt the round was found eligible in (0 for an
+// implement round); the new round starts in that one only.
+func (s *Server) redispatchOrphanedRound(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, latest *audit.Entry, payload planreview.ReviewStartedPayload, landed, attempt int) bool {
 	stageID := *latest.StageID
 	body, _ := json.Marshal(reviewRoundRedispatchedPayload{
 		Stage:                 stage.label,
@@ -445,7 +449,7 @@ func (s *Server) redispatchOrphanedRound(ctx context.Context, runID uuid.UUID, s
 	go func() {
 		defer s.bgReviews.Done()
 		defer clearRedispatchPending(key)
-		s.runOrphanedRoundRedispatch(bgCtx, runID, stage, latest.Sequence, payload)
+		s.runOrphanedRoundRedispatch(bgCtx, runID, stageID, stage, latest.Sequence, payload, attempt)
 	}()
 	return true
 }
@@ -460,7 +464,7 @@ func (s *Server) redispatchOrphanedRound(ctx context.Context, runID uuid.UUID, s
 // the round keeps its review_round_redispatched record, the pending entry is
 // cleared on return, the on-demand reconcile verb can close it, and the next
 // boot closes it failed as already_redispatched — the cross-boot bound.
-func (s *Server) runOrphanedRoundRedispatch(ctx context.Context, runID uuid.UUID, stage orphanedReviewStageKind, orphanedSeq int64, payload planreview.ReviewStartedPayload) {
+func (s *Server) runOrphanedRoundRedispatch(ctx context.Context, runID, stageID uuid.UUID, stage orphanedReviewStageKind, orphanedSeq int64, payload planreview.ReviewStartedPayload, attempt int) {
 	if !s.orphanedRoundStillOpen(ctx, runID, stage, orphanedSeq, payload.ConfiguredAgents) {
 		return
 	}
@@ -470,6 +474,9 @@ func (s *Server) runOrphanedRoundRedispatch(ctx context.Context, runID uuid.UUID
 	if stage.isImplement {
 		slug = s.redispatchImplementRound(rctx, runID, orphanedSeq, payload)
 	} else {
+		if attempt > 0 {
+			rctx = stagepin.With(rctx, stageID, attempt)
+		}
 		slug = s.redispatchPlanRound(rctx, runID, orphanedSeq)
 	}
 	if slug == "" {
@@ -594,9 +601,22 @@ func (s *Server) closeUnstartedRedispatch(ctx context.Context, runID uuid.UUID, 
 	}
 }
 
+// planAttempt returns the attempt a plan round's stage is in, and 0 for an
+// implement round.
+func (s *Server) planAttempt(ctx context.Context, stage orphanedReviewStageKind, stageID *uuid.UUID) (int, error) {
+	if stage.isImplement || stageID == nil || s.cfg.RunRepo == nil {
+		return 0, nil
+	}
+	st, err := s.cfg.RunRepo.GetStage(ctx, *stageID)
+	if err != nil {
+		return 0, fmt.Errorf("get plan stage %s: %w", *stageID, err)
+	}
+	return st.Attempt(), nil
+}
+
 // redispatchPlanRound rebuilds a plan round's inputs from the persisted record
 // and re-runs runPlanReviews under ctx (which carries the re-dispatch marker).
-// The plan is the artifact whose content_hash the latest plan_generated before
+// The plan is the artifact whose id the latest plan_generated before
 // the round names; the gate payloads are the latest of each kind recorded
 // between that plan_generated and the round. Returns "" when it dispatched,
 // else the failure slug.
@@ -620,13 +640,12 @@ func (s *Server) redispatchPlanRound(ctx context.Context, runID uuid.UUID, orpha
 	if gen == nil {
 		return redispatchSlugPlanArtifactUnavail
 	}
-	var genPayload struct {
-		ContentHash string `json:"content_hash"`
-	}
-	if json.Unmarshal(gen.Payload, &genPayload) != nil || genPayload.ContentHash == "" {
+	// By id: two attempts of the stage can hold plans with the same bytes.
+	artifactID, err := uuid.Parse(payloadArtifactID(gen))
+	if err != nil {
 		return redispatchSlugPlanArtifactUnavail
 	}
-	art, err := s.cfg.ArtifactRepo.GetByHash(ctx, stageID, genPayload.ContentHash)
+	art, err := s.cfg.ArtifactRepo.Get(ctx, artifactID)
 	if err != nil || art == nil || len(art.Content) == 0 {
 		return redispatchSlugPlanArtifactUnavail
 	}
@@ -646,6 +665,11 @@ func (s *Server) redispatchPlanRound(ctx context.Context, runID uuid.UUID, orpha
 
 	// A re-dispatched round owns no stage edge; its outcome is not read.
 	ctx = withReviewedPlan(ctx, art.ID.String())
+	// The round starts only while the plan's own attempt is still current. A plan
+	// from before plans carried one keeps the caller's.
+	if art.Execution != nil {
+		ctx = stagepin.With(ctx, stageID, *art.Execution)
+	}
 	s.runPlanReviews(ctx, runID, stageID, []byte(art.Content), precheck, sweep, testSweep, regression, acceptance)
 	return ""
 }

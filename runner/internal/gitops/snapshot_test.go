@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -442,7 +443,7 @@ func TestSnapshot_RestoreConflictRetainsSnapshot(t *testing.T) {
 func snapSeamPusher(rewrite func(args []string) []string) *Pusher {
 	return &Pusher{
 		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			if r := rewrite(args); r != nil {
+			if r := rewrite(gitOperands(args)); r != nil {
 				return exec.CommandContext(ctx, name, r...)
 			}
 			return exec.CommandContext(ctx, name, args...)
@@ -687,7 +688,7 @@ func TestSnapshot_RefWriteRetriesLockContention(t *testing.T) {
 	updateRefs := 0
 	p := &Pusher{
 		Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			if len(args) > 0 && args[0] == "update-ref" {
+			if gitSubcommand(args) == "update-ref" {
 				updateRefs++
 				if updateRefs == 2 {
 					_ = os.Remove(lockPath) // the sibling releases its lock
@@ -847,4 +848,89 @@ func TestSnapshot_CopyWorktreeIndexFailures(t *testing.T) {
 			t.Fatalf("copyWorktreeIndex(dst=%s) = %v, want a preserve-mtime error", os.DevNull, err)
 		}
 	})
+}
+
+func TestSnapshot_ConflictPatchDiffSettings(t *testing.T) {
+	for _, setting := range []string{"color.ui", "diff.external", "diff.fixture.textconv"} {
+		t.Run(setting, func(t *testing.T) {
+			repo, snap := snapConflicted(t, &Pusher{})
+			head := mustGitOut(t, repo, "rev-parse", "HEAD")
+			capture := func() (string, string) {
+				t.Helper()
+				var calls []string
+				p := &Pusher{Cmd: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					if !slices.Contains(args, "core.hooksPath=/dev/null") || slices.Contains(args, "credential.helper=") {
+						t.Errorf("snapshot argv %q", args)
+					}
+					calls = append(calls, strings.Join(gitOperands(args), " "))
+					return exec.CommandContext(ctx, name, args...)
+				}}
+				err := p.RestoreSnapshot(t.Context(), repo, snap)
+				var conflict *BaseRebaseConflictError
+				if !errors.As(err, &conflict) || !slices.Equal(conflict.ConflictPaths, []string{"a.txt"}) {
+					t.Fatalf("unexpected conflict %v", err)
+				}
+				want := []string{"stash apply " + snap.SHA, "ls-files --unmerged", "diff --no-color --no-ext-diff --no-textconv", "reset --hard", "stash show -p --no-color --no-ext-diff --no-textconv " + snap.SHA}
+				if !slices.Equal(calls, want) {
+					t.Errorf("restore sequence: %q", calls)
+				}
+				if !strings.Contains(conflict.ConflictHunks, "<<<<<<<") || !strings.Contains(conflict.StashPatch, "+agent line") || strings.Contains(conflict.ConflictHunks+conflict.StashPatch, "\x1b") {
+					t.Fatalf("missing plain hunks: %+v", conflict)
+				}
+				snapAssertTreeAtHEAD(t, repo)
+				if snapRefSHA(t, repo, snap.Ref) != snap.SHA || mustGitOut(t, repo, "rev-parse", "HEAD") != head {
+					t.Fatal("snapshot or HEAD moved")
+				}
+				return conflict.ConflictHunks, conflict.StashPatch
+			}
+			hunks, patch := capture()
+			driver := t.TempDir() + "/driver"
+			gitFixtureScript(t, driver, `echo invoked >> "$0.log"
+ printf transformed-
+ cat "$1" 2>/dev/null || true`)
+			snapWriteFile(t, repo, ".git/info/attributes", "a.txt diff=fixture\n")
+			if setting == "color.ui" {
+				mustGit(t, repo, "config", setting, "always")
+			} else {
+				mustGit(t, repo, "config", setting, driver)
+			}
+			plain := mustGitOut(t, repo, "diff", "HEAD", snap.SHA)
+			if setting == "color.ui" {
+				if !strings.Contains(plain, "\x1b") {
+					t.Fatal("fixture did not enable color")
+				}
+			} else if err := os.Remove(driver + ".log"); err != nil || !strings.Contains(plain, "transformed") {
+				t.Fatalf("fixture did not run driver: %v %q", err, plain)
+			}
+			if h, p := capture(); h != hunks || p != patch {
+				t.Errorf("conflict patch changed under %s", setting)
+			}
+			if _, err := os.Stat(driver + ".log"); !os.IsNotExist(err) {
+				t.Error("driver ran during restore")
+			}
+		})
+	}
+}
+
+func TestSnapshot_ConflictPatchLimits(t *testing.T) {
+	repo := newSnapshotRepo(t)
+	p := &Pusher{}
+	snapWriteFile(t, repo, "a.txt", strings.Repeat("agent edit\n", 8000))
+	snap, saved, err := p.SnapshotWorkTree(t.Context(), repo, "large", nil)
+	if err != nil || !saved {
+		t.Fatalf("snapshot saved=%v, err=%v", saved, err)
+	}
+	snapWriteFile(t, repo, "a.txt", "different head\n")
+	snapCommitAll(t, repo, "advance")
+	var conflict *BaseRebaseConflictError
+	if err := p.RestoreSnapshot(t.Context(), repo, snap); !errors.As(err, &conflict) {
+		t.Fatalf("expected conflict: %v", err)
+	}
+	const marker = "\n… [truncated]"
+	for _, text := range []string{conflict.ConflictHunks, conflict.StashPatch} {
+		if len(text) != (64<<10)+len(marker) || !strings.HasSuffix(text, marker) {
+			t.Errorf("missing 64 KiB truncation at length %d", len(text))
+		}
+	}
+	snapAssertTreeAtHEAD(t, repo)
 }

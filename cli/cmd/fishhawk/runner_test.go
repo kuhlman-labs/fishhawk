@@ -324,6 +324,27 @@ func TestRunnerStart_PlanStage_PassesPlanOut(t *testing.T) {
 	}
 }
 
+// A person starts this runner for whatever attempt of the stage is current. A
+// number the shell inherited belongs to another runner.
+func TestRunnerStart_StartsForTheCurrentAttempt(t *testing.T) {
+	withFakeRunnerSpawn(t)
+	withFakeGitRemote(t, "https://github.com/kuhlman-labs/fishhawk.git", nil)
+	withGitHubRunRow(t)
+	t.Setenv("FISHHAWK_STAGE_EXECUTION", "3")
+	runnerStartCommand = func(string, ...string) *exec.Cmd {
+		return exec.Command("sh", "-c", `echo "attempt=$FISHHAWK_STAGE_EXECUTION"`)
+	}
+
+	var stdout, stderr strings.Builder
+	if got := run([]string{"runner", "start", "--run-id", fixtureRunID, "--stage-id", fixtureStageID,
+		"--workflow", "feature_change", "--stage", "plan"}, &stdout, &stderr); got != exitOK {
+		t.Fatalf("run = %d, want exitOK:\n%s", got, stderr.String())
+	}
+	if out := stdout.String() + stderr.String(); !strings.Contains(out, "attempt=manual\n") {
+		t.Errorf("the runner's output is %q, want attempt=manual", out)
+	}
+}
+
 // TestRunnerStart_NonPlanStage_OmitsPlanOut pins the negative: for
 // implement / review the wrapper does NOT pass --plan-out. The
 // runner only validates + uploads when --plan-out is set; passing

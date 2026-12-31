@@ -10265,6 +10265,15 @@ components:
             so a re-dispatched stage reports its fresh per-attempt agent
             budget rather than a cumulative clock reading 0. Null for a
             legacy row or a stage that never passed through `dispatched`.
+        stage_execution:
+          type: integer
+          minimum: 1
+          description: |
+            The number of the attempt the stage is in. It rises by one
+            whenever the stage is reopened to `pending`: after a retry, a
+            revision, an answered clarification or a revive. It does not
+            change when the stage is dispatched. A stage created before
+            migration 0144 starts at 2, "not known to be the first attempt".
         ended_at:
           type: [string, "null"]
           format: date-time
@@ -23812,6 +23821,18 @@ paths:
                     Compared inside the write's row-locked predicate; a
                     mismatch is 409 `stage_attempt_superseded`. `null`, `""` or
                     a non-string is a PRESENT-and-invalid value, never omission.
+                expected_execution:
+                  type: integer
+                  minimum: 1
+                  description: |
+                    The `stage_execution` of the attempt the report is about,
+                    from the host-dispatch answer. Compared inside every
+                    write's row-locked predicate; a mismatch is 409
+                    `stage_attempt_superseded` and changes nothing. It needs
+                    no `expected_state`, and moves of the state inside the
+                    attempt are followed as without it. A report about a
+                    `plan` stage that carries neither this field nor
+                    `expected_state` is accepted only for the first attempt.
       responses:
         '200':
           description: |
@@ -23853,7 +23874,8 @@ paths:
             `expected_state` the `details` carry `field`, `got` (the value as
             supplied, echoed as raw JSON text when it is not a string) and the
             `accepted` set. An operator's malformed `expected_attempt` is also
-            `validation_failed`. `expected_state_required` — the run-bound arm
+            `validation_failed`, and so is an `expected_execution` that is not
+            a positive integer. `expected_state_required` — the run-bound arm
             omitted or malformed `expected_state`, or any caller sent
             `expected_attempt` without `expected_state`.
             `expected_attempt_required` — the run-bound arm omitted
@@ -23896,7 +23918,14 @@ paths:
             `expected_attempt` and `actual_attempt`. Returned identically by
             the load-time fast path and by the in-transaction predicate that
             is the actual control; nothing transitioned, no audit entry, no
-            advance.
+            advance. The same code answers an `expected_execution` that is no
+            longer the stage's attempt, with `expected_execution` and
+            `actual_execution` in `details`. There the current attempt is
+            unchanged and nothing was failed.
+
+            `stage_attempt_required` — a report about a `plan` stage that is
+            past its first attempt names neither `expected_execution` nor
+            `expected_state`. Nothing transitioned. Update the host tools.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -24225,6 +24254,13 @@ paths:
                   stage_state:
                     type: string
                     description: The resulting stage state (always `dispatched` on 200).
+                  stage_execution:
+                    type: integer
+                    minimum: 1
+                    description: |
+                      The number of the attempt this answer is about (see
+                      `Stage.stage_execution`). The host hands it to the runner
+                      and names it in its failure report.
                   base_branch:
                     type: string
                     description: |
@@ -32443,6 +32479,22 @@ paths:
       tags: [stages]
       parameters:
         - { name: stage_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+        - name: X-Fishhawk-Stage-Execution
+          in: header
+          required: false
+          description: |
+            The attempt the runner was started for: the `stage_execution` of
+            the host-dispatch answer, `manual` when a person started it for
+            whatever attempt is current, or `unknown` when its host names no
+            attempt. A number that is not the stage's attempt is refused 409
+            `stage_attempt_superseded`. On a `plan` stage past its first
+            attempt, `unknown` or no header is refused 409
+            `stage_attempt_required`. Any other value is 400. A number is
+            compared first; a stage that is at a gate or finished then answers
+            409 `stage_not_runnable` before `stage_attempt_required` and
+            before the 400. NOT covered by `X-Fishhawk-Signature`.
+          schema:
+            type: string
         - name: X-Fishhawk-Child-PR-Body
           in: header
           schema: { type: string, enum: [v1] }
@@ -32582,6 +32634,10 @@ paths:
                   stage_attempt:
                     type: string
                     description: The stage's per-attempt identity token (#3598) — its dispatched_at rendered as UTC RFC3339Nano, reset by every re-dispatch. The runner echoes it back as expected_attempt on its reap-failure self-report. Absent for a stage with no dispatched_at stamp.
+                  stage_execution:
+                    type: integer
+                    minimum: 1
+                    description: The number of the attempt this prompt belongs to (see `Stage.stage_execution`). The runner sends it back in `X-Fishhawk-Stage-Execution` with its trace and plan uploads.
                   scope_files:
                     type: array
                     description: |
@@ -33387,6 +33443,8 @@ paths:
                   - { $ref: '#/components/schemas/Error' }
                   - description: |
                       `error.code` is one of:
+                      - `stage_attempt_superseded` — the runner was started for an earlier attempt of the stage. The stage is unchanged.
+                      - `stage_attempt_required` — a `plan` stage is past its first attempt and nothing says which one the runner was started for. The stage is unchanged. Update the runner, the CLI and the host tools, or start the runner with `fishhawk runner start`.
                       - `stage_not_runnable` — the stage is awaiting_approval, awaiting_children, succeeded, failed, or cancelled. `error.details.current_state` holds the stage's current state string and `error.details.stage_id` holds the stage UUID.
                       - `decomposed_scope_unresolved` — the run is a decomposed child of a plan that declares a decomposition, but its slice scope could not be resolved (its persisted `slice_index` is out of range for the parent plan's sub_plans, or the matched sub-plan declares no scope files). The dispatch fails closed rather than serving the parent's full scope (#1721). `error.details.run_id` holds the child run UUID, `error.details.slice_index` the child's 0-based slice index (`-1` when the row carries none), and `error.details.parent_run_id` the parent (decomposed_from) run UUID.
                       - `capability_absent` — the implement stage carries a live ADR-150 D3 TRAIN candidate verify trigger (cause `train_candidate`) and the request's `X-Fishhawk-Runner-Capabilities` does not carry both `merge-candidate-verify` and `merge-candidate-train-verify` (#5647). Checked before the depth-1 `runner_capability_missing` gate: no prompt is built, the pass is settled as `merge_candidate_verified{result: not_executed, runner_train_capability: absent}` (FailStage C, then restore to the pre-pass gate), and the candidate is never re-triggered (ADR-150 D1 clamps the base to depth 1). `error.details` carries `run_id`, `stage_id`, `required_capability`, `candidate_id`, `expected_head_sha`, `diff_base_sha` and `settled`. Remedy: rebuild the runner or bump the runner action pin.
@@ -39805,6 +39863,16 @@ paths:
             description: |
               Hex-encoded 64-byte Ed25519 signature over
               sha256(raw_bundle_bytes).
+        - name: X-Fishhawk-Stage-Execution
+          in: header
+          required: false
+          description: |
+            The `stage_execution` of the runner's prompt response. Without it,
+            the trace of a `plan` stage is accepted only while the stage is in
+            its first attempt. NOT covered by `X-Fishhawk-Signature`.
+          schema:
+            type: integer
+            minimum: 1
       requestBody:
         required: true
         content:
@@ -39884,9 +39952,17 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
-            `review_round_interrupted`: a byte-identical retry reached a process
-            after the stage's gating review round was lost (ADR-140 D8, #5047).
-            Nothing advances and no reviewer runs; recovery is a stage retry.
+            - `stage_attempt_superseded`: the trace belongs to an earlier attempt
+              of the stage. `details` carry `stage_id`, `sent_attempt` (if the
+              upload named one) and `current_attempt`. The new attempt was not
+              changed; do not send it again. A `trace_upload_refused` audit entry
+              records it, and the usage in a raw trace still counts for the run's
+              cost.
+            - `stage_attempt_required`: the trace of a `plan` stage names no
+              attempt and the stage is past its first one. Update the runner.
+            - `review_round_interrupted`: a byte-identical retry reached a process
+              after the stage's gating review round was lost (ADR-140 D8, #5047).
+              Nothing advances and no reviewer runs; recovery is a stage retry.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -39932,9 +40008,19 @@ paths:
           fails the stage category-B and NEVER reaches the gate; every
           storage 500 leaves the stage in `running` for the runner's retry.
 
-        Idempotent on (stage_id, content_hash): re-uploading the same
-        bytes returns 200 with the existing artifact rather than inserting
-        a duplicate row. For a grooming report that idempotent path also
+        An upload belongs to one attempt of the stage, named in
+        `X-Fishhawk-Stage-Execution`. Once the stage was reopened, an upload
+        of the earlier attempt is refused and does not change the new one; a
+        `plan_upload_refused` audit entry records it.
+
+        A plan is idempotent on (stage_id, attempt, content_hash):
+        re-uploading the same bytes in the same attempt returns 200 with the
+        existing artifact rather than inserting a duplicate row, and a new
+        attempt that produces the same bytes stores its own plan with its own
+        review. One exception: a plan whose `generated_by` the server has to
+        complete with a time is stored anew by each upload while the stage has
+        no dispatch time. The reports are idempotent on (stage_id, content_hash). For a
+        grooming report that idempotent path also
         VERIFIES the paired audit entry exists and appends it when missing,
         so a retry after a partial write cannot leave the artifact durable
         and the chain silent — and it RE-SETTLES the stage, so a retry
@@ -39953,6 +40039,16 @@ paths:
             description: |
               Hex-encoded 64-byte Ed25519 signature over
               sha256(plan_bytes).
+        - name: X-Fishhawk-Stage-Execution
+          in: header
+          required: false
+          description: |
+            The `stage_execution` of the runner's prompt response. An upload
+            without it is accepted only while the stage is in its first
+            attempt. NOT covered by `X-Fishhawk-Signature`.
+          schema:
+            type: integer
+            minimum: 1
         - name: X-Fishhawk-Plan-Seed-SHA
           in: header
           required: false
@@ -39986,7 +40082,8 @@ paths:
               schema: { $ref: '#/components/schemas/PlanUploadResponse' }
         '200':
           description: |
-            Plan with this content_hash already exists for the stage.
+            This attempt of the stage already stored a plan with this
+            content_hash.
             The body returns the existing artifact unchanged (idempotent
             re-upload).
           content:
@@ -40091,10 +40188,23 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
+            - `stage_attempt_superseded`: the upload belongs to an earlier
+              attempt of the stage. `details` carry `stage_id`,
+              `sent_attempt` (if the upload named one) and `current_attempt`.
+              The new attempt was not changed; do not send it again. A plan that was stored before the
+              stage was reopened stays in the history of its own attempt.
+            - `stage_attempt_required`: the upload names no attempt and the
+              stage is past its first one. Update the runner.
             - `stage_terminal`: the plan stage is already terminal (`succeeded`,
               `failed`, `cancelled` or `superseded`) and no longer accepts a new
               artifact (#5601). Byte-identical retries of an already-stored
-              artifact still return 200 `idempotent:true`.
+              artifact still return 200 `idempotent:true`. The same code answers
+              an upload whose stage failed while it was processed, for example
+              because a person rejected the plan: the document is stored and
+              the stage stays failed. After a rejection start a new run,
+              otherwise retry the stage if its failure allows it (category B
+              needs an override). If a gating review of this upload rejects the
+              plan as well, the answer is 201, and the first failure stands.
             - `review_round_interrupted`: a byte-identical retry reached a process
               after the plan stage's gating review round was lost (ADR-140 D8,
               #5047). Nothing advances and no reviewer runs; recovery is a stage

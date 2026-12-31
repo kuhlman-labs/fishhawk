@@ -75,7 +75,7 @@ func (m *seqMarker) HostDispatchStageWithNonce(ctx context.Context, _, _ uuid.UU
 	return a.res, a.err
 }
 
-func (m *seqMarker) ReportStageFailureFrom(_ context.Context, _, _ uuid.UUID, expectedState, category, reason, _ string, _ int) (*ReapFailureResult, error) {
+func (m *seqMarker) ReportStageFailureFrom(_ context.Context, _, _ uuid.UUID, expectedState string, _ int, category, reason, _ string, _ int) (*ReapFailureResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.reports = append(m.reports, expectedState+"|"+category+"|"+reason)

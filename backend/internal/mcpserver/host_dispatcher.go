@@ -1151,10 +1151,8 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 		argv = childRunnerArgv(run.ID, disp.ID, h.r.api.baseURL, run.WorkflowID, run.WorkingDir, repo, forgeTarget, agent, hdr.BaseBranch)
 	}
 
-	report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
-		_, e := h.r.api.ReportStageFailure(ctx, runID, stageUUID, category, reason, detail, exitCode)
-		return e
-	}
+	env = withStageExecution(env, hdr)
+	report := h.r.api.failureReporter(runID, stageUUID, hdr)
 	probe := h.r.stageStateProbe(runID, disp.ID)
 	logPath, spawnErr := h.spawn(h.binary, argv, env, run.ID, disp.ID, report, probe)
 	if spawnErr != nil {

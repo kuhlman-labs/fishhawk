@@ -560,7 +560,8 @@ func (s *Server) countRegressedRevisePasses(ctx context.Context, runID, stageID 
 // writeReviseAudit so handleRevisePlan can distinguish the
 // must-not-proceed audit outage (the #1099 ordering hazard) from the
 // other RevisePlanStage error classes and surface a precise 500. It is
-// returned through ReviseOptions.OnAdmit, which fires BEFORE the
+// returned through ReviseOptions.OnAdmit, the path of a repository without
+// run.PlanReviser (see run.ErrReviseNotRecorded for the other), BEFORE the
 // transition, so the revise aborts with the plan stage still parked at
 // its approval gate.
 var errReviseAuditAppendFailed = errors.New("append plan_revised audit entry failed")
@@ -578,7 +579,8 @@ var errReviseAuditAppendFailed = errors.New("append plan_revised audit entry fai
 // the durable hash-chained record can no longer corroborate a shortened
 // version of a binding instruction.
 //
-// It is wired as RevisePlanStage's OnAdmit hook so it runs BEFORE the
+// It is wired as RevisePlanStage's OnAdmit hook, for a repository without
+// run.PlanReviser, so it runs BEFORE the
 // awaiting_approval → pending transition: the plan prompt path loads the
 // constraint EXCLUSIVELY from this entry, so an append failure MUST abort
 // the revise rather than let the orchestrator re-dispatch a constraint-less

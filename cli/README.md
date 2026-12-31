@@ -367,7 +367,9 @@ be established must not silently run under the default:
 | unsupported provider | correct `executor.agent` in the workflow source and start a new run; a run keeps the workflow it was admitted with |
 
 Each also names the override: this verb adds no `--agent` flag, so to run a stage under a chosen provider, or when the
-backend read is the problem, invoke `fishhawk-runner --agent <provider>` directly.
+backend read is the problem, invoke `fishhawk-runner --agent <provider>` directly. Set
+`FISHHAWK_STAGE_EXECUTION=manual` for it, as this verb does: it says that a person started the runner for whatever
+attempt of the stage is current. Without it the backend refuses the prompt of a plan stage that was attempted before.
 
 The mapping is a hand mirror of `stageRunnerAgent` in `backend/internal/mcpserver/run_stage.go` and the runner's
 `selectInvoker`, because the modules share no code. A provider missed here refuses loudly rather than choosing the wrong

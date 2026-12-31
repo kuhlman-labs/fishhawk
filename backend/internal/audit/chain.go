@@ -117,6 +117,12 @@ type ChainAppendParams struct {
 	ActorKind    *ActorKind
 	ActorSubject *string
 	Payload      json.RawMessage
+
+	// CurrentAttemptOnly makes the append lock the stage named by StageID, ahead
+	// of the run, and refuse with a stagepin.SupersededError once the stage is in
+	// another attempt than the one ctx is pinned to. A ctx without that pin is an
+	// error. Not part of the entry or its hash.
+	CurrentAttemptOnly bool
 }
 
 // GlobalChainAppendParams is the global-chain equivalent of

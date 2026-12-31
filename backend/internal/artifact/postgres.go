@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	artifactdb "github.com/kuhlman-labs/fishhawk/backend/internal/artifact/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 )
 
 // postgresRepo is the production Repository implementation, backed
@@ -26,7 +27,8 @@ func NewPostgresRepository(pool *pgxpool.Pool) Repository {
 }
 
 func (r *postgresRepo) Create(ctx context.Context, p CreateParams) (*Artifact, error) {
-	if len(p.RefuseStageStates) == 0 {
+	_, pinned := stagepin.Execution(ctx, p.StageID)
+	if len(p.RefuseStageStates) == 0 && p.Execution == nil && !pinned {
 		return createArtifact(ctx, artifactdb.New(r.pool), p)
 	}
 	var out *Artifact
@@ -34,9 +36,27 @@ func (r *postgresRepo) Create(ctx context.Context, p CreateParams) (*Artifact, e
 		// The stage row is the only explicit lock here. The insert's foreign
 		// key re-locks that same row, and no run row is touched, so this
 		// transaction cannot close a cycle with the stage -> run order.
-		var state string
-		if err := tx.QueryRow(ctx, lockStageState, p.StageID).Scan(&state); err != nil {
+		var (
+			state     string
+			execution int
+		)
+		if err := tx.QueryRow(ctx, lockStageState, p.StageID).Scan(&state, &execution); err != nil {
 			return fmt.Errorf("lock stage: %w", err)
+		}
+		if err := stagepin.Check(ctx, p.StageID, execution); err != nil {
+			return err
+		}
+		if p.Execution != nil {
+			attempt := int32(*p.Execution) //nolint:gosec // counts reopenings of one stage
+			row, err := artifactdb.New(tx).GetPlanOfExecution(ctx, artifactdb.GetPlanOfExecutionParams{
+				StageID: p.StageID, ContentHash: p.ContentHash, Execution: &attempt,
+			})
+			if err == nil {
+				return &DuplicateError{Existing: rowToArtifact(row)}
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("find plan of attempt: %w", err)
+			}
 		}
 		if slices.Contains(p.RefuseStageStates, state) {
 			return &StageSettledError{State: state}
@@ -68,9 +88,14 @@ func NewestPlanTx(ctx context.Context, tx pgx.Tx, stageID uuid.UUID) (uuid.UUID,
 // lockStageState conflicts with run.LockStageForUpdate and with every state
 // change, but not with the KEY SHARE lock a concurrent insert takes through its
 // foreign key. It is spelled here because run imports this package.
-const lockStageState = `SELECT state FROM stages WHERE id = $1 FOR NO KEY UPDATE`
+const lockStageState = `SELECT state, execution FROM stages WHERE id = $1 FOR NO KEY UPDATE`
 
 func createArtifact(ctx context.Context, q *artifactdb.Queries, p CreateParams) (*Artifact, error) {
+	var execution *int32
+	if p.Execution != nil {
+		n := int32(*p.Execution) //nolint:gosec // counts reopenings of one stage
+		execution = &n
+	}
 	row, err := q.CreateArtifact(ctx, artifactdb.CreateArtifactParams{
 		ID:            uuid.New(),
 		StageID:       p.StageID,
@@ -78,6 +103,7 @@ func createArtifact(ctx context.Context, q *artifactdb.Queries, p CreateParams) 
 		SchemaVersion: p.SchemaVersion,
 		Content:       []byte(p.Content),
 		ContentHash:   p.ContentHash,
+		Execution:     execution,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create artifact: %w", err)
@@ -138,7 +164,7 @@ func (r *postgresRepo) GetByHash(ctx context.Context, stageID uuid.UUID, content
 }
 
 func rowToArtifact(r artifactdb.Artifact) *Artifact {
-	return &Artifact{
+	out := &Artifact{
 		ID:            r.ID,
 		StageID:       r.StageID,
 		Kind:          Kind(r.Kind),
@@ -147,6 +173,11 @@ func rowToArtifact(r artifactdb.Artifact) *Artifact {
 		ContentHash:   r.ContentHash,
 		CreatedAt:     r.CreatedAt.Time,
 	}
+	if r.Execution != nil {
+		n := int(*r.Execution)
+		out.Execution = &n
+	}
+	return out
 }
 
 // Compile-time check that postgresRepo implements Repository.

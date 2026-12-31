@@ -18,6 +18,7 @@ import (
 
 	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
 	rundb "github.com/kuhlman-labs/fishhawk/backend/internal/run/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 )
 
 // MergeVerdictRecordedOnceIndex is the name of the partial unique index
@@ -422,6 +423,21 @@ func (r *postgresRepo) AppendChained(ctx context.Context, p ChainAppendParams) (
 	return result, nil
 }
 
+// lockCurrentAttempt is the control of ChainAppendParams.CurrentAttemptOnly. It
+// must run before the run row is locked.
+func lockCurrentAttempt(ctx context.Context, tx pgx.Tx, p ChainAppendParams) error {
+	if !p.CurrentAttemptOnly {
+		return nil
+	}
+	if p.StageID == nil {
+		return errors.New("audit: CurrentAttemptOnly needs a stage id")
+	}
+	if _, err := stagepin.LockTx(ctx, tx, *p.StageID); err != nil {
+		return fmt.Errorf("audit: %w", err)
+	}
+	return nil
+}
+
 // AppendChainedTx is the transaction-aware core of AppendChained: it
 // performs the per-run chained append against the caller-supplied tx
 // (SELECT … FOR UPDATE on the run row to serialize chain writes, read
@@ -431,6 +447,9 @@ func (r *postgresRepo) AppendChained(ctx context.Context, p ChainAppendParams) (
 // both commit or roll back atomically (#1090). The hashing path is
 // identical to AppendChained, so persisted entries are byte-identical.
 func AppendChainedTx(ctx context.Context, tx pgx.Tx, p ChainAppendParams) (*Entry, error) {
+	if err := lockCurrentAttempt(ctx, tx, p); err != nil {
+		return nil, err
+	}
 	// SELECT FOR UPDATE on the run serializes chain writes within
 	// the run. Concurrent appends to the same run block here
 	// until the holder commits; appends to different runs run in

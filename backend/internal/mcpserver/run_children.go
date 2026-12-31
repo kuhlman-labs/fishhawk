@@ -594,7 +594,7 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 	// The report + probe closures are built exactly as dispatch_stage.go builds
 	// them, bound to THIS child's (run, stage). report is BOTH the detached
 	// reaper's failure channel AND — see below — the spawn-error compensation.
-	report := r.childFailureReporter(childUUID, stageUUID)
+	report := r.childFailureReporter(childUUID, stageUUID)(hdr)
 	probe := r.stageStateProbe(childUUID, d.stageID)
 
 	// The spawn inputs are built from this call's own admitting response; a
@@ -603,7 +603,7 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 	spawnIn, spawnErr := r.childSpawnInputs(p, agent, hdr)
 	var logPath string
 	if spawnErr == nil {
-		logPath, spawnErr = spawnRunnerStageDetachedFn(spawnIn.binary, spawnIn.argv, spawnIn.env, d.runID, d.stageID, report, probe)
+		logPath, spawnErr = spawnRunnerStageDetachedFn(spawnIn.binary, spawnIn.argv, withStageExecution(spawnIn.env, hdr), d.runID, d.stageID, report, probe)
 	}
 	if spawnErr == nil {
 		res.Dispatched = true
@@ -643,10 +643,9 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 // childFailureReporter is the report closure bound to one child's (run,
 // stage): the detached reaper's failure channel, the immediate path's
 // spawn-error compensation, and a queued child's waiter release.
-func (r *runResolver) childFailureReporter(childUUID, stageUUID uuid.UUID) detachedFailureReporter {
-	return func(ctx context.Context, category, reason, detail string, exitCode int) error {
-		_, rerr := r.api.ReportStageFailure(ctx, childUUID, stageUUID, category, reason, detail, exitCode)
-		return rerr
+func (r *runResolver) childFailureReporter(childUUID, stageUUID uuid.UUID) func(*HostDispatchResult) detachedFailureReporter {
+	return func(admit *HostDispatchResult) detachedFailureReporter {
+		return r.api.failureReporter(childUUID, stageUUID, admit)
 	}
 }
 

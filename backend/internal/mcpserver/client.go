@@ -3122,6 +3122,19 @@ type HostDispatchResult struct {
 	// tags MUST byte-match the backend's hostDispatchResponse.
 	AllStop            *RunAllStop `json:"all_stop,omitempty"`
 	AllStopUnavailable bool        `json:"all_stop_unavailable,omitempty"`
+
+	// StageExecution is the attempt this admission belongs to. It goes to the
+	// runner started from it (withStageExecution) and into every report about that
+	// runner. 0 from a backend that predates the field.
+	StageExecution int `json:"stage_execution"`
+}
+
+// execution is the admission's attempt, or 0 when there is none to name.
+func (res *HostDispatchResult) execution() int {
+	if res == nil {
+		return 0
+	}
+	return res.StageExecution
 }
 
 // freshHostAdmission is required for ordinary launches. Stale recovery
@@ -3590,6 +3603,24 @@ type reapFailureRequest struct {
 	Detail        string  `json:"detail,omitempty"`
 	ExitCode      int     `json:"exit_code,omitempty"`
 	ExpectedState *string `json:"expected_state,omitempty"`
+	// ExpectedExecution is the attempt the report is about. Unlike ExpectedState
+	// it follows changes of the state inside the attempt. 0 (a backend that names
+	// no attempt) omits the key.
+	ExpectedExecution int `json:"expected_execution,omitempty"`
+}
+
+// The backend's refusals of a report for its attempt
+// (backend/internal/server/plan_execution.go). Sending the report again cannot
+// change them.
+const (
+	stageAttemptSupersededCode = "stage_attempt_superseded"
+	stageAttemptRequiredCode   = "stage_attempt_required"
+)
+
+func isStageAttemptRefused(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.StatusCode == http.StatusConflict &&
+		(ae.Code == stageAttemptSupersededCode || ae.Code == stageAttemptRequiredCode)
 }
 
 // ReapFailureResult mirrors the backend's reap-failure 200 body: whether this
@@ -3655,8 +3686,20 @@ func isReapExpectedStateOutOfSet(ae *apiError) bool {
 //     UUIDs/body)
 //   - 401 authentication_required / 403 insufficient_scope (needs write:runs)
 //   - 404 stage_not_found (unknown stage, or the stage's run_id disagrees)
-func (c *apiClient) ReportStageFailure(ctx context.Context, runID, stageID uuid.UUID, category, reason, detail string, exitCode int) (*ReapFailureResult, error) {
-	return c.ReportStageFailureFrom(ctx, runID, stageID, "", category, reason, detail, exitCode)
+//   - 409 stage_attempt_superseded / stage_attempt_required (isStageAttemptRefused)
+//
+// execution is the attempt the runner was started for
+// (HostDispatchResult.StageExecution): the backend fails no other one.
+func (c *apiClient) ReportStageFailure(ctx context.Context, runID, stageID uuid.UUID, execution int, category, reason, detail string, exitCode int) (*ReapFailureResult, error) {
+	return c.ReportStageFailureFrom(ctx, runID, stageID, "", execution, category, reason, detail, exitCode)
+}
+
+// failureReporter binds ReportStageFailure to the attempt admit admitted.
+func (c *apiClient) failureReporter(runID, stageID uuid.UUID, admit *HostDispatchResult) detachedFailureReporter {
+	return func(ctx context.Context, category, reason, detail string, exitCode int) error {
+		_, err := c.ReportStageFailure(ctx, runID, stageID, admit.execution(), category, reason, detail, exitCode)
+		return err
+	}
 }
 
 // ReportStageFailureFrom is ReportStageFailure with the OPTIONAL compare-and-set
@@ -3679,7 +3722,7 @@ func (c *apiClient) ReportStageFailure(ctx context.Context, runID, stageID uuid.
 //     the endpoint decodes with DisallowUnknownFields (the version-skew case
 //     reapStage classifies).
 //   - 409 stage_state_precondition_failed — the precondition lost.
-func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID uuid.UUID, expectedState, category, reason, detail string, exitCode int) (*ReapFailureResult, error) {
+func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID uuid.UUID, expectedState string, expectedExecution int, category, reason, detail string, exitCode int) (*ReapFailureResult, error) {
 	// Truncate both fields so the marshalled body fits the endpoint's 32*1024
 	// cap (#1791) — otherwise this backstop 413s for the very oversized detail
 	// that stranded the stage in the first place.
@@ -3690,7 +3733,7 @@ func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID u
 		expected = &expectedState
 	}
 	body, err := json.Marshal(reapFailureRequest{
-		Category: category, Reason: reason, Detail: detail, ExitCode: exitCode, ExpectedState: expected,
+		Category: category, Reason: reason, Detail: detail, ExitCode: exitCode, ExpectedState: expected, ExpectedExecution: expectedExecution,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal reap-failure: %w", err)
@@ -3707,6 +3750,10 @@ func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID u
 	// unchanged — no loop.
 	var ae *apiError
 	if errors.As(err, &ae) && ae.StatusCode >= 400 && ae.StatusCode < 500 {
+		// The attempt is a fact about the stage: a shorter body changes nothing.
+		if isStageAttemptRefused(err) {
+			return nil, err
+		}
 		// ...EXCEPT for the two responses a CONDITIONAL reap must not re-POST
 		// (E67.51 / #2699). The aggressive retry exists for ONE reason — a 413
 		// body_too_large caused by an oversized diagnostic — and re-sending the
@@ -3728,6 +3775,8 @@ func (c *apiClient) ReportStageFailureFrom(ctx context.Context, runID, stageID u
 			Detail:        truncateReason(detail, aggressiveReapFailureBytes),
 			ExitCode:      exitCode,
 			ExpectedState: expected,
+
+			ExpectedExecution: expectedExecution,
 		})
 		if mErr != nil {
 			return nil, fmt.Errorf("marshal aggressive reap-failure: %w", mErr)
@@ -8116,7 +8165,10 @@ type Stage struct {
 	// never dispatched, or an older backend that omits the key. The json tag
 	// MUST byte-match the backend or the field silently decodes to nil — the
 	// #371-class wire-mirror trap the adjacent AgentTimeoutSeconds comment names.
-	DispatchedAt    *time.Time `json:"dispatched_at,omitempty"`
+	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
+	// StageExecution is the number of the attempt the stage is in, starting at 1.
+	// 0 from an older backend.
+	StageExecution  int        `json:"stage_execution,omitempty"`
 	EndedAt         *time.Time `json:"ended_at,omitempty"`
 	FailureCategory *string    `json:"failure_category,omitempty"`
 	FailureReason   *string    `json:"failure_reason,omitempty"`

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -296,8 +295,7 @@ func gitOutRaw(ctx context.Context, repoDir string, args ...string) ([]byte, err
 	// command flows through — rather than at each call site, where the next
 	// added command would silently miss it. gitops.HardeningArgs is the ONE
 	// definition; the push path applies the same set.
-	cmd := exec.CommandContext(ctx, "git", append(gitops.HardeningArgs(), args...)...)
-	cmd.Dir = repoDir
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Dir: repoDir, Policy: gitops.Strict}, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -319,8 +317,7 @@ func gitRun(ctx context.Context, repoDir string, args ...string) error {
 // the vehicle for `git hash-object --path=<p> --stdin`, whose stdin is the
 // gate-observed bytes — never the mutable working tree.
 func gitOutStdin(ctx context.Context, repoDir string, stdin []byte, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append(gitops.HardeningArgs(), args...)...)
-	cmd.Dir = repoDir
+	cmd := gitops.NewCommand(ctx, gitops.CommandOptions{Dir: repoDir, Policy: gitops.Strict}, args...)
 	cmd.Stdin = bytes.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

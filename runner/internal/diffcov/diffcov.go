@@ -21,6 +21,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 )
 
 // ErrEmptyBaseRef is returned when the base ref handed to ChangedLines is
@@ -53,7 +55,7 @@ type GitRunner func(ctx context.Context, args ...string) (string, error)
 func ExecGit(repoDir string) GitRunner {
 	return func(ctx context.Context, args ...string) (string, error) {
 		full := append([]string{"-C", repoDir}, args...)
-		out, err := exec.CommandContext(ctx, "git", full...).Output()
+		out, err := gitops.NewCommand(ctx, gitops.CommandOptions{}, full...).Output()
 		if err != nil {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) {

@@ -268,8 +268,16 @@ func regressionPlanJSON(summary string, scopeFiles []string) []byte {
 }
 
 // shipPlanSigned POSTs a plan body to /v0/runs/{id}/plan?stage_id=, signed
-// with the run's per-run Ed25519 key (the runner's production shape).
+// with the run's per-run Ed25519 key (the runner's production shape), for the
+// stage's first attempt.
 func shipPlanSigned(t *testing.T, ctx context.Context, baseURL string, runID, stageID interface{ String() string }, priv ed25519.PrivateKey, body []byte) *http.Response {
+	t.Helper()
+	return shipPlanOfAttempt(t, ctx, baseURL, runID, stageID, 1, priv, body)
+}
+
+// shipPlanOfAttempt is shipPlanSigned for a named attempt of the stage, as the
+// runner names the one its prompt was for.
+func shipPlanOfAttempt(t *testing.T, ctx context.Context, baseURL string, runID, stageID interface{ String() string }, attempt int, priv ed25519.PrivateKey, body []byte) *http.Response {
 	t.Helper()
 	url := baseURL + "/v0/runs/" + runID.String() + "/plan?stage_id=" + stageID.String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -279,6 +287,7 @@ func shipPlanSigned(t *testing.T, ctx context.Context, baseURL string, runID, st
 	req.Header.Set("Content-Type", "application/json")
 	sig := ed25519.Sign(priv, signing.ComputeMessage(body))
 	req.Header.Set("X-Fishhawk-Signature", hex.EncodeToString(sig))
+	req.Header.Set("X-Fishhawk-Stage-Execution", strconv.Itoa(attempt))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("ship-plan request: %v", err)
@@ -415,7 +424,7 @@ func TestE2E_Revise_UndeclaredNarrowingRefused(t *testing.T) {
 	walkToRunning(t, ctx, fx, planStage.ID)
 
 	// Ship a revision that silently drops helper.go (and helper_test.go).
-	resp := shipPlanSigned(t, ctx, baseURL, fx.runID, planStage.ID, fx.signingPriv,
+	resp := shipPlanOfAttempt(t, ctx, baseURL, fx.runID, planStage.ID, 2, fx.signingPriv,
 		regressionPlanJSON("revised plan narrowed to one file", []string{kept}))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
@@ -496,7 +505,7 @@ func TestE2E_Revise_DeclaredNarrowingAdmitted(t *testing.T) {
 	callRevise(t, ctx, session, fx.runID, "replace the helper seam entirely")
 	walkToRunning(t, ctx, fx, planStage.ID)
 
-	resp := shipPlanSigned(t, ctx, baseURL, fx.runID, planStage.ID, fx.signingPriv,
+	resp := shipPlanOfAttempt(t, ctx, baseURL, fx.runID, planStage.ID, 2, fx.signingPriv,
 		removalPlanJSON("revised plan with a declared removal", []string{kept},
 			map[string]string{droppedFile: "the constraint replaces this helper with the direct call path"}))
 	_ = resp.Body.Close()
@@ -585,7 +594,7 @@ func TestE2E_Revise_ScopeRetryExhausted_ParksWithBudgetRefund(t *testing.T) {
 		t.Fatalf("seed plan_scope_retry: %v", err)
 	}
 
-	resp := shipPlanSigned(t, ctx, baseURL, fx.runID, planStage.ID, fx.signingPriv,
+	resp := shipPlanOfAttempt(t, ctx, baseURL, fx.runID, planStage.ID, 2, fx.signingPriv,
 		regressionPlanJSON("second narrowing after the budget is spent", []string{kept}))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
@@ -701,16 +710,16 @@ func (r *advanceCountingRunRepo) advances() int {
 //
 //   - each ship is stored (201), or refused with 409 stage_terminal because it
 //     arrived while the other ship's refusal had the stage at failed, before
-//     the re-open (#6672). A refused ship stores and audits nothing. At least
-//     one ship is stored.
+//     the re-open (#6672), or with 409 stage_attempt_superseded because the
+//     re-open had already started the next attempt. At least one ship is stored.
 //   - EXACTLY ONE plan_scope_retry entry: the budget admits one refusal.
 //   - AT MOST ONE re-dispatch (approval condition 3): one committed budget row
 //     proves the budget was consumed once; the orchestrator Advance count
 //     proves the stage was NOT advanced twice. It is <= 1 and not == 1,
 //     because the re-open (FailStage→RetryStage→Advance) has documented
 //     fail-open legs in which the entry stays committed and no re-dispatch
-//     fires. After a 409 it is exactly one: the refused ship changed nothing,
-//     so the stage it saw at failed must have been re-opened.
+//     fires. After a 409 it is exactly one: the refused ship did not re-open
+//     or advance the stage, so the other ship must have.
 //   - the run is not terminally failed — a refusal is never a way to lose a
 //     plan.
 //   - the plan_scope_regression evidence is still recorded, also when only one
@@ -795,7 +804,7 @@ func TestE2E_Revise_ConcurrentScopeRetryShips_GrantsExactlyOneRefusal(t *testing
 		go func(i int) {
 			defer done.Done()
 			start.Wait()
-			resp := shipPlanSigned(t, ctx, httpSrv.URL, fx.runID, planStage.ID, fx.signingPriv,
+			resp := shipPlanOfAttempt(t, ctx, httpSrv.URL, fx.runID, planStage.ID, 2, fx.signingPriv,
 				regressionPlanJSON(summaries[i], []string{kept}))
 			codes[i] = resp.StatusCode
 			bodies[i], readErrs[i] = io.ReadAll(resp.Body)
@@ -821,11 +830,12 @@ func TestE2E_Revise_ConcurrentScopeRetryShips_GrantsExactlyOneRefusal(t *testing
 		case c == http.StatusCreated:
 			stored++
 		case c == http.StatusConflict && json.Unmarshal(bodies[i], &refusal) == nil &&
-			refusal.Error.Code == "stage_terminal" && refusal.Error.Details.State == string(runpkg.StageStateFailed):
+			(refusal.Error.Code == "stage_attempt_superseded" ||
+				refusal.Error.Code == "stage_terminal" && refusal.Error.Details.State == string(runpkg.StageStateFailed)):
 			refused++
-			t.Logf("ship %d arrived late: 409 stage_terminal", i)
+			t.Logf("ship %d arrived late: 409 %s", i, refusal.Error.Code)
 		default:
-			t.Errorf("ship %d status = %d, want 201, or 409 stage_terminal at failed: %s", i, c, bodies[i])
+			t.Errorf("ship %d status = %d, want 201, 409 stage_terminal at failed, or 409 stage_attempt_superseded: %s", i, c, bodies[i])
 		}
 	}
 	if stored == 0 {
@@ -848,8 +858,8 @@ func TestE2E_Revise_ConcurrentScopeRetryShips_GrantsExactlyOneRefusal(t *testing
 		t.Errorf("orchestrator Advance count = %d, want <= 1 (one budget consumption must never drive two re-dispatches)", got)
 	}
 
-	// A refused ship changes nothing, so it cannot disturb the other ship's
-	// re-open: the stage it saw at failed must have been re-dispatched.
+	// A refused ship does not re-open or advance the stage, so it cannot disturb
+	// the other ship's re-open: the stage must have been re-dispatched.
 	if got := countingRuns.advances() - baseAdvances; refused > 0 && got != 1 {
 		t.Errorf("orchestrator Advance count = %d after a 409, want exactly 1 (the stage must not stay at failed)", got)
 	}

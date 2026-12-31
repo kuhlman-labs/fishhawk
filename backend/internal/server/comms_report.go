@@ -403,7 +403,9 @@ func (s *Server) handleCommsReport(w http.ResponseWriter, r *http.Request, runID
 	}
 
 	// TERMINAL SETTLE, after every 500 return above (the upkeep rationale).
-	s.advancePlanStageTerminal(r, runID, stage)
+	if _, ok := s.advancePlanStageTerminal(w, r, runID, stage); !ok {
+		return
+	}
 	s.writeJSON(w, r, http.StatusCreated, planResponse{
 		ID:            created.ID,
 		StageID:       created.StageID,
@@ -472,7 +474,9 @@ func (s *Server) commsSettleExisting(w http.ResponseWriter, r *http.Request, run
 			"heal comms report audit entry failed", map[string]any{"error": herr.Error()})
 		return
 	}
-	s.advancePlanStageTerminal(r, runID, stage)
+	if _, ok := s.advancePlanStageTerminal(w, r, runID, stage); !ok {
+		return
+	}
 	s.writeJSON(w, r, http.StatusOK, planResponse{
 		ID:            existing.ID,
 		StageID:       existing.StageID,
@@ -529,14 +533,14 @@ func (s *Server) commsOriginalGather(ctx context.Context, runID, stageID uuid.UU
 // appendCommsRecorded appends one comms_report_recorded row.
 func (s *Server) appendCommsRecorded(ctx context.Context, runID, stageID uuid.UUID, payload json.RawMessage) error {
 	systemKind := audit.ActorKind("system")
-	_, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+	_, err := s.cfg.AuditRepo.AppendChained(ctx, forCurrentAttempt(ctx, audit.ChainAppendParams{
 		RunID:     runID,
 		StageID:   &stageID,
 		Timestamp: time.Now().UTC(),
 		Category:  CategoryCommsReportRecorded,
 		ActorKind: &systemKind,
 		Payload:   payload,
-	})
+	}))
 	return err
 }
 
