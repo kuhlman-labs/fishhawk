@@ -47,8 +47,8 @@ supply evidence to an older cookie. The observation grants no live authority.
 Session lifetime is bounded by revocation, a 24-hour sliding expiry and a
 seven-day absolute expiry. The profile read precedes session creation and
 event emission follows authentication, so the observation can be slightly
-older than seven days at emission. Migration 0144 records the admitting
-grant separately. Follow the [deployment sequence](../../../docs/deploy/self-hosted.md#rolling-out-migration-0144)
+older than seven days at emission. The workspace-grant migration records the admitting
+grant separately. Follow the [deployment sequence](../../../docs/deploy/self-hosted.md#rolling-out-workspace-grants)
 before reopening sign-in. The first new sign-in stores a link and blocks
 reversal, even for an unbound grant.
 
@@ -78,6 +78,12 @@ holder but cannot establish a match. An unresolved rename, a reused bound
 login, a revocation or a retired identity blocks that workspace even
 beside another invitation or a matching policy. Other workspaces remain
 independent.
+
+On a known unsupported authority, an active unbound invitation takes
+precedence over retired reservations at that same login in that workspace.
+`AdmissionConflicts` applies this exception at resolution and locked issuance.
+It never permits an automatic grant, a different login or an uncertain
+profile to bypass a reservation.
 
 **Admission order.** The resolver returns all eligible active `invited`
 grants first, without listing memberships. Otherwise it evaluates the exact
@@ -145,8 +151,8 @@ Direct fixture calls without preparation store no link and report no receipt.
 
 The cookie path carries `sessions.account_id` to `Identity.AccountID` and
 `/v0/auth/me`. A NULL admission link, even with 0142 evidence, confers no
-admin authority. Every otherwise valid pre-deploy cookie keeps member-level
-access until expiry or revocation. Sign in again for admin. See the
+admin authority. A pre-deploy browser session remains valid until expiry or
+revocation. Requests made with that browser session have member-level access. Sign in again for admin. See the
 [server role checks](../server/docs/auth.md) and [grant lifecycle](../account/README.md).
 
 Enrollment ends sessions linked to that grant in this workspace whose

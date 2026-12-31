@@ -125,7 +125,7 @@ func rolePolicyMatches(row accountdb.GetSessionGrantRoleRow, provider, login str
 	}
 }
 
-// The 0142 and 0144 constraints make each observation or binding all-or-none.
+// The session observation and workspace-grant migration constraints make each observation or binding all-or-none.
 // An unbound grant still needs the exact link and current ref checked in SQL.
 func roleHolderMatches(row accountdb.GetSessionGrantRoleRow, provider, subject string, verified identity.ForgeUser) bool {
 	if row.ForgeHost == nil {

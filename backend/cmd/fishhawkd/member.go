@@ -30,8 +30,8 @@ Mirror effective serve endpoints in the environment. Independently verify login,
 and numeric ID with a trusted forge administrator and the intended person.
 Invite creates a member by default. Re-inviting an admin requires --role.
 Use --unbound only for unsupported authorities or enterprise auto-join renewal.
-Bind enrolls by default. Verify and bind the old
-holder before replacing a login-only revocation.`
+Bind enrolls by default. A revoked login-only entry can be replaced only
+by returning a proven retired holder at this login. Otherwise bind before replacement.`
 
 func runMember(args []string, logSink io.Writer) int {
 	cmd, rest := splitCommand(args)
@@ -243,7 +243,16 @@ func memberProof(r *account.MemberChange, host, number string) error {
 		return fmt.Errorf("invalid %s web OAuth configuration, mirror effective serve endpoints: %w", r.Provider, err)
 	}
 	if provided && authority == "" {
-		return errors.New("this authority cannot verify proof, use --unbound for invitation, renewal or replacement")
+		switch r.Action {
+		case account.MemberRevoke:
+			return errors.New("this authority cannot verify proof, omit proof and use --acknowledge-login-only for an unbound grant")
+		case account.MemberEnroll:
+			return errors.New("enrollment is unavailable on this authority")
+		case account.MemberRename:
+			return errors.New("rename is unavailable on this authority")
+		default:
+			return errors.New("this authority cannot verify proof, use --unbound")
+		}
 	}
 	if provided && host != authority {
 		return errors.New("--forge-host must match the canonical configured web OAuth authority including port")
@@ -320,11 +329,18 @@ func printMemberResult(r account.MemberChange, result account.MemberResult) {
 		account.MemberInvite: "invited", account.MemberEnroll: "enrolled", account.MemberRename: "renamed",
 		account.MemberRenew: "renewed", account.MemberReplace: "replaced", account.MemberRevoke: "revoked",
 	}
+	if result.Returned {
+		action[r.Action] = "returned"
+	}
 	fmt.Printf("%s member %s ended_sessions=%d\n", action[r.Action], memberLine(r.AccountKey, result.Grant), result.EndedSessions)
+	if result.RemovedLoginOnly {
+		fmt.Println("removed the login-only entry")
+	}
 	if r.Action == account.MemberRevoke || r.Action == account.MemberReplace {
 		fmt.Println(memberRemovalWarning)
-		if result.Grant.ForgeUserID == nil {
+		if r.Action == account.MemberRevoke && result.Grant.ForgeUserID == nil {
 			fmt.Println("Login-only revocation cannot identify a renamed holder's unlinked sessions or reserve an unknown ID.")
+			fmt.Println("A login-only revocation can't be matched to an account ID, so automatic joining may admit the person again. Also remove them from the forge organization or group, or turn off auto-join.")
 		}
 	}
 }
@@ -337,7 +353,9 @@ reviewed current and previous subjects, including account-bound, accountless and
 Use a separate valid owner credential. Inventory API tokens and revoke each reviewed ID (204).
 curl -fsS -H "Authorization: Bearer $OWNER_TOKEN" "$BASE/v0/tokens"
 curl -fsS -X DELETE -H "Authorization: Bearer $OWNER_TOKEN" "$BASE/v0/tokens/$TOKEN_ID"
-If no owner is available, use authorized database access for each reviewed ID.
+Inventory all unrevoked API tokens with full visibility. Substitute each subject for github:alice.
+SELECT id, subject, account_id FROM api_tokens WHERE subject = 'github:alice' AND revoked_at IS NULL;
+If no owner is available, use a superuser or BYPASSRLS with update permission. Expect UPDATE 1.
 UPDATE api_tokens SET revoked_at = now() WHERE id = '<reviewed-id>' AND revoked_at IS NULL
 Review OAuth grants for each qualified subject. Substitute the actual subject for github:alice.
 This is subject-wide across all clients and revokes refresh and access tokens.

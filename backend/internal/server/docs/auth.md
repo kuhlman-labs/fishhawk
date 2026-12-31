@@ -325,12 +325,12 @@ with a verified ID gets only member access until enrollment and a new sign-in.
 Only an explicit `admin` on that row qualifies. Missing, orphaned, stale,
 revoked or retired grants and NULL or unknown roles confer no admin access.
 Tenant or storage faults reach either consumer as 503 `service_unavailable`.
-Every otherwise valid pre-deploy cookie keeps member-level access until
-expiry or revocation, even with an exact sign-in observation. Sign in again
+A pre-deploy browser session remains valid until expiry or revocation,
+even with an exact sign-in observation. Requests made with that browser session have member-level access. Sign in again
 to use admin after deployment, enrollment or promotion. With the mirror
 enabled, losing the bypass can hide runs, campaigns, audit, Captain and
 all-stop reads. Authority to release a stop is separate. See
-[rollout and the required status read](../../../../docs/deploy/self-hosted.md#rolling-out-migration-0144)
+[rollout and the required status read](../../../../docs/deploy/self-hosted.md#rolling-out-workspace-grants)
 and `TestSessionGrantRole_Postgres`.
 
 **List / export account scoping (filter, not 403).** `GET /v0/runs` bounds its
@@ -390,8 +390,9 @@ tests assert filtering under the ordinary test role for exactly that reason.
 **Where the permission comes from.** `Config.RepoVisibility` (the
 `RepoVisibility` interface — `*repoacl.Mirror` in production) mirrors, per
 `(provider, subject, repo)`, the tier `identity.IdentityProvider.PermissionLevel`
-resolved, TTL-gated. See `backend/internal/repoacl/README.md` for the
-mirror contract.
+resolved, TTL-gated. `repoacl.Mirror` has a single permission resolver.
+It uses the provider only as part of the cache key.
+See `backend/internal/repoacl/README.md` for the mirror contract.
 
 **Resolution, once per request** (`repoFilterFor`). Filtering resolves to a
 `*repoFilter`, or to nil meaning "not applicable" — and nil is nil-safe, so a
@@ -408,14 +409,14 @@ error is neither a bypass nor a deny — it 503s.
 **Cross-forge is default-deny, with ZERO forge calls.** `repoFilter.allows`
 resolves the row's forge through `Config.RepoProviders` (`ProviderResolver`,
 `accounts.provider` keyed by the repo owner) and denies immediately when it
-differs from the provider prefix of the caller's subject — a GitHub-only login
-sees no GitLab-installation data, and GitHub is never asked about a GitLab
-repo. A not-found / ambiguous answer from a WIRED resolver (the repo owner is
+differs from the provider prefix of the caller's subject. For example, a
+GitHub login looking up a GitLab row is denied before the mirror runs.
+A not-found / ambiguous answer from a WIRED resolver (the repo owner is
 unregistered, or — per `account.Resolver`'s contract — registered under BOTH
 forges) also DENIES, with zero forge calls: falling through to the mirror there
-would ask the caller's forge about the row's repo, so a GitLab-installation row
-`acme/app` could be shown to a GitHub-only login holding read on a same-named
-GitHub repo — both a leak and the forge lookup `[cross-forge-default-deny]`
+would ask the single configured resolver about a name that can exist on
+both forges. A GitHub permission on `acme/app` could expose a GitLab row
+for the same name — both a leak and the forge lookup `[cross-forge-default-deny]`
 forbids. It is logged at WARN naming the repo, because an ambiguous owner is an
 operator-fixable account-registration state, not a permission answer. Only a
 NIL resolver (the cross-forge check not configured at all; in production the

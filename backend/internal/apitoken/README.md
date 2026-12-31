@@ -167,7 +167,7 @@ SELECT id, subject, provider, scopes, created_at, last_used_at
 - Compare `created_at` with the deploy time of the binding; rows minted after
   it went through the client check.
 - Owner path: `DELETE /v0/tokens/{token_id}` as the token's subject.
-- Operator path, for a reviewed id only:
+- Operator path, for a reviewed ID only (superuser or BYPASSRLS with update permission, expect `UPDATE 1`):
   `UPDATE api_tokens SET revoked_at = now() WHERE id = '<reviewed-id>' AND revoked_at IS NULL;`
 - For ordinary credentials the holder re-mints with `fishhawk token login`
   against the deployment's own device client. For a dedicated credential
@@ -176,7 +176,7 @@ SELECT id, subject, provider, scopes, created_at, last_used_at
 ## Inventory: pre-existing untenanted tokens held by tenanted members
 
 Before #4506, `POST /v0/tokens` minted untenanted tokens even for workspace
-members. After 0144 use this read-only inventory with full row visibility.
+members. After the workspace-grant migration use this read-only inventory with full row visibility.
 It still selects only **unrevoked, accountless** API tokens with a grant
 candidate. A token can appear in multiple workspaces or beside both a current
 and a displaced login. Count distinct token IDs, and keep grant history

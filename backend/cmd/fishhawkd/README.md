@@ -24,7 +24,7 @@ SQL (`docs/deploy/gitlab.md`, `docs/deploy/self-hosted.md`).
 | `installation list` | `--db`, `--provider` (filter) | Render each installation with its owning `account_key` and `PROJECT_PATH` (the impact-inventory read the auth-change checklist asks for). |
 | `member invite` | Login, optional selection, proof or `--unbound`, optional `--role admin\|member` | Without a selection, create a new grant or fail if occupied. A selected active grant can change role or convert from `auto_join` to `invited` with unchanged binding. Converting enterprise auto-join with proof also enrolls the holder. Specify `--role` for an existing admin. Otherwise the default is `member`. No `--origin`. Create the account first. |
 | `member list` | Optional `--provider` and/or `--account-key`, or exact login and selection | Show ID, revision, key, provider, current or retired login, role, origin, state and binding or unbound warning. Exact lookup can inspect history by its former login. |
-| `member bind` | Login, selection, proof, at most one of `--new-member-ref LOGIN`, `--renew`, `--replace` | Enroll by default, rename the same holder, renew a revoked current row, or replace a revoked bound holder with a fresh invited member on a different host or ID. Unsupported authorities accept `--unbound` for replacement or unbound renewal. Enterprise auto-join also accepts unbound renewal. |
+| `member bind` | Login, selection, proof, at most one of `--new-member-ref LOGIN`, `--renew`, `--replace` | Enroll by default, rename the same holder, renew a revoked current row, or replace a revoked bound holder with a fresh invited member on a different host or ID. With proof for the same workspace, retired login, host and ID, return the retired UUID as an invited member. Only this return may remove a revoked login-only entry. Unsupported authorities accept `--unbound` for replacement or unbound renewal. Enterprise auto-join also accepts unbound renewal. |
 | `member revoke` | Login, selection, optional proof or `--acknowledge-login-only` | Use stored proof, enroll a verified holder during removal, or explicitly acknowledge the limits of a login-only revocation. Repeat with a fresh selection to end remaining matching sessions. |
 
 The database operator owns these one-shot flags (ADR-161 D1). All four
@@ -482,9 +482,9 @@ repos that caller holds at least `read` on at the forge, mirrored per identity b
 `backend/internal/repoacl` with a freshness TTL.
 
 Both the admin bypass and admin writes require a positive role decision for
-the exact grant linked at sign-in. Pre-0144 sessions retain only member
-access. Captains and admins must sign in again immediately and verify an
-[all-stop read](../../../docs/deploy/self-hosted.md#rolling-out-migration-0144).
+the exact grant linked at sign-in. A browser session issued before the workspace-grant migration
+has no grant link. Requests made with that browser session have member-level access. Captains and admins must sign in again immediately and verify an
+[all-stop read](../../../docs/deploy/self-hosted.md#rolling-out-workspace-grants).
 
 | Env var | Flag | Effect | Unset means |
 |---|---|---|---|

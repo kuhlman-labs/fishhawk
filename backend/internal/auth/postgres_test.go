@@ -515,10 +515,13 @@ func TestSessionForgeIdentity_Postgres(t *testing.T) {
 type admissionTrace struct {
 	upserts, reads atomic.Int32
 	readZone       *time.Location
+	beforeInsert   func(uint32)
 }
 
 func (tr *admissionTrace) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	switch {
+	case strings.HasPrefix(data.SQL, "-- name: CreateSession ") && tr.beforeInsert != nil:
+		tr.beforeInsert(conn.PgConn().PID())
 	case strings.HasPrefix(data.SQL, "-- name: UpsertUser "):
 		tr.upserts.Add(1)
 	case strings.HasPrefix(data.SQL, "-- name: GetSessionAdmission "):
@@ -875,6 +878,92 @@ func (f *signInFixture) divertAdmission(t *testing.T, name string) {
 		t.Fatalf("unknown diversion %s", name)
 	}
 	f.sessionTrigger(t, event, "NEW."+change+"; RETURN NEW;")
+}
+
+func TestChangeMemberBehindIssuance(t *testing.T) {
+	for _, action := range []account.MemberAction{account.MemberInvite, account.MemberRevoke} {
+		t.Run(string(action), func(t *testing.T) {
+			f := newSignInFixture(t, "bound")
+			// Make issuance later than the waiting writer's transaction time.
+			f.sessionTrigger(t, "INSERT", "NEW.issued_at=clock_timestamp(); RETURN NEW;")
+			ctx, cancel := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
+			defer cancel()
+			ready, release := make(chan uint32, 1), make(chan struct{})
+			f.trace.beforeInsert = func(pid uint32) {
+				ready <- pid
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			issuer := f.prepare(t)
+			issued := make(chan error, 1)
+			go func() {
+				_, _, err := issuer.SignIn(ctx, f.provider, f.profile, f.selected.AccountID)
+				issued <- err
+			}()
+			var pid uint32
+			select {
+			case pid = <-ready:
+			case err := <-issued:
+				t.Fatalf("issuance did not pause: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			r := account.MemberChange{Action: action, MemberSelection: account.MemberSelection{
+				Provider: f.provider, AccountKey: f.profile.Login, MemberRef: f.profile.Login, GrantID: f.selected.GrantID, Revision: 1}}
+			if action == account.MemberInvite {
+				r.Role, r.Authority = "admin", f.forge.host
+				r.Proof = identity.ForgeUser{Provider: f.provider, Subject: "github:" + f.profile.Login, Host: f.forge.host, UserID: f.profile.ID}
+			}
+			var result account.MemberResult
+			changed := make(chan error, 1)
+			go func() {
+				var err error
+				result, err = account.ChangeMember(ctx, accountdb.New(f.pool), r)
+				changed <- err
+			}()
+			for {
+				select {
+				case err := <-changed:
+					t.Fatalf("change passed in-flight sign-in: %v", err)
+				default:
+				}
+				var waiting bool
+				if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+					WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))
+					AND query LIKE '%LockGrantAccount%')`, int32(pid)).Scan(&waiting); err != nil {
+					t.Fatal(err)
+				}
+				if waiting {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			close(release)
+			if err := <-issued; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-changed; err != nil {
+				t.Fatal(err)
+			}
+			receipt, ok := issuer.StoredAdmission()
+			var later, ended bool
+			err := f.pool.QueryRow(ctx, `SELECT m.updated_at>s.issued_at,s.revoked_at IS NOT NULL
+				FROM sessions s JOIN account_members m ON m.id=s.admitted_grant_id WHERE s.id=$1 AND m.id=$2`,
+				receipt.SessionID, r.GrantID).Scan(&later, &ended)
+			if !ok || err != nil || result.Grant.GrantRevision != 2 {
+				t.Fatalf("receipt=%+v result=%+v err=%v", receipt, result, err)
+			}
+			if action == account.MemberInvite {
+				if !later || ended || *result.Grant.Role != "admin" {
+					t.Errorf("promotion did not retry past live session: later=%t ended=%t", later, ended)
+				}
+			} else if !ended || result.EndedSessions != 1 || !result.Grant.RevokedAt.Valid {
+				t.Errorf("removal missed issued session: ended=%t count=%d", ended, result.EndedSessions)
+			}
+		})
+	}
 }
 
 func TestAdmissionInterleaving(t *testing.T) {

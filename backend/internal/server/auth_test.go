@@ -64,6 +64,9 @@ func (f *fakeAuthRepo) ForAdmission(a auth.Admission) (auth.AdmissionIssuer, err
 }
 
 func (i *fakeAdmissionIssuer) SignIn(ctx context.Context, provider string, p auth.GitHubProfile, accountID uuid.UUID) (*auth.User, *auth.Session, error) {
+	if accountID != i.admission.AccountID {
+		return nil, nil, errors.New("sign-in account differs from admission")
+	}
 	u, s, err := i.repo.SignIn(ctx, provider, p, accountID)
 	if err == nil {
 		i.receipt = auth.StoredAdmission{SessionID: uuid.MustParse(s.ID), UserID: uuid.MustParse(u.ID),
@@ -333,6 +336,18 @@ func TestGitHubLogin_RedirectsAndSetsStateCookie(t *testing.T) {
 	}
 	if !state.HttpOnly || !state.Secure {
 		t.Errorf("state cookie missing HttpOnly/Secure: %+v", state)
+	}
+}
+
+func TestFakeAdmissionIssuerForeignAccount(t *testing.T) {
+	repo := newFakeAuthRepo()
+	issuer, err := repo.ForAdmission(auth.Admission{AccountID: uuid.New(), GrantID: uuid.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = issuer.SignIn(t.Context(), "github", auth.GitHubProfile{Login: "alice", ID: 42}, uuid.New())
+	if _, ok := issuer.StoredAdmission(); err == nil || ok || len(repo.sessions) != 0 {
+		t.Fatal("foreign account accepted by admission issuer")
 	}
 }
 

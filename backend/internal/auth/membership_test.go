@@ -1762,7 +1762,9 @@ func TestGrantHostChange(t *testing.T) {
 			f := newGrantFixture(t, "github", "direct")
 			a := f.account(t, "team", "organization")
 			old := f.seed(t, a, f.profile.Login, "invited", f.forge.host, 42)
+			f.exec(t, "UPDATE account_members SET role='admin' WHERE id=$1", old)
 			session := f.signIn(t, old)
+			f.checkRole(t, session, true)
 			r := account.MemberChange{MemberSelection: account.MemberSelection{Provider: "github", AccountKey: "team", MemberRef: f.profile.Login, GrantID: old, Revision: 1}}
 			revoked := f.change(t, &r, account.MemberRevoke)
 			if revoked.EndedSessions != 1 {
@@ -1800,10 +1802,97 @@ func TestGrantHostChange(t *testing.T) {
 			f.profile = next.profile(t, f.profile.Login)
 			f.checkRole(t, f.signIn(t, m.ID), mode == "verified")
 			if mode == "unbound" {
+				// A genuinely unsupported authority returns the same ID without a host.
+				f.profile = newMembershipForge(t, "github", "unsupported").profile(t, f.profile.Login)
+				f.checkRole(t, f.signIn(t, m.ID), true)
+				f.profile = next.profile(t, f.profile.Login)
 				r.Role, r.Unsupported, r.Unbound, r.Authority, r.Proof = "", false, false, next.host, proof
 				f.change(t, &r, account.MemberEnroll)
 				f.checkRole(t, f.signIn(t, m.ID), true)
 			}
+		})
+	}
+}
+
+func TestReturnToGrantHost(t *testing.T) {
+	for _, mode := range []string{"direct", "unsupported"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGrantFixture(t, "github", "direct")
+			a := f.account(t, "team", "organization")
+			original := f.profile
+			old := f.seed(t, a, original.Login, "invited", f.forge.host, 42)
+			f.exec(t, "UPDATE account_members SET role='admin' WHERE id=$1", old)
+			first := f.signIn(t, old)
+			f.checkRole(t, first, true)
+			r := account.MemberChange{MemberSelection: account.MemberSelection{Provider: "github", AccountKey: "team", MemberRef: original.Login, GrantID: old, Revision: 1}}
+			f.change(t, &r, account.MemberRevoke)
+			next := newMembershipForge(t, "github", mode)
+			proof := identity.ForgeUser{Provider: "github", Subject: "github:" + original.Login, Host: next.host, UserID: 42}
+			unbound := mode == "unsupported"
+			if unbound {
+				r.Unsupported, r.Unbound = true, true
+			} else {
+				r.Authority, r.Proof = next.host, proof
+			}
+			second := f.change(t, &r, account.MemberReplace).Grant
+			f.profile = next.profile(t, original.Login)
+			away := f.signIn(t, second.ID)
+			r.Unbound, r.AcknowledgeLoginOnly = false, unbound
+			f.change(t, &r, account.MemberRevoke)
+			proof.Host = f.forge.host
+			r.Unsupported, r.AcknowledgeLoginOnly, r.Authority, r.Proof = false, false, proof.Host, proof
+			back := f.change(t, &r, account.MemberReplace)
+			if !back.Returned || back.RemovedLoginOnly != unbound || back.Grant.ID != old || back.Grant.GrantRevision != 4 ||
+				back.Grant.Origin != "invited" || *back.Grant.Role != "member" || back.Grant.RevokedAt.Valid || back.Grant.RetiredMemberRef != nil {
+				t.Fatalf("wrong return after host change: %+v (update account/README.md, fishhawkd/README.md, docs/ARCHITECTURE.md and docs/deploy/self-hosted.md)", back)
+			}
+			rows := f.inventory(t)
+			if unbound && len(rows) != 1 || !unbound && (len(rows) != 2 || rows[1].ID != second.ID || *rows[1].RetiredMemberRef != original.Login) {
+				t.Fatalf("wrong displaced grant: %+v", rows)
+			}
+			f.profile = original
+			f.checkRole(t, f.signIn(t, old), false)
+			r.Role = "admin"
+			f.change(t, &r, account.MemberInvite)
+			f.checkRole(t, f.signIn(t, old), true)
+			for _, cookie := range []*auth.Session{first, away} {
+				if _, _, err := auth.NewPostgresRepository(f.pool).Authenticate(t.Context(), cookie.PlainText); !errors.Is(err, auth.ErrSessionNotFound) {
+					t.Errorf("ended cookie after return: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnboundReplacementConflicts(t *testing.T) {
+	for _, name := range []string{"other-login", "other-workspace", "automatic", "uncertain", "supported", "no-invitation"} {
+		t.Run(name, func(t *testing.T) {
+			mode := "unsupported"
+			if name == "uncertain" || name == "supported" {
+				mode = name
+			}
+			f := newGrantFixture(t, "github", mode)
+			a := f.account(t, "team", f.grain)
+			login, origin := f.profile.Login, "invited"
+			if name == "other-login" {
+				login = "bob"
+			}
+			old := f.seed(t, a, login, "invited", f.forge.host, 42)
+			f.exec(t, "UPDATE account_members SET revoked_at=now(),retired_member_ref=member_ref,member_ref=NULL WHERE id=$1", old)
+			if name == "other-workspace" {
+				other := f.account(t, "other", f.grain)
+				id := f.seed(t, other, login, origin, "", 0)
+				f.unchanged(t, 0, auth.Admission{AccountID: other, GrantID: id})
+				// Without the other invitation short-circuit, the reservation
+				// must still block auto-join in its own workspace.
+				f.exec(t, "DELETE FROM account_members WHERE id=$1", id)
+			} else if name != "no-invitation" {
+				if name == "automatic" {
+					origin = "auto_join"
+				}
+				f.seed(t, a, f.profile.Login, origin, "", 0)
+			}
+			f.unchanged(t, 1)
 		})
 	}
 }

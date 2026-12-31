@@ -87,6 +87,7 @@ type admissionSnapshot struct {
 	claim               accountdb.ListGrantConflictsParams
 	observation         identity.ForgeUser
 	unsupportedProvider string
+	unsupported         bool
 }
 
 // AdmissionRepository prepares an issuer for one callback only.
@@ -157,11 +158,12 @@ func (r *forgeMembershipResolver) ResolveAccounts(ctx context.Context, provider,
 }
 
 type admissionWalk struct {
-	claim     accountdb.ListGrantConflictsParams
-	profile   GitHubProfile
-	occupied  map[uuid.UUID]int
-	automatic []accountdb.GrantInventoryRow
-	admitted  []Admission
+	claim       accountdb.ListGrantConflictsParams
+	profile     GitHubProfile
+	unsupported bool
+	occupied    map[uuid.UUID]int
+	automatic   []accountdb.GrantInventoryRow
+	admitted    []Admission
 }
 
 func (w *admissionWalk) admit(g accountdb.GrantInventoryRow) {
@@ -169,7 +171,7 @@ func (w *admissionWalk) admit(g accountdb.GrantInventoryRow) {
 		AccountID: g.AccountID, GrantID: g.ID,
 		snapshot: &admissionSnapshot{
 			grant: g, claim: w.claim, observation: w.profile.observation,
-			unsupportedProvider: w.profile.unsupportedProvider,
+			unsupportedProvider: w.profile.unsupportedProvider, unsupported: w.unsupported,
 		},
 	})
 }
@@ -200,9 +202,10 @@ func (r *forgeMembershipResolver) ResolveAdmissions(ctx context.Context, provide
 		return nil, fmt.Errorf("auth: list member grants: %w", err)
 	}
 
-	// Count before filtering. Two rows mean the login and the identity
-	// belong to different grants, even if one is a legacy invitation.
-	w := admissionWalk{profile: profile, claim: claim, occupied: make(map[uuid.UUID]int, len(grants))}
+	// Pin the direct, unsupported disposition for the locked recheck.
+	w := admissionWalk{profile: profile, claim: claim, unsupported: canMint && proof.Host == "",
+		occupied: make(map[uuid.UUID]int, len(grants))}
+	grants = account.AdmissionConflicts(grants, claim.MemberRef, w.unsupported)
 	for _, g := range grants {
 		w.occupied[g.AccountID]++
 	}

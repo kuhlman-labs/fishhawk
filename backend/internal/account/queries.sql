@@ -311,7 +311,8 @@ UPDATE account_members
        retired_member_ref = CASE WHEN $11::text IS NULL THEN member_ref END,
        grant_revision = grant_revision + 1
  WHERE id = $1 AND account_id = $2 AND provider = $3
-   AND member_ref = $4 AND grant_revision = $5
+   AND member_ref IS NOT DISTINCT FROM $4 AND grant_revision = $5
+   AND retired_member_ref IS NOT DISTINCT FROM $17
    AND role IS NOT DISTINCT FROM $6 AND origin = $7
    AND forge_host IS NOT DISTINCT FROM $8
    AND forge_user_id IS NOT DISTINCT FROM $9
@@ -319,6 +320,12 @@ UPDATE account_members
 RETURNING id, account_id, provider, member_ref, role, origin,
           forge_host, forge_user_id, revoked_at, retired_member_ref,
           grant_revision, created_at, updated_at;
+
+-- name: DeleteLoginOnlyGrant :one
+DELETE FROM account_members
+ WHERE id = $1 AND account_id = $2 AND member_ref = $3 AND grant_revision = $4
+   AND revoked_at IS NOT NULL AND forge_user_id IS NULL
+RETURNING id;
 
 -- name: CurrentGrantTenant :one
 SELECT current_setting('app.account_id', true)::text;

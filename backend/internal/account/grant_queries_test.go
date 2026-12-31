@@ -29,6 +29,7 @@ var grantMirror string
 func TestGrantQueries(t *testing.T) {
 	t.Run("legacy-upserts", testLegacyGrantUpserts)
 	t.Run("exact", testExactGrantUpdate)
+	t.Run("delete-login-only", testDeleteLoginOnlyGrant)
 	t.Run("policy", testGrantPolicy)
 	t.Run("link", testGrantLink)
 	t.Run("role", testGrantRole)
@@ -145,6 +146,40 @@ func testLegacyGrantUpserts(t *testing.T) {
 	}
 }
 
+func testDeleteLoginOnlyGrant(t *testing.T) {
+	f := newGrantQueryFixture(t)
+	ctx := t.Context()
+	q, commit := f.queries()
+	cases := []string{"active", "bound", "foreign", "stale", "renamed", "wrong-id"}
+	for _, name := range cases {
+		m := accountdb.MemberGrant{ID: f.grant(name), AccountID: f.account, MemberRef: &name, GrantRevision: 1}
+		if name != "active" {
+			f.exec("UPDATE account_members SET revoked_at=now() WHERE id=$1", m.ID)
+		}
+		switch name {
+		case "bound":
+			f.exec("UPDATE account_members SET forge_host='forge',forge_user_id=42 WHERE id=$1", m.ID)
+		case "foreign":
+			m.AccountID = f.other
+		case "stale":
+			m.GrantRevision++
+		case "renamed":
+			m.MemberRef = new("other")
+		case "wrong-id":
+			m.ID = uuid.New()
+		}
+		if err := q.DeleteLoginOnlyGrant(ctx, m); !errors.Is(err, pgx.ErrNoRows) {
+			t.Errorf("deleted %s grant: %v", name, err)
+		}
+	}
+	commit()
+	var count int
+	grantOK(t, f.pool.QueryRow(ctx, "SELECT count(*) FROM account_members").Scan(&count))
+	if count != len(cases) {
+		t.Fatalf("unexpected committed deletion: %d grants remain", count)
+	}
+}
+
 func testExactGrantUpdate(t *testing.T) {
 	f := newGrantQueryFixture(t)
 	ctx := t.Context()
@@ -184,6 +219,7 @@ func testExactGrantUpdate(t *testing.T) {
 		{"account", func(g *accountdb.MemberGrant) { g.AccountID = f.other }},
 		{"provider", func(g *accountdb.MemberGrant) { g.Provider = "gitlab" }},
 		{"ref", func(g *accountdb.MemberGrant) { g.MemberRef = new("bob") }},
+		{"retired-ref", func(g *accountdb.MemberGrant) { g.RetiredMemberRef = new("bob") }},
 		{"revision", func(g *accountdb.MemberGrant) { g.GrantRevision++ }},
 		{"role", func(g *accountdb.MemberGrant) { g.Role = new("admin") }},
 		{"origin", func(g *accountdb.MemberGrant) { g.Origin = "auto_join" }},

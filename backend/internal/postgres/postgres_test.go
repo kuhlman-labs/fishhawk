@@ -14187,15 +14187,15 @@ func TestMigrateDown_AccountMemberForgeIdentityReversal(t *testing.T) {
 			}
 		})
 	}
-	const linkReason = "0144 down: session admission links exist"
+	const linkReason = "0145 down: session admission links exist"
 	for _, tc := range []struct{ name, seed, reason string }{
 		{"bind-only", `UPDATE account_members SET forge_host='forge.example:443',forge_user_id=71 WHERE member_ref='alice'`,
-			"0144 down: bound account members exist"},
+			"0145 down: bound account members exist"},
 		{"revoke-only", `UPDATE account_members SET revoked_at='2026-01-01' WHERE member_ref='bob'`,
-			"0144 down: revoked account members exist"},
+			"0145 down: revoked account members exist"},
 		{"retired", `UPDATE account_members SET member_ref=NULL,retired_member_ref=member_ref,
 			forge_host='forge.example:443',forge_user_id=71,revoked_at='2026-01-01' WHERE member_ref='alice'`,
-			"0144 down: retired account members exist"},
+			"0145 down: retired account members exist"},
 		{"link-only", `UPDATE sessions SET revoked_at='2026-01-01',
 			admitted_grant_id='00000000-0000-0000-0000-000000000099' WHERE forge_subject IS NULL`, linkReason},
 		{"expired", grantLink + `; UPDATE sessions SET sliding_expires_at='2023-01-01',

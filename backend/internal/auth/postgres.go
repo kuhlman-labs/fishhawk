@@ -129,7 +129,7 @@ func (r *postgresRepo) SignIn(ctx context.Context, provider string, p GitHubProf
 		s := r.issuance.snapshot
 		var receipt StoredAdmission
 		err = account.WithGrantTransaction(ctx, accountdb.New(r.pool), accountID, func(g account.GrantTx) error {
-			grant, err := g.RecheckGrant(ctx, s.grant, s.claim)
+			grant, err := g.RecheckGrant(ctx, s.grant, s.claim, s.unsupported)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return account.ErrGrantConflict
 			}

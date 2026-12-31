@@ -109,10 +109,28 @@ func (g GrantTx) matchesPolicy(want accountdb.LockGrantAccountRow) bool {
 		a.Granularity == want.Granularity && a.AutoJoinRole != nil && sameValue(a.AutoJoinRole, want.AutoJoinRole)
 }
 
+// AdmissionConflicts excludes a displaced login's own reservations only
+// for explicit login-only invitations on a known unsupported authority.
+// Keep all reservations for auto-join and uncertain or verified profiles.
+func AdmissionConflicts(rows []accountdb.GrantInventoryRow, login string, unsupported bool) []accountdb.GrantInventoryRow {
+	if !unsupported {
+		return rows
+	}
+	invited := make(map[uuid.UUID]bool)
+	for _, row := range rows {
+		if row.Origin == "invited" && !row.RevokedAt.Valid && row.ForgeUserID == nil && sameValue(row.MemberRef, &login) {
+			invited[row.AccountID] = true
+		}
+	}
+	return slices.DeleteFunc(rows, func(row accountdb.GrantInventoryRow) bool {
+		return invited[row.AccountID] && sameValue(row.RetiredMemberRef, &login)
+	})
+}
+
 // RecheckGrant locks by the resolved UUID, then rechecks the exact admission
 // snapshot and any competing reservation before sign-in. claim is the same
 // provider, login and profile evidence used in the resolver's conflict walk.
-func (g GrantTx) RecheckGrant(ctx context.Context, want accountdb.GrantInventoryRow, claim accountdb.ListGrantConflictsParams) (accountdb.MemberGrant, error) {
+func (g GrantTx) RecheckGrant(ctx context.Context, want accountdb.GrantInventoryRow, claim accountdb.ListGrantConflictsParams, unsupported bool) (accountdb.MemberGrant, error) {
 	m, err := g.lockGrant(ctx, want.ID)
 	if err != nil {
 		return accountdb.MemberGrant{}, fmt.Errorf("lock admitted grant: %w", err)
@@ -124,6 +142,7 @@ func (g GrantTx) RecheckGrant(ctx context.Context, want accountdb.GrantInventory
 	if err != nil {
 		return accountdb.MemberGrant{}, err
 	}
+	rows = AdmissionConflicts(rows, claim.MemberRef, unsupported)
 	if len(rows) != 1 || rows[0].ID != m.ID {
 		return accountdb.MemberGrant{}, ErrGrantConflict
 	}

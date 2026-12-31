@@ -48,10 +48,11 @@ type MemberChange struct {
 	Unbound, AcknowledgeLoginOnly bool
 }
 
-// MemberResult reports committed effects. Replacement returns the new grant.
+// MemberResult reports committed effects. Replacement returns the active grant.
 type MemberResult struct {
-	Grant         accountdb.MemberGrant
-	EndedSessions int
+	Grant                      accountdb.MemberGrant
+	EndedSessions              int
+	Returned, RemovedLoginOnly bool
 }
 
 // MemberInventory includes revoked and displaced grants with their selectors.
@@ -179,10 +180,20 @@ func (g GrantTx) changeMember(ctx context.Context, r MemberChange) (MemberResult
 	if err != nil {
 		return result, err
 	}
+	// The login slot is unique. A second row can only match the exact
+	// proven host and ID in this workspace. Restore it only at its old login.
+	var returning *accountdb.MemberGrant
 	for _, row := range rows {
-		if row.ID != r.GrantID {
+		if row.ID == r.GrantID {
+			continue
+		}
+		if r.Action != MemberReplace || !sameValue(row.RetiredMemberRef, &r.MemberRef) {
 			return result, fmt.Errorf("%w: login occupied or holder reserved", ErrGrantConflict)
 		}
+		returning = &row.MemberGrant
+	}
+	if r.Action == MemberReplace && old.ForgeUserID == nil && returning == nil {
+		return result, fmt.Errorf("%w: replacement requires a verified predecessor or proof of a returning holder", ErrGrantConflict)
 	}
 
 	if r.GrantID != uuid.Nil {
@@ -192,6 +203,14 @@ func (g GrantTx) changeMember(ctx context.Context, r MemberChange) (MemberResult
 		}
 	}
 	// Replacement cannot specify a role and always starts at member.
+	if returning != nil {
+		result.Returned = true
+		result.Grant, err = g.updateGrant(ctx, accountdb.UpdateMemberGrantParams{
+			Expected: *returning, MemberRef: &r.MemberRef, Role: &r.Role, Origin: "invited",
+			ForgeHost: target.ForgeHost, ForgeUserID: target.ForgeUserID,
+		})
+		return result, err
+	}
 	result.Grant, err = g.Queries.InsertInvitedGrant(ctx, accountdb.InsertInvitedGrantParams{
 		ID: uuid.New(), AccountID: g.Account.ID, Provider: r.Provider, MemberRef: r.MemberRef,
 		Role: r.Role, ForgeHost: target.ForgeHost, ForgeUserID: target.ForgeUserID,
@@ -203,7 +222,7 @@ func (r MemberChange) checkTransition(old accountdb.MemberGrant, granularity str
 	bound := old.ForgeUserID != nil
 	proved := r.Proof != (identity.ForgeUser{})
 	enterprise := old.Origin == "auto_join" && granularity == "enterprise"
-	if enterprise && proved && r.Action != MemberInvite {
+	if enterprise && proved && r.Action != MemberInvite && r.Action != MemberReplace {
 		return fmt.Errorf("%w: enterprise auto-join must stay unbound", ErrGrantConflict)
 	}
 	// Proof names the target login, including on a rename. Compare the
@@ -212,8 +231,8 @@ func (r MemberChange) checkTransition(old accountdb.MemberGrant, granularity str
 		Provider: old.Provider, Subject: old.Provider + ":" + r.targetRef(), Host: *old.ForgeHost, UserID: *old.ForgeUserID,
 	})
 	if r.Action == MemberReplace {
-		if !old.RevokedAt.Valid || !bound || sameHolder {
-			return fmt.Errorf("%w: replacement requires a revoked, verified predecessor and a different host or ID, or --unbound on an unsupported authority", ErrGrantConflict)
+		if !old.RevokedAt.Valid || sameHolder {
+			return fmt.Errorf("%w: replacement requires a revoked predecessor and a different host or ID, or --unbound on an unsupported authority", ErrGrantConflict)
 		}
 		return nil
 	}
@@ -266,7 +285,7 @@ func (g GrantTx) applyMemberChange(ctx context.Context, old accountdb.MemberGran
 	// Keep the original slot for the sweep, even when retiring it. A newly
 	// verified holder can identify historical sessions during revocation.
 	holder := old
-	enrolling := old.ForgeUserID == nil && target.ForgeUserID != nil
+	enrolling := r.Action != MemberReplace && old.ForgeUserID == nil && target.ForgeUserID != nil
 	if enrolling {
 		holder.ForgeHost, holder.ForgeUserID = target.ForgeHost, target.ForgeUserID
 		p.ForgeHost, p.ForgeUserID = holder.ForgeHost, holder.ForgeUserID
@@ -279,6 +298,12 @@ func (g GrantTx) applyMemberChange(ctx context.Context, old accountdb.MemberGran
 			return MemberResult{}, err
 		}
 		result.EndedSessions = n
+	}
+	if r.Action == MemberReplace && old.ForgeUserID == nil {
+		// Login-only rows cannot be retired. The returning proof belongs
+		// to the reserved row, never to the entry just swept.
+		result.RemovedLoginOnly = true
+		return result, g.Queries.DeleteLoginOnlyGrant(ctx, old)
 	}
 	var err error
 	result.Grant, err = g.updateGrant(ctx, p)

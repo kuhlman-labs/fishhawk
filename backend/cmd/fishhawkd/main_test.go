@@ -1082,6 +1082,11 @@ func testMemberBrowser(t *testing.T, provider string) {
 		b.change("revoke", "--acknowledge-login-only", 1)
 		b.deny("redirect")
 	})
+	t.Run("unsupported-redirect", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, true)
+		b.deny("redirect")
+		memberCheck(t, "no automatic grant after redirect", b.list(), "no members granted")
+	})
 	t.Run("unsupported-auto", func(t *testing.T) {
 		b := newMemberBrowser(t, provider, true)
 		b.login("alice")
@@ -1150,6 +1155,17 @@ func testMemberBrowser(t *testing.T, provider string) {
 		b.me(linked, 401)
 		b.me(legacy, 401)
 		b.me(conflict, 401)
+		b.deny("alice")
+	})
+	t.Run("bound-missing-proof", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		b.change("invite", b.proof(42), 0)
+		b.deny("redirect")
+	})
+	t.Run("bound-other-host", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		b.change("invite", b.proof(42), 0)
+		b.exec(t, "UPDATE account_members SET forge_host='previous.example' WHERE id=$1", b.grantID())
 		b.deny("alice")
 	})
 	t.Run("wrong-holder", func(t *testing.T) {

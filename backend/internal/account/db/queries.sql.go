@@ -975,7 +975,8 @@ UPDATE account_members
        retired_member_ref = CASE WHEN $11::text IS NULL THEN member_ref END,
        grant_revision = grant_revision + 1
  WHERE id = $1 AND account_id = $2 AND provider = $3
-   AND member_ref = $4 AND grant_revision = $5
+   AND member_ref IS NOT DISTINCT FROM $4 AND grant_revision = $5
+   AND retired_member_ref IS NOT DISTINCT FROM $17
    AND role IS NOT DISTINCT FROM $6 AND origin = $7
    AND forge_host IS NOT DISTINCT FROM $8
    AND forge_user_id IS NOT DISTINCT FROM $9
@@ -1000,7 +1001,19 @@ func (q *Queries) UpdateMemberGrant(ctx context.Context, arg UpdateMemberGrantPa
 	return scanMemberGrant(q.db.QueryRow(ctx, updateMemberGrant,
 		old.ID, old.AccountID, old.Provider, old.MemberRef, old.GrantRevision,
 		old.Role, old.Origin, old.ForgeHost, old.ForgeUserID, old.RevokedAt,
-		arg.MemberRef, arg.Role, arg.Origin, arg.ForgeHost, arg.ForgeUserID, arg.Revoked))
+		arg.MemberRef, arg.Role, arg.Origin, arg.ForgeHost, arg.ForgeUserID, arg.Revoked, old.RetiredMemberRef))
+}
+
+const deleteLoginOnlyGrant = `-- name: DeleteLoginOnlyGrant :one
+DELETE FROM account_members
+ WHERE id = $1 AND account_id = $2 AND member_ref = $3 AND grant_revision = $4
+   AND revoked_at IS NOT NULL AND forge_user_id IS NULL
+RETURNING id
+`
+
+func (q *Queries) DeleteLoginOnlyGrant(ctx context.Context, old MemberGrant) error {
+	var id uuid.UUID
+	return q.db.QueryRow(ctx, deleteLoginOnlyGrant, old.ID, old.AccountID, old.MemberRef, old.GrantRevision).Scan(&id)
 }
 
 const currentGrantTenant = `-- name: CurrentGrantTenant :one

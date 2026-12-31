@@ -27,7 +27,7 @@ Transaction, tenant and authorization decisions belong outside `db`.
   Amendment A1 below).
 - **`account_members`** — forge-neutral membership grants, the login-gate source
   for invitations and auto-join. `member_ref` holds the current forge login.
-  Only a retired row has NULL here (0144). `role TEXT` remains nullable.
+  Only a retired row has NULL here. `role TEXT` remains nullable.
   `UNIQUE (account_id, provider, member_ref)`, the same composite FK as
   installations with `ON DELETE CASCADE` (a grant has no meaning without its
   account), and a `BEFORE UPDATE` trigger reusing the shared
@@ -374,7 +374,7 @@ through to the shipped `gitLabProjectRegistry`) live in
 
 ## Workspace grants and browser roles (#6656)
 
-Migration 0144 keeps every old grant active and unbound at revision 1. It never
+The workspace-grant migration keeps every old grant active and unbound at revision 1. It never
 infers a holder from users or sessions. A populated `(forge_host, forge_user_id)`
 reserves the canonical authority (including an explicit port) and positive
 numeric ID within the workspace and provider, across **all** states. Revocation
@@ -400,10 +400,13 @@ commands use them.
   revoked current grant. Automatic grants still require their policy.
   Enterprise auto-join stays unbound, even during removal.
 - Revoke retains the first revocation time and can repeat the session sweep.
-  Replacement requires a revoked, bound predecessor and a different verified
-  host or ID. Unsupported authorities allow explicit unbound replacement.
-  Replacement sweeps again, retires the predecessor and inserts a fresh
-  invited member at the same login without inheriting admin.
+  Replacement sweeps again and retires the revoked bound predecessor.
+  A new host or ID gets a fresh invitation. Unsupported authorities allow
+  explicit unbound replacement. With proof matching a retired host and ID
+  at this login in this workspace, replacement restores that UUID at a new
+  revision. Only on this return may the revoked predecessor be unbound,
+  in which case the transaction deletes it after the sweep. Both paths
+  start as an invited member without inheriting admin.
 
 ### Transactions and sessions
 

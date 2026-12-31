@@ -386,10 +386,11 @@ func TestHumanOnlyProperty_SessionMintedOnlyByCallback(t *testing.T) {
 type callbackAdmissionProbe struct {
 	*fakeMembershipResolver
 	*fakeAuthRepo
-	fault      string
-	admissions []auth.Admission
-	prepared   auth.Admission
-	calls      []string
+	fault        string
+	admissions   []auth.Admission
+	prepared     auth.Admission
+	otherSession uuid.UUID
+	calls        []string
 }
 
 func (p *callbackAdmissionProbe) ResolveAdmissions(context.Context, string, string, auth.GitHubProfile) ([]auth.Admission, error) {
@@ -457,7 +458,7 @@ func (i *callbackIssuer) StoredAdmission() (auth.StoredAdmission, bool) {
 	case "receipt-missing":
 		ok = false // all IDs still match
 	case "other-session":
-		r.SessionID = uuid.New()
+		r.SessionID = p.otherSession
 	case "other-user":
 		r.UserID = uuid.New()
 	case "other-account":
@@ -506,6 +507,12 @@ func checkCallbackAdmission(t *testing.T, gh *auth.GitHubOAuth, gl *auth.GitLabO
 	wantStatus, wantCode := http.StatusInternalServerError, "internal_error"
 	wantLocation := ""
 	switch name {
+	case "other-session":
+		_, other, err := p.SignIn(t.Context(), provider, auth.GitHubProfile{ID: 99, Login: "other"}, first.AccountID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.otherSession = uuid.MustParse(other.ID)
 	case "resolver-only", "repository-only", "neither":
 		if name != "repository-only" {
 			cfg.AuthRepo = struct{ auth.Repository }{p}
@@ -553,6 +560,14 @@ func checkCallbackAdmission(t *testing.T, gh *auth.GitHubOAuth, gl *auth.GitLabO
 	}
 	if name == "success" {
 		wantPurge = 1
+	}
+	if name == "other-session" {
+		wantSessions++
+		for id, session := range p.sessions {
+			if (session.RevokedAt == nil) != (id == p.otherSession.String()) {
+				t.Errorf("rejected receipt cleanup: other=%t revoked=%t", id == p.otherSession.String(), session.RevokedAt != nil)
+			}
+		}
 	}
 	if len(p.sessions) != wantSessions || vis.purgeCall != wantPurge {
 		t.Errorf("sessions/purges = %d/%d, want %d/%d", len(p.sessions), vis.purgeCall, wantSessions, wantPurge)

@@ -219,17 +219,21 @@ func grantPolicy(f grantQueryFixture) accountdb.LockGrantAccountRow {
 }
 
 func TestAutoJoinGrantRace(t *testing.T) {
-	for _, name := range []string{"same", "different", "host", "role", "rename", "invited", "revoked", "disabled", "retired", "stale-policy", "split", "unexplained", "write-error"} {
+	for _, name := range []string{"unbound-same", "unbound-revoked", "unbound-role", "unbound-bound", "same", "different", "host", "role", "rename", "invited", "revoked", "disabled", "retired", "stale-policy", "split", "unexplained", "write-error"} {
 		t.Run(name, func(t *testing.T) {
 			f := newGrantQueryFixture(t)
 			q := grantWriter(f)
 			ctx := t.Context()
 			id := uuid.New()
+			claim := grantClaim()
+			if strings.HasPrefix(name, "unbound-") {
+				claim.ForgeHost = nil
+			}
 			var got *accountdb.GrantInventoryRow
 			var before []accountdb.GrantInventoryRow
 			err := behindGrantLock(f, func(ctx context.Context) error {
 				var err error
-				got, err = AutoJoinGrant(ctx, q, grantPolicy(f), grantClaim())
+				got, err = AutoJoinGrant(ctx, q, grantPolicy(f), claim)
 				return err
 			}, func(tx pgx.Tx) {
 				var err error
@@ -253,16 +257,23 @@ func TestAutoJoinGrantRace(t *testing.T) {
 						number++
 					case "host":
 						host = "forge"
-					case "role":
+					case "role", "unbound-role":
 						role = "member"
+					case "unbound-bound":
+						// A different login reserves this ID on another host.
+						ref = "former"
 					case "rename", "split":
 						ref = "former"
 					case "invited":
 						origin = "invited"
 					}
+					var boundHost, boundID any = host, number
+					if claim.ForgeHost == nil && name != "unbound-bound" {
+						boundHost, boundID = nil, nil
+					}
 					_, err = tx.Exec(ctx, `INSERT INTO account_members(id,account_id,member_ref,origin,role,forge_host,forge_user_id,revoked_at,retired_member_ref)
 						VALUES($1,$2,CASE WHEN NOT $8 THEN $3::text END,$4,$5,$6,$7,CASE WHEN $9 THEN now() END,CASE WHEN $8 THEN $3 END)`,
-						id, f.account, ref, origin, role, host, number, name == "retired", name == "retired" || name == "revoked")
+						id, f.account, ref, origin, role, boundHost, boundID, name == "retired", name == "retired" || name == "revoked" || name == "unbound-revoked")
 					if name == "split" {
 						grantOK(t, err)
 						_, err = tx.Exec(ctx, `INSERT INTO account_members(id,account_id,member_ref,origin,role) VALUES($1,$2,'alice','auto_join','admin')`, uuid.New(), f.account)
@@ -284,7 +295,7 @@ func TestAutoJoinGrantRace(t *testing.T) {
 			default:
 				grantOK(t, err)
 			}
-			if name == "same" {
+			if name == "same" || name == "unbound-same" {
 				if got == nil || got.ID != id || !reflect.DeepEqual(*got, before[0]) {
 					t.Errorf("lost exact automatic winner: %+v", got)
 				}
@@ -637,6 +648,41 @@ func TestGrantFreshness(t *testing.T) {
 	}
 }
 
+// Check the filtered rows themselves. A later holder rejection or an
+// invitation in a different workspace can mask a dropped reservation.
+func TestAdmissionConflicts(t *testing.T) {
+	id := uuid.New()
+	prior := accountdb.GrantInventoryRow{MemberGrant: accountdb.MemberGrant{
+		ID: uuid.New(), AccountID: id, RetiredMemberRef: new("alice"), ForgeHost: new("prior"), ForgeUserID: new(int64(42))}}
+	prior.RevokedAt.Valid = true
+	for _, name := range []string{"foreign", "revoked", "bound", "other-login", "automatic", "uncertain", "invited"} {
+		t.Run(name, func(t *testing.T) {
+			row := accountdb.GrantInventoryRow{MemberGrant: accountdb.MemberGrant{
+				ID: uuid.New(), AccountID: id, MemberRef: new("alice"), Origin: "invited"}}
+			switch name {
+			case "foreign":
+				row.AccountID = uuid.New()
+			case "revoked":
+				row.RevokedAt.Valid = true
+			case "bound":
+				row.ForgeHost, row.ForgeUserID = new("other"), new(int64(43))
+			case "other-login":
+				row.MemberRef = new("bob")
+			case "automatic":
+				row.Origin = "auto_join"
+			}
+			got := AdmissionConflicts([]accountdb.GrantInventoryRow{prior, row}, "alice", name != "uncertain")
+			want := []accountdb.GrantInventoryRow{prior, row}
+			if name == "invited" {
+				want = want[1:]
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("kept %d conflicts, want %d (check auth/README.md and docs/deploy/self-hosted.md)", len(got), len(want))
+			}
+		})
+	}
+}
+
 func TestGrantSnapshot(t *testing.T) {
 	f := newGrantQueryFixture(t)
 	ctx := t.Context()
@@ -649,7 +695,7 @@ func TestGrantSnapshot(t *testing.T) {
 	check := func(t *testing.T, w accountdb.GrantInventoryRow, c accountdb.ListGrantConflictsParams, reason error) {
 		t.Helper()
 		err := WithGrantTransaction(ctx, q, f.account, func(g GrantTx) error {
-			got, err := g.RecheckGrant(ctx, w, c)
+			got, err := g.RecheckGrant(ctx, w, c, false)
 			if err == nil {
 				f.checkLocked("SELECT id FROM accounts WHERE id=$1 FOR UPDATE NOWAIT", f.account)
 				f.checkLocked("SELECT id FROM account_members WHERE id=$1 FOR UPDATE NOWAIT", id)
@@ -801,7 +847,7 @@ func TestGrantStatementFaults(t *testing.T) {
 			grantOK(t, err)
 			q := grantWriterWithFault(f, stmt)
 			err = WithGrantTransaction(ctx, q, f.account, func(g GrantTx) error {
-				m, err := g.RecheckGrant(ctx, before[0], grantClaim())
+				m, err := g.RecheckGrant(ctx, before[0], grantClaim(), false)
 				if err != nil {
 					return err
 				}

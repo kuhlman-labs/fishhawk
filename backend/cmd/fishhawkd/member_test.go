@@ -504,6 +504,7 @@ func checkRemovalWarning(t *testing.T, out string, loginOnly bool) {
 		"current and previous subjects", "dedicated tokens", "separate valid owner credential",
 		`curl -fsS -H "Authorization: Bearer $OWNER_TOKEN" "$BASE/v0/tokens"`,
 		`curl -fsS -X DELETE -H "Authorization: Bearer $OWNER_TOKEN" "$BASE/v0/tokens/$TOKEN_ID"`,
+		`FROM api_tokens WHERE subject = 'github:alice' AND revoked_at IS NULL`, "superuser", "BYPASSRLS", "UPDATE 1",
 		`UPDATE api_tokens SET revoked_at = now() WHERE id = '<reviewed-id>' AND revoked_at IS NULL`,
 		"subject-wide across all clients", "refresh and access",
 		`fishhawkd oauth token revoke --subject 'github:alice'`,
@@ -516,6 +517,7 @@ func checkRemovalWarning(t *testing.T, out string, loginOnly bool) {
 		prev = pos
 	}
 	if strings.Contains(out, "secret-marker") || strings.Contains(out, "--client") ||
+		strings.Contains(out, "turn off auto-join") != loginOnly ||
 		strings.Contains(out, "cannot identify a renamed holder's unlinked sessions or reserve an unknown ID") != loginOnly {
 		t.Errorf("unsafe or inaccurate cleanup advice %q", out)
 	}
@@ -710,7 +712,25 @@ func (c memberCLI) bindCases(t *testing.T, sel string) {
 		selected := f.seed(t, true, true)
 		f.refuse(t, "bind", selected+" --replace --unbound", exitUsage, "--unbound requires")
 		t.Setenv("FISHHAWKD_OAUTH_TOKEN_URL", "https://other.example/token")
-		f.success(t, "bind", selected+" --replace --unbound", "replaced member", "role=member origin=invited status=active unbound")
+		out := f.success(t, "bind", selected+" --replace --unbound", "replaced member", "role=member origin=invited status=active unbound")
+		checkRemovalWarning(t, out, false)
+	})
+	t.Run("unsupported-proof", func(t *testing.T) {
+		t.Setenv("FISHHAWKD_OAUTH_TOKEN_URL", "https://other.example/token")
+		c.refuse(t, "revoke", sel+" "+memberHolder, exitUsage, "--acknowledge-login-only")
+		c.refuse(t, "bind", sel+" "+memberHolder, exitUsage, "enrollment is unavailable")
+		c.refuse(t, "bind", sel+" --new-member-ref new "+memberHolder, exitUsage, "rename is unavailable")
+		c.refuse(t, "bind", sel+" --replace "+memberHolder, exitUsage, "use --unbound")
+		c.refuse(t, "bind", sel+" --renew "+memberHolder, exitUsage, "use --unbound")
+	})
+	t.Run("return", func(t *testing.T) {
+		f := newMemberCLI(t)
+		selected := f.seed(t, false, true)
+		f.exec(t, `INSERT INTO account_members(id,account_id,provider,member_ref,retired_member_ref,role,forge_host,forge_user_id,revoked_at)
+			SELECT gen_random_uuid(),account_id,provider,NULL,'alice','admin','github.com',42,now()
+			FROM account_members WHERE member_ref='alice'`)
+		out := f.success(t, "bind", selected+" --replace "+memberHolder, "returned member", "removed the login-only entry", "role=member origin=invited status=active")
+		checkRemovalWarning(t, out, false)
 	})
 	t.Run("unbound-renew", func(t *testing.T) {
 		f := newMemberCLI(t)

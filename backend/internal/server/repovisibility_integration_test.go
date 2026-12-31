@@ -520,6 +520,24 @@ func TestSessionGrantRole_Postgres(t *testing.T) {
 		f.checkTier(t, c, true)
 		f.checkTier(t, f.login(t, "b"), false)
 	})
+	t.Run("enroll-linked-admin", func(t *testing.T) {
+		f := newRoleHTTP(t, account.RoleAdmin)
+		roleExec(t, f.captainHTTP, "UPDATE account_members SET forge_host=NULL,forge_user_id=NULL WHERE member_ref='alice'")
+		old := f.login(t, "a")
+		f.checkTier(t, old, true)
+		r := account.MemberChange{Action: account.MemberEnroll, Authority: f.host,
+			MemberSelection: account.MemberSelection{Provider: "github", AccountKey: "acme", MemberRef: "alice"},
+			Proof:           identity.ForgeUser{Provider: "github", Subject: "github:alice", Host: f.host, UserID: 71}}
+		if err := f.pool.QueryRow(t.Context(), "SELECT id,grant_revision FROM account_members WHERE account_id=$1 AND member_ref='alice'", f.account).Scan(&r.GrantID, &r.Revision); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := account.ChangeMember(t.Context(), accountdb.New(f.pool), r); err != nil {
+			t.Fatal(err)
+		}
+		f.checkTier(t, old, false)
+		f.checkTier(t, f.login(t, "a"), true)
+		f.checkTier(t, old, false)
+	})
 	t.Run("linked-unbound", func(t *testing.T) {
 		f := newRoleHTTP(t, account.RoleAdmin)
 		roleExec(t, f.captainHTTP, "UPDATE account_members SET forge_host=NULL,forge_user_id=NULL WHERE member_ref='alice'")

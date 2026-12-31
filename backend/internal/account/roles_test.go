@@ -86,7 +86,7 @@ func TestMemberRole(t *testing.T) {
 		{"missing-context", "", ""}, {"other-user", "", ""}, {"other-account", "", ""},
 		{"wrong-ref", "", ""}, {"wrong-provider", "", ""}, {"wrong-grant", "", ""},
 		{"missing-grant", "", ""}, {"no-link", "", ""}, {"expired", "", ""}, {"absolute-expiry", "", ""},
-		{"revoked-session", "", ""}, {"revoked-grant", "", ""}, {"retired", "", ""}, {"stale", "", ""},
+		{"revoked-session", "", ""}, {"revoked-grant", "", ""}, {"retired", "", ""}, {"stale", "", ""}, {"at-update", RoleAdmin, ""}, {"just-before", "", ""},
 		{"policy-off", "", ""}, {"policy-changed", "", ""}, {"automatic", RoleAdmin, ""},
 		{"wrong-grain", RoleMember, ""}, {"wrong-key", RoleMember, ""}, {"empty-key", RoleMember, ""},
 		{"unknown-role", RoleMember, ""}, {"null-role", RoleMember, ""}, {"member", RoleMember, ""},
@@ -124,7 +124,11 @@ func TestMemberRole(t *testing.T) {
 				f.exec("UPDATE account_members SET origin='auto_join' WHERE id=$1", grant)
 			}
 			// Issue after any grant change so freshness cannot mask a refusal.
-			sid := f.session(f.account, f.user, &grant)
+			link := grant
+			if tc.name == "wrong-grant" {
+				link = f.grant("bob")
+			}
+			sid := f.session(f.account, f.user, &link)
 			cookie := CookieEvidence{SessionID: sid, UserID: f.user, AccountID: f.account, ForgeUser: holder}
 			obs := holder
 			provider, subject := holder.Provider, holder.Subject
@@ -161,8 +165,9 @@ func TestMemberRole(t *testing.T) {
 				subject = "github:bob"
 			case "wrong-provider":
 				provider, subject = "gitlab", "gitlab:alice"
-			case "wrong-grant":
-				f.exec("UPDATE sessions SET admitted_grant_id=$1 WHERE id=$2", f.grant("bob"), sid)
+			case "at-update", "just-before":
+				f.exec(`UPDATE sessions SET issued_at=m.updated_at - CASE WHEN $2 THEN interval '1 microsecond' ELSE interval '0' END
+					FROM account_members m WHERE sessions.id=$1 AND m.id=sessions.admitted_grant_id`, sid, tc.name == "just-before")
 			case "missing-grant":
 				f.exec("DELETE FROM account_members WHERE id=$1", grant)
 			case "no-link":

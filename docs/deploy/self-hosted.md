@@ -11,7 +11,7 @@ multi-tenant core (E44.1–E44.8) with tenancy **short-circuited to one implicit
 tenant**: a single `accounts` row, created at startup from deployment config,
 carrying an `auto_join_role`. The usual login gate checks grants and auto-join
 policy for that account. For an upgrade, follow the
-[0144 rollout](#rolling-out-migration-0144) before opening sign-in.
+[workspace-grant migration rollout](#rolling-out-workspace-grants) before opening sign-in.
 
 ## Why the profile exists
 
@@ -272,6 +272,7 @@ again afterwards. Copy `id` and `revision` from the same current row into
 origin, status and binding. Stop on conflicting or uncertain identity.
 A stale selection fails. Refresh the roster and review it again. See the
 [command contract](../../backend/cmd/fishhawkd/README.md) for exit codes.
+Member commands write no audit entry yet (#6724).
 
 ```sh
 fishhawkd member list --provider github --account-key acme-corp
@@ -331,6 +332,44 @@ rename, renewal or a role change to use the updated grant.
     --forge-host github.com --forge-user-id 42
   ```
 
+### After changing the forge host or port
+
+Mirror the new web OAuth settings in the CLI environment. Independently
+verify the login, new host (including port) and numeric ID. For example,
+to move an admin to `forge.example:8443`, run these commands one at a time.
+**After each list, refresh `GRANT_ID` and `REVISION` from the current row**
+before running the next command. Skip the final invitation for a member.
+
+```sh
+fishhawkd member list --provider github --account-key acme-corp
+fishhawkd member revoke --provider github --account-key acme-corp --member-ref alice \
+  --grant-id "$GRANT_ID" --revision "$REVISION"
+fishhawkd member list --provider github --account-key acme-corp
+fishhawkd member bind --provider github --account-key acme-corp --member-ref alice \
+  --grant-id "$GRANT_ID" --revision "$REVISION" --replace \
+  --forge-host forge.example:8443 --forge-user-id 42
+fishhawkd member list --provider github --account-key acme-corp
+fishhawkd member invite --provider github --account-key acme-corp --member-ref alice \
+  --grant-id "$GRANT_ID" --revision "$REVISION" --role admin \
+  --forge-host forge.example:8443 --forge-user-id 42
+fishhawkd member list --provider github --account-key acme-corp
+```
+
+Confirm the active role and have the holder sign in again. On an unsupported
+authority, use `--replace --unbound` and substitute `--unbound` for both
+proof flags on the invitation. An active unbound invitation admits the same
+numeric ID despite a retired reservation at this login in this workspace.
+Only a direct sign-in on an unsupported authority gets this exception.
+It never authorizes auto-join or overrides a reservation at another login.
+
+To move back, revoke the current grant (use `--acknowledge-login-only` if
+unbound), then repeat `bind --replace` with verified proof matching the
+retired host and ID at the same login in this workspace. Expect
+`returned member` with the original UUID, a new revision and role `member`,
+plus `removed the login-only entry` if the current grant was unbound.
+Ended sessions stay ended, so repeat the admin invitation if appropriate
+and sign in again.
+
 ## Removing access
 
 **First remove the person's permission on the operator repository to prevent fresh login tokens.**
@@ -349,14 +388,15 @@ Review login reuse and identify all current and former subjects before acting.
    ```
 
 2. **Replace a revoked bound grant.** For a login-only
-   revocation independently verify and bind the old holder first. If that is
-   impossible, stop. Select the revoked bound row again. Verify the new
+   revocation independently verify and bind the old holder first, except
+   when [returning to a proven retired grant](#after-changing-the-forge-host-or-port).
+   If neither is possible, stop. Select the revoked bound row again. Verify the new
    holder on the configured host. Either the canonical host (including any
    explicit port) or the numeric ID must change. Only on an unsupported
    authority can you substitute `--replace --unbound` for replacement with
    proof. Replacement sweeps again, retains the old host and ID reservation
-   and creates a new invited UUID with role `member`. Re-invite explicitly
-   to promote it. If the replacement is unbound, sessions with a verified ID
+   and creates a new invited UUID with role `member` unless returning to
+   a retired grant. Re-invite explicitly to promote it. If the replacement is unbound, sessions with a verified ID
    get only member access until you enroll the new holder and they sign in again.
 
    ```sh
@@ -371,8 +411,11 @@ Review login reuse and identify all current and former subjects before acting.
    and matching unlinked sessions in this workspace in the same transaction.
    Other grants' sessions stay untouched. Login-only revocation cannot
    identify a renamed holder's unlinked sessions or reserve an unknown ID.
-   Remaining sessions can retain member access until expiry (24-hour idle
-   and seven-day absolute limits).
+   A login-only revocation can't be matched to an account ID, so automatic
+   joining may admit the person again. Also remove them from the forge
+   organization or group, or turn off auto-join.
+   A browser session that loses admin access can remain valid until expiry
+   (24-hour idle and seven-day absolute limits). Requests made with that browser session have member-level access.
 
 4. **Inventory and revoke API tokens separately.** Membership changes neither
    API nor OAuth tokens. For all reviewed current and previous subjects check
@@ -386,9 +429,23 @@ Review login reuse and identify all current and former subjects before acting.
    curl -fsS -X DELETE -H "Authorization: Bearer $OWNER_TOKEN" "$BASE/v0/tokens/$TOKEN_ID"
    ```
 
-   If the owner is unavailable, use authorized database access. Check the
-   [accountless inventory](../../backend/internal/apitoken/README.md#inventory-pre-existing-untenanted-tokens-held-by-tenanted-members)
-   and review account-bound rows separately. Run this update once per reviewed API token ID.
+   For each reviewed subject, run this read-only inventory with full
+   visibility. Substitute the qualified subject for `github:alice`.
+   Include every workspace and accountless tokens.
+
+   ```sql
+   BEGIN READ ONLY;
+   SET LOCAL row_security = off;
+   SELECT id, subject, account_id, auth_method, scopes, created_at, last_used_at
+     FROM public.api_tokens
+    WHERE subject = 'github:alice' AND revoked_at IS NULL
+    ORDER BY created_at, id;
+   COMMIT;
+   ```
+
+   If the owner is unavailable, the manual update requires a superuser
+   or a role with BYPASSRLS and update permission. Run it once per reviewed
+   API token ID and expect `UPDATE 1`. Investigate any other result.
 
    ```sql
    UPDATE api_tokens SET revoked_at = now() WHERE id = '<reviewed-id>' AND revoked_at IS NULL;
@@ -407,7 +464,7 @@ Review login reuse and identify all current and former subjects before acting.
 
    Re-inventory after outstanding exchanges and remove the cleanup credential last.
 
-## Rolling out migration 0144
+## Rolling out workspace grants
 
 Ship one verified release. Review the operator's read-only
 `fishhawkd token migrate --db "$FISHHAWKD_DATABASE_URL"` summary without
@@ -422,7 +479,7 @@ No bearer scopes change.
 2. **Before reopening sign-in or changing grants**, run the following exact
    check with full visibility (superuser or BYPASSRLS) in
    `psql -X -v ON_ERROR_STOP=1 "$FISHHAWKD_DATABASE_URL"`. Require one clean
-   journal row (`version=144`, `dirty=false`) and four zero counts. Stop
+   journal row (`version=145`, `dirty=false`) and four zero counts. Stop
    on errors, unexpected data or a missing row. Old grants start active and
    unbound. Old sessions have no admission link, even with a forge observation.
 
@@ -447,8 +504,8 @@ No bearer scopes change.
    refused**, even for an unbound admission. Any binding, revocation or
    retirement also blocks reversal.
 4. **Everyone must sign in again to use admin. Captains and admins must do
-   so immediately after deployment.** Every otherwise valid pre-deploy
-   browser session keeps member-level access until expiry or revocation.
+   so immediately after deployment.** A pre-deploy browser session remains
+   valid until expiry or revocation. Requests made with that browser session have member-level access.
    Admin writes and the repository visibility bypass require a fresh session
    linked to the exact active admin grant. Without the bypass, repository
    filtering can hide runs, campaigns, audit, Captain and all-stop reads.
@@ -466,10 +523,10 @@ session endings and token removals before reopening. Never run a login-only
 binary over protected data. Repeat the fresh sign-in and all-stop read after
 recovery.
 
-**Disposable copies only.** With 0144 at the tip, writers stopped, full
+**Disposable copies only.** With 0145 at the tip, writers stopped, full
 visibility and the clean check above, rehearse `fishhawkd migrate down` once.
-Verify clean 0143, preserved grants, roles and observations, then reapply and
-check 0144. Even expired, revoked or orphaned admission links block reversal.
+Verify clean 0144, preserved grants, roles and observations, then reapply and
+check 0145. Even expired, revoked or orphaned admission links block reversal.
 On refusal or uncertain commit, stop, record the file and direction, inspect
 the actual schema, evidence and dirty journal independently, and keep access
 restricted. Never force the version, erase evidence or retry down.

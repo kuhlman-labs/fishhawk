@@ -181,6 +181,75 @@ func TestMemberLifecycle(t *testing.T) {
 	})
 }
 
+func TestMemberReturn(t *testing.T) {
+	for _, name := range []string{"other-login", "other-account", "other-row", "wrong-host", "wrong-id", "no-proof", "active", "invite", "rollback", "bound-rollback", "delete-missed", "enterprise"} {
+		t.Run(name, func(t *testing.T) {
+			f := newMemberFixture(t)
+			r := f.seed(MemberReplace, false, name != "active")
+			sid := f.session(f.account, f.user, &r.GrantID)
+			id, workspace, login := uuid.New(), f.account, "alice"
+			switch name {
+			case "other-login":
+				login = "bob"
+			case "other-account":
+				workspace = f.other
+			case "wrong-host":
+				r.Authority, r.Proof.Host = "forge", "forge"
+			case "wrong-id":
+				r.Proof.UserID++
+			case "no-proof":
+				unboundMember(f, &r)
+			case "enterprise":
+				enterpriseMember(f, &r)
+			}
+			f.exec(`INSERT INTO account_members(id,account_id,member_ref,retired_member_ref,role,origin,forge_host,forge_user_id,revoked_at)
+				VALUES($1,$2,NULL,$3,'admin','auto_join','forge:443',42,now())`, id, workspace, login)
+			switch name {
+			case "other-row":
+				f.exec("UPDATE account_members SET member_ref='bob',retired_member_ref=NULL WHERE id=$1", id)
+			case "invite":
+				f.exec("DELETE FROM account_members WHERE id=$1", r.GrantID)
+				r = memberRequest(MemberInvite)
+			case "rollback", "bound-rollback", "delete-missed":
+				if name == "bound-rollback" {
+					f.exec("UPDATE account_members SET forge_host='other',forge_user_id=42 WHERE id=$1", r.GrantID)
+				}
+				event, reason := "UPDATE", "restore blocked"
+				body := "IF OLD.retired_member_ref IS NOT NULL THEN RAISE EXCEPTION 'restore blocked'; END IF; RETURN NEW;"
+				switch name {
+				case "delete-missed":
+					event, reason, body = "DELETE", "no rows", "RETURN NULL;"
+				case "bound-rollback":
+					// Suppress only the restore. Ignoring ErrNoRows would
+					// commit the session sweep and the retirement.
+					reason, body = "no rows", "IF OLD.retired_member_ref IS NOT NULL THEN RETURN NULL; END IF; RETURN NEW;"
+				}
+				f.exec(`CREATE FUNCTION refuse_return() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN ` + body + ` END $$;
+					CREATE TRIGGER refuse_return BEFORE ` + event + ` ON account_members FOR EACH ROW EXECUTE FUNCTION refuse_return()`)
+				before := f.read()
+				got, err := ChangeMember(t.Context(), f.writer, r)
+				f.unchanged(before, got, err, nil, reason)
+				return
+			case "enterprise":
+				// This login-only sweep must not use the returning holder's proof.
+				legacy := f.session(f.account, f.user, nil)
+				f.observe(legacy, "github:alice", "other", 43)
+				got, err := ChangeMember(t.Context(), f.writer, r)
+				grantOK(t, err)
+				after := f.read()
+				if !got.Returned || !got.RemovedLoginOnly || got.Grant.ID != id || got.EndedSessions != 2 ||
+					!after.sessions[legacy].Valid || !after.sessions[sid].Valid || len(after.roster) != 1 || !reflect.DeepEqual(got.Grant, after.roster[0].MemberGrant) {
+					t.Fatalf("return=%+v state=%+v", got, after)
+				}
+				checkMember(t, got.Grant, "alice", "member", "invited", 42, 2, false)
+				return
+			}
+			f.refuse(r, ErrGrantConflict, "")
+		})
+	}
+}
+
 func (f memberFixture) seedTokens() {
 	f.exec(`INSERT INTO api_tokens(id,subject,token_hash,account_id)
 		VALUES(gen_random_uuid(),'github:alice','api',$1),(gen_random_uuid(),'github:alice','personal',NULL)`, f.account)
