@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1124,7 +1125,7 @@ const previewReport = `{"step":1,"criterion_id":"run-readable","assumption":"The
 func runURL(id uuid.UUID) string { return "/v0/runs/" + id.String() }
 
 // Never include request credentials, response bodies or report data in failures.
-func (p *previewDB) request(t *testing.T, path, body, header, value string, status int, code string) []byte {
+func (p *previewDB) request(t *testing.T, path, body, header, value string, status int, code string, more ...string) []byte {
 	t.Helper()
 	method := "GET"
 	if body != "" {
@@ -1135,6 +1136,9 @@ func (p *previewDB) request(t *testing.T, path, body, header, value string, stat
 	req.Header.Set("Content-Type", "application/json")
 	if header != "" {
 		req.Header.Set(header, value)
+	}
+	for i := 0; i < len(more); i += 2 {
+		req.Header.Set(more[i], more[i+1])
 	}
 	resp, err := p.dev.Client().Do(req)
 	if err != nil {
@@ -1169,7 +1173,7 @@ func (p *previewDB) seed(t *testing.T, name, key string) devfixtures.RunResult {
 	return res.Runs[key]
 }
 
-func (p *previewDB) signed(t *testing.T, id uuid.UUID, route, body string, status int, code string) []byte {
+func (p *previewDB) signed(t *testing.T, id uuid.UUID, route, body string, status int, code string, more ...string) []byte {
 	t.Helper()
 	var key struct {
 		Private string `json:"private_key"`
@@ -1177,7 +1181,7 @@ func (p *previewDB) signed(t *testing.T, id uuid.UUID, route, body string, statu
 	var sig struct{ Signature string }
 	previewOK(t, json.Unmarshal(p.request(t, runURL(id)+"/signing-key", "{}", "", "", 201, ""), &key))
 	previewOK(t, json.Unmarshal(p.request(t, "/v0/dev/sign", body, "X-Fishhawk-Dev-Private-Key", key.Private, 200, ""), &sig))
-	return p.request(t, runURL(id)+route, body, "X-Fishhawk-Signature", sig.Signature, status, code)
+	return p.request(t, runURL(id)+route, body, "X-Fishhawk-Signature", sig.Signature, status, code, more...)
 }
 
 func (p *previewDB) binding(t *testing.T, rr devfixtures.RunResult, key string) mcptoken.Binding {
@@ -1479,14 +1483,17 @@ func (p *previewDB) walkGate(t *testing.T, mode, clock string) {
 	rr := res.Runs["target-run"]
 	owner, gate := rr.ID, rr.Stages["plan"]
 	path := "/v0/stages/" + gate.String()
+	attempt := 0
 	generate := func(upload string) uuid.UUID {
 		t.Helper()
+		attempt++
 		p.move(t, gate, run.StageStateDispatched, run.StageStateRunning)
 		var out struct {
 			ID         uuid.UUID
 			Idempotent bool
 		}
-		previewOK(t, json.Unmarshal(p.signed(t, owner, "/plan?stage_id="+gate.String(), upload, 201, ""), &out))
+		previewOK(t, json.Unmarshal(p.signed(t, owner, "/plan?stage_id="+gate.String(), upload, 201, "",
+			"X-Fishhawk-Stage-Execution", strconv.Itoa(attempt)), &out))
 		if out.ID == uuid.Nil || out.Idempotent {
 			t.Fatal("plan upload did not create a new artifact")
 		}

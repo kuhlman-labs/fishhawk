@@ -260,9 +260,9 @@ func (m *confirmationMarker) GetRunStageWait(ctx context.Context, r, s uuid.UUID
 	return m.slotMarker.GetRunStageWait(ctx, r, s, wait)
 }
 
-func (m *confirmationMarker) ReportStageFailureFrom(ctx context.Context, r, s uuid.UUID, state, category, reason, detail string, exit int) (*ReapFailureResult, error) {
+func (m *confirmationMarker) ReportStageFailureFrom(ctx context.Context, r, s uuid.UUID, state string, execution int, category, reason, detail string, exit int) (*ReapFailureResult, error) {
 	m.reports++
-	return m.slotMarker.ReportStageFailureFrom(ctx, r, s, state, category, reason, detail, exit)
+	return m.slotMarker.ReportStageFailureFrom(ctx, r, s, state, execution, category, reason, detail, exit)
 }
 
 // A received 500 gives a clean waiter no transport-loss evidence, even

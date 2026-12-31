@@ -1775,6 +1775,12 @@ Detached-spawn properties (differ deliberately from the synchronous `spawnRunner
 
 **Testing note — the reaper is a concurrent reader ([#2687](https://github.com/kuhlman-labs/fishhawk/issues/2687)).** A test that real-spawns a detached runner also fires `reapZeroExitStrand`, whose attempt-0 probe reads `ListRunStages` immediately (no pre-sleep) — concurrently with whatever the handler reads. So ORDINAL fault injection against `GET /v0/runs/{id}/stages` (the shared fake's `stagesFailOnCall`) is INVALID under a real spawn: the two readers race for the injected 500 and which call consumes it is nondeterministic (the `TestDispatchStage_PostFetchFailureWarnsNoError` flake). Keep such a test single-reader — stub the spawn seam (`withStubbedDispatchSpawn`), or use a no-spawn path. Recorded but NOT fixed here: when the probe finds an allow-list state (`dispatched` — which the fake's host-dispatch marker sets), the reaper goroutine OUTLIVES its test — it sleeps `reapProbeBackoff` and re-probes (up to ~3.5s) — while reading the package vars `reapProbeBackoff`/`reapReportBackoff` that `run_stage_test.go`'s `zeroReapProbeBackoff`/`zeroReapBackoff` helpers WRITE under `t.Cleanup`; a full-package `-race` run whose ordering places a reaper-leaking dispatch test just before one of those helpers is a latent cross-test race, diagnosable from here rather than mystifying.
 
+**The runner and the report about it name one attempt.** The host-dispatch answer carries `stage_execution`. Every
+path that starts a runner hands that number over as `FISHHAWK_STAGE_EXECUTION`, replacing an inherited value
+(`withStageExecution`), and reports the runner's end with it (`failureReporter`, `expected_execution`). A 409
+`stage_attempt_superseded` or `stage_attempt_required` ends the report without a repeat. `fishhawk_run_stage` reports a
+runner whose prompt was refused for a missing number. Test: `TestEveryStartNamesItsAdmission`.
+
 Restarting the MCP server (`scripts/dev reload`) while a detached stage is in flight **orphans** the runner (reparented to init) but it continues to terminal and stays pollable via `fishhawk_get_run_status` — the intended durability of the `(run_id, stage_id)` handle (ADR-037), not a regression. Requires the `fishhawk-runner` binary to resolve on the MCP host, exactly like `fishhawk_run_stage`.
 
 ### Local concurrency slot waiter ([#3964](https://github.com/kuhlman-labs/fishhawk/issues/3964) / ADR-087)
@@ -3251,6 +3257,10 @@ authority is exactly `{dispatched, running}`" phrasing conflated with the endpoi
 
 A failed Start, a lost admission reply, failed child compensation or exhausted detached reaper reports can leave an unsettled attempt. Start with the admission and inspection procedure above. A timeout, a local probe or a routing lock alone cannot establish abandonment. Require independent evidence that the same attempt is stable and quiescent with no owner still able to launch. Check the holder even after a 500 followed by false. Escalate uncertainty or a lingering hold. Never race reap against a dispatch.
 
+**The verb reports only what it read.** It sends the state and the `stage_execution` of its last reading. When the stage
+cannot be read at all, it reports nothing and asks for another try
+(`TestReapStage_UnreadableStageIsNotReported`, `TestReapStage_NamesTheAttemptItRead`).
+
 ### The verb narrows to `{dispatched, running}`: a stable `pending` stage is refused ([E67.52 / #2700](https://github.com/kuhlman-labs/fishhawk/issues/2700))
 
 The endpoint accepts `pending`, but the **verb refuses it** — the endpoint and the verb are deliberately split. A stage
@@ -3264,10 +3274,9 @@ says its current attempt has no runner to clear.
 - **What fires it:** the observed pre-classification stage state is `pending` (`before == "pending"`). The guard runs
   IMMEDIATELY after that state read and **before** the liveness probe and the HTTP hop, so it short-circuits ahead of
   both (no probe call, zero reap-failure POSTs).
-- **Fail-open:** an unreadable or absent stage row leaves the observation unarmed, so the guard does **not** fire and
-  the reap proceeds — the same best-effort posture `confirmStrandBeforeReap` documents (refusing a recovery verb on a
-  transient read error would re-strand the stage it exists to clear). It is a narrowing layer over the server's
-  protected-park allow-list, not an invariant.
+- **Not an invariant:** an unreadable or absent stage row leaves this observation unarmed, so the guard does not fire on
+  it. The later read decides; when that fails too, the verb reports nothing. It is a narrowing layer over the server's
+  protected-park allow-list.
 - **Where to go instead:** the refusal points at `fishhawk_dispatch_stage` / `fishhawk_run_stage` (or
   `fishhawk_run_children` for a decomposition child) only on a fresh eligible local park without competing work, or `fishhawk_cancel_run` to abandon the
   whole run.
@@ -3279,8 +3288,7 @@ says its current attempt has no runner to clear.
 
 `TestReapStage_StablePendingRefused` pins the refusal (message names `pending` and `fishhawk_dispatch_stage`, the probe
 ran ZERO times, zero POSTs), `TestReapStage_DispatchedAndRunningStillReaped` is the paired control that the guard is
-`pending`-specific (both still reap in one POST), `TestReapStage_UnreadableStageDoesNotTriggerPendingRefusal` pins the
-fail-open posture, and `TestReapStage_DescriptionStatesTrueReapAuthority` pins that the tool description names the
+`pending`-specific (both still reap in one POST), and `TestReapStage_DescriptionStatesTrueReapAuthority` pins that the tool description names the
 pending refusal and no longer carries the old absolute authority claim.
 
 Inputs: `run_id` + `stage_id` (required), `category` (B or C, default C — enforced LOCALLY with the verb's own message,
@@ -3327,27 +3335,28 @@ drive one interleaving each (each with the OTHER detector unarmed, so the refusa
 test), `TestReapStage_UnracedStrandStillReaped` is the paired control that an unraced strand is still reaped, and
 `TestReapStage_ReconfirmNeverProbesANonLocalRun` pins the re-probe's gate.
 
-**Server precondition (#2699).** The verb pins the last observed state as `expected_state`.
+**Server precondition (#2699).** The verb pins the last observed state as `expected_state` and the attempt read with it
+as `expected_execution`.
 Under the row lock the server disables re-anchoring. A different state loses the compare-and-swap
-with `409 stage_state_precondition_failed`. This compares state only, not attempt identity.
+with `409 stage_state_precondition_failed`, another attempt with `409 stage_attempt_superseded`.
 
 | surface | behaviour |
 |---|---|
 | observation succeeded | `expected_state` = that state; a mismatch is a tool error naming BOTH the pinned and the actual state and pointing at `fishhawk_get_run_status` and independent reinspection |
 | final re-read failed, EARLIER read succeeded | the STALER `before` observation is pinned rather than dropped — a pin is evaluated against LIVE state under the server's row lock, so a stale pin can only refuse MORE, never fail a stage that moved; dropping it would let one transient read error downgrade a conditional reap to an unpinned one |
 | observation outside `{pending, dispatched, running}` (a protected park, an already-terminal stage) | **REFUSED LOCALLY, no HTTP hop.** Such a state can be neither PINNED (the endpoint `400`s a precondition it could never honour, which the verb would then have to tell apart from the version skew) nor sent UNPINNED — an unpinned POST takes the server's absorbing path, so a park RESOLVED at its own gate and dispatched between the observation and the POST would be reaped LIVE: the same check/use race #2699 closes for the anchors, relocated to the parks. The refusal names the observed state and the gate that owns it. `reapStageConditionalAnchors` mirrors the server's `reapConditionalAnchors` (deliberate duplication — the server package is not importable here) |
-| stage row unreadable / absent on BOTH reads | NO `expected_state` sent — the fail-open posture verbatim, since refusing a recovery verb on a transient read error would re-strand the stage |
+| stage row unreadable / absent on BOTH reads | **nothing is reported**; the tool error asks for another try. A report that names neither state nor attempt could fail whatever is running by then |
 | `409 stage_state_precondition_failed` | surfaced to the operator; **never retried unpinned** (the client's `#1791` aggressive 4xx retry is skipped for this response on a conditional call) |
 | `400` whose DETAILS carry `field=expected_state` + `accepted` | a SAME-VERSION out-of-set refusal, classified AHEAD of the skew arm and rendered as such (it names the accepted set and says it is **not** a version skew). Only the validating handler can produce that details map — an OLD `fishhawkd` rejects the field at its DECODER and never reaches validation — so the details, never message text, are the discriminator. Telling that operator to rebuild `fishhawkd` would send them at a repair that fixes nothing |
 | any other `400` naming `expected_state` | a **VERSION SKEW** message (this `fishhawk-mcp` is newer than the `fishhawkd` it talks to; the endpoint decodes with `DisallowUnknownFields`, so it 400s the field rather than ignoring it) — also never retried unpinned, because a silent unconditional retry would hand back the exact guarantee the pin buys |
 
 **The remaining residual, stated rather than papered over:** a runner that has been spawned but whose state advance has
-not COMMITTED yet is still reapable, because the stage state is the only thing the server can compare against —
+not COMMITTED yet is still reapable, because it belongs to the same attempt and the stage's state does not show it —
 detector (2), the re-probe, remains the (best-effort) client-side detector for that case. And a 409 means the stage was
 never driven to `failed`; for a `dispatched`-pinned reap the server's walk is `dispatched → running → failed`, so a
 refusal on the SECOND leg leaves that intermediate hop committed. Pinned by
-`TestReapStage_SendsObservedStateAsPrecondition` (both anchors), `TestReapStage_UnreadableStageSendsNoPrecondition`
-(fail-open, BOTH reads failing), `TestReapStage_StaleBeforeObservationPinsAnyway` (the asymmetric arm — the earlier
+`TestReapStage_SendsObservedStateAsPrecondition` (both anchors), `TestReapStage_UnreadableStageIsNotReported`
+(BOTH reads failing), `TestReapStage_StaleBeforeObservationPinsAnyway` (the asymmetric arm — the earlier
 observation is pinned, not dropped), `TestReapStage_NonAnchorObservationRefusedBeforePost` (one subtest per protected park plus a terminal state: refused
 with ZERO POSTs) and `TestReapStage_NonAnchorParkResolvedBeforePostNotReaped` (the raced half — the park is resolved to
 `running` the instant the confirming read is answered, and the reap still never goes out), `TestReapStage_PreconditionLostSurfacesToOperator` and

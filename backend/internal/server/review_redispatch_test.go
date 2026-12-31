@@ -346,16 +346,19 @@ func (f *redispatchFixture) appendAt(t *testing.T, stageID uuid.UUID, ts time.Ti
 // records the plan_generated naming it.
 func (f *redispatchFixture) seedPlanArtifact(t *testing.T, content []byte, hash string, storeArtifact bool) {
 	t.Helper()
+	id := uuid.New()
 	if storeArtifact {
 		sv := "standard_v1"
-		if _, err := f.art.Create(context.Background(), artifact.CreateParams{
+		a, err := f.art.Create(context.Background(), artifact.CreateParams{
 			StageID: f.planStage.ID, Kind: artifact.KindPlan, SchemaVersion: &sv,
 			Content: content, ContentHash: hash,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("seed plan artifact: %v", err)
 		}
+		id = a.ID
 	}
-	f.appendAt(t, f.planStage.ID, beforeBoot, "plan_generated", map[string]any{"content_hash": hash})
+	f.appendAt(t, f.planStage.ID, beforeBoot, "plan_generated", map[string]any{"artifact_id": id.String(), "content_hash": hash})
 }
 
 // seedEligiblePlanRound seeds a stored plan, its plan_generated, a scope
@@ -1098,7 +1101,7 @@ func TestReviewRedispatch_GoroutineRechecksBeforeAndAfter(t *testing.T) {
 		if f.s.orphanedRoundStillOpen(ctx, f.runRow.ID, stage, seq, 2) {
 			t.Error("orphanedRoundStillOpen = true for a settled round, want false")
 		}
-		f.s.runOrphanedRoundRedispatch(ctx, f.runRow.ID, stage, seq, advisoryPlanStarted())
+		f.s.runOrphanedRoundRedispatch(ctx, f.runRow.ID, uuid.Nil, stage, seq, advisoryPlanStarted(), 0)
 		f.s.waitBackgroundReviews()
 		if started, _ := startedAfter(t, f.au, f.runRow.ID, stage.started, seq); len(started) != 0 {
 			t.Errorf("a settled round was re-dispatched: %d newer rounds", len(started))
@@ -1191,7 +1194,7 @@ func TestReviewRedispatch_GoroutineReadErrorLeavesRoundForNextBoot(t *testing.T)
 				lock := reconcileEmitLockFor(runID)
 				lock.Lock()
 				defer lock.Unlock()
-				return f.s.redispatchOrphanedRound(ctx, runID, stage, latest, payload, 0)
+				return f.s.redispatchOrphanedRound(ctx, runID, stage, latest, payload, 0, 0)
 			}()
 			f.s.waitBackgroundReviews()
 

@@ -141,6 +141,7 @@ func (f *fakeArtifacts) Create(_ context.Context, p artifact.CreateParams) (*art
 		SchemaVersion: p.SchemaVersion,
 		Content:       p.Content,
 		ContentHash:   p.ContentHash,
+		Execution:     p.Execution,
 		CreatedAt:     time.Now().UTC(),
 	}
 	if f.byStage == nil {

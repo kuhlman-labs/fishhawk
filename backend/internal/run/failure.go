@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 )
 
 // ErrStageParked signals that FailStage refused to fail a stage that is in
@@ -16,6 +18,20 @@ import (
 // this with errors.Is to treat the refusal as a benign no-op — see the reap
 // backstop, which returns {transitioned:false} on it.
 var ErrStageParked = errors.New("stage is parked awaiting children")
+
+// refuseFail is the one list of the states FailStage does not fail a stage from.
+// It holds wherever a stage is failed on an ordinary reporter's word, so
+// ReopenStageUnderBudget asks it too, under the stage lock. A stage that has
+// failed already is not on the list: failing it again changes nothing.
+func refuseFail(stageID uuid.UUID, from StageState) error {
+	switch {
+	case from == StageStateAwaitingChildren:
+		return fmt.Errorf("%w: stage %s", ErrStageParked, stageID)
+	case from.IsTerminal() && from != StageStateFailed:
+		return InvalidTransitionError{Kind: "stage", From: string(from), To: string(StageStateFailed)}
+	}
+	return nil
+}
 
 // FailStage transitions a stage to the Failed terminal state with
 // the supplied category + reason. It walks the canonical state
@@ -99,11 +115,17 @@ func FailStage(
 		return nil, fmt.Errorf("FailStage: get stage: %w", err)
 	}
 
-	// Up-front park refusal (see doc comment): never collapse a live fan-in
-	// park. This fires for CAS and non-CAS repos alike, before any
+	// The attempt comes first, as under the lock: the state of another attempt
+	// says nothing about the one this failure belongs to.
+	if err := stagepin.Check(ctx, stageID, stage.Attempt()); err != nil {
+		return nil, fmt.Errorf("FailStage: %w", err)
+	}
+
+	// Up-front refusal of a park or a finished stage (see refuseFail): never
+	// collapse a live fan-in park. This fires for CAS and non-CAS repos alike, before any
 	// transition is attempted.
-	if stage.State == StageStateAwaitingChildren {
-		return nil, fmt.Errorf("FailStage: %w: stage %s", ErrStageParked, stageID)
+	if err := refuseFail(stageID, stage.State); err != nil {
+		return nil, fmt.Errorf("FailStage: %w", err)
 	}
 
 	// Prefer the compare-and-swap capability when the repo provides it so a
@@ -234,7 +256,7 @@ func reanchorTarget(err error) (StageState, bool) {
 	if !errors.As(err, &sce) {
 		return "", false
 	}
-	if sce.Actual.IsTerminal() || sce.Actual == StageStateAwaitingChildren {
+	if sce.Actual == StageStateFailed || refuseFail(sce.StageID, sce.Actual) != nil {
 		return "", false
 	}
 	return sce.Actual, true

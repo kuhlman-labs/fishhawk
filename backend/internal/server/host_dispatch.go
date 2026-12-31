@@ -129,6 +129,9 @@ type hostDispatchResponse struct {
 	CapacityWarning    *hostCapacityWarning     `json:"capacity_warning,omitempty"`
 	AllStop            *allStopBlock            `json:"all_stop,omitempty"`
 	AllStopUnavailable bool                     `json:"all_stop_unavailable,omitempty"`
+	// StageExecution is the attempt this admission belongs to. The host hands it
+	// to the runner it starts and to every report about that runner.
+	StageExecution int `json:"stage_execution"`
 }
 
 // handleHostDispatchStage implements
@@ -612,7 +615,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		if s.refuseMergeWindowPassDispatched(w, r, runRow, stage, &postUnlock) { // ADR-156 C1 dispatched-arm window check
 			return
 		}
-		s.writeHostDispatch(w, r, runRow, stageID, s.hostDispatchIdempotent(r, runRow, stage.State, baseBranch))
+		s.writeHostDispatch(w, r, runRow, stageID, s.hostDispatchIdempotent(r, runRow, stage, baseBranch))
 		return
 	case run.StageStatePending, run.StageStateAwaitingHostDispatch:
 		// Admissible: mark the spawn. Fall through to the CAS below.
@@ -825,7 +828,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 					}
 					// The same idempotent arm as the early dispatched one,
 					// so it carries the all_stop block too (V6b, #5710).
-					s.writeHostDispatch(w, r, runRow, stageID, s.hostDispatchIdempotent(r, runRow, cur.State, baseBranch))
+					s.writeHostDispatch(w, r, runRow, stageID, s.hostDispatchIdempotent(r, runRow, cur, baseBranch))
 					return
 				}
 				s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
@@ -889,6 +892,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		BaseBranch:      baseBranch,
 		Concurrency:     slot,
 		CapacityWarning: capWarning,
+		StageExecution:  updated.Attempt(),
 	})
 }
 
@@ -947,11 +951,12 @@ func (s *Server) guardRepositoryAllStop(w http.ResponseWriter, r *http.Request, 
 // StageStateChangedError re-load arm). It carries the run's all_stop block,
 // or all_stop_unavailable: true on a read failure (#5710), so the MCP
 // client refuses to re-spawn under a stop; it transitions nothing either way.
-func (s *Server) hostDispatchIdempotent(r *http.Request, runRow *run.Run, state run.StageState, baseBranch string) hostDispatchResponse {
+func (s *Server) hostDispatchIdempotent(r *http.Request, runRow *run.Run, stage *run.Stage, baseBranch string) hostDispatchResponse {
 	resp := hostDispatchResponse{
-		Transitioned: false,
-		StageState:   string(state),
-		BaseBranch:   baseBranch,
+		Transitioned:   false,
+		StageState:     string(stage.State),
+		BaseBranch:     baseBranch,
+		StageExecution: stage.Attempt(),
 	}
 	resp.AllStop, resp.AllStopUnavailable = s.allStopStatusBlock(r.Context(), IdentityFrom(r.Context()), runRow.AccountID, runRow.Repo)
 	return resp

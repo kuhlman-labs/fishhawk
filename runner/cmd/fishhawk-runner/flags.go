@@ -70,6 +70,7 @@ type config struct {
 	// backend advertised review-obligation resume. Same runtime-set idiom as
 	// agentBinary/agentVersion above. The zero values match an old backend.
 	stageAttempt                    string
+	stageExecution                  int
 	heldReviewObligation            *upload.ReviewObligation
 	backendSupportsReviewObligation bool
 

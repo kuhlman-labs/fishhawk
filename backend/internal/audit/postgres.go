@@ -18,6 +18,7 @@ import (
 
 	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
 	rundb "github.com/kuhlman-labs/fishhawk/backend/internal/run/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 )
 
 // MergeVerdictRecordedOnceIndex is the name of the partial unique index
@@ -431,6 +432,14 @@ func (r *postgresRepo) AppendChained(ctx context.Context, p ChainAppendParams) (
 // both commit or roll back atomically (#1090). The hashing path is
 // identical to AppendChained, so persisted entries are byte-identical.
 func AppendChainedTx(ctx context.Context, tx pgx.Tx, p ChainAppendParams) (*Entry, error) {
+	if p.CurrentAttemptOnly {
+		if p.StageID == nil {
+			return nil, errors.New("audit: CurrentAttemptOnly needs a stage id")
+		}
+		if _, err := stagepin.LockTx(ctx, tx, *p.StageID); err != nil {
+			return nil, fmt.Errorf("audit: %w", err)
+		}
+	}
 	// SELECT FOR UPDATE on the run serializes chain writes within
 	// the run. Concurrent appends to the same run block here
 	// until the holder commits; appends to different runs run in

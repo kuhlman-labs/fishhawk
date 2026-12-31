@@ -168,6 +168,11 @@ type promptResponse struct {
 	// (runner/internal/upload/upload.go) — covered by the existing
 	// prompt_response ModeSubset pair in backend/internal/wirecontract.
 	StageAttempt string `json:"stage_attempt,omitempty"`
+	// StageExecution is the number of the attempt this prompt belongs to
+	// (run.Stage.Attempt). The runner sends it back with its plan upload, which is
+	// refused once the stage is in another attempt. The json tag is a
+	// cross-module contract like stage_attempt's.
+	StageExecution int `json:"stage_execution"`
 	// ScopeFiles is the approved plan's scope.files list, echoed on
 	// implement stages so the runner can bound the commit to exactly
 	// those declared paths instead of `git add -A` (#581). Empty/omitted
@@ -1735,6 +1740,16 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A runner that comes back for an earlier attempt is told so, whatever state
+	// the stage is in now. Only for an authenticated one: every other request keeps
+	// the answers below.
+	if n, ok := parseStageExecution(r.Header.Get(stageExecutionHeader)); ok && n != stage.Attempt() {
+		if s.verifyPromptSignature(w, r, stage.RunID, stageID) {
+			s.refusePrompt(w, r, stage, stageAttemptSupersededCode, promptSupersededMessage)
+		}
+		return
+	}
+
 	switch stage.State {
 	case run.StageStateAwaitingApproval, run.StageStateAwaitingChildren,
 		run.StageStateSucceeded, run.StageStateFailed, run.StageStateCancelled,
@@ -1755,6 +1770,11 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.verifyPromptSignature(w, r, runRow.ID, stageID) {
+		return
+	}
+	// Before anything below writes for the stage.
+	r, ok := s.pinPromptFetch(w, r, stage)
+	if !ok {
 		return
 	}
 
@@ -1861,6 +1881,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	// trace upload at settle. Best-effort: a flip failure logs and never
 	// blocks the prompt response.
 	s.markStageRunningOnPromptFetch(r.Context(), stage)
+	if s.refuseOvertakenPrompt(w, r, stage) {
+		return
+	}
 
 	// Build the trigger context. For issue-style triggers the issue
 	// context comes from the run's cached snapshot when present, else a
@@ -1890,6 +1913,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 			refresh := s.refreshPlanIssueContext(r.Context(), github, runRow, stage.Type, number)
 			promptRun := refresh.run
 			s.recordPlanPromptRefresh(r.Context(), runRow, stage.ID, number, refresh)
+			if s.refuseOvertakenPrompt(w, r, stage) {
+				return
+			}
 			if reason := s.fillIssueContext(r.Context(), github, promptRun, number, &trigger); reason != "" {
 				s.emitIssueContextUnresolved(r.Context(), promptRun, stage.ID, number, runForge(promptRun), reason)
 			}
@@ -2401,6 +2427,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	// never records: a preview is not a serve.
 	if gathered != nil {
 		if _, _, err := s.recordCommsScanGathered(r.Context(), runRow.ID, stage.ID, gathered.payloadFor(stage)); err != nil {
+			if s.refuseOvertakenPrompt(w, r, stage) {
+				return
+			}
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 				"record the comms scan gather failed", map[string]any{"error": err.Error()})
 			return
@@ -2409,6 +2438,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 	// Record the deferred crew delivery (E77.7 / #3741) only once the prompt
 	// carrying it has actually built — the signed serve IS the delivery.
 	s.recordCrewMessagesDelivered(r.Context(), runRow.ID, stage.ID, stage.Type, string(stage.Type), crewDeliveries.Sequences)
+	if s.refuseOvertakenPrompt(w, r, stage) {
+		return
+	}
 
 	hash := signing.ComputeMessage([]byte(text))
 	commitAuthorName, commitAuthorEmail := s.resolveAppBotIdentity(r.Context())
@@ -2432,6 +2464,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		MaxRetriesSnapshot:   runRow.MaxRetriesSnapshot,
 		RetryAttempt:         runRow.RetryAttempt,
 		StageAttempt:         run.StageAttemptToken(stage.DispatchedAt),
+		StageExecution:       stage.Attempt(),
 		ScopeFiles:           scopeFiles,
 		BindingAssertions:    bindingAssertions,
 		Counterfactuals:      counterfactuals,
@@ -2598,6 +2631,9 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 //   - every other runnable state the prompt endpoint admits
 //     (awaiting_input, awaiting_scope_decision) is left untouched, so a
 //     legitimately-parked stage is never advanced.
+//
+// Both steps apply only to the attempt ctx is pinned to; the caller asks
+// stagepin.Superseded afterwards and serves no prompt when the stage has moved on.
 //
 // It anchors each step via the run.StageCASTransitioner capability
 // (mirroring run.failStageCAS) so a concurrent advance — a scope park, a
@@ -3317,6 +3353,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		MaxRetriesSnapshot:   runRow.MaxRetriesSnapshot,
 		RetryAttempt:         runRow.RetryAttempt,
 		StageAttempt:         run.StageAttemptToken(stage.DispatchedAt),
+		StageExecution:       stage.Attempt(),
 		ScopeFiles:           scopeFiles,
 		BindingAssertions:    bindingAssertions,
 		Counterfactuals:      counterfactuals,

@@ -856,7 +856,14 @@ type Stage struct {
 	// any other write that leaves State alone does not move it, so on a parked
 	// stage it is when the wait began. Nil when that time was never recorded:
 	// a row that has not changed state since 0140 landed.
-	StateEnteredAt  *time.Time
+	StateEnteredAt *time.Time
+	// Execution numbers the stage's attempts, starting at 1. The migration 0144
+	// trigger counts it up on every change of State INTO pending, so an attempt
+	// ends when the stage is reopened; a retried approval deadline stays in its
+	// attempt. A stage that existed before 0144 starts at 2, which means "not
+	// known to be the first attempt". Zero comes only from a repository that does
+	// not count; read it through Attempt.
+	Execution       int
 	EndedAt         *time.Time
 	FailureCategory *FailureCategory
 	FailureReason   *string

@@ -148,6 +148,24 @@ The same migration creates `CREATE UNIQUE INDEX runs_retry_child_once_idx ON run
 
 **Recognizing the benign loser.** `run.IsRetryChildDuplicate(err)` mirrors `audit.IsDuplicateOnConstraint`'s idiom — it matches a SQLSTATE 23505 whose `ConstraintName` is `run.RetryChildOnceIndex`, or the `run.ErrRetryChildDuplicate` sentinel a fake `Repository` can return so a retry path's benign branch is exercisable without Postgres. It deliberately does NOT match a 23505 on any other constraint the same INSERT can trip (notably `runs_idempotency_key_repo_idx`); swallowing those would treat an unrelated integrity failure as a won race and silently drop a retry that never happened.
 
+## Stage attempts (`stages.execution`)
+
+`stages.execution` (migration `0144_stage_execution`) numbers a stage's attempts. A trigger adds one on every change
+INTO `pending`, which is what a retry, a revision, an answered clarification and a revive have in common. The number
+stays the same while the stage is dispatched, run, parked or settled, and a retried approval deadline, which returns
+straight to `awaiting_approval`, stays in its attempt. New stages start at 1. Stages from before the migration read 2,
+"not known to be the first attempt"; that comes from the column default, so no row was rewritten. Read it through
+`Stage.Attempt()`.
+
+It is not `StageAttemptToken`, the rendered `dispatched_at`: that one keeps the earlier value between the reopening and
+the next dispatch.
+
+A request about one attempt puts its number into the context (`internal/stagepin`). `transitionStageTx`, `RetryStage`,
+`artifact.Create` and audit appends with `CurrentAttemptOnly` compare it under the stage row lock and refuse the write
+with `stagepin.SupersededError` once the stage is in another attempt. A context without a number changes nothing.
+`PinnedStageReopener` spends a retry budget entry and reopens the stage in one such transaction. Lock order: the stage
+(`FOR NO KEY UPDATE`), then the run. Tests: `TestMigrate_StageExecution`, `TestPlanUpload_*`.
+
 ## Stage progress heartbeat store (`StageProgressStore`, E48.96 / #2541)
 
 `stages.progress` (migration `0070_stages_progress`, nullable `JSONB`) carries the runner's most recent mid-execution `stage_progress` heartbeat — `{last_event, turns_this_attempt, tokens_this_attempt, reported_at}`, plus the optional #4023 phase fields below — so an operator poll during a running stage returns real activity instead of a single `running` bit. `StageProgress` (`progress.go`) is the domain type; the counters are cumulative WITHIN THE CURRENT AGENT ATTEMPT and reset on an in-driver re-spawn (the per-attempt meaning is in the field names). Stage elapsed is deliberately NOT stored — the operator-facing `elapsed_seconds` is derived from `stages.started_at`, which makes it cumulative and monotonic across re-spawns.

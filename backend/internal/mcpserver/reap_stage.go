@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -283,11 +284,13 @@ Immediately before the POST the verb re-reads the stage and repeats an
 applicable probe. It refuses a changed state or a newly detected runner.
 The last available observation pins expected_state for the server's
 compare-and-swap. A mismatch returns 409 stage_state_precondition_failed.
-If both stage reads fail the verb can still submit an unpinned report.
-Stop if evidence is missing.
+It also names the attempt from the same reading, so a stage that was reopened
+meanwhile is not failed (409 stage_attempt_superseded).
+If the stage cannot be read, nothing is reported. Try again.
 
 The residual risk is a delayed launch or a runner whose state change has
-not committed. The pin compares state alone. A 409 on the second step of
+not committed: it belongs to the same attempt, and the state does not
+show it yet. A 409 on the second step of
 dispatched -> running -> failed can leave the first step committed.
 Refresh before making any further decision.
 
@@ -320,8 +323,8 @@ Tool errors:
     dispatched before it lands. Resolve the park at its own gate)
   - a LIVE runner for a runner_kind=local run (refused; no HTTP hop)
   - stage_not_found (404)
-  - the server's protected-park refusal (reachable only when the stage row is
-    unreadable here, so no local observation exists to refuse on)
+  - a stage that could not be read (refused locally; try again)
+  - 409 stage_attempt_superseded (the stage was reopened; nothing was failed)
   - insufficient_scope (403 — the token lacks write:runs)
 `
 
@@ -348,6 +351,9 @@ func (r *runResolver) reapStage(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, ReapStageOutput{}, fmt.Errorf("stage_id %q is not a valid UUID: %w", in.StageID, err)
 	}
+	// The backend lists stage ids in their normal form; the input may spell the
+	// same id differently.
+	in.StageID = stageUUID.String()
 
 	// The category allow-list is enforced LOCALLY with its own message rather
 	// than by relaying the server's 400 text: the two strings are independent by
@@ -378,18 +384,14 @@ func (r *runResolver) reapStage(ctx context.Context, _ *mcp.CallToolRequest, in 
 	// the host probe and the HTTP hop (the file's 'every refusal short-circuits
 	// BEFORE the HTTP hop' contract).
 	//
-	// FAIL OPEN, by construction: an unreadable or absent stage row leaves
-	// beforeKnown false, so the guard does not fire — the same best-effort posture
-	// confirmStrandBeforeReap documents (refusing a recovery verb on a transient
-	// read error would re-strand the very stage it exists to clear). This is a
-	// narrowing layer on top of the server's protected-park allow-list, not an
-	// invariant.
+	// An unreadable or absent stage row leaves beforeKnown false, so the guard does
+	// not fire; the reading below decides whether anything is reported.
 	//
 	// No second pending check is needed at the pre-POST re-confirmation: a stage
 	// moving INTO 'pending' between two successful reads (a concurrent
 	// fishhawk_retry_stage re-park) is already refused by confirmStrandBeforeReap detector (1), the pre/post
 	// state comparison.
-	if beforeKnown && before == reapStagePendingState {
+	if beforeKnown && before.state == reapStagePendingState {
 		return nil, ReapStageOutput{}, reapStagePendingRefusal(in.StageID, in.RunID)
 	}
 
@@ -411,22 +413,27 @@ func (r *runResolver) reapStage(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, ReapStageOutput{}, err
 	}
-	// FAIL OPEN, unchanged: an unreadable or absent stage row sends NO
-	// precondition. A successful observation outside the
-	// endpoint's anchor set is the opposite case and is REFUSED here, before the
-	// hop: it can be neither pinned nor safely sent unpinned. See
-	// reapStageConditionalAnchors.
-	expectedState := ""
-	switch {
-	case !observedKnown:
-	case reapStageConditionalAnchors[lastObserved]:
-		expectedState = lastObserved
-	default:
-		return nil, ReapStageOutput{}, reapStageNonAnchorRefusal(lastObserved, in.StageID, in.RunID)
+	// A report names the state and the attempt it is about. Without a reading of
+	// the stage it could fail an attempt nobody looked at, so it is not sent. An
+	// observation outside the endpoint's anchor set can be neither pinned nor
+	// safely sent unpinned and is refused too. See reapStageConditionalAnchors.
+	if !observedKnown {
+		return nil, ReapStageOutput{}, fmt.Errorf(
+			"stage %s of run %s could not be read, so nothing was reported: a report has to name the state and the attempt it is about. Check run_id and stage_id with fishhawk_get_run_status and try again",
+			in.StageID, in.RunID)
 	}
+	if !reapStageConditionalAnchors[lastObserved.state] {
+		return nil, ReapStageOutput{}, reapStageNonAnchorRefusal(lastObserved.state, in.StageID, in.RunID)
+	}
+	expectedState := lastObserved.state
 
-	res, err := r.api.ReportStageFailureFrom(ctx, runUUID, stageUUID, expectedState, category, reason, in.Detail, in.ExitCode)
+	res, err := r.api.ReportStageFailureFrom(ctx, runUUID, stageUUID, expectedState, lastObserved.execution, category, reason, in.Detail, in.ExitCode)
 	if err != nil {
+		if isStageAttemptRefused(err) {
+			return nil, ReapStageOutput{}, fmt.Errorf(
+				"stage %s of run %s was NOT failed: it was reopened for another attempt before the reap committed. Read it again with fishhawk_get_run_status before deciding anything: %w",
+				in.StageID, in.RunID, err)
+		}
 		if classified := classifyReapPreconditionError(err, in.StageID, in.RunID, expectedState); classified != nil {
 			return nil, ReapStageOutput{}, classified
 		}
@@ -512,21 +519,34 @@ func (r *runResolver) livenessProbe() func(context.Context, string) runnerLivene
 	return probeRunnerLiveness
 }
 
+// stageObservation is one reading of a stage: its state and the attempt it is in.
+type stageObservation struct {
+	state     string
+	execution int // 0 from a backend that names no attempt
+}
+
+func (o stageObservation) String() string {
+	if o.execution == 0 {
+		return strconv.Quote(o.state)
+	}
+	return fmt.Sprintf("%q (attempt %d)", o.state, o.execution)
+}
+
 // observeStageState reads the target stage's CURRENT state. The second return
 // is false when the state could not be observed at all — the stage list read
 // failed, or the run carries no such stage — which leaves the caller's
 // comparison unarmed rather than asserting a change.
-func (r *runResolver) observeStageState(ctx context.Context, runUUID uuid.UUID, stageID string) (string, bool) {
+func (r *runResolver) observeStageState(ctx context.Context, runUUID uuid.UUID, stageID string) (stageObservation, bool) {
 	stages, err := r.api.ListRunStages(ctx, runUUID)
 	if err != nil {
-		return "", false
+		return stageObservation{}, false
 	}
 	for _, s := range stages {
 		if s.ID == stageID {
-			return s.State, true
+			return stageObservation{state: s.State, execution: s.StageExecution}, true
 		}
 	}
-	return "", false
+	return stageObservation{}, false
 }
 
 // confirmStrandBeforeReap re-observes the target IMMEDIATELY before the POST and
@@ -558,17 +578,12 @@ func (r *runResolver) observeStageState(ctx context.Context, runUUID uuid.UUID, 
 // README state the guarantee at that narrowed strength rather than as an
 // absolute invariant.
 //
-// Both detectors fail OPEN on an unreadable or absent stage row: this is a
-// narrowing layer on top of the server's protected-park allow-list, and
-// refusing a recovery verb on a transient read error would re-strand the very
-// stage it exists to clear.
-// It returns the state it LAST observed (and whether that observation
-// succeeded), which reapStage sends as the reap's expected_state precondition —
-// so the pin the server compares against is this verb's OWN final observation.
-// A row that was unreadable or absent on BOTH reads returns ("", false) and the
-// reap is sent UNCONDITIONALLY, preserving the fail-open posture verbatim:
-// refusing a recovery verb on a transient read error would re-strand the very
-// stage it exists to clear.
+// Both detectors stay unarmed when one of the two readings failed.
+// It returns what it LAST observed, state and attempt (and whether that
+// observation succeeded), which reapStage sends as the reap's preconditions — so
+// what the server compares against is this verb's OWN final observation. A row
+// that was unreadable or absent on BOTH reads returns false, and reapStage then
+// reports nothing and asks for another try.
 //
 // ASYMMETRY, deliberate (E67.51 fix-up): when the FINAL re-read fails but the
 // pre-classification read SUCCEEDED, this returns the STALE 'before'
@@ -577,18 +592,16 @@ func (r *runResolver) observeStageState(ctx context.Context, runUUID uuid.UUID, 
 // ever produce MORE refusals, never fewer — it cannot fail a stage that moved.
 // Sending nothing in that arm would instead let one transient read error at
 // exactly the wrong moment downgrade a conditional reap to an UNPINNED one,
-// which is the outcome the rest of #2699 exists to forbid. The fail-open posture
-// is untouched by this: fail-open is about never REFUSING the recovery verb
-// LOCALLY on a read error, and a stale pin refuses nothing locally — the worst
-// case is a 409 that tells the operator to re-read and re-invoke, which is
-// exactly what a fresh read would have told them. Only a run where BOTH reads
-// fail reaps unpinned. TestReapStage_StaleBeforeObservationPinsAnyway pins this
-// arm; TestReapStage_UnreadableStageSendsNoPrecondition pins the both-fail one.
-func (r *runResolver) confirmStrandBeforeReap(ctx context.Context, runUUID uuid.UUID, stageID, before string, beforeKnown, probed bool) (string, bool, error) {
+// which is the outcome the rest of #2699 exists to forbid. The worst case is a
+// 409 that tells the operator to re-read and re-invoke, which is exactly what a
+// fresh read would have told them. TestReapStage_StaleBeforeObservationPinsAnyway
+// pins this arm; TestReapStage_UnreadableStageIsNotReported pins the both-fail
+// one.
+func (r *runResolver) confirmStrandBeforeReap(ctx context.Context, runUUID uuid.UUID, stageID string, before stageObservation, beforeKnown, probed bool) (stageObservation, bool, error) {
 	after, afterKnown := r.observeStageState(ctx, runUUID, stageID)
 	if beforeKnown && afterKnown && after != before {
-		return "", false, fmt.Errorf(
-			"refusing to reap stage %s of run %s: it moved from %q to %q while its runner liveness was being classified. Reaping could interrupt live work. "+reapInspectionErr,
+		return stageObservation{}, false, fmt.Errorf(
+			"refusing to reap stage %s of run %s: it moved from %s to %s while its runner liveness was being classified. Reaping could interrupt live work. "+reapInspectionErr,
 			stageID, runUUID, before, after)
 	}
 	// The pin the caller will send: the FRESH observation when it landed, else
@@ -604,7 +617,7 @@ func (r *runResolver) confirmStrandBeforeReap(ctx context.Context, runUUID uuid.
 		return pin, pinKnown, nil
 	}
 	if r.livenessProbe()(ctx, stageID) == runnerLive {
-		return "", false, fmt.Errorf(
+		return stageObservation{}, false, fmt.Errorf(
 			"refusing to reap stage %s of run %s: a process on this host picked up this stage id between the liveness classification and the reap — a concurrent dispatch spawned a runner, so the stage is executing, not stranded. Check fishhawk_get_run_status and wait with fishhawk_await_stage",
 			stageID, runUUID)
 	}

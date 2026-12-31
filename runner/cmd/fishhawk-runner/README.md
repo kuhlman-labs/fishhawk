@@ -2088,6 +2088,8 @@ inside the write's row-locked predicate, so a superseded attempt can never reap 
 - **Client.** Every input is validated locally (an empty attempt never dials); reason/detail are truncated under the
   32 KiB body cap; transport errors and 5xx retry up to 3 attempts with doubling backoff; a 4xx returns after ONE
   attempt (retrying a 409 `stage_attempt_superseded` would retry exactly what the anchor refuses).
+- **No report for a superseded plan.** A plan upload refused with `stage_attempt_superseded` belongs to an earlier
+  attempt, so its loss is no failure of the current one (`runner/README.md` § "Local invocation").
 - **Plan artifact retained.** At the `trace_upload` / `plan_upload` sites, an existing `--plan-out` file is named in
   one `plan_artifact_retained` line (`path`, `bytes`) and folded into the report's `detail`, so the agent's plan is
   recoverable from disk. A log event only — no backend surface.

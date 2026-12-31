@@ -23,6 +23,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 )
 
 // PlanReviewer invokes a review agent synchronously with the given
@@ -184,7 +185,7 @@ const maxPlanSchemaRetries = 1
 // categoryPlanSchemaRetry is the audit-log category for the chained
 // entry trySchemaRetry writes when it re-opens a plan stage after a
 // transient schema-validation failure (#646). The entry is both the
-// budget counter (consumeRetryBudget counts them atomically, #2518)
+// budget counter (counted atomically in reopenPlanStageUnderBudget, #2518)
 // and the feedback source (loadPriorSchemaValidationError reads the
 // newest validation_error back into the next plan prompt). The payload-key
 // contract (validation_error) is exercised end-to-end by the
@@ -210,8 +211,8 @@ const maxPlanScopeRetries = 1
 // categoryPlanScopeRetry is the audit-log category for the chained entry
 // tryScopeRetry writes when it refuses a plan whose revision UNDECLAREDLY
 // narrowed the revision base's scope (#2516). Like plan_schema_retry, the
-// entry is BOTH the budget counter (consumeRetryBudget counts them atomically,
-// #2518) and the feedback source: loadScopeCarryForward reads the newest entry's
+// entry is BOTH the budget counter (counted atomically in
+// reopenPlanStageUnderBudget, #2518) and the feedback source: loadScopeCarryForward reads the newest entry's
 // required_scope_files back into the re-dispatched plan prompt as the
 // enumerated carry-forward set, and its undeclared_removals as the refusal
 // notice. The payload-key contract is exercised end-to-end by the
@@ -323,6 +324,16 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// From here on every write applies to the attempt this upload belongs to
+	// (plan_execution.go). Ahead of the terminal guard: an earlier attempt's
+	// upload is refused as such, whatever state the stage is in.
+	pinned, r, ok := s.pinPlanUpload(w, r, runID, stage, body)
+	if !ok {
+		return
+	}
+	defer pinned.finish()
+	w = pinned
+
 	// Terminal-stage guard (#5601): once the plan stage is terminal
 	// (succeeded, failed, cancelled, superseded) it no longer accepts a new
 	// artifact. Preserve the byte-identical idempotent retry branch (200
@@ -330,7 +341,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// exists for this stage; refuse every other upload with 409 stage_terminal
 	// before validation, coercion, ticket guard, or any side effect.
 	if stage.State.IsTerminal() {
-		s.answerTerminalPlanUpload(w, r, stageID, sha256Hex(body), string(stage.State))
+		s.answerTerminalPlanUpload(w, r, stage, storedPlanHash(stage, body), string(stage.State))
 		return
 	}
 
@@ -406,7 +417,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		reportErr := err // updated to post-coercion error on partial coercion
 		var schemaErr *plan.SchemaError
 		if errors.As(err, &schemaErr) {
-			coercedBytes, coercions, coerceErr := plan.TryCoerce(body, time.Now().UTC())
+			coercedBytes, coercions, coerceErr := plan.TryCoerce(body, coercionTime(stage))
 			if coerceErr == nil && len(coercions) > 0 {
 				// Coercion produced a valid plan. Record it before
 				// artifact storage so a spike in plan_coerced entries
@@ -417,14 +428,14 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 					"coercions": coercions,
 				})
 				systemKind := audit.ActorKind("system")
-				if _, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+				if _, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), forCurrentAttempt(r.Context(), audit.ChainAppendParams{
 					RunID:     runID,
 					StageID:   &stageID,
 					Timestamp: time.Now().UTC(),
 					Category:  "plan_coerced",
 					ActorKind: &systemKind,
 					Payload:   coercionPayload,
-				}); aerr != nil {
+				})); aerr != nil {
 					s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 						"append coercion audit entry failed", map[string]any{"error": aerr.Error()})
 					return
@@ -513,16 +524,18 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 
 	contentHash := sha256Hex(body)
 
-	// Idempotency: if a plan with this content hash already exists
-	// for this stage, return it without inserting a duplicate row.
-	// Re-uploads from a retried runner job are common enough that the
-	// expected-success case shouldn't fail with a unique-constraint
-	// 500.
-	if existing, err := s.cfg.ArtifactRepo.GetByHash(r.Context(), stageID, contentHash); err == nil {
+	// Idempotency: if this attempt already stored a plan with this content
+	// hash, return it without inserting a duplicate row. An earlier attempt's
+	// identical plan does not count: it may never have been reviewed, so the new
+	// attempt stores its own and has it reviewed. Re-uploads from a retried
+	// runner job are common enough that the expected-success case shouldn't fail
+	// with a unique-constraint 500.
+	attempt := stage.Attempt()
+	answerExisting := func(existing *artifact.Artifact) {
 		// A byte-identical retry must not read a lost gating round as "no
 		// rejection" (ADR-140 (#5047) D8): 503 while this process is closing, 409
 		// on the next one. Nothing here re-runs the round.
-		if stage.State == run.StageStateRunning && s.planRoundLost(r.Context(), runID, stageID) {
+		if stage.State == run.StageStateRunning && s.planRoundLost(r.Context(), runID, stageID, existing.ID) {
 			s.writeReviewRoundInterrupted(w, r, runID, stageID, "plan")
 			return
 		}
@@ -539,6 +552,9 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 			SchemaVersion: deref(existing.SchemaVersion),
 			Idempotent:    true,
 		})
+	}
+	if existing, err := s.planOfAttempt(r.Context(), stageID, attempt, contentHash); err == nil {
+		answerExisting(existing)
 		return
 	} else if !errors.Is(err, artifact.ErrNotFound) {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
@@ -571,10 +587,16 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		ContentHash:   contentHash,
 
 		RefuseStageStates: terminalStageStates,
+		Execution:         &attempt,
 	})
+	var duplicate *artifact.DuplicateError
+	if errors.As(err, &duplicate) {
+		answerExisting(duplicate.Existing)
+		return
+	}
 	var settled *artifact.StageSettledError
 	if errors.As(err, &settled) {
-		s.answerTerminalPlanUpload(w, r, stageID, contentHash, settled.State)
+		s.answerTerminalPlanUpload(w, r, stage, contentHash, settled.State)
 		return
 	}
 	if err != nil {
@@ -585,6 +607,9 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// From here on every review row names this plan.
 	r = r.WithContext(withReviewedPlan(r.Context(), created.ID.String()))
 
+	// The entry is written for a plan that was stored in time, even if the stage
+	// is reopened in between: the plan stays on record as the earlier attempt's.
+	//
 	// Audit. The chained-append holds a row-lock on runs so two
 	// concurrent uploads can't fork the chain. Failure here leaves
 	// us with an artifact row and no audit entry, which is the
@@ -760,10 +785,18 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// exhausted. Skipped when the scope refusal already re-opened the stage
 	// (#2516): a stage is failed once. On false it falls through to the over-cap
 	// reject below on the same decoded struct.
-	if capDecoded && !gatingRejected {
+	if capDecoded && !gatingRejected && !planUploadOvertaken(r.Context(), stageID) {
 		if gs := evaluateGeneratedSurfaceGate(&parsedForCap); len(gs) > 0 {
 			gatingRejected = s.tryGeneratedSurfaceRetry(r, runID, stageID, gs)
 		}
+	}
+
+	// The stage may have failed while the checks above ran: a person rejected the
+	// plan at the gate, or a host reported the runner as gone. The upload ends
+	// here, before a review starts. advancePlanStageTerminal decides the same for
+	// a failure that comes later.
+	if !gatingRejected && s.refuseUploadToFailedStage(w, r, stage) {
+		return
 	}
 
 	// Plan-gate over-cap split rejection (E50.3 / #2055): the
@@ -798,7 +831,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// refusal. The refused plan is re-dispatched; its successor is evaluated
 	// against this gate when it ships. parsedForCap / capDecoded are the single
 	// decode hoisted above the generated-surface gate.
-	if capDecoded && !gatingRejected {
+	if capDecoded && !gatingRejected && !planUploadOvertaken(r.Context(), stageID) {
 		if reason := s.overCapSplitRejection(r.Context(), runID, &parsedForCap); reason != "" {
 			s.emitPreRoundReviewFailed(r.Context(), runID, stageID, "plan_review_failed", planreview.AuthorityGating, "", reason, false)
 			cat := run.FailureB
@@ -848,7 +881,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// declaring no `paths` criterion. The PARTIALLY decoded struct is
 	// deliberately not reused — a half-populated scope would let a truncated
 	// body attest a confinement it never demonstrated.
-	if !gatingRejected {
+	if !gatingRejected && !planUploadOvertaken(r.Context(), stageID) {
 		gatePlan := &parsedForCap
 		if !capDecoded {
 			gatePlan = nil
@@ -876,7 +909,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// stage has been transitioned to failed-B and stage advancement is
 	// blocked. Skipped when the over-cap split reject above already failed
 	// the stage — the reviewers have nothing to add to a server-rejected plan.
-	if !gatingRejected {
+	if !gatingRejected && !planUploadOvertaken(r.Context(), stageID) {
 		planOutcome := s.dispatchPlanReviews(r.Context(), runID, stageID, body, precheck, sweep, testSweep, regression, acceptance)
 		// A gating round shutdown stopped decides nothing: no advance, no
 		// plan-ready comment and no fabricated verdict.
@@ -901,8 +934,12 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// runner's trace-then-plan order beat the trace-handler hook to
 	// running. Best-effort + dedup'd via the audit log; safe alongside
 	// the trace-handler hook.
-	if !gatingRejected {
-		stage = s.advancePlanStageTerminal(r, runID, stage)
+	if !gatingRejected && !planUploadOvertaken(r.Context(), stageID) {
+		settled, ok := s.advancePlanStageTerminal(w, r, runID, stage)
+		if !ok {
+			return
+		}
+		stage = settled
 		s.notifyPlanReadyIfReady(r, runID, stage)
 	}
 
@@ -994,27 +1031,38 @@ func (s *Server) handleClarificationRequest(w http.ResponseWriter, r *http.Reque
 		"clarification_request": json.RawMessage(body),
 	})
 	systemKind := audit.ActorKind("system")
-	if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+	entry := audit.ChainAppendParams{
 		RunID:     runID,
 		StageID:   &stageID,
 		Timestamp: time.Now().UTC(),
 		Category:  "clarification_requested",
 		ActorKind: &systemKind,
 		Payload:   auditPayload,
-	}); err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"append clarification audit entry failed", map[string]any{"error": err.Error()})
-		return
 	}
 
 	// Park: running → awaiting_input. A parked judgment (D-category), not a
 	// failure — the stage waits for operator answers and then re-opens in the
-	// SAME run. A transition failure is a 500 so the runner retries; the
+	// SAME run. On the postgres repository the questions and the park are one
+	// transaction, so questions of an overtaken attempt are never recorded next to
+	// the current ones. A failure is a 500 so the runner retries; the
 	// awaiting_input short-circuit above keeps that retry idempotent.
-	if _, err := s.cfg.RunRepo.TransitionStage(r.Context(), stageID, run.StageStateAwaitingInput, nil); err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"park stage at awaiting_input failed", map[string]any{"error": err.Error()})
-		return
+	if repo, ok := s.cfg.RunRepo.(run.PinnedStageReopener); ok {
+		if _, err := repo.ParkAwaitingInputAndAppend(r.Context(), stageID, entry); err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"park stage at awaiting_input failed", map[string]any{"error": err.Error()})
+			return
+		}
+	} else {
+		if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), entry); err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"append clarification audit entry failed", map[string]any{"error": err.Error()})
+			return
+		}
+		if _, err := s.cfg.RunRepo.TransitionStage(r.Context(), stageID, run.StageStateAwaitingInput, nil); err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"park stage at awaiting_input failed", map[string]any{"error": err.Error()})
+			return
+		}
 	}
 
 	// Sticky status comment (E20.4 / #330): the plan stage just parked.
@@ -1233,6 +1281,9 @@ func (s *Server) refusePlanDecompositionSplit(w http.ResponseWriter, r *http.Req
 	}
 
 	retryScheduled := s.trySchemaRetry(r, runID, stageID, guardErr)
+	if planUploadOvertaken(r.Context(), stageID) {
+		return
+	}
 
 	rowPayload, _ := json.Marshal(map[string]any{
 		"stage_id":          stageID.String(),
@@ -1242,14 +1293,19 @@ func (s *Server) refusePlanDecompositionSplit(w http.ResponseWriter, r *http.Req
 		"retry_scheduled":   retryScheduled,
 	})
 	systemKind := audit.ActorKind("system")
-	if _, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+	entry := audit.ChainAppendParams{
 		RunID:     runID,
 		StageID:   &stageID,
 		Timestamp: time.Now().UTC(),
 		Category:  planDecompositionWithSplitProposalCode,
 		ActorKind: &systemKind,
 		Payload:   rowPayload,
-	}); aerr != nil {
+	}
+	// A scheduled retry has opened the next attempt itself.
+	if !retryScheduled {
+		entry = forCurrentAttempt(r.Context(), entry)
+	}
+	if _, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), entry); aerr != nil {
 		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
 			"plan upload: append plan_decomposition_with_split_proposal entry failed; refusal stands",
 			slog.String("run_id", runID.String()),
@@ -1298,8 +1354,8 @@ func (s *Server) refusePlanDecompositionSplit(w http.ResponseWriter, r *http.Req
 //     record/count the budget).
 //   - countSchemaRetries < maxPlanSchemaRetries (budget remaining).
 //
-// On a granted retry, in order (audit-first, mirroring handleRetryStage
-// so the retry intent is durable even if a later step fails):
+// On a granted retry, in order (reopenPlanStageUnderBudget; steps 1 and 2 are
+// one transaction on the postgres repository):
 //  1. Append a chained plan_schema_retry audit entry carrying the
 //     validation_error (capped), attempt, stage_id, and run_id. This
 //     entry is BOTH the budget counter and the feedback source the next
@@ -1334,48 +1390,13 @@ func (s *Server) trySchemaRetry(r *http.Request, runID, stageID uuid.UUID, repor
 			"validation_error": validationErr,
 		})
 	}
-	granted, attempt := s.consumeRetryBudget(r.Context(), runID, stageID, categoryPlanSchemaRetry, maxPlanSchemaRetries, stamp)
+	granted, attempt := s.reopenPlanStageUnderBudget(r.Context(), runID, stageID, categoryPlanSchemaRetry, maxPlanSchemaRetries,
+		"plan_invalid_transient_retry: "+reportErr.Error(), stamp)
 	if !granted {
-		// Budget exhausted, or the check-and-consume failed. Without a bounded
+		// Budget exhausted, or the retry could not be completed. Without a bounded
 		// and steerable budget entry the retry is neither — fall through to the
-		// terminal fail-B path rather than re-dispatching blind. This changes
-		// the schema path's behaviour on a persistent budget-read failure
-		// (previously a swallowed read error reported 0 and granted a retry on
-		// every ship, so the one-shot never exhausted); it now declines and
-		// falls to the operator-recoverable fail-B, the same bound the scope
-		// path already holds (#2517).
+		// terminal fail-B path rather than re-dispatching blind (#2517).
 		return false
-	}
-
-	// Re-open: running/dispatched → failed (transient A) → pending.
-	if _, ferr := run.FailStage(r.Context(), s.cfg.RunRepo, stageID, run.FailureA,
-		"plan_invalid_transient_retry: "+reportErr.Error()); ferr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: transition to failed-A for schema retry failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", ferr.Error()))
-		return false
-	}
-	if _, rerr := s.cfg.RunRepo.RetryStage(r.Context(), stageID, run.StageStatePending); rerr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: re-open stage to pending for schema retry failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", rerr.Error()))
-		return false
-	}
-
-	// Drive the orchestrator to re-dispatch the now-pending plan stage.
-	// Best-effort: a failure here logs but still returns true — the stage
-	// is re-opened and the audit entry recorded, so an operator (or a
-	// fresh fishhawk_run_stage) can re-drive it.
-	if _, aerr := s.cfg.Orchestrator.Advance(r.Context(), runID); aerr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: orchestrator advance after schema retry re-open failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", aerr.Error()))
 	}
 
 	s.cfg.Logger.LogAttrs(r.Context(), slog.LevelInfo,
@@ -1401,8 +1422,8 @@ func (s *Server) trySchemaRetry(r *http.Request, runID, stageID uuid.UUID, repor
 // Preconditions (any false → return false → fall through):
 //   - Orchestrator and AuditRepo are wired (needed to re-dispatch and to
 //     record/count the budget).
-//   - consumeRetryBudget GRANTS the refusal (below-budget count → committed
-//     entry). It declines — and this call returns false — on exhaustion OR any
+//   - reopenPlanStageUnderBudget GRANTS the refusal (below-budget count →
+//     committed entry and reopened stage). It declines — and this call returns false — on exhaustion OR any
 //     failure (an unreadable/unwritable budget is an unbounded one, so it fails
 //     CLOSED rather than granting a refusal on every corrective ship).
 //
@@ -1415,11 +1436,10 @@ func (s *Server) trySchemaRetry(r *http.Request, runID, stageID uuid.UUID, repor
 // note: there is no over-consumption window to bound, and no index over the
 // append-only chain (which cannot be de-duplicated without breaking it).
 //
-// On a granted refusal, in order (consume-first, so the retry intent is
-// durable even if a later step fails):
-//  1. consumeRetryBudget has already committed the chained plan_scope_retry
-//     entry carrying run_id, stage_id, attempt, undeclared_removals, and
-//     required_scope_files — the base-scoped union MINUS the declared removals,
+// On a granted refusal, in order (reopenPlanStageUnderBudget; steps 1 and 2 are
+// one transaction on the postgres repository):
+//  1. The chained plan_scope_retry entry carrying run_id, stage_id, attempt,
+//     undeclared_removals, and required_scope_files — the base-scoped union MINUS the declared removals,
 //     i.e. the exact enumerated set the corrected plan must cover. This entry
 //     is BOTH the budget counter and the feedback source loadScopeCarryForward
 //     reads back into the re-dispatched plan prompt.
@@ -1428,17 +1448,15 @@ func (s *Server) trySchemaRetry(r *http.Request, runID, stageID uuid.UUID, repor
 //     failed → pending and clears the transient failure metadata.
 //  3. Orchestrator.Advance re-dispatches.
 //
-// The per-step return contract mirrors trySchemaRetry's ACTUAL behaviour,
-// and each leg leaves a DIFFERENT observable state:
-//   - consumeRetryBudget decline → false. Nothing mutated (or, on an
-//     exhausted/over-consumed budget, no NEW entry); the caller's fall-through
-//     parks the stage at awaiting_approval with the evidence.
-//   - FailStage failure → false. The plan_scope_retry entry is already
-//     committed and the budget consumed, but the stage never left its state,
-//     so the fall-through still parks it at awaiting_approval.
-//   - RetryStage failure → false. The entry is committed AND the stage is
-//     left at failed (transient category A, operator-recoverable via
-//     retry_stage). It does NOT reach awaiting_approval.
+// The return contract mirrors trySchemaRetry's:
+//   - Budget spent, or a step of the transaction failed → false. Nothing
+//     changed, so the caller's fall-through parks the stage at
+//     awaiting_approval with the evidence. A repository without
+//     run.PinnedStageReopener (in-memory fakes) takes the steps one after the
+//     other: there a failed FailStage leaves the entry, and a failed RetryStage
+//     leaves the entry and a failed-A stage.
+//   - The stage is in another attempt → false. The upload was overtaken and
+//     does nothing further (planUploadOvertaken).
 //   - Advance failure → LOG AND RETURN TRUE. The stage is already re-opened
 //     to pending, so returning false would fall through to normal
 //     advancement holding a pending stage — the stranded state. The refusal
@@ -1446,11 +1464,8 @@ func (s *Server) trySchemaRetry(r *http.Request, runID, stageID uuid.UUID, repor
 //     is the normal case anyway (ADR-024: the operator re-drives with a
 //     fresh fishhawk_run_stage --stage plan).
 //
-// A racer that finds the stage already re-opened to pending is handled by
-// failStageCAS's bounded RE-ANCHOR loop (backend/internal/run/failure.go):
-// reanchorTarget re-anchors on any live, legally-failable Actual state, so it
-// re-fails and re-drives rather than erroring — the budget primitive, not the
-// stage CAS, is what bounds the refusal to one.
+// A racer that finds the stage already re-opened belongs to the attempt before
+// and is refused as superseded.
 func (s *Server) tryScopeRetry(r *http.Request, runID, stageID uuid.UUID, regression *ScopeRegressionPayload, base *plan.Plan) bool {
 	if s.cfg.Orchestrator == nil || s.cfg.AuditRepo == nil {
 		return false
@@ -1486,15 +1501,6 @@ func (s *Server) tryScopeRetry(r *http.Request, runID, stageID uuid.UUID, regres
 			"required_scope_files": required,
 		})
 	}
-	granted, attempt := s.consumeRetryBudget(r.Context(), runID, stageID, categoryPlanScopeRetry, maxPlanScopeRetries, stamp)
-	if !granted {
-		// Budget exhausted, or the check-and-consume failed. Without a bounded
-		// and steerable budget entry the refusal is neither — fall through to
-		// the prior park-with-evidence (the revise handler refunds the pass).
-		// A refusal must never become a new way to lose a plan.
-		return false
-	}
-
 	// Re-open: running/dispatched → failed (transient A) → pending. The
 	// recorded reason names the dropped paths and is CAPPED at
 	// maxSchemaValidationErrorBytes, exactly as the sibling schema-retry path
@@ -1506,35 +1512,12 @@ func (s *Server) tryScopeRetry(r *http.Request, runID, stageID uuid.UUID, regres
 	if len(reason) > maxSchemaValidationErrorBytes {
 		reason = reason[:maxSchemaValidationErrorBytes] + "...[truncated]"
 	}
-	if _, ferr := run.FailStage(r.Context(), s.cfg.RunRepo, stageID, run.FailureA, reason); ferr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: transition to failed-A for scope retry failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", ferr.Error()))
+	granted, attempt := s.reopenPlanStageUnderBudget(r.Context(), runID, stageID, categoryPlanScopeRetry, maxPlanScopeRetries, reason, stamp)
+	if !granted {
+		// Budget exhausted, or the retry could not be completed: fall through to
+		// the prior park-with-evidence (the revise handler refunds the pass). A
+		// refusal must never become a new way to lose a plan.
 		return false
-	}
-	if _, rerr := s.cfg.RunRepo.RetryStage(r.Context(), stageID, run.StageStatePending); rerr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: re-open stage to pending for scope retry failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", rerr.Error()))
-		return false
-	}
-
-	// Drive the orchestrator to re-dispatch the now-pending plan stage.
-	// Best-effort: a failure here logs but still returns TRUE — the stage is
-	// re-opened and the entry recorded, so the refusal stands and an
-	// operator (or a fresh fishhawk_run_stage) can re-drive it. Returning
-	// false here would fall through to normal advancement holding a pending
-	// stage.
-	if _, aerr := s.cfg.Orchestrator.Advance(r.Context(), runID); aerr != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"plan upload: orchestrator advance after scope retry re-open failed",
-			slog.String("run_id", runID.String()),
-			slog.String("stage_id", stageID.String()),
-			slog.String("error", aerr.Error()))
 	}
 
 	s.cfg.Logger.LogAttrs(r.Context(), slog.LevelInfo,
@@ -1591,12 +1574,20 @@ func (s *Server) notifyPlanReadyIfReady(r *http.Request, runID uuid.UUID, stage 
 // never unwind the upload response. Returns the post-transition stage
 // (or the pre-transition stage on error) so the caller can pass the
 // settled state to notifyPlanReadyIfReady.
-func (s *Server) advancePlanStageTerminal(r *http.Request, runID uuid.UUID, stage *run.Stage) *run.Stage {
+//
+// The one exception is a stage that failed while the upload was processed: it
+// stays failed, the refusal is written to w and ok is false. The caller returns
+// without a further answer. See settlePlanStage.
+func (s *Server) advancePlanStageTerminal(w http.ResponseWriter, r *http.Request, runID uuid.UUID, stage *run.Stage) (settled *run.Stage, ok bool) {
 	terminal := run.StageStateAwaitingApproval
 	if !stage.RequiresApproval {
 		terminal = run.StageStateSucceeded
 	}
-	updated, err := s.cfg.RunRepo.TransitionStage(r.Context(), stage.ID, terminal, nil)
+	updated, err := s.settlePlanStage(r.Context(), stage.ID, terminal)
+	if errors.Is(err, errPlanStageFailed) {
+		s.writeUploadToFailedStage(w, r, stage)
+		return stage, false
+	}
 	if err != nil {
 		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
 			"plan upload: transition to terminal failed",
@@ -1604,7 +1595,7 @@ func (s *Server) advancePlanStageTerminal(r *http.Request, runID uuid.UUID, stag
 			slog.String("stage_id", stage.ID.String()),
 			slog.String("target", string(terminal)),
 			slog.String("error", err.Error()))
-		return stage
+		return stage, true
 	}
 
 	// Sticky status comment (E20.4 / #330): the plan stage just settled.
@@ -1622,7 +1613,7 @@ func (s *Server) advancePlanStageTerminal(r *http.Request, runID uuid.UUID, stag
 				slog.String("error", err.Error()))
 		}
 	}
-	return updated
+	return updated, true
 }
 
 // planResponse is the JSON returned to the runner on plan upload.
@@ -1957,7 +1948,6 @@ func (s *Server) dispatchPlanReviews(ctx context.Context, runID, stageID uuid.UU
 		s.emitPreRoundReviewFailed(ctx, runID, stageID, "plan_review_failed", authority, "", "build prompt failed: "+err.Error(), false)
 		return reviewDispatchOutcome{}
 	}
-	s.recordCrewMessagesDelivered(ctx, runID, stageID, run.StageTypeReview, "plan_review", crewDeliveries.Sequences)
 
 	// Reviewer personas (ADR-084 / E55.8 / #3753): the personas the reviewed
 	// plan stage attaches run as EXTRA invocations of this loop, each on its OWN
@@ -1996,6 +1986,14 @@ func (s *Server) dispatchPlanReviews(ctx context.Context, runID, stageID uuid.UU
 	// produces exactly one terminal entry (verdict, failed or skipped), so the
 	// round settles at this count.
 	s.emitReviewStarted(ctx, runID, stageID, "plan_review_started", authority, reviewersCfg.AgentCount()+len(personaInvs), personaNames(personaInvs), "", "", "", nil)
+	// The stage was reopened before the round started: no reviewer runs on a plan
+	// nobody decides on. Any other failure to write the entry does not stop the
+	// round.
+	if planUploadOvertaken(ctx, stageID) {
+		treeCleanup()
+		return reviewDispatchOutcome{}
+	}
+	s.recordCrewMessagesDelivered(ctx, runID, stageID, run.StageTypeReview, "plan_review", crewDeliveries.Sequences)
 
 	// invocations were resolved above (before the prompt build) so the grounding
 	// decision could key on the loop's capability set.
@@ -2034,7 +2032,8 @@ func (s *Server) dispatchPlanReviews(ctx context.Context, runID, stageID uuid.UU
 			defer treeCleanup()
 			// The outcome is discarded: an advisory round has no stage edge, and
 			// one shutdown stopped writes no terminal row, so the next boot owns it.
-			_ = s.runPlanReviewLoopOutcome(reviewCtx, runID, stageID, invocations, authority, promptText, authorModel, stageBudget, treeDir, round)
+			// Verdicts and costs stay recordable after the stage is reopened.
+			_ = s.runPlanReviewLoopOutcome(stagepin.Without(reviewCtx), runID, stageID, invocations, authority, promptText, authorModel, stageBudget, treeDir, round)
 		}()
 		return reviewDispatchOutcome{}
 	}
@@ -2344,14 +2343,14 @@ func (s *Server) emitReviewStarted(ctx context.Context, runID, stageID uuid.UUID
 	}
 	payload, _ := json.Marshal(started)
 	systemKind := audit.ActorKind("system")
-	entry, aerr := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+	entry, aerr := s.cfg.AuditRepo.AppendChained(ctx, forCurrentAttempt(ctx, audit.ChainAppendParams{
 		RunID:     runID,
 		StageID:   &stageID,
 		Timestamp: time.Now().UTC(),
 		Category:  category,
 		ActorKind: &systemKind,
 		Payload:   stampReviewedPlan(ctx, category, payload),
-	})
+	}))
 	if aerr != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "review: append "+category+" audit entry failed",
 			slog.String("run_id", runID.String()),
@@ -2423,7 +2422,7 @@ func (s *Server) emitPreRoundReviewFailed(ctx context.Context, runID, stageID uu
 		Reason: reason, ReviewerModel: model, Authority: authority, Timeout: timeout, NoRound: true})
 	p.Timestamp = time.Now().UTC()
 	p.Payload = stampReviewedPlan(ctx, category, p.Payload)
-	if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, p); aerr != nil {
+	if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, forCurrentAttempt(ctx, p)); aerr != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "review: append "+category+" audit entry failed",
 			slog.String("run_id", runID.String()),
 			slog.String("error", aerr.Error()),

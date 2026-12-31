@@ -13,9 +13,9 @@ import (
 
 const createArtifact = `-- name: CreateArtifact :one
 
-INSERT INTO artifacts (id, stage_id, kind, schema_version, content, content_hash)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, stage_id, kind, schema_version, content, content_hash, created_at
+INSERT INTO artifacts (id, stage_id, kind, schema_version, content, content_hash, execution)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, stage_id, kind, schema_version, content, content_hash, created_at, execution
 `
 
 type CreateArtifactParams struct {
@@ -25,6 +25,7 @@ type CreateArtifactParams struct {
 	SchemaVersion *string   `json:"schema_version"`
 	Content       []byte    `json:"content"`
 	ContentHash   string    `json:"content_hash"`
+	Execution     *int32    `json:"execution"`
 }
 
 // Artifact queries consumed by the postgres adapter for the
@@ -37,6 +38,7 @@ func (q *Queries) CreateArtifact(ctx context.Context, arg CreateArtifactParams) 
 		arg.SchemaVersion,
 		arg.Content,
 		arg.ContentHash,
+		arg.Execution,
 	)
 	var i Artifact
 	err := row.Scan(
@@ -47,12 +49,13 @@ func (q *Queries) CreateArtifact(ctx context.Context, arg CreateArtifactParams) 
 		&i.Content,
 		&i.ContentHash,
 		&i.CreatedAt,
+		&i.Execution,
 	)
 	return i, err
 }
 
 const getArtifact = `-- name: GetArtifact :one
-SELECT id, stage_id, kind, schema_version, content, content_hash, created_at FROM artifacts WHERE id = $1
+SELECT id, stage_id, kind, schema_version, content, content_hash, created_at, execution FROM artifacts WHERE id = $1
 `
 
 func (q *Queries) GetArtifact(ctx context.Context, id uuid.UUID) (Artifact, error) {
@@ -66,12 +69,13 @@ func (q *Queries) GetArtifact(ctx context.Context, id uuid.UUID) (Artifact, erro
 		&i.Content,
 		&i.ContentHash,
 		&i.CreatedAt,
+		&i.Execution,
 	)
 	return i, err
 }
 
 const getArtifactByHash = `-- name: GetArtifactByHash :one
-SELECT id, stage_id, kind, schema_version, content, content_hash, created_at FROM artifacts
+SELECT id, stage_id, kind, schema_version, content, content_hash, created_at, execution FROM artifacts
 WHERE stage_id = $1 AND content_hash = $2
 `
 
@@ -94,12 +98,44 @@ func (q *Queries) GetArtifactByHash(ctx context.Context, arg GetArtifactByHashPa
 		&i.Content,
 		&i.ContentHash,
 		&i.CreatedAt,
+		&i.Execution,
+	)
+	return i, err
+}
+
+const getPlanOfExecution = `-- name: GetPlanOfExecution :one
+SELECT id, stage_id, kind, schema_version, content, content_hash, created_at, execution FROM artifacts
+WHERE stage_id = $1 AND kind = 'plan' AND content_hash = $2 AND execution = $3
+ORDER BY created_at ASC, id ASC
+LIMIT 1
+`
+
+type GetPlanOfExecutionParams struct {
+	StageID     uuid.UUID `json:"stage_id"`
+	ContentHash string    `json:"content_hash"`
+	Execution   *int32    `json:"execution"`
+}
+
+// The plan with this content that one attempt of the stage stored. A plan from
+// an earlier attempt does not match, even when its bytes are the same.
+func (q *Queries) GetPlanOfExecution(ctx context.Context, arg GetPlanOfExecutionParams) (Artifact, error) {
+	row := q.db.QueryRow(ctx, getPlanOfExecution, arg.StageID, arg.ContentHash, arg.Execution)
+	var i Artifact
+	err := row.Scan(
+		&i.ID,
+		&i.StageID,
+		&i.Kind,
+		&i.SchemaVersion,
+		&i.Content,
+		&i.ContentHash,
+		&i.CreatedAt,
+		&i.Execution,
 	)
 	return i, err
 }
 
 const listArtifactsForStage = `-- name: ListArtifactsForStage :many
-SELECT id, stage_id, kind, schema_version, content, content_hash, created_at FROM artifacts
+SELECT id, stage_id, kind, schema_version, content, content_hash, created_at, execution FROM artifacts
 WHERE stage_id = $1
 ORDER BY created_at ASC, id ASC
 `
@@ -121,6 +157,7 @@ func (q *Queries) ListArtifactsForStage(ctx context.Context, stageID uuid.UUID) 
 			&i.Content,
 			&i.ContentHash,
 			&i.CreatedAt,
+			&i.Execution,
 		); err != nil {
 			return nil, err
 		}

@@ -1382,6 +1382,33 @@ The SDK-independent REST analogue of the scope-amendment `?wait` long-poll, appl
 - **Why the category is reused.** `dispatch_reaper_failed` with category C is what the fix-up delivered-nothing refund (#1957) and its mcpserver `review_action_hint` mirror union on; a new category would be invisible to both.
 - **Wire contract.** `reapFailureRequest` ↔ the runner's `upload.reapFailureRequestBody` is the `reap_failure_request` `ModeExact` pair in `backend/internal/wirecontract` (tag parity holds across the `json.RawMessage`/`string` type asymmetry), and the shared golden `testdata/wire/reap_failure_self_report.json` is read by the prompt-envelope test, the end-to-end handler test and the runner's client test.
 
+## Attempts of a plan stage (`plan_execution.go`)
+
+Every plan upload, prompt request and failure report is about one attempt of a stage, `stages.execution`
+(`run/README.md` § "Stage attempts"). It counts only while the stage is in that attempt.
+
+| Request | Names the attempt with | Without it |
+|---|---|---|
+| plan upload | `X-Fishhawk-Stage-Execution`: the prompt's `stage_execution` | accepted in the first attempt, then 409 `stage_attempt_required` |
+| prompt | the same header: the number of the host's admission, `manual`, or `unknown` | plan stages: as above. Other stages: accepted |
+| `reap-failure` | `expected_execution`: the number of the host's admission | plan stages, unless `expected_state` is sent: as above. Other stages: accepted |
+
+A number that is not the stage's current attempt is 409 `stage_attempt_superseded`. A refused request does not change the current attempt; what it had stored before the stage was reopened stays with the earlier one.
+
+- **The control is the comparison under the stage lock**, in every write; the check at the start of the request is the
+  fast path. The uploads' branches log a failed transition and go on, so `attemptWriter` replaces their answer with the
+  refusal once a write was refused.
+- **A refused upload leaves a `plan_upload_refused` entry** with its hash and size, never its text.
+- **A plan belongs to its attempt** (`artifacts.execution`). The same bytes in the same attempt return the stored plan;
+  in a new attempt they are stored again, with their own id and review round.
+- **Automatic retries** (`plan_schema_retry`, `plan_scope_retry`, `plan_generated_surface_retry`) spend their entry and
+  reopen the stage in one transaction (`reopenPlanStageUnderBudget`).
+- **A stage whose runner was refused stays `dispatched`** until its host reports the exit. A host that names no attempt
+  cannot, so clear it with `fishhawk_reap_stage`.
+- **Not signed.** The header protects an attempt from a runner that comes back late, not from a holder of the run's key.
+
+Tests: `plan_upload_attempt_pg_test.go`.
+
 ## Reap-path fix-up recovery (`reap_failure.go`, [#4856](https://github.com/kuhlman-labs/fishhawk/issues/4856))
 
 The #788 fix-up recovery (`fixup.go::maybeRecoverFixupFailure`) had two callers: the trace path (`trace.go::advanceAfterFailure`) and the PR-failure path (`pullrequest.go`). A fix-up re-dispatch that died before it uploaded anything reached neither. The runner's pre-agent `fixup_base_mismatch` exit is one such death. It lands on the reap-failure endpoint, which failed the stage and called `Orchestrator.Advance`, so the intact original work and its review gate were lost to an optional fix-up. `handleReapStageFailure` is now the third caller, through `maybeRecoverReapedFixupFailure`.
