@@ -2,19 +2,35 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/anthropic"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/antigravity"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/claudecode"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/codex"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/version"
 )
 
@@ -82,15 +98,30 @@ func TestRun_AccountInstallationDispatch(t *testing.T) {
 			}
 		})
 	}
+	for _, verb := range []string{"invite", "list", "bind", "revoke"} {
+		t.Run("member/"+verb, func(t *testing.T) {
+			var out strings.Builder
+			code := run([]string{"member", verb, "--help"}, &out)
+			memberCheck(t, "help exit", code, exitUsage)
+			banner, _, _ := strings.Cut(out.String(), "\n")
+			memberCheck(t, "help banner", banner, "Usage of fishhawkd member "+verb+":")
+		})
+	}
 }
 
 // TestPrintUsage_NamesNewSubcommands pins the advertised operational commands.
 func TestPrintUsage_NamesNewSubcommands(t *testing.T) {
 	var out strings.Builder
 	printUsage(&out)
-	for _, want := range []string{"account create", "account list", "installation register", "installation list", "member invite", "member list", "oauth client register", "oauth client list", "oauth client remove", "decision-index backfill", "decision-index check", "approver-members", "reconcile-orphan-children", "sweep-stale-runs", "repo backfill", "ops-probe"} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("printUsage output missing %q (keep backend/cmd/fishhawkd/README.md in sync):\n%s", want, out.String())
+	for _, want := range []string{
+		"account create", "account list", "installation register", "installation list",
+		"member invite", "member list", "member bind", "member revoke",
+		"oauth client register", "oauth client list", "oauth client remove",
+		"decision-index backfill", "decision-index check", "approver-members",
+		"reconcile-orphan-children", "sweep-stale-runs", "repo backfill", "ops-probe",
+	} {
+		if !strings.Contains(out.String(), "\n  "+want+" ") {
+			t.Errorf("printUsage output missing %q (check backend/cmd/fishhawkd/README.md, backend/internal/account/README.md, docs/deploy/self-hosted.md and docs/ARCHITECTURE.md):\n%s", want, out.String())
 		}
 	}
 }
@@ -590,4 +621,650 @@ func TestRun_TokenIssueMalformedOperatorAgentSubject(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Use a separate pool to observe committed state after the command returns.
+func memberDB(t *testing.T) memberCLI {
+	t.Helper()
+	db := pgtest.NewURL(t)
+	pool, err := pgxpool.New(t.Context(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return memberCLI{db, pool}
+}
+
+func (c memberCLI) read(t *testing.T, query string, args ...any) string {
+	t.Helper()
+	var result string
+	if err := c.pool.QueryRow(t.Context(), query, args...).Scan(&result); err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func memberCheck[T comparable](t *testing.T, what string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s = %v, want %v", what, got, want)
+	}
+}
+
+func TestMemberMigrationCLI(t *testing.T) {
+	// The filename suffix identifies this boundary even after a later
+	// migration lands. Take the predecessor from the same ordered inventory.
+	files := postgres.Migrations()
+	names, err := fs.Glob(files, "*.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	match, err := fs.Glob(files, "*_account_member_forge_identity.up.sql")
+	if err != nil || len(match) != 1 {
+		t.Fatalf("grant migration = %v, %v", match, err)
+	}
+	i := slices.Index(names, match[0])
+	if i < 1 {
+		t.Fatal("missing grant migration predecessor")
+	}
+	version := func(name string) (v uint) {
+		if _, err := fmt.Sscanf(name, "%d_", &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	target, previous := version(match[0]), version(names[i-1])
+	for _, tc := range []struct{ name, seed, reason string }{
+		{"clean", "", ""},
+		{"bind-only", "UPDATE account_members SET forge_host='github.com', forge_user_id=42", "bound account members exist"},
+		{"revoke-only", "UPDATE account_members SET revoked_at=now()", "revoked account members exist"},
+		{"link-only", "UPDATE sessions SET admitted_grant_id=(SELECT id FROM account_members)", "session admission links exist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := memberDB(t)
+			for {
+				v, dirty, err := postgres.MigrateVersion(c.db)
+				if err != nil || dirty || v < target {
+					t.Fatalf("locating migration %d: version %d, dirty %t, err %v", target, v, dirty, err)
+				}
+				if v == target {
+					break
+				}
+				if err := postgres.MigrateDown(c.db); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.exec(t, `INSERT INTO accounts(id,account_key) VALUES(gen_random_uuid(),'acme');
+				INSERT INTO account_members(id,account_id,provider,member_ref,role,origin)
+				SELECT gen_random_uuid(),id,'github','alice','admin','invited' FROM accounts;
+				INSERT INTO users(id,github_user_id,github_login,name) VALUES(gen_random_uuid(),42,'alice','Alice');
+				INSERT INTO sessions(id,user_id,account_id,token_hash,sliding_expires_at,absolute_expires_at,forge_subject,forge_host,forge_user_id)
+				SELECT gen_random_uuid(),u.id,a.id,'legacy',now(),now(),'github:alice','github.com',42 FROM users u CROSS JOIN accounts a`)
+			blocked := tc.seed != ""
+			rows := "SELECT jsonb_build_array(to_jsonb(m),to_jsonb(s))::text FROM account_members m CROSS JOIN sessions s"
+			if blocked {
+				c.exec(t, tc.seed)
+			} else {
+				rows = `SELECT jsonb_build_array(to_jsonb(m)-ARRAY['forge_host','forge_user_id','revoked_at','retired_member_ref','grant_revision'],
+					to_jsonb(s)-'admitted_grant_id')::text FROM account_members m CROSS JOIN sessions s`
+			}
+			before := c.read(t, rows)
+			defer slog.SetDefault(slog.Default())
+			var log strings.Builder
+			code := run([]string{"migrate", "down", "--db", c.db}, &log)
+			var record struct{ Msg, Error string }
+			if err := json.Unmarshal([]byte(log.String()), &record); err != nil {
+				t.Fatalf("migration log %q: %v", log.String(), err)
+			}
+			wantColumns := "0"
+			if blocked {
+				wantColumns = "6"
+				memberCheck(t, "exit", code, exitFailure)
+				memberCheck(t, "message", record.Msg, "migrate down failed")
+				// The driver echoes the whole SQL file, including every RAISE.
+				// Match the actual exception, not a string in the echoed SQL.
+				reason := fmt.Sprintf("%04d down: %s", target, tc.reason)
+				memberCheck(t, "expected "+reason+" in "+record.Error, strings.Contains(record.Error, "ERROR: "+reason), true)
+			} else {
+				memberCheck(t, "exit", code, exitOK)
+				memberCheck(t, "message", record.Msg, "migrate down complete")
+			}
+			v, dirty, err := postgres.MigrateVersion(c.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			memberCheck(t, "journal version", v, previous)
+			memberCheck(t, "dirty journal", dirty, blocked)
+			memberCheck(t, "migration columns", c.read(t, `SELECT count(*)::text FROM information_schema.columns
+				WHERE table_schema='public' AND ((table_name='account_members' AND column_name IN
+				('forge_host','forge_user_id','revoked_at','retired_member_ref','grant_revision'))
+				OR (table_name='sessions' AND column_name='admitted_grant_id'))`), wantColumns)
+			memberCheck(t, "preserved grant and session", c.read(t, rows), before)
+		})
+	}
+}
+
+// Each case has a fresh migrated database. Keep the CLI, HTTP server and
+// observation pool independent so a test never reads uncommitted writes.
+type memberBrowser struct {
+	memberCLI
+	t                                *testing.T
+	provider, grain, host, accountID string
+	handler                          http.Handler
+	log                              strings.Builder
+	lists                            atomic.Int32
+	tokens                           string
+}
+
+func newMemberBrowser(t *testing.T, provider string, unsupported bool) *memberBrowser {
+	t.Helper()
+	memberEnvironment(t)
+	b := &memberBrowser{memberCLI: memberDB(t), t: t, provider: provider, grain: "organization", accountID: uuid.NewString()}
+	pool, err := pgxpool.New(t.Context(), b.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	start := httptest.NewTLSServer
+	if unsupported {
+		start = httptest.NewServer // a coherent, non-HTTPS self-managed forge
+	}
+	forge := start(http.HandlerFunc(b.forge))
+	t.Cleanup(forge.Close)
+	b.host = forge.Listener.Addr().String()
+	transport := auth.WithOAuthTransport(forge.Client().Transport)
+	q := accountdb.New(pool)
+	cfg := server.Config{
+		Logger:                 slog.New(slog.NewJSONHandler(&b.log, nil)),
+		AuthRepo:               auth.NewPostgresRepository(pool),
+		AccountRoles:           account.NewStore(q),
+		AuthRedirectAfterLogin: "/app",
+	}
+	var lister auth.ForgeMembershipLister
+	if provider == "gitlab" {
+		b.grain = "group"
+		t.Setenv("FISHHAWKD_GITLAB_BASE_URL", forge.URL)
+		cfg.GitLabOAuth = auth.NewGitLabOAuth(forge.URL, "client", "secret", "", auth.GitLabOAuthURLs{}, transport)
+		lister = auth.NewGitLabMembershipLister(forge.URL, transport)
+	} else {
+		urls := auth.OAuthURLs{
+			AuthorizeURL: forge.URL + "/authorize", TokenURL: forge.URL + "/oauth/token",
+			UserURL: forge.URL + "/user", OrgsURL: forge.URL + "/orgs",
+		}
+		t.Setenv("FISHHAWKD_OAUTH_AUTHORIZE_URL", urls.AuthorizeURL)
+		t.Setenv("FISHHAWKD_OAUTH_TOKEN_URL", urls.TokenURL)
+		t.Setenv("FISHHAWKD_OAUTH_USER_URL", urls.UserURL)
+		t.Setenv("FISHHAWKD_OAUTH_ORGS_URL", urls.OrgsURL)
+		cfg.GitHubOAuth = auth.NewGitHubOAuth("client", "secret", "", urls, transport)
+		lister = cfg.GitHubOAuth
+	}
+	cfg.AuthMembership = auth.NewMembershipResolver(auth.NewAccountMembershipStore(q), map[string]auth.ForgeMembershipLister{provider: lister})
+	cfg.SingleTenantProfile = account.SingleTenantConfig{Provider: provider, AccountKey: "acme", Granularity: b.grain, AutoJoinRole: "member"}
+	b.handler = server.New(cfg).Handler()
+	b.exec(t, `INSERT INTO accounts(id,provider,account_key,granularity,auto_join_role)
+		VALUES ($1,$2,'acme',$3,'member'),(gen_random_uuid(),$2,'other',$3,NULL)`, b.accountID, provider, b.grain)
+	b.seedTokens()
+	return b
+}
+
+// The exchanged code selects the profile without mutable shared state.
+// The redirect lands on a successful profile on this same server.
+func (b *memberBrowser) forge(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	switch r.URL.Path {
+	case "/oauth/token":
+		fmt.Fprintf(w, `{"access_token":%q}`, r.FormValue("code"))
+	case "/user", "/api/v4/user", "/redirected":
+		if token == "redirect" && r.URL.Path != "/redirected" {
+			http.Redirect(w, r, "/redirected", http.StatusFound)
+			return
+		}
+		login, id := "alice", 42
+		switch token {
+		case "renamed":
+			login = "alicia"
+		case "replacement":
+			id = 43
+		}
+		fmt.Fprintf(w, `{"id":%d,"login":%q,"username":%q}`, id, login, login)
+	case "/orgs", "/api/v4/groups":
+		b.lists.Add(1)
+		fmt.Fprint(w, `[{"login":"acme","full_path":"acme"}]`)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (b *memberBrowser) command(verb, flags string, want int) string {
+	b.t.Helper()
+	args := []string{"member", verb, "--db", b.db, "--provider", b.provider, "--account-key", "acme"}
+	var log strings.Builder
+	var code int
+	out := captureStdout(b.t, func() { code = run(append(args, strings.Fields(flags)...), &log) })
+	memberCheck(b.t, verb+" exit ("+log.String()+")", code, want)
+	memberCheck(b.t, "API and OAuth tokens after "+verb, b.read(b.t, memberTokens), b.tokens)
+	if want != exitOK {
+		memberCheck(b.t, "failed command stdout", out, "")
+		return log.String()
+	}
+	memberCheck(b.t, verb+" stderr", log.String(), "")
+	out = strings.TrimSpace(out)
+	if verb == "list" {
+		// Check the warning separately so a copy edit can preserve its meaning.
+		lines := strings.Split(out, "\n")
+		for i, line := range lines {
+			if prefix, warning, found := strings.Cut(line, " unbound"); found {
+				for _, phrase := range []string{"ineligible for ratification", "login reuse"} {
+					memberCheck(b.t, "missing "+phrase+" in "+warning, strings.Contains(warning, phrase), true)
+				}
+				lines[i] = prefix + " unbound"
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
+	return out
+}
+
+func (b *memberBrowser) list() string {
+	b.t.Helper()
+	return b.command("list", "", exitOK)
+}
+
+func (b *memberBrowser) proof(id int) string {
+	return fmt.Sprintf("--forge-host %s --forge-user-id %d", b.host, id)
+}
+
+// Always take the complete current selection from a fresh printed inventory.
+// An invitation without a selection is create-only.
+func (b *memberBrowser) change(verb, flags string, ended int) {
+	b.t.Helper()
+	out := b.command(verb, b.selection(verb)+" "+flags, exitOK)
+	first, _, _ := strings.Cut(out, "\n")
+	memberCheck(b.t, first, strings.HasSuffix(first, fmt.Sprintf(" ended_sessions=%d", ended)), true)
+}
+
+func (b *memberBrowser) selection(verb string) string {
+	b.t.Helper()
+	roster := b.list()
+	if verb == "invite" {
+		memberCheck(b.t, "before invitation", roster, "no members granted")
+		return "--member-ref alice"
+	}
+	for line := range strings.Lines(roster) {
+		var id, ref string
+		var rev int
+		if _, err := fmt.Sscanf(line, "id=%s revision=%d account_key=acme provider="+b.provider+" member_ref=%s", &id, &rev, &ref); err != nil {
+			b.t.Fatalf("select current grant from %q: %v", line, err)
+		}
+		if ref == "alice" || ref == "alicia" {
+			return fmt.Sprintf("--member-ref %s --grant-id %s --revision %d", ref, id, rev)
+		}
+	}
+	b.t.Fatalf("missing current member in %q", roster)
+	return ""
+}
+
+func (b *memberBrowser) grantID() string {
+	b.t.Helper()
+	return b.read(b.t, "SELECT id::text FROM account_members WHERE account_id=$1 AND member_ref IN ('alice','alicia')", b.accountID)
+}
+
+func (b *memberBrowser) row(id string, rev int, details string, holder int) string {
+	binding := "unbound"
+	if holder != 0 {
+		binding = fmt.Sprintf("forge_host=%s forge_user_id=%d", b.host, holder)
+	}
+	return fmt.Sprintf("id=%s revision=%d account_key=acme provider=%s %s %s", id, rev, b.provider, details, binding)
+}
+
+func (b *memberBrowser) callback(code string) *httptest.ResponseRecorder {
+	b.t.Helper()
+	b.log.Reset()
+	req := httptest.NewRequest(http.MethodGet, "/v0/auth/"+b.provider+"/callback?code="+code+"&state=valid", nil)
+	req.AddCookie(&http.Cookie{Name: auth.StateCookieName, Value: "valid"})
+	w := httptest.NewRecorder()
+	b.handler.ServeHTTP(w, req)
+	memberCheck(b.t, "callback status ("+w.Body.String()+")", w.Code, http.StatusFound)
+	return w
+}
+
+func (b *memberBrowser) me(cookie string, status int) {
+	b.t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v0/auth/me", nil)
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookie})
+	w := httptest.NewRecorder()
+	b.handler.ServeHTTP(w, req)
+	memberCheck(b.t, "GET /v0/auth/me ("+w.Body.String()+")", w.Code, status)
+	if status == http.StatusUnauthorized {
+		memberCheck(b.t, "auth_required", strings.Contains(w.Body.String(), `"auth_required"`), true)
+		return
+	}
+	var me struct {
+		ID        string
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &me); err != nil {
+		b.t.Fatal(err)
+	}
+	hash, err := auth.HashPlaintext(cookie)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	want := b.read(b.t, "SELECT user_id::text || '/' || account_id::text FROM sessions WHERE token_hash=$1", hash)
+	memberCheck(b.t, "authenticated user and workspace", me.ID+"/"+me.AccountID, want)
+}
+
+func (b *memberBrowser) login(code string) string {
+	b.t.Helper()
+	w := b.callback(code)
+	memberCheck(b.t, "successful redirect", w.Header().Get("Location"), "/app")
+	cookies := map[string]string{}
+	for _, c := range w.Result().Cookies() {
+		cookies[c.Name] = c.Value
+	}
+	memberCheck(b.t, "CSRF cookie", cookies[server.CSRFCookieName] != "", true)
+	token := cookies[auth.SessionCookieName]
+	hash, err := auth.HashPlaintext(token)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	memberCheck(b.t, "session admission", b.read(b.t, `SELECT admitted_grant_id::text FROM sessions
+		WHERE token_hash=$1 AND account_id=$2`, hash, b.accountID), b.grantID())
+	b.me(token, http.StatusOK)
+	return token
+}
+
+const memberState = `SELECT jsonb_build_array(
+	(SELECT jsonb_agg(m ORDER BY id) FROM account_members m),
+	(SELECT jsonb_agg(u ORDER BY id) FROM users u),
+	(SELECT jsonb_agg(s ORDER BY id) FROM sessions s))::text`
+
+func (b *memberBrowser) deny(code string) {
+	b.t.Helper()
+	before, roster, calls := b.read(b.t, memberState), b.list(), b.lists.Load()
+	w := b.callback(code)
+	memberCheck(b.t, "denial", w.Header().Get("Location"), "/access-denied?reason=no_admitting_account")
+	for _, c := range w.Result().Cookies() {
+		memberCheck(b.t, "denial set "+c.Name, c.Name == auth.SessionCookieName || c.Name == server.CSRFCookieName, false)
+	}
+	memberCheck(b.t, "live membership list calls", b.lists.Load()-calls, 1)
+	memberCheck(b.t, "grants, users and sessions after denial", b.read(b.t, memberState), before)
+	memberCheck(b.t, "roster after denial", b.list(), roster)
+	var denied bool
+	for line := range strings.Lines(b.log.String()) {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			b.t.Fatal(err)
+		}
+		if record["msg"] == "oauth sign-in denied: no admitting account" {
+			denied = true
+			for key, want := range map[string]string{
+				"provider": b.provider, "login": "alice", "configured_provider": b.provider,
+				"configured_account_key": "acme", "configured_granularity": b.grain,
+			} {
+				memberCheck(b.t, "denial log "+key, record[key], any(want))
+			}
+		}
+	}
+	memberCheck(b.t, "denial log in "+b.log.String(), denied, true)
+}
+
+func (b *memberBrowser) legacy(origin string) string {
+	b.t.Helper()
+	id := uuid.NewString()
+	b.exec(b.t, `INSERT INTO account_members(id,account_id,provider,member_ref,role,origin)
+		VALUES ($1,$2,$3,'alice','admin',$4)`, id, b.accountID, b.provider, origin)
+	return id
+}
+
+// Construct historical sessions directly, including combinations a fresh
+// callback would refuse. Prove each cookie works before changing its grant.
+func (b *memberBrowser) live(accountKey, grant, host string, id int) string {
+	b.t.Helper()
+	token := auth.SessionTokenPrefix + uuid.NewString()
+	hash, err := auth.HashPlaintext(token)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	b.exec(b.t, `INSERT INTO users(id,provider,github_user_id,github_login,name)
+		VALUES(gen_random_uuid(),$1,$2,'alice','Alice') ON CONFLICT (provider,github_user_id) DO NOTHING`, b.provider, id)
+	b.exec(b.t, `INSERT INTO sessions(id,user_id,account_id,token_hash,sliding_expires_at,absolute_expires_at,
+			admitted_grant_id,forge_subject,forge_host,forge_user_id)
+		SELECT gen_random_uuid(),u.id,a.id,$1,now()+interval '1 day',now()+interval '7 days',
+			NULLIF($2,'')::uuid,CASE WHEN $3<>'' THEN u.provider||':alice' END,NULLIF($3,''),
+			CASE WHEN $3<>'' THEN u.github_user_id END
+		FROM users u JOIN accounts a ON a.provider=u.provider
+		WHERE a.account_key=$4 AND u.provider=$5 AND u.github_user_id=$6`, hash, grant, host, accountKey, b.provider, id)
+	b.me(token, http.StatusOK)
+	return token
+}
+
+func TestMemberCommandBrowserAccess(t *testing.T) {
+	for _, provider := range []string{"github", "gitlab"} {
+		t.Run(provider, func(t *testing.T) {
+			testMemberBrowser(t, provider)
+		})
+	}
+}
+
+func testMemberBrowser(t *testing.T, provider string) {
+	const invited = "member_ref=alice role=admin origin=invited status=active"
+	const automatic = "member_ref=alice role=member origin=auto_join status=active"
+	t.Run("roster", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		id := b.legacy("invited")
+		want := b.row(id, 1, invited, 0)
+		memberCheck(t, "legacy grant", b.list(), want)
+		memberCheck(t, "exact list", b.command("list", b.selection("list"), exitOK), want)
+		b.login("alice")
+		memberCheck(t, "no implicit enrollment", b.list(), want)
+	})
+	t.Run("first-auto", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		memberCheck(t, "before mint", b.list(), "no members granted")
+		b.login("alice")
+		memberCheck(t, "live list", b.lists.Load(), 1)
+		want := b.row(b.grantID(), 1, automatic, 42)
+		memberCheck(t, "first grant", b.list(), want)
+		b.login("alice")
+		memberCheck(t, "repeat sign-in", b.list(), want)
+	})
+	t.Run("unbound-redirect", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		memberCheck(t, "before redirect", b.list(), "no members granted")
+		b.deny("redirect")
+		id := b.legacy("auto_join")
+		want := b.row(id, 1, "member_ref=alice role=admin origin=auto_join status=active", 0)
+		memberCheck(t, "before legacy redirect", b.list(), want)
+		b.login("redirect")
+		memberCheck(t, "no upgrade", b.list(), want)
+		b.change("revoke", "--acknowledge-login-only", 1)
+		b.deny("redirect")
+	})
+	t.Run("unsupported-auto", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, true)
+		b.login("alice")
+		memberCheck(t, "unsupported mint", b.list(), b.row(b.grantID(), 1, automatic, 0))
+	})
+	t.Run("unsupported-invite", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, true)
+		b.change("invite", "--unbound --role admin", 0)
+		b.login("alice")
+		memberCheck(t, "unsupported invitation", b.list(), b.row(b.grantID(), 1, invited, 0))
+		memberCheck(t, "invited list calls", b.lists.Load(), 0)
+	})
+	t.Run("bad-config", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		t.Setenv("FISHHAWKD_GITLAB_BASE_URL", "")
+		t.Setenv("FISHHAWKD_OAUTH_USER_URL", "://malformed")
+		log := b.command("invite", b.selection("invite")+" --unbound", exitUsage)
+		memberCheck(t, log, strings.Contains(log, "invalid "+provider+" web OAuth configuration"), true)
+		memberCheck(t, "incomplete configuration", b.list(), "no members granted")
+	})
+	t.Run("invite-bind", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		id := b.legacy("invited")
+		old := b.login("alice")
+		conflict := b.login("replacement")
+		legacy := b.live("acme", "", "", 42)
+		b.change("bind", b.proof(42), 1)
+		memberCheck(t, "enrolled", b.list(), b.row(id, 2, invited, 42))
+		b.me(conflict, 401)
+		b.me(old, 200)
+		b.me(legacy, 200)
+		fresh := b.login("alice")
+		b.change("revoke", "", 3)
+		b.me(fresh, 401)
+		b.me(old, 401)
+		b.me(legacy, 401)
+	})
+	t.Run("rename-renew", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		b.change("invite", b.proof(42)+" --role admin", 0)
+		id := b.grantID()
+		memberCheck(t, "invitation", b.list(), b.row(id, 1, invited, 42))
+		before := b.login("alice")
+		b.change("bind", b.proof(42)+" --new-member-ref alicia", 0)
+		const renamed = "member_ref=alicia role=admin origin=invited status=active"
+		memberCheck(t, "renamed", b.list(), b.row(id, 2, renamed, 42))
+		b.deny("alice")
+		after := b.login("renamed")
+		b.change("revoke", "", 2)
+		b.me(before, 401)
+		b.me(after, 401)
+		b.change("bind", b.proof(42)+" --renew", 0)
+		memberCheck(t, "renewed", b.list(), b.row(id, 4, renamed, 42))
+		b.login("renamed")
+		b.me(before, 401)
+	})
+	t.Run("revoke", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		// The same live membership and policy just minted this grant.
+		linked := b.login("alice")
+		id := b.grantID()
+		legacy := b.live("acme", "", "", 42)
+		conflict := b.live("acme", id, b.host, 43)
+		b.change("revoke", "", 3)
+		memberCheck(t, "revoked", b.list(), b.row(id, 2, "member_ref=alice role=member origin=auto_join status=revoked", 42))
+		b.me(linked, 401)
+		b.me(legacy, 401)
+		b.me(conflict, 401)
+		b.deny("alice")
+	})
+	t.Run("wrong-holder", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		b.change("invite", b.proof(42), 0)
+		old := b.login("alice")
+		b.deny("replacement")
+		b.me(old, 200)
+	})
+	t.Run("unbound-ack", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		id := b.legacy("invited")
+		linked := b.login("alice")
+		legacy := b.live("acme", "", "", 42)
+		sel := b.selection("revoke")
+		log := b.command("revoke", sel, exitUsage)
+		memberCheck(t, "missing acknowledgement", strings.Contains(log, "verify the holder or use --acknowledge-login-only"), true)
+		b.me(linked, 200)
+		b.change("revoke", "--acknowledge-login-only", 2)
+		memberCheck(t, "login-only removal", b.list(), b.row(id, 2, "member_ref=alice role=admin origin=invited status=revoked", 0))
+		b.me(linked, 401)
+		b.me(legacy, 401)
+		b.deny("alice")
+	})
+	t.Run("replace", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		b.change("invite", b.proof(42)+" --role admin", 0)
+		id := b.grantID()
+		old := b.login("alice")
+		b.change("revoke", "", 1)
+		b.me(old, 401)
+		// A second sweep must find both an unlinked old holder and a
+		// contradictory observation linked to the displaced grant.
+		late := b.live("acme", "", b.host, 42)
+		conflict := b.live("acme", id, b.host, 43)
+		other := b.live("acme", "", b.host, 43)
+		b.change("bind", "--replace "+b.proof(43), 2)
+		b.me(late, 401)
+		b.me(conflict, 401)
+		b.me(other, 200)
+		replacement := b.grantID()
+		memberCheck(t, "fresh UUID", replacement != id, true)
+		retired := b.row(id, 3, "retired_member_ref=alice role=admin origin=invited status=retired", 42)
+		current := b.row(replacement, 1, "member_ref=alice role=member origin=invited status=active", 43)
+		memberCheck(t, "replacement history", b.list(), retired+"\n"+current)
+		b.deny("alice")
+		b.login("replacement")
+		memberCheck(t, "persisted replacement role", b.read(t, "SELECT role FROM account_members WHERE id=$1", replacement), "member")
+	})
+	for _, verb := range []string{"revoke", "replace"} {
+		t.Run(verb+"-rollback", func(t *testing.T) {
+			b := newMemberBrowser(t, provider, false)
+			b.change("invite", b.proof(42), 0)
+			cookie := b.login("alice")
+			cmd, flags := "revoke", ""
+			if verb == "replace" {
+				b.change("revoke", "", 1)
+				cookie = b.live("acme", b.grantID(), b.host, 42)
+				cmd, flags = "bind", " --replace "+b.proof(43)
+			}
+			// Abort at commit, after the grant and session writes.
+			b.exec(t, `CREATE FUNCTION reject_change() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN RAISE EXCEPTION 'member commit blocked'; END $$;
+				CREATE CONSTRAINT TRIGGER reject_change AFTER UPDATE ON account_members
+				DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_change()`)
+			before := b.read(t, memberState)
+			log := b.command(cmd, b.selection(cmd)+flags, exitFailure)
+			memberCheck(t, "commit exception: "+log, strings.Contains(log, "member commit blocked"), true)
+			memberCheck(t, "rolled-back grants and sessions", b.read(t, memberState), before)
+			b.me(cookie, 200)
+		})
+	}
+	t.Run("other-account", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		here := b.login("alice")
+		away := b.live("other", "", b.host, 42)
+		b.change("revoke", "", 1)
+		b.me(here, 401)
+		b.me(away, 200)
+	})
+	t.Run("other-holder", func(t *testing.T) {
+		b := newMemberBrowser(t, provider, false)
+		here := b.login("alice")
+		differentID := b.live("acme", "", b.host, 43)
+		differentHost := b.live("acme", "", "other.example", 42)
+		otherID := uuid.NewString()
+		b.exec(t, `INSERT INTO account_members(id,account_id,provider,member_ref,origin)
+			VALUES($1,$2,$3,'bob','invited')`, otherID, b.accountID, provider)
+		differentGrant := b.live("acme", otherID, b.host, 42)
+		b.change("revoke", "", 1)
+		b.me(here, 401)
+		b.me(differentID, 200)
+		b.me(differentHost, 200)
+		b.me(differentGrant, 200)
+	})
+}
+
+const memberTokens = `SELECT jsonb_build_array(
+	(SELECT jsonb_agg(a ORDER BY id) FROM api_tokens a),
+	(SELECT jsonb_agg(a ORDER BY id) FROM oauth_access_tokens a),
+	(SELECT jsonb_agg(r ORDER BY id) FROM oauth_refresh_tokens r))::text`
+
+func (b *memberBrowser) seedTokens() {
+	b.t.Helper()
+	subject := b.provider + ":alice"
+	b.exec(b.t, `INSERT INTO api_tokens(id,subject,token_hash,account_id,forge_host,forge_user_id)
+		VALUES(gen_random_uuid(),$1,'workspace',$2,$3,42),(gen_random_uuid(),$1,'personal',NULL,NULL,NULL)`, subject, b.accountID, b.host)
+	b.exec(b.t, `WITH code AS (
+		INSERT INTO oauth_authorization_codes(id,code_hash,client_id,redirect_uri,code_challenge,code_challenge_method,subject,provider,expires_at)
+		VALUES(gen_random_uuid(),'code','client','https://example.test','challenge','S256',$1,$2,now()) RETURNING id
+	), access AS (
+		INSERT INTO oauth_access_tokens(id,token_hash,subject,provider,client_id,audience,authorization_code_id,expires_at)
+		SELECT gen_random_uuid(),'access',$1,$2,'client','aud',id,now()+interval '1 day' FROM code RETURNING id,authorization_code_id
+	)
+	INSERT INTO oauth_refresh_tokens(id,token_hash,subject,provider,client_id,audience,authorization_code_id,access_token_id,expires_at)
+	SELECT gen_random_uuid(),'refresh',$1,$2,'client','aud',authorization_code_id,id,now()+interval '1 day' FROM access`, subject, b.provider)
+	b.tokens = b.read(b.t, memberTokens)
 }
