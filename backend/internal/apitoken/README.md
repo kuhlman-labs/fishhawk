@@ -175,26 +175,43 @@ SELECT id, subject, provider, scopes, created_at, last_used_at
 
 ## Inventory: pre-existing untenanted tokens held by tenanted members
 
-Tokens minted through `POST /v0/tokens` before #4506 are untenanted whatever
-the caller's account. This change stamps newly minted rows only; it revokes
-and rewrites nothing. To list the active untenanted rows whose subject is a
-workspace member, for manual review (read-only):
+Before #4506, `POST /v0/tokens` minted untenanted tokens even for workspace
+members. After 0144 use this read-only inventory with full row visibility.
+It still selects only **unrevoked, accountless** API tokens with a grant
+candidate. A token can appear in multiple workspaces or beside both a current
+and a displaced login. Count distinct token IDs, and keep grant history
+separate from active grants.
 
 ```sql
 SELECT t.id, t.subject, t.auth_method, t.scopes, t.created_at, t.last_used_at,
-       m.account_id, m.role
+       t.provider, t.forge_host, t.forge_user_id,
+       m.account_id, m.id AS grant_id, m.role, m.member_ref, m.retired_member_ref,
+       CASE WHEN m.retired_member_ref IS NOT NULL THEN 'retired'
+            WHEN m.revoked_at IS NOT NULL THEN 'revoked'
+            ELSE 'active' END AS grant_status,
+       CASE WHEN t.forge_user_id IS NOT NULL AND m.forge_user_id IS NOT NULL
+            THEN 'immutable' ELSE 'login only - review' END AS match_basis
   FROM api_tokens t
-  JOIN account_members m ON t.subject = m.provider || ':' || m.member_ref
- WHERE t.account_id IS NULL
-   AND t.revoked_at IS NULL
- ORDER BY t.created_at;
+  JOIN account_members m ON
+       (t.provider = m.provider AND t.forge_host = m.forge_host
+        AND t.forge_user_id = m.forge_user_id)
+    OR ((t.forge_user_id IS NULL OR m.forge_user_id IS NULL)
+        AND t.subject = m.provider || ':' || coalesce(m.member_ref, m.retired_member_ref))
+ WHERE t.account_id IS NULL AND t.revoked_at IS NULL
+ ORDER BY t.created_at, t.id, m.account_id, m.id;
 ```
 
-- Caveat: the join assumes `account_members.member_ref` holds the login form
-  that `<provider>:<login>` session subjects use. A `member_ref` stored as a
-  numeric forge id does not match and its tokens are not listed.
-- A listed row is not necessarily wrong: an operator who is also a member may
-  hold an intentionally untenanted token (CLI bootstrap, OAuth login).
-- The query revokes nothing. Review the rows and revoke by hand
-  (`DELETE /v0/tokens/{token_id}` as the owner), then re-mint through
-  `POST /v0/tokens` from the member's tenanted session.
+- An immutable match follows provider, canonical host (including port) and
+  numeric ID across renames. Two different pinned holders never match by
+  login. A revoked or retired match records history only.
+- If either side lacks proof, even a single qualified login match is
+  ambiguous. Reuse can point to the wrong person. An old subject after a
+  rename can be missed entirely, as can a numeric `member_ref` where the
+  subject uses a login. Review prior subjects independently. Never infer a
+  binding or revoke from this report alone.
+- Operator bootstrap and device login tokens may intentionally be accountless.
+  For rotation, revoke each reviewed ID as its owner and reissue ordinary
+  workspace credentials through `POST /v0/tokens` from a tenanted session.
+  For removal, [remove operator repository permission first](../../../docs/deploy/self-hosted.md#removing-access),
+  then inventory account-bound and accountless API tokens (including dedicated
+  tokens) and OAuth server grants separately.
