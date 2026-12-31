@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -82,43 +83,71 @@ func grantEndpoint(provider, raw string) (host, origin string, err error) {
 	return host, scheme + "://" + authority, err
 }
 
-// A nonempty host with eligible=false means the configuration cannot supply
-// proof. Empty means invalid or uncertain. Never use an ineligible host as
-// evidence. Only the API may use the public api.github.com alias.
-// An offline caller can also check the configured list for residency.
-func (e OAuthExchange) sessionHost(client *http.Client, user string, lists ...string) (host string, eligible bool) {
-	if client != e.client {
-		return "", false
+// sessionHost reports profile evidence independently of list eligibility.
+func (e OAuthExchange) sessionHost(client *http.Client, user string) (string, bool) {
+	host, supported, _ := e.grantAuthority(client, user)
+	return host, supported
+}
+
+// Public GitHub has distinct OAuth and API origins. A near miss is a
+// configuration error, not a self-managed deployment without proof.
+func publicMismatch(origin, want string) bool {
+	_, authority, _ := strings.Cut(origin, "://")
+	dns, _, _ := strings.Cut(authority, ":")
+	switch strings.TrimSuffix(dns, ".") {
+	case "github.com", "api.github.com":
+		return origin != want
+	}
+	return false
+}
+
+// A nonempty host with supported=false permits only unbound grants. A list
+// error bars creation but leaves a valid profile observation intact.
+func (e OAuthExchange) grantAuthority(client *http.Client, user string, lists ...string) (host string, supported bool, err error) {
+	if client != e.client || e.provider != identity.ProviderGitHub && e.provider != identity.ProviderGitLab {
+		return "", false, identity.ErrUnsafeBase
 	}
 	_, issuer, authErr := grantEndpoint(e.provider, e.authorizeURL)
 	_, token, tokenErr := grantEndpoint(e.provider, e.tokenURL)
-	if authErr != nil || tokenErr != nil {
-		return "", false
+	host, api, apiErr := grantEndpoint(e.provider, user)
+	if authErr != nil || tokenErr != nil || apiErr != nil && apiErr != identity.ErrResidency {
+		return "", false, identity.ErrUnsafeBase
 	}
-	host, api, err := grantEndpoint(e.provider, user)
-	for _, list := range lists {
-		_, listOrigin, listErr := grantEndpoint(e.provider, list)
-		if listErr != err || (err == identity.ErrResidency && listOrigin != api) {
-			return "", false
+	if e.provider == identity.ProviderGitHub {
+		for _, endpoint := range []struct{ origin, want, setting string }{
+			{issuer, "https://github.com", "FISHHAWKD_OAUTH_AUTHORIZE_URL"},
+			{token, "https://github.com", "FISHHAWKD_OAUTH_TOKEN_URL"},
+			{api, "https://api.github.com", "FISHHAWKD_OAUTH_USER_URL"},
+		} {
+			if publicMismatch(endpoint.origin, endpoint.want) {
+				return "", false, fmt.Errorf("%s: %w", endpoint.setting, identity.ErrUnsafeBase)
+			}
 		}
 	}
-	if err == identity.ErrResidency {
-		// ErrResidency has already checked URL syntax. A tenant's API
-		// must correspond to the exact EMU issuer, including its port.
+	if apiErr == identity.ErrResidency {
 		tenant, secureAPI := strings.CutPrefix(api, "https://api.")
-		if secureAPI && issuer == "https://"+tenant && issuer == token && IsEMUOAuthHost(issuer) {
-			return "api." + tenant, false
+		if !secureAPI || issuer != "https://"+tenant || issuer != token || !IsEMUOAuthHost(issuer) {
+			return "", false, identity.ErrUnsafeBase
 		}
-		return "", false
+		host = "api." + tenant
+	} else {
+		supported = strings.HasPrefix(api, "https://") && issuer == "https://"+host && token == issuer
 	}
-	return host, err == nil && strings.HasPrefix(api, "https://") && issuer == "https://"+host && token == issuer
+	for _, list := range lists {
+		_, origin, listErr := grantEndpoint(e.provider, list)
+		if listErr != apiErr || origin != api {
+			return host, supported, fmt.Errorf("FISHHAWKD_OAUTH_ORGS_URL: %w", identity.ErrUnsafeBase)
+		}
+	}
+	return host, supported, nil
 }
 
-func (e OAuthExchange) observeProfile(p *GitHubProfile, client *http.Client, hops *oauthHops, user string) {
+func (e OAuthExchange) observeProfile(p *GitHubProfile, client *http.Client, hops *oauthHops, user string, lists ...string) {
 	if !e.direct || hops.count != 1 || p.ID <= 0 || strings.TrimSpace(p.Login) == "" {
 		return
 	}
-	host, eligible := e.sessionHost(client, user)
+	host, eligible, err := e.grantAuthority(client, user, lists...)
+	p.mintBlocked = err != nil
 	if host == "" {
 		return
 	}
@@ -137,14 +166,14 @@ func (e OAuthExchange) observeProfile(p *GitHubProfile, client *http.Client, hop
 	}
 }
 
-// grantIdentity returns the only evidence usable for a new grant. A zero
-// identity with ok=true permits only an unbound grant.
+// grantIdentity returns profile proof separately from creation permission.
+// A zero identity with ok=true permits only an unbound grant.
 func (p GitHubProfile) grantIdentity(provider string) (identity.ForgeUser, bool) {
 	o := p.observation
 	if o.Matches(identity.ForgeUser{Provider: provider, Subject: provider + ":" + p.Login, Host: o.Host, UserID: p.ID}) {
-		return o, true
+		return o, !p.mintBlocked
 	}
-	return identity.ForgeUser{}, provider != "" && provider == p.unsupportedProvider &&
+	return identity.ForgeUser{}, !p.mintBlocked && provider != "" && provider == p.unsupportedProvider &&
 		p.ID > 0 && strings.TrimSpace(p.Login) != ""
 }
 
@@ -163,9 +192,9 @@ func ConfiguredGrantAuthority(provider string, github OAuthURLs, gitlabBase stri
 		return "", identity.ErrUnsafeBase
 	}
 	e := OAuthExchange{provider: provider, authorizeURL: urls.AuthorizeURL, tokenURL: urls.TokenURL}
-	host, supported := e.sessionHost(nil, urls.UserURL, urls.OrgsURL)
-	if host == "" {
-		return "", identity.ErrUnsafeBase
+	host, supported, err := e.grantAuthority(nil, urls.UserURL, urls.OrgsURL)
+	if err != nil {
+		return "", err
 	}
 	if supported {
 		return host, nil

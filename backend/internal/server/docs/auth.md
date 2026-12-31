@@ -319,7 +319,8 @@ match. Automatic grants must still satisfy the local policy, including the
 configured role. This check makes no live forge request. A bound grant also
 requires agreement between its holder, the stored session observation and
 verified cookie evidence. An unbound grant still needs its exact link and
-current login.
+current login. If a retired bound predecessor held that login, a session
+with a verified ID gets only member access until enrollment and a new sign-in.
 
 Only an explicit `admin` on that row qualifies. Missing, orphaned, stale,
 revoked or retired grants and NULL or unknown roles confer no admin access.
@@ -2051,15 +2052,18 @@ Otherwise `handleForgeCallback` requires both `auth.AdmissionResolver` and
 `ResolveAdmissions` applies the [holder and policy checks](../../auth/README.md)
 and returns eligible invitations first, otherwise automatic matches. A
 resolver error returns 502 `membership_resolution_failed`. An empty result
-logs the denial and redirects with only the reason.
+logs the denial and redirects with only the reason. A grant conflict or
+vanished grant during issuance follows the same denial path.
 
 The callback selects the first account in UUID order. It requires nonzero
 account and grant IDs and prepares a request-local issuer with `ForAdmission`.
 After `SignIn`, `StoredAdmission` must match the returned session, its user,
 the selected account and the exact grant. Missing capabilities, an incomplete
-selection, preparation or issuance failure, nil results, blank plaintext or
-a missing or inconsistent receipt return 500 `internal_error`. Refusal may
-clear transient OAuth cookies. Only verified success attempts the nonfatal
+selection, preparation failure, other issuance errors, nil results, blank
+plaintext or a missing or inconsistent receipt return 500 `internal_error`.
+The callback attempts to revoke the issued session on receipt rejection and
+logs a failed revocation. Refusal may clear transient OAuth cookies.
+Only verified success attempts the nonfatal
 mirror purge and sets session and CSRF cookies (`TestCallbackAdmission`).
 
 ### Captain event identity
@@ -2103,7 +2107,7 @@ on a bare `ServeMux` 404 with no explanation. (The companion `GET /favicon.ico
 | `reason` | Branch | What the page says |
 |---|---|---|
 | `no_membership_resolver` | `Config.AuthMembership == nil` | The login gate has no membership resolver wired, so EVERY sign-in is denied. A **deployment-configuration** fault, not a per-user one; the remedy is wiring the database and the workspace profile. |
-| `no_admitting_account` | `len(admissions) == 0` | No eligible grant or automatic match. The page suggests checking `FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY` or asking an admin for an invitation. |
+| `no_admitting_account` | Empty admissions or a grant conflict at issuance | The page suggests checking `FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY`, requesting an invitation or asking an operator to update the grant after a login change. It discloses no grant state. |
 
 A matching policy alone cannot admit a revoked or conflicting holder.
 Inspect the grant before changing policy.

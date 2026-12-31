@@ -119,9 +119,9 @@ var accessDeniedTmpl = template.Must(template.New("access-denied").Parse(`<!DOCT
 <h2>Remedy</h2>
 <p>An operator must configure the database and the workspace profile. For a single-tenant self-host, set <code>FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY</code> to the forge login or organization that owns the deployment. See the self-hosted deployment guide.</p>
 {{else if .NoAccount}}<h2>Why</h2>
-<p>No workspace account on this deployment admits the login the sign-in was made with: there is no invited membership for it, and no auto-join policy matched.</p>
+<p>No workspace account on this deployment admits the login used for this sign-in.</p>
 <h2>Remedy</h2>
-<p>Either set <code>FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY</code> to that login (single-tenant self-host), or ask an existing workspace admin to invite it.</p>
+<p>Either set <code>FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY</code> to that login (single-tenant self-host), or ask an existing workspace admin to invite it. After a login change, an operator must update the workspace grant.</p>
 {{else}}<h2>Why</h2>
 <p>This deployment denied the sign-in. The specific reason was not carried to this page.</p>
 <h2>Remedy</h2>

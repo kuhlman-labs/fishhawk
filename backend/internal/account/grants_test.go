@@ -48,6 +48,19 @@ func grantWriterWithFault(f grantQueryFixture, fault string) *accountdb.Queries 
 }
 
 func TestGrantTransaction(t *testing.T) {
+	t.Run("foreign-key-insert", func(t *testing.T) {
+		f := newGrantQueryFixture(t)
+		ctx := t.Context()
+		grantOK(t, WithGrantTransaction(ctx, grantWriter(f), f.account, func(GrantTx) error {
+			return pgx.BeginFunc(ctx, f.pool, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, "SELECT set_config('lock_timeout',$1,true)", fmt.Sprintf("%dms", timescale.D(time.Second).Milliseconds())); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, "INSERT INTO api_tokens(id,subject,token_hash,account_id) VALUES(gen_random_uuid(),'github:alice','token',$1)", f.account)
+				return err
+			})
+		}))
+	})
 	t.Run("no-pool", func(t *testing.T) {
 		f := newGrantQueryFixture(t)
 		tx, err := f.pool.Begin(t.Context())
@@ -288,6 +301,28 @@ func TestAutoJoinGrantRace(t *testing.T) {
 }
 
 func TestGrantSessionSweep(t *testing.T) {
+	t.Run("partial-holder", func(t *testing.T) {
+		f := newGrantQueryFixture(t)
+		id := f.grant("alice")
+		f.session(f.account, f.user, &id)
+		for _, enrollment := range []bool{true, false} {
+			for _, hostOnly := range []bool{true, false} {
+				holder := accountdb.MemberGrant{AccountID: f.account, ID: id, Provider: "github", MemberRef: new("alice")}
+				if hostOnly {
+					holder.ForgeHost = new("forge")
+				} else {
+					holder.ForgeUserID = new(int64(42))
+				}
+				err := WithGrantTransaction(t.Context(), grantWriter(f), f.account, func(g GrantTx) error {
+					_, err := g.endGrantSessions(t.Context(), holder, enrollment)
+					return err
+				})
+				if !errors.Is(err, ErrGrantConflict) {
+					t.Errorf("host only=%t enrollment=%t: %v, want grant conflict", hostOnly, enrollment, err)
+				}
+			}
+		}
+	})
 	for _, name := range []string{
 		"pinned", "unbound-link", "partial", "suppressed", "readback", "missing-readback", "redirected",
 		"renamed", "pre-observation", "legacy-subject", "login-only", "empty", "prior-revocation",

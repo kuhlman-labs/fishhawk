@@ -141,6 +141,7 @@ func TestMemberLifecycle(t *testing.T) {
 	t.Run("stale-revision", func(t *testing.T) {
 		f := newMemberFixture(t)
 		r := f.seed(MemberInvite, true, false)
+		r.Role = RoleMember
 		r.Revision = f.read().roster[0].GrantRevision
 		// Change after inventory without altering the visible holder. Without
 		// the locked comparison this re-invite demotes the current admin.
@@ -160,6 +161,16 @@ func TestMemberLifecycle(t *testing.T) {
 		r.Proof = identity.ForgeUser{}
 		r.Authority = ""
 		f.refuse(r, ErrValidation, "--acknowledge-login-only")
+	})
+	t.Run("replace-port", func(t *testing.T) {
+		f := newMemberFixture(t)
+		r := f.seed(MemberReplace, true, true)
+		r.Proof.Host, r.Authority = "forge", "forge"
+		result, err := ChangeMember(t.Context(), f.writer, r)
+		grantOK(t, err)
+		if result.Grant.ID == r.GrantID || *result.Grant.ForgeHost != "forge" || *result.Grant.ForgeUserID != 42 {
+			t.Fatalf("expected new holder on forge, distinct from forge:443: %+v", result)
+		}
 	})
 	t.Run("replace-active", func(t *testing.T) {
 		f := newMemberFixture(t)
@@ -225,8 +236,15 @@ func testMemberRefusals(t *testing.T) {
 		{"conflicting-proof", MemberRevoke, true, false, func(_ memberFixture, r *MemberChange) { r.Proof.UserID++ }, ErrGrantConflict, "contradicts"},
 		{"conflicting-host", MemberRevoke, true, false, func(_ memberFixture, r *MemberChange) { r.Authority, r.Proof.Host = "forge", "forge" }, ErrGrantConflict, "contradicts"},
 		{"replace-unbound", MemberReplace, false, true, func(_ memberFixture, r *MemberChange) { r.Proof.UserID++ }, ErrGrantConflict, "replacement requires"},
+		{"replace-supported-unbound", MemberReplace, true, true, func(_ memberFixture, r *MemberChange) { r.Unbound, r.Proof = true, identity.ForgeUser{} }, ErrValidation, "--unbound"},
+		{"renew-unknown-authority", MemberRenew, false, true, func(_ memberFixture, r *MemberChange) {
+			r.Unbound, r.Proof, r.Authority = true, identity.ForgeUser{}, ""
+		}, ErrValidation, "--unbound"},
+		{"renew-inconsistent-authority", MemberRenew, false, true, func(_ memberFixture, r *MemberChange) {
+			r.Unbound, r.Proof, r.Unsupported = true, identity.ForgeUser{}, true
+		}, ErrValidation, "--unbound"},
 		{"replace-same-id", MemberReplace, true, true, nil, ErrGrantConflict, "replacement requires"},
-		{"replace-wrong-host", MemberReplace, true, true, func(_ memberFixture, r *MemberChange) { r.Proof.UserID++; r.Proof.Host, r.Authority = "forge", "forge" }, ErrGrantConflict, "replacement requires"},
+		{"replace-wrong-host", MemberReplace, true, true, func(_ memberFixture, r *MemberChange) { r.Proof.Host = "forge" }, ErrValidation, "--forge-host"},
 		{"replace-reserved", MemberReplace, true, true, func(f memberFixture, r *MemberChange) { r.Proof.UserID++; f.reserve(43) }, ErrGrantConflict, "reserved"},
 		{"replace-admin", MemberReplace, true, true, func(_ memberFixture, r *MemberChange) { r.Proof.UserID++; r.Role = "admin" }, ErrValidation, "conflicting"},
 	} {
@@ -265,6 +283,7 @@ func testMemberRefusals(t *testing.T) {
 			r := memberRequest(MemberInvite)
 			if stmt != "InsertInvitedGrant" {
 				r = f.seed(MemberInvite, true, false)
+				r.Role = RoleMember
 			}
 			before := f.read()
 			got, err := ChangeMember(t.Context(), grantWriterWithFault(f.grantQueryFixture, stmt), r)
@@ -343,6 +362,7 @@ func testMemberChanges(t *testing.T) {
 	t.Run("role-change", func(t *testing.T) {
 		f := newMemberFixture(t)
 		r := f.seed(MemberInvite, true, false)
+		r.Role = RoleMember
 		checkMember(t, f.change(r, 0), "alice", "member", "invited", 42, 2, false)
 	})
 	t.Run("origin-upgrade", func(t *testing.T) {

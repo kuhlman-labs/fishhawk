@@ -185,6 +185,13 @@ endpoints on different hosts, still supports ordinary invitations
 coherent GitHub data-residency issuer and API pair. An unreadable or
 incomplete configuration is refused for creating grants.
 
+Public GitHub uses `https://github.com` for OAuth and `https://api.github.com`
+for the profile and organization list. A misplaced public endpoint disables
+new auto-join. Startup and the member command name the setting to correct.
+An invalid list URL or a list origin different from the profile origin also
+blocks new personal grants. Existing holders can still sign in with valid
+profile evidence. Existing unbound grants still follow their admission rules.
+
 **Uncertain sign-in.** A redirect during an individual exchange or profile
 read supplies no proof. It creates or renews nothing. An otherwise eligible
 existing unbound invitation or automatic grant can still admit without an
@@ -310,9 +317,12 @@ rename, renewal or a role change to use the updated grant.
     --forge-host github.com --forge-user-id 42
   ```
 
-- **Re-invite** an active holder to set `--role member` (the default) or
-  `--role admin`. This deliberately converts an automatic grant into an
-  invitation that skips membership listing. It cannot change the binding.
+- **Re-invite** an active holder to set `--role member` or `--role admin`.
+  Specify the role for an existing admin. Otherwise it defaults to `member`.
+  This converts an automatic grant into an invitation that skips membership
+  listing. The binding stays the same except for enterprise auto-join on a
+  supported authority. There, proof binds the invitation and ends conflicting
+  sessions. A demotion applies immediately to open sessions.
   Without UUID and revision, invite only creates a new row.
 
   ```sh
@@ -338,12 +348,16 @@ Review login reuse and identify all current and former subjects before acting.
      --grant-id "$GRANT_ID" --revision "$REVISION"
    ```
 
-2. **Replace only for a verified new holder of that login.** For a login-only
+2. **Replace a revoked bound grant.** For a login-only
    revocation independently verify and bind the old holder first. If that is
-   impossible, stop. Select the revoked bound row again. Supply a different
-   verified ID on the same host. Replacement sweeps again, retires the old
-   row and creates a new invited UUID with role `member`. No role override
-   or renewal of a displaced holder is possible.
+   impossible, stop. Select the revoked bound row again. Verify the new
+   holder on the configured host. Either the canonical host (including any
+   explicit port) or the numeric ID must change. Only on an unsupported
+   authority can you substitute `--replace --unbound` for replacement with
+   proof. Replacement sweeps again, retains the old host and ID reservation
+   and creates a new invited UUID with role `member`. Re-invite explicitly
+   to promote it. If the replacement is unbound, sessions with a verified ID
+   get only member access until you enroll the new holder and they sign in again.
 
    ```sh
    fishhawkd member bind --provider github --account-key acme-corp --member-ref alice \
@@ -384,10 +398,11 @@ Review login reuse and identify all current and former subjects before acting.
    `oauth_refresh_tokens` by qualified subject and client with authorized
    database access. Revocation is subject-wide across all clients and covers
    refresh and access tokens. Omit the client filter and substitute each
-   reviewed qualified subject for `github:alice`.
+   reviewed qualified subject for `github:alice`. Set `FISHHAWKD_DATABASE_URL`
+   to the same database you used for removal.
 
    ```sh
-   fishhawkd oauth token revoke --db "$FISHHAWKD_DATABASE_URL" --subject 'github:alice'
+   fishhawkd oauth token revoke --subject 'github:alice'
    ```
 
    Re-inventory after outstanding exchanges and remove the cleanup credential last.

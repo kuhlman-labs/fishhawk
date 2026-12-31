@@ -95,9 +95,9 @@ func (r MemberChange) validate(base InviteMemberRequest) error {
 	}
 	if r.Unbound {
 		// A supported enterprise auto-join renewal is checked under lock.
-		allowed := r.Action == MemberRenew || r.Action == MemberInvite && r.Unsupported
+		allowed := r.Action == MemberRenew || (r.Action == MemberInvite || r.Action == MemberReplace) && r.Unsupported
 		if !allowed || r.Proof != (identity.ForgeUser{}) || r.Unsupported != (r.Authority == "") {
-			return fmt.Errorf("%w: --unbound requires an unsupported invitation or unbound renewal", ErrValidation)
+			return fmt.Errorf("%w: --unbound requires an unsupported invitation, unsupported replacement or unbound renewal", ErrValidation)
 		}
 		return nil
 	}
@@ -125,7 +125,6 @@ func ChangeMember(ctx context.Context, q *accountdb.Queries, r MemberChange) (Me
 	if err := r.validate(base); err != nil {
 		return MemberResult{}, err
 	}
-	r.Role = base.Role
 	a, err := q.GetAccountByKey(ctx, accountdb.GetAccountByKeyParams{Provider: r.Provider, AccountKey: r.AccountKey})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return MemberResult{}, fmt.Errorf("account: no %s account with account_key %q; create it first with: fishhawkd account create --provider %s --account-key %s: %w",
@@ -169,6 +168,9 @@ func (g GrantTx) changeMember(ctx context.Context, r MemberChange) (MemberResult
 		}
 	}
 
+	if r.Role == "" {
+		r.Role = DefaultInviteRole
+	}
 	target := accountdb.ListGrantConflictsParams{Provider: r.Provider, MemberRef: r.targetRef()}
 	if r.Proof != (identity.ForgeUser{}) {
 		target.ForgeHost, target.ForgeUserID = &r.Proof.Host, &r.Proof.UserID
@@ -201,22 +203,31 @@ func (r MemberChange) checkTransition(old accountdb.MemberGrant, granularity str
 	bound := old.ForgeUserID != nil
 	proved := r.Proof != (identity.ForgeUser{})
 	enterprise := old.Origin == "auto_join" && granularity == "enterprise"
-	if enterprise && proved {
+	if enterprise && proved && r.Action != MemberInvite {
 		return fmt.Errorf("%w: enterprise auto-join must stay unbound", ErrGrantConflict)
 	}
+	// Proof names the target login, including on a rename. Compare the
+	// canonical authority and ID with the same exact match used at sign-in.
+	sameHolder := bound && r.Proof.Matches(identity.ForgeUser{
+		Provider: old.Provider, Subject: old.Provider + ":" + r.targetRef(), Host: *old.ForgeHost, UserID: *old.ForgeUserID,
+	})
 	if r.Action == MemberReplace {
-		if !old.RevokedAt.Valid || !bound || *old.ForgeHost != r.Proof.Host || *old.ForgeUserID == r.Proof.UserID {
-			return fmt.Errorf("%w: replacement requires a revoked, verified predecessor and a different ID on the same host", ErrGrantConflict)
+		if !old.RevokedAt.Valid || !bound || sameHolder {
+			return fmt.Errorf("%w: replacement requires a revoked, verified predecessor and a different host or ID, or --unbound on an unsupported authority", ErrGrantConflict)
 		}
 		return nil
 	}
-	if bound && proved && (*old.ForgeHost != r.Proof.Host || *old.ForgeUserID != r.Proof.UserID) {
+	if bound && proved && !sameHolder {
 		return fmt.Errorf("%w: proof contradicts the stored holder", ErrGrantConflict)
 	}
 	switch r.Action {
 	case MemberInvite:
-		if old.RevokedAt.Valid || bound != proved {
+		convertingEnterprise := enterprise && proved
+		if old.RevokedAt.Valid || bound != proved && !convertingEnterprise {
 			return fmt.Errorf("%w: re-invite requires an active grant with unchanged binding", ErrGrantConflict)
+		}
+		if r.Role == "" && old.Role != nil && *old.Role == RoleAdmin {
+			return fmt.Errorf("%w: specify --role when re-inviting an admin", ErrValidation)
 		}
 	case MemberEnroll:
 		if bound {

@@ -93,6 +93,7 @@ func TestMemberRole(t *testing.T) {
 		{"wrong-id", RoleMember, ""}, {"wrong-host", RoleMember, ""}, {"wrong-subject", RoleMember, ""},
 		{"missing-proof", RoleMember, ""}, {"missing-observation", RoleMember, ""},
 		{"other-cookie", RoleMember, ""}, {"malformed", RoleMember, ""}, {"unbound", RoleAdmin, ""},
+		{"unbound-observed", RoleAdmin, ""}, {"unbound-retired", RoleAdmin, ""}, {"unbound-other-login", RoleAdmin, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newGrantQueryFixture(t)
@@ -102,10 +103,17 @@ func TestMemberRole(t *testing.T) {
 			if tc.name == "malformed" {
 				holder.Host = "FORGE.example:8443"
 			}
-			if tc.name != "unbound" {
+			if !strings.HasPrefix(tc.name, "unbound") {
 				f.exec("UPDATE account_members SET forge_host=$1,forge_user_id=$2 WHERE id=$3", holder.Host, holder.UserID, grant)
 			}
 			switch tc.name {
+			case "unbound-retired", "unbound-other-login":
+				prior := "alice"
+				if tc.name == "unbound-other-login" {
+					prior = "bob"
+				}
+				f.exec(`INSERT INTO account_members(id,account_id,member_ref,retired_member_ref,forge_host,forge_user_id,revoked_at)
+                    VALUES(gen_random_uuid(),$1,NULL,$2,'old.example',41,now())`, f.account, prior)
 			case "revoked-grant":
 				f.exec("UPDATE account_members SET revoked_at=now() WHERE id=$1", grant)
 			case "retired":
@@ -183,12 +191,12 @@ func TestMemberRole(t *testing.T) {
 				obs.Host = "forge.example:9443"
 			case "wrong-subject":
 				obs.Subject = "github:other"
-			case "missing-proof", "unbound":
+			case "missing-proof", "unbound", "unbound-retired":
 				cookie.ForgeUser = identity.ForgeUser{}
 			case "other-cookie":
 				cookie.ForgeUser.UserID++
 			}
-			if tc.name != "missing-observation" && tc.name != "unbound" {
+			if tc.name != "missing-observation" && tc.name != "unbound" && tc.name != "unbound-retired" {
 				f.observe(sid, obs.Subject, obs.Host, obs.UserID)
 			}
 			ctx := t.Context()

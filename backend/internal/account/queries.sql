@@ -274,7 +274,7 @@ SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin,
 -- name: LockGrantAccount :one
 -- Take this lock before selecting or locking grants in the workspace.
 SELECT id, provider, account_key, granularity, auto_join_role
-  FROM accounts WHERE id = $1 FOR UPDATE;
+  FROM accounts WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: LockMemberGrant :one
 SELECT id, account_id, provider, member_ref, role, origin,
@@ -336,7 +336,13 @@ SELECT id, user_id, account_id, admitted_grant_id, issued_at, token_hash = $3 AS
 -- name: GetSessionGrantRole :one
 -- The caller verifies the returned observation and binding against the
 -- authenticated cookie. A login alone must never select a different grant.
-SELECT m.id, m.role, m.origin, m.forge_host, m.forge_user_id,
+SELECT m.id,
+       CASE WHEN m.forge_host IS NULL AND s.forge_user_id IS NOT NULL AND EXISTS (
+           SELECT FROM account_members prior
+            WHERE prior.account_id = m.account_id AND prior.provider = m.provider
+              AND prior.retired_member_ref = m.member_ref AND prior.forge_user_id IS NOT NULL
+       ) THEN 'member' ELSE m.role END AS role,
+       m.origin, m.forge_host, m.forge_user_id,
        s.forge_subject, s.forge_host AS session_host, s.forge_user_id AS session_forge_user_id,
        a.account_key, a.granularity, a.auto_join_role
   FROM sessions s

@@ -390,9 +390,10 @@ The legacy upserts are compatibility queries. Neither sign-in nor the operator
 commands use them.
 
 - An invitation without a grant UUID and revision only creates. A selected active re-invite
-  must preserve the binding. It can set the role (`member` by default, or
-  `admin`) and deliberately convert automatic membership to literal
-  `invited`. Invitations skip the live membership list at sign-in.
+  sets the role and converts automatic membership to `invited`. Require an
+  explicit role for an existing admin. Preserve the binding except when
+  converting enterprise auto-join with proof. That conversion enrolls the
+  holder and ends conflicting sessions. Invitations skip the live list.
 - Enrollment records independently verified proof, including on a revoked
   row. Rename requires the same host and ID and a free login. Both preserve
   UUID, origin, role and revocation. Only explicit renewal reactivates a
@@ -400,14 +401,16 @@ commands use them.
   Enterprise auto-join stays unbound, even during removal.
 - Revoke retains the first revocation time and can repeat the session sweep.
   Replacement requires a revoked, bound predecessor and a different verified
-  ID on the same authority. It sweeps again, retires the predecessor and
-  inserts a fresh invited member at the same login, without inheriting admin.
+  host or ID. Unsupported authorities allow explicit unbound replacement.
+  Replacement sweeps again, retires the predecessor and inserts a fresh
+  invited member at the same login without inheriting admin.
 
 ### Transactions and sessions
 
 `WithGrantTransaction` uses READ COMMITTED, sets and verifies the nonzero
-`app.account_id` even with RLS bypass, then locks the account before the
-grant. Keep explicit tenant predicates. Recheck the selected state, reservations
+`app.account_id` even with RLS bypass, then locks the account `FOR NO KEY UPDATE`
+before the grant. Foreign-key inserts can still reference the account.
+Keep explicit tenant predicates. Recheck the selected state, reservations
 and applicable policy after waits. Forge calls stay outside locks.
 `AutoJoinGrant` conditionally inserts under the enabled policy. A concurrent
 winner must match the automatic grant and evidence. Sign-in never overwrites
@@ -440,9 +443,11 @@ both expiries, matching provider and current qualified login, active linked
 grant, `issued_at >= updated_at`, local automatic policy where applicable and
 explicit `admin`. A binding must match both the stored observation and verified
 cookie identity. An unbound grant still requires the exact admission and can
-transfer with a recycled login. No live forge lookup runs here. A missing,
-orphaned or stale link gives no admin privileges, even with a 0142
-observation. NULL and unknown roles also confer only member access.
+transfer with a recycled login. If a retired bound grant occupied this login,
+a session with a verified ID gets only member access on the unbound successor.
+Enroll the new holder and sign in again to use its admin role.
+No live forge lookup runs here. A missing, orphaned or stale link gives no
+admin privileges, even with a 0142 observation. NULL and unknown roles also confer only member access.
 Database and tenant errors propagate as 503.
 
 See the [operator guide](../../../docs/deploy/self-hosted.md#managing-workspace-grants)

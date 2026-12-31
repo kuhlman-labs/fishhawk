@@ -22,6 +22,8 @@ type GitHubProfile struct {
 	// Set only for a direct sign-in on a forge that cannot supply proof.
 	// An empty observation alone never permits a new unbound grant.
 	unsupportedProvider string
+	// A bad list endpoint blocks creation without discarding profile evidence.
+	mintBlocked bool
 }
 
 // Repository persists the user + session state. v0 has a single

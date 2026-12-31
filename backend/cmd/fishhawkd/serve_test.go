@@ -10156,3 +10156,24 @@ func TestServe_AcceptanceSpecProvisionerReposReachConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestServeGitHubGrantWarning(t *testing.T) {
+	const setting = "FISHHAWKD_OAUTH_AUTHORIZE_URL"
+	const value = "https://api.github.com/private-marker"
+	c := newMemberCLI(t)
+	t.Setenv(setting, value)
+	var ready int
+	captureServerConfigAndProbe(t, func(srv *server.Server) {
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		ready = w.Code
+	})
+	_, log := serveWithProfile(t, "-db", c.db, "-oauth-client-id", "id", "-oauth-client-secret", "secret", "-oauth-callback-url", "https://example.com/cb", bootstrapAbortFlag)
+	if ready != http.StatusOK || !strings.Contains(log, "new GitHub auto-join disabled") || !strings.Contains(log, setting) || strings.Contains(log, "private-marker") {
+		t.Errorf("readiness=%d, expected redacted warning naming %s: %s", ready, setting, log)
+	}
+	code, out, diag := c.run(t, "invite", memberLogin+" --unbound")
+	if code != exitUsage || out != "" || !strings.Contains(diag, setting) || strings.Contains(diag, "private-marker") || len(c.snapshot(t)) != 0 {
+		t.Errorf("CLI exit=%d out=%q log=%q", code, out, diag)
+	}
+}

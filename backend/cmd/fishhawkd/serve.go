@@ -3102,8 +3102,8 @@ func runServe(args []string, logSink io.Writer) int {
 		// (resolveOAuthASState folds store + fetcher into the enabled predicate).
 		cfg.OAuthStore = oauthstore.NewPostgresRepository(pool)
 		// Account-role reader for the handler-authz write tiers (ADR-057 /
-		// E44.5, #1829). Nil pool leaves cfg.AccountRoles nil (untenanted-allow
-		// — role-bounding skipped), mirroring AuthMembership's nil-pool posture.
+		// E44.5, #1829). Without a pool, cfg.AccountRoles stays nil
+		// and browser admin access is denied.
 		cfg.AccountRoles = account.NewStore(accountdb.New(pool))
 		accountQueries = accountdb.New(pool)
 		endpointResolver = account.NewEndpointResolver(accountdb.New(pool))
@@ -3720,6 +3720,9 @@ func runServe(args []string, logSink io.Writer) int {
 		// keep the github.com OAuth endpoints (NewGitHubOAuth fills defaults).
 		cfg.GitHubOAuth = authpkg.NewGitHubOAuth(
 			*oauthClientID, *oauthClientSecret, *oauthCallbackURL, githubEndpoints.OAuth)
+		if _, err := authpkg.ConfiguredGrantAuthority("github", githubEndpoints.OAuth, ""); err != nil {
+			logger.Warn("new GitHub auto-join disabled", "error", err)
+		}
 		cfg.AuthRedirectAfterLogin = *oauthRedirectAfterLogin
 		// Forge-neutral identity provider (E39.1 / #1706). Gated on the
 		// same OAuth client config: with a client_id present we construct

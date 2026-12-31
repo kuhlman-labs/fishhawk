@@ -879,7 +879,7 @@ func (q *Queries) ListGrantConflicts(ctx context.Context, arg ListGrantConflicts
 
 const lockGrantAccount = `-- name: LockGrantAccount :one
 SELECT id, provider, account_key, granularity, auto_join_role
-  FROM accounts WHERE id = $1 FOR UPDATE
+  FROM accounts WHERE id = $1 FOR NO KEY UPDATE
 `
 
 type LockGrantAccountRow struct {
@@ -1064,7 +1064,13 @@ func (q *Queries) GetSessionAdmission(ctx context.Context, arg GetSessionAdmissi
 }
 
 const getSessionGrantRole = `-- name: GetSessionGrantRole :one
-SELECT m.id, m.role, m.origin, m.forge_host, m.forge_user_id,
+SELECT m.id,
+       CASE WHEN m.forge_host IS NULL AND s.forge_user_id IS NOT NULL AND EXISTS (
+           SELECT FROM account_members prior
+            WHERE prior.account_id = m.account_id AND prior.provider = m.provider
+              AND prior.retired_member_ref = m.member_ref AND prior.forge_user_id IS NOT NULL
+       ) THEN 'member' ELSE m.role END AS role,
+       m.origin, m.forge_host, m.forge_user_id,
        s.forge_subject, s.forge_host AS session_host, s.forge_user_id AS session_forge_user_id,
        a.account_key, a.granularity, a.auto_join_role
   FROM sessions s

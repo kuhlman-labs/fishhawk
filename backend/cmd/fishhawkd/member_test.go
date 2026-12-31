@@ -386,6 +386,9 @@ func TestMemberCLISelection(t *testing.T) {
 			switch cmd {
 			case "invite":
 				c.inviteCases(t)
+				t.Run("admin-needs-role", func(t *testing.T) {
+					c.refuse(t, "invite", selection+" "+memberHolder, exitUsage, "specify --role")
+				})
 				t.Run("duplicate", func(t *testing.T) {
 					flags := "--member-ref wrong --provider github --account-key acme --member-ref bob --forge-host github.com --forge-user-id 43"
 					c.refuse(t, cmd, flags, exitUsage, "duplicate --member-ref")
@@ -459,7 +462,20 @@ func TestMemberRemovalOutput(t *testing.T) {
 						t.Errorf("enrollment output %q", out)
 					}
 				} else {
+					if strings.Contains(out, c.db) || strings.Contains(out, "--db") {
+						t.Error("removal output includes database argument")
+					}
 					checkRemovalWarning(t, out, name == "login-only")
+					if name == "revoke" {
+						// Run the printed example only against this disposable clone.
+						t.Setenv("FISHHAWKD_DATABASE_URL", c.db)
+						var diagnostic bytes.Buffer
+						captureStdout(t, func() {
+							if code := run([]string{"oauth", "token", "revoke", "--subject", "github:alice"}, &diagnostic); code != exitOK {
+								t.Errorf("check removal advice in member.go and docs/deploy/self-hosted.md: %s", diagnostic.String())
+							}
+						})
+					}
 				}
 			}
 			var revoked, live []string
@@ -490,7 +506,7 @@ func checkRemovalWarning(t *testing.T, out string, loginOnly bool) {
 		`curl -fsS -X DELETE -H "Authorization: Bearer $OWNER_TOKEN" "$BASE/v0/tokens/$TOKEN_ID"`,
 		`UPDATE api_tokens SET revoked_at = now() WHERE id = '<reviewed-id>' AND revoked_at IS NULL`,
 		"subject-wide across all clients", "refresh and access",
-		`fishhawkd oauth token revoke --db "$FISHHAWKD_DATABASE_URL" --subject 'github:alice'`,
+		`fishhawkd oauth token revoke --subject 'github:alice'`,
 		"Re-inventory after outstanding exchanges", "cleanup credential last",
 	} {
 		pos := strings.Index(out, part)
@@ -612,7 +628,7 @@ func (c memberCLI) inviteCases(t *testing.T) {
 				t.Setenv("FISHHAWKD_OAUTH_TOKEN_URL", "https://other.example/token")
 				t.Setenv("FISHHAWKD_GITLAB_BASE_URL", "http://gitlab.example")
 				login := strings.Replace(fresh, "github", provider, 1)
-				c.refuse(t, "invite", login+" "+memberHolder, exitUsage, "--forge-host must match")
+				c.refuse(t, "invite", login+" "+memberHolder, exitUsage, "use --unbound")
 				out := c.success(t, "invite", login+" --unbound", "role=member origin=invited status=active unbound", "ineligible for ratification", "login reuse")
 				if strings.Contains(out, "forge_user_id=") {
 					t.Error("unsupported grant reported a binding")
@@ -689,11 +705,18 @@ func (c memberCLI) bindCases(t *testing.T, sel string) {
 	t.Run("rename-replace", func(t *testing.T) {
 		c.refuse(t, "bind", sel+" --new-member-ref free --replace "+memberHolder, exitUsage, "choose only one")
 	})
+	t.Run("unbound-replace", func(t *testing.T) {
+		f := newMemberCLI(t)
+		selected := f.seed(t, true, true)
+		f.refuse(t, "bind", selected+" --replace --unbound", exitUsage, "--unbound requires")
+		t.Setenv("FISHHAWKD_OAUTH_TOKEN_URL", "https://other.example/token")
+		f.success(t, "bind", selected+" --replace --unbound", "replaced member", "role=member origin=invited status=active unbound")
+	})
 	t.Run("unbound-renew", func(t *testing.T) {
 		f := newMemberCLI(t)
 		selected := f.seed(t, false, true)
 		f.refuse(t, "bind", selected+" --renew --unbound", exitFailure, "renewal requires")
-		t.Setenv("FISHHAWKD_OAUTH_USER_URL", "http://github.com/user")
+		t.Setenv("FISHHAWKD_OAUTH_TOKEN_URL", "https://other.example/token")
 		f.success(t, "bind", selected+" --renew --unbound", "renewed member", "status=active unbound")
 	})
 	t.Run("rename-renew-success", func(t *testing.T) {
@@ -702,7 +725,7 @@ func (c memberCLI) bindCases(t *testing.T, sel string) {
 		f.success(t, "bind", selected+" --new-member-ref free "+memberHolder, "renamed member", "member_ref=free", "revision=2", "status=revoked", "forge_user_id=42")
 		selected = strings.NewReplacer("alice", "free", "--revision 1", "--revision 2").Replace(selected)
 		f.success(t, "bind", selected+" --renew "+memberHolder, "renewed member", "revision=3", "status=active")
-		f.success(t, "invite", strings.Replace(selected, "--revision 2", "--revision 3", 1)+" "+memberHolder, "revision=4", "role=member")
+		f.success(t, "invite", strings.Replace(selected, "--revision 2", "--revision 3", 1)+" --role member "+memberHolder, "revision=4", "role=member")
 	})
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 )
 
@@ -1658,8 +1659,8 @@ func TestGrantAdmission(t *testing.T) {
 					f.unchanged(t, 1)
 					return
 				}
-				// The real account writer also prevents enterprise binding.
-				// First put an accepting writer at the resolver boundary.
+				// This fake echoes the reservation claim. Only the real
+				// writer below strips the binding on enterprise insert.
 				role := "member"
 				fake := &fakeMembershipStore{policies: []accountdb.LockGrantAccountRow{{ID: a, Provider: provider,
 					AccountKey: "acme", Granularity: "enterprise", AutoJoinRole: &role}}}
@@ -1667,7 +1668,7 @@ func TestGrantAdmission(t *testing.T) {
 					auth.WithEMUOAuthHost("https://acme.ghe.com"))
 				got, err := r.ResolveAccounts(t.Context(), provider, f.profile.Login, f.profile)
 				if err != nil || !slices.Equal(got, []uuid.UUID{a}) || len(fake.grants) != 1 ||
-					fake.grants[0].ForgeHost != nil || fake.grants[0].ForgeUserID != nil {
+					fake.grants[0].ForgeHost == nil || *fake.grants[0].ForgeHost != f.forge.host || fake.grants[0].ForgeUserID == nil || *fake.grants[0].ForgeUserID != f.profile.ID {
 					t.Errorf("enterprise writer received %+v, admissions %v, error %v", fake.grants, got, err)
 				}
 				f.minted(t, a, 2, false)
@@ -1707,5 +1708,193 @@ func (f *grantFixture) minted(t *testing.T, accountID uuid.UUID, calls int32, bo
 		}
 	} else if g.ForgeHost != nil || g.ForgeUserID != nil {
 		t.Errorf("unexpected binding: %+v", g)
+	}
+}
+
+// Exercise the next sign-in and the role reader using the issued cookie.
+func (f *grantFixture) signIn(t *testing.T, grant uuid.UUID) *auth.Session {
+	t.Helper()
+	got, err := f.resolver.ResolveAdmissions(t.Context(), f.provider, f.profile.Login, f.profile)
+	if err != nil || len(got) != 1 || got[0].GrantID != grant {
+		t.Fatalf("admissions=%v err=%v, want only grant %s", got, err, grant)
+	}
+	issuer, err := auth.NewPostgresRepository(f.pool).(auth.AdmissionRepository).ForAdmission(got[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, session, err := issuer.SignIn(t.Context(), f.provider, f.profile, got[0].AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+func (f *grantFixture) checkRole(t *testing.T, cookie *auth.Session, wantAdmin bool) {
+	t.Helper()
+	user, session, err := auth.NewPostgresRepository(f.pool).Authenticate(t.Context(), cookie.PlainText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := account.WithCookieEvidence(t.Context(), func(context.Context) account.CookieEvidence {
+		return account.CookieEvidence{SessionID: uuid.MustParse(session.ID), UserID: uuid.MustParse(user.ID),
+			AccountID: uuid.MustParse(session.AccountID), ForgeUser: session.VerifiedForgeUser(user)}
+	})
+	role, err := account.NewStore(accountdb.New(f.pool)).MemberRole(ctx, session.AccountID, f.provider, f.provider+":"+user.GitHubLogin)
+	if err != nil || (role == "admin") != wantAdmin {
+		t.Fatalf("role=%q err=%v, want admin=%t", role, err, wantAdmin)
+	}
+}
+
+func (f *grantFixture) change(t *testing.T, r *account.MemberChange, action account.MemberAction) account.MemberResult {
+	t.Helper()
+	r.Action = action
+	result, err := account.ChangeMember(t.Context(), accountdb.New(f.pool), *r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.GrantID, r.Revision = result.Grant.ID, result.Grant.GrantRevision
+	return result
+}
+
+func TestGrantHostChange(t *testing.T) {
+	for _, mode := range []string{"verified", "unbound"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGrantFixture(t, "github", "direct")
+			a := f.account(t, "team", "organization")
+			old := f.seed(t, a, f.profile.Login, "invited", f.forge.host, 42)
+			session := f.signIn(t, old)
+			r := account.MemberChange{MemberSelection: account.MemberSelection{Provider: "github", AccountKey: "team", MemberRef: f.profile.Login, GrantID: old, Revision: 1}}
+			revoked := f.change(t, &r, account.MemberRevoke)
+			if revoked.EndedSessions != 1 {
+				t.Fatal("old session not swept")
+			}
+			next := newMembershipForge(t, "github", "direct")
+			proof := identity.ForgeUser{Provider: "github", Subject: "github:" + f.profile.Login, Host: next.host, UserID: 42}
+			if mode == "verified" {
+				r.Authority, r.Proof = next.host, proof
+			} else {
+				r.Unsupported, r.Unbound = true, true
+			}
+			m := f.change(t, &r, account.MemberReplace).Grant
+			if m.ID == old || *m.Role != "member" || m.Origin != "invited" || m.RevokedAt.Valid {
+				t.Fatalf("replacement=%+v", m)
+			}
+			r.Role = "admin"
+			f.change(t, &r, account.MemberInvite)
+			rows := f.inventory(t)
+			if len(rows) != 2 || rows[0].ID != old || *rows[0].RetiredMemberRef != f.profile.Login || rows[0].RevokedAt != revoked.Grant.RevokedAt ||
+				*rows[0].ForgeHost != f.forge.host || *rows[0].ForgeUserID != 42 || rows[1].ID != m.ID || *rows[1].Role != "admin" {
+				t.Fatalf("replacement lost history or new grant: %+v", rows)
+			}
+			if _, _, err := auth.NewPostgresRepository(f.pool).Authenticate(t.Context(), session.PlainText); !errors.Is(err, auth.ErrSessionNotFound) {
+				t.Fatalf("old cookie: %v", err)
+			}
+			f.unchanged(t, 1)
+			if mode == "unbound" {
+				if m.ForgeHost != nil || m.ForgeUserID != nil {
+					t.Fatal("unsupported replacement bound")
+				}
+			} else if *rows[1].ForgeHost != next.host || *rows[1].ForgeUserID != 42 {
+				t.Fatal("wrong new holder")
+			}
+			f.profile = next.profile(t, f.profile.Login)
+			f.checkRole(t, f.signIn(t, m.ID), mode == "verified")
+			if mode == "unbound" {
+				r.Role, r.Unsupported, r.Unbound, r.Authority, r.Proof = "", false, false, next.host, proof
+				f.change(t, &r, account.MemberEnroll)
+				f.checkRole(t, f.signIn(t, m.ID), true)
+			}
+		})
+	}
+}
+
+func TestEnterpriseConversion(t *testing.T) {
+	f := newGrantFixture(t, "github", "direct")
+	a := f.account(t, "acme", "enterprise")
+	f.exec(t, "UPDATE accounts SET auto_join_role='admin' WHERE id=$1", a)
+	id := f.seed(t, a, f.profile.Login, "auto_join", "", 0)
+	f.exec(t, "UPDATE account_members SET role='admin' WHERE id=$1", id)
+	session := f.signIn(t, id)
+	f.checkRole(t, session, true)
+	f.exec(t, `INSERT INTO sessions(id,user_id,account_id,admitted_grant_id,token_hash,sliding_expires_at,absolute_expires_at,forge_subject,forge_host,forge_user_id)
+		SELECT gen_random_uuid(),user_id,account_id,admitted_grant_id,'other',sliding_expires_at,absolute_expires_at,forge_subject,forge_host,43 FROM sessions WHERE id=$1`, session.ID)
+	r := account.MemberChange{MemberSelection: account.MemberSelection{Provider: "github", AccountKey: "acme", MemberRef: f.profile.Login, GrantID: id, Revision: 1},
+		Role: "member", Authority: f.forge.host, Proof: identity.ForgeUser{Provider: "github", Subject: "github:" + f.profile.Login, Host: f.forge.host, UserID: 42}}
+	result := f.change(t, &r, account.MemberInvite)
+	if result.EndedSessions != 1 {
+		t.Fatalf("conversion ended %d sessions", result.EndedSessions)
+	}
+	f.checkRole(t, session, false)
+	f.checkRole(t, f.signIn(t, id), false)
+	rows := f.inventory(t)
+	if len(rows) != 1 || rows[0].ID != id || rows[0].Origin != "invited" || *rows[0].Role != "member" ||
+		*rows[0].ForgeHost != f.forge.host || *rows[0].ForgeUserID != 42 || f.forge.calls.Load() != 1 {
+		t.Fatalf("enterprise invitation changed on sign-in: %+v", rows)
+	}
+}
+
+func TestEnterpriseReservation(t *testing.T) {
+	for _, which := range []string{"same", "other"} {
+		t.Run(which, func(t *testing.T) {
+			f := newGrantFixture(t, "github", "direct")
+			a := f.account(t, "acme", "enterprise")
+			host := f.forge.host
+			if which == "other" {
+				host = "other.example"
+			}
+			id := f.seed(t, a, "former", "invited", host, 42)
+			f.exec(t, "UPDATE account_members SET revoked_at=now(),retired_member_ref=member_ref,member_ref=NULL WHERE id=$1", id)
+			if which == "same" {
+				f.unchanged(t, 1)
+				return
+			}
+			got := f.resolve(t, 1, 1)
+			rows := f.inventory(t)
+			if len(got) != 1 || len(rows) != 2 || rows[1].ID != got[0].GrantID || rows[1].ForgeHost != nil || rows[1].ForgeUserID != nil {
+				t.Fatalf("other host blocked unbound enterprise grant: %v %+v", got, rows)
+			}
+		})
+	}
+}
+
+func TestPersonalGrantConfiguration(t *testing.T) {
+	for _, name := range []string{"invalid-list", "mismatched-list", "api-as-issuer"} {
+		t.Run(name, func(t *testing.T) {
+			f := newGrantFixture(t, "github", "direct")
+			a := f.account(t, f.profile.Login, "user")
+			home := "https://" + f.forge.host
+			u := auth.OAuthURLs{AuthorizeURL: home + "/authorize", TokenURL: home + "/token", UserURL: home + "/user", OrgsURL: home + "/orgs"}
+			switch name {
+			case "invalid-list":
+				u.OrgsURL += "?unexpected=true"
+			case "mismatched-list":
+				other := newMembershipForge(t, "github", "direct")
+				u.OrgsURL = "https://" + other.host + "/orgs"
+			case "api-as-issuer":
+				u.AuthorizeURL = "https://api.github.com/authorize"
+			}
+			if _, err := auth.ConfiguredGrantAuthority("github", u, ""); err == nil {
+				t.Error("offline grant creation allowed")
+			}
+			client := auth.NewGitHubOAuth("id", "secret", "cb", u, f.forge.option)
+			f.forge.client = client
+			f.profile = f.forge.profile(t, f.profile.Login)
+			f.resolver = auth.NewMembershipResolver(f.store, map[string]auth.ForgeMembershipLister{"github": client}).(auth.AdmissionResolver)
+			before := f.inventory(t)
+			got, err := f.resolver.ResolveAdmissions(t.Context(), "github", f.profile.Login, f.profile)
+			if err != nil || len(got) != 0 || f.store.mints != 0 || !reflect.DeepEqual(f.inventory(t), before) {
+				t.Fatalf("new personal grant: admissions=%v err=%v mints=%d rows=%v", got, err, f.store.mints, f.inventory(t))
+			}
+			host, id := f.forge.host, f.profile.ID
+			if name == "api-as-issuer" {
+				host, id = "", 0
+			}
+			grant := f.seed(t, a, f.profile.Login, "auto_join", host, id)
+			f.exec(t, "UPDATE account_members SET role='member' WHERE id=$1", grant)
+			f.signIn(t, grant)
+			if rows := f.inventory(t); len(rows) != 1 || rows[0].ID != grant || rows[0].GrantRevision != 1 {
+				t.Fatalf("existing grant changed: %+v", rows)
+			}
+		})
 	}
 }

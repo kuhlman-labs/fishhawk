@@ -38,6 +38,9 @@ func WithGrantTransaction(ctx context.Context, q *accountdb.Queries, accountID u
 	for range 2 {
 		err := withGrantTenant(ctx, q, accountID, func(tx pgx.Tx, local *accountdb.Queries) error {
 			a, err := local.LockGrantAccount(ctx, accountID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				err = ErrGrantConflict
+			}
 			if err != nil {
 				return fmt.Errorf("lock grant account: %w", err)
 			}
@@ -245,7 +248,7 @@ func (g GrantTx) updateGrant(ctx context.Context, p accountdb.UpdateMemberGrantP
 // ends matching links and historical unlinked sessions across login changes.
 // The caller must propagate any error to roll back the whole transaction.
 func (g GrantTx) endGrantSessions(ctx context.Context, holder accountdb.MemberGrant, enrollmentOnly bool) (int, error) {
-	if holder.MemberRef == nil || enrollmentOnly && (holder.ForgeHost == nil || holder.ForgeUserID == nil) {
+	if holder.MemberRef == nil || (holder.ForgeHost == nil) != (holder.ForgeUserID == nil) || enrollmentOnly && holder.ForgeHost == nil {
 		return 0, ErrGrantConflict
 	}
 	if err := checkGrantTenant(ctx, g.Queries, holder.AccountID); err != nil {

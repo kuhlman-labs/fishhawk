@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
@@ -513,14 +514,21 @@ func TestSessionForgeIdentity_Postgres(t *testing.T) {
 
 type admissionTrace struct {
 	upserts, reads atomic.Int32
+	readZone       *time.Location
 }
 
-func (tr *admissionTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+func (tr *admissionTrace) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	switch {
 	case strings.HasPrefix(data.SQL, "-- name: UpsertUser "):
 		tr.upserts.Add(1)
 	case strings.HasPrefix(data.SQL, "-- name: GetSessionAdmission "):
 		tr.reads.Add(1)
+		// Make the two decodes use distinct location pointers even when
+		// pgx normalizes the text protocol timestamps on this host.
+		if tr.readZone != nil {
+			conn.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID,
+				Codec: &pgtype.TimestamptzCodec{ScanLocation: tr.readZone}})
+		}
 	}
 	return ctx
 }
@@ -577,6 +585,11 @@ func newSignInFixture(t *testing.T, name string) *signInFixture {
 	// Trace only the issuer. All setup and durable checks use other connections.
 	cfg := f.pool.Config()
 	cfg.ConnConfig.Tracer = &f.trace
+	if name == "text-zone" {
+		cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+		cfg.ConnConfig.RuntimeParams["timezone"] = "Asia/Kathmandu"
+		f.trace.readZone = time.FixedZone("readback", 0)
+	}
 	writer, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -644,7 +657,7 @@ func TestAdmittedSignIn(t *testing.T) {
 		})
 	}
 
-	for _, name := range []string{"stored-bound", "stored-unbound", "automatic", "unsupported", "uncertain", "unprepared"} {
+	for _, name := range []string{"stored-bound", "text-zone", "stored-unbound", "automatic", "unsupported", "uncertain", "unprepared"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			f := newSignInFixture(t, name)
@@ -699,10 +712,10 @@ func TestAdmittedSignIn(t *testing.T) {
 
 	for _, name := range []string{
 		"wrong-account", "wrong-provider", "wrong-profile", "wrong-login", "wrong-observation", "wrong-disposition",
-		"missing-grant", "changed-role", "changed-origin", "changed-revision", "changed-binding", "changed-key",
+		"missing-account", "missing-grant", "changed-role", "changed-origin", "changed-revision", "changed-binding", "changed-key",
 		"policy-lost", "reserved", "revoked", "user-upsert", "session-insert", "link-error", "link-zero",
 		"link-wrong", "read-error", "wrong-token-hash", "wrong-user", "missing-link", "wrong-session",
-		"wrong-host", "wrong-subject", "wrong-id", "stale-issue", "changed-issue", "infinite-issue", "infinite-grant",
+		"wrong-host", "wrong-subject", "wrong-id", "stale-issue", "changed-issue", "infinite-issue", "changed-infinity", "infinite-grant",
 		"commit-error", "new-user-rollback",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -738,9 +751,10 @@ func TestAdmittedSignIn(t *testing.T) {
 			case "wrong-disposition":
 				reason = mismatch
 				p = auth.GitHubProfile{ID: p.ID, Login: p.Login}
+			case "missing-account":
+				f.exec(t, "DELETE FROM accounts WHERE id=$1", a.AccountID)
 			case "missing-grant":
 				f.exec(t, "DELETE FROM account_members WHERE id=$1", a.GrantID)
-				reason = "lock admitted grant: no rows"
 			case "changed-role":
 				f.exec(t, "UPDATE account_members SET role='admin' WHERE id=$1", a.GrantID)
 			case "changed-origin":
@@ -790,6 +804,9 @@ func TestAdmittedSignIn(t *testing.T) {
 				t.Fatal(err)
 			}
 			u, s, err := issuer.SignIn(ctx, provider, p, id)
+			if (name == "missing-grant" || name == "missing-account") && !errors.Is(err, account.ErrGrantConflict) {
+				t.Errorf("vanished grant: %v, want ErrGrantConflict", err)
+			}
 			if err == nil || !strings.Contains(err.Error(), reason) || u != nil || s != nil {
 				t.Errorf("sign-in returned user=%v session=%v err=%v, want %q", u != nil, s != nil, err, reason)
 			}
@@ -842,6 +859,12 @@ func (f *signInFixture) divertAdmission(t *testing.T, name string) {
 		event, change = "INSERT", "issued_at=now()-interval '1 day'"
 	case "changed-issue":
 		change = "issued_at=now()+interval '1 hour'"
+	case "changed-infinity":
+		// Both values decode to the zero Go time. Only the modifier differs.
+		f.exec(t, "ALTER TABLE account_members DISABLE TRIGGER account_members_set_updated_at")
+		f.exec(t, "UPDATE account_members SET updated_at='0001-01-01 00:00:00+00' WHERE id=$1", f.selected.GrantID)
+		f.sessionTrigger(t, "INSERT OR UPDATE", `IF TG_OP='INSERT' THEN NEW.issued_at='infinity'; ELSE NEW.issued_at='0001-01-01 00:00:00+00'; END IF; RETURN NEW;`)
+		return
 	case "infinite-issue":
 		event, change = "INSERT", "issued_at='infinity'"
 	case "infinite-grant":

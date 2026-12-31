@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 )
 
@@ -214,7 +216,7 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 			map[string]any{"error": err.Error(), "provider": provider})
 		return
 	}
-	if len(admissions) == 0 {
+	denyAdmission := func() {
 		// Name the CONFIGURED single-tenant profile beside the authenticated
 		// login so the two first-boot foot-guns docs/deploy/self-hosted.md warns
 		// about are diagnosable from this one server-side line (#2468): a
@@ -243,6 +245,9 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 		}
 		s.cfg.Logger.Info("oauth sign-in denied: no admitting account", logArgs...)
 		http.Redirect(w, r, s.accessDeniedRedirect(accessDeniedNoAccount), http.StatusFound)
+	}
+	if len(admissions) == 0 {
+		denyAdmission()
 		return
 	}
 	// Deterministic-first: the resolver returns a sorted set; a
@@ -260,6 +265,10 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 		return
 	}
 	user, sess, err := issuer.SignIn(r.Context(), provider, *profile, selected.AccountID)
+	if errors.Is(err, account.ErrGrantConflict) {
+		denyAdmission()
+		return
+	}
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"sign-in failed", map[string]any{"error": err.Error()})
@@ -267,6 +276,16 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 	}
 	stored, ok := issuer.StoredAdmission()
 	if !ok || !matchesAdmission(selected, stored, user, sess) {
+		// Revoke the issued session, never an ID from a rejected receipt.
+		if sess != nil {
+			id, revokeErr := uuid.Parse(sess.ID)
+			if revokeErr == nil {
+				revokeErr = s.cfg.AuthRepo.Revoke(r.Context(), id)
+			}
+			if revokeErr != nil {
+				s.cfg.Logger.Error("failed to revoke session after rejected admission receipt", "error", revokeErr)
+			}
+		}
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"could not verify stored sign-in", nil)
 		return

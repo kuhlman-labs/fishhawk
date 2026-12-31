@@ -21,15 +21,16 @@ import (
 const memberUsage = `Usage: fishhawkd member <command> [--db URL] (defaults to FISHHAWKD_DATABASE_URL)
   invite  <login> [<selection>] [--role admin|member] (<proof> | --unbound)
   list    [--provider github|gitlab] [--account-key KEY] or <login> <selection>
-  bind    <login> <selection> [--new-member-ref LOGIN | --renew | --replace] (<proof> | --unbound with --renew)
+  bind    <login> <selection> [--new-member-ref LOGIN | --renew | --replace] (<proof> | --unbound with --renew or --replace)
   revoke  <login> <selection> [<proof> | --acknowledge-login-only]
   <login>      --provider github|gitlab --account-key KEY --member-ref LOGIN
   <selection>  --grant-id UUID --revision N from member list
   <proof>      --forge-host HOST[:PORT] --forge-user-id ID
 Mirror effective serve endpoints in the environment. Independently verify login, host
 and numeric ID with a trusted forge administrator and the intended person.
-Invite creates a member by default. Use --unbound only for unsupported authorities
-or enterprise auto-join renewal. Bind enrolls by default. Verify and bind the old
+Invite creates a member by default. Re-inviting an admin requires --role.
+Use --unbound only for unsupported authorities or enterprise auto-join renewal.
+Bind enrolls by default. Verify and bind the old
 holder before replacing a login-only revocation.`
 
 func runMember(args []string, logSink io.Writer) int {
@@ -241,6 +242,9 @@ func memberProof(r *account.MemberChange, host, number string) error {
 	if err != nil {
 		return fmt.Errorf("invalid %s web OAuth configuration, mirror effective serve endpoints: %w", r.Provider, err)
 	}
+	if provided && authority == "" {
+		return errors.New("this authority cannot verify proof, use --unbound for invitation, renewal or replacement")
+	}
 	if provided && host != authority {
 		return errors.New("--forge-host must match the canonical configured web OAuth authority including port")
 	}
@@ -337,5 +341,6 @@ If no owner is available, use authorized database access for each reviewed ID.
 UPDATE api_tokens SET revoked_at = now() WHERE id = '<reviewed-id>' AND revoked_at IS NULL
 Review OAuth grants for each qualified subject. Substitute the actual subject for github:alice.
 This is subject-wide across all clients and revokes refresh and access tokens.
-fishhawkd oauth token revoke --db "$FISHHAWKD_DATABASE_URL" --subject 'github:alice'
+Set FISHHAWKD_DATABASE_URL to the same database used for removal.
+fishhawkd oauth token revoke --subject 'github:alice'
 Re-inventory after outstanding exchanges and remove the cleanup credential last.`

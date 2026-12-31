@@ -130,6 +130,9 @@ func (r *postgresRepo) SignIn(ctx context.Context, provider string, p GitHubProf
 		var receipt StoredAdmission
 		err = account.WithGrantTransaction(ctx, accountdb.New(r.pool), accountID, func(g account.GrantTx) error {
 			grant, err := g.RecheckGrant(ctx, s.grant, s.claim)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return account.ErrGrantConflict
+			}
 			if err != nil {
 				return fmt.Errorf("auth: recheck admission: %w", err)
 			}
@@ -172,7 +175,8 @@ func linkAdmission(ctx context.Context, q *accountdb.Queries, grant accountdb.Me
 	if row.ID != want.ID || row.UserID != want.UserID || row.AccountID != grant.AccountID ||
 		row.AdmittedGrantID == nil || *row.AdmittedGrantID != grant.ID || !row.TokenMatches ||
 		!equalField(row.ForgeSubject, want.ForgeSubject) || !equalField(row.ForgeHost, want.ForgeHost) ||
-		!equalField(row.ForgeUserID, want.ForgeUserID) || row.IssuedAt != session.IssuedAt ||
+		!equalField(row.ForgeUserID, want.ForgeUserID) || row.IssuedAt.InfinityModifier != session.IssuedAt.InfinityModifier ||
+		!row.IssuedAt.Time.Equal(session.IssuedAt.Time) ||
 		row.IssuedAt.InfinityModifier != pgtype.Finite || grant.UpdatedAt.InfinityModifier != pgtype.Finite ||
 		row.IssuedAt.Time.Before(grant.UpdatedAt.Time) {
 		return StoredAdmission{}, errors.New("auth: persisted session does not match admission")

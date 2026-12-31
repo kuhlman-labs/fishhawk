@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -297,17 +298,17 @@ func TestGrantAuthority(t *testing.T) {
 		{"unsupported/github/split", "github", f.other.URL, f.home.URL, ""},
 		{"unsupported/gitlab/split", "gitlab", f.other.URL, f.home.URL, ""},
 		{"unsupported/github/user-http", "github", "https://forge.example", "http://forge.example", ""},
-		{"unsupported/github/split-list", "github", f.other.URL, f.home.URL, ""},
-		{"unsupported/github/issuer-alias", "github", api, api, ""},
-		{"unsupported/github/token-port", "github", public, api, ""},
+		{"invalid/github/split-list", "github", f.other.URL, f.home.URL, ""},
+		{"invalid/github/issuer-alias", "github", api, api, ""},
+		{"invalid/github/token-port", "github", public, api, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f.expectReads(t, 2, 1)
 			u := grantURLs(tc.issuer, tc.user)
-			if tc.name == "unsupported/github/split-list" {
+			if tc.name == "invalid/github/split-list" {
 				u.OrgsURL = f.other.URL + "/orgs"
 			}
-			if tc.name == "unsupported/github/token-port" {
+			if tc.name == "invalid/github/token-port" {
 				u.TokenURL = public + ":443/token"
 			}
 			// GitLab production has one base. Split endpoints are only
@@ -318,13 +319,13 @@ func TestGrantAuthority(t *testing.T) {
 					config = OAuthURLs{}
 				}
 				host, err := ConfiguredGrantAuthority(tc.provider, config, tc.user+"/")
-				if err != nil || host != tc.host {
+				if (err != nil) != strings.HasPrefix(tc.name, "invalid/") || host != tc.host {
 					t.Errorf("configured authority = %q, %v, want %q", host, err, tc.host)
 				}
 			}
 			c := grantClient(tc.provider, u, f.transport)
 			p := grantProfile(t, c, c, "ok")
-			checkGrantProfile(t, p, tc.provider, tc.host, true)
+			checkGrantProfile(t, p, tc.provider, tc.host, !strings.HasPrefix(tc.name, "invalid/"))
 			for _, bad := range []string{"", "other"} {
 				checkGrantRefusal(t, *p, bad)
 			}
@@ -346,10 +347,13 @@ func TestGrantAuthority(t *testing.T) {
 	}
 	t.Run("unsafe", func(t *testing.T) {
 		t.Run("invalid-provider", func(t *testing.T) {
-			e := OAuthExchange{provider: "other", direct: true, client: f.home.Client(), authorizeURL: port, tokenURL: port}
+			e := OAuthExchange{provider: "other", direct: true, client: f.home.Client(), authorizeURL: "http://forge", tokenURL: port}
 			p := GitHubProfile{ID: 1, Login: "alice"}
 			e.observeProfile(&p, e.client, &oauthHops{count: 1}, port)
 			checkGrantProfile(t, &p, "other", "", false)
+			if p.unsupportedProvider != "" {
+				t.Fatal("invalid provider classified as unsupported")
+			}
 		})
 		t.Run("blank-login", func(t *testing.T) {
 			u := grantURLs(f.plain.URL, f.plain.URL)
@@ -376,7 +380,7 @@ func TestGrantAuthority(t *testing.T) {
 			{"residency-http", "github", grantURLs("https://acme.ghe.com", "http://api.acme.ghe.com"), ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				if host, err := ConfiguredGrantAuthority(tc.provider, tc.urls, tc.base); host != "" || err != identity.ErrUnsafeBase {
+				if host, err := ConfiguredGrantAuthority(tc.provider, tc.urls, tc.base); host != "" || !errors.Is(err, identity.ErrUnsafeBase) {
 					t.Errorf("invalid config returned host %q, err %v", host, err)
 				}
 			})
@@ -424,28 +428,28 @@ func TestGrantAuthority(t *testing.T) {
 		const api = "https://api.acme.ghe.com:8443"
 		for _, tc := range []struct {
 			name, auth, token, user, list string
-			paired, offline               bool
+			valid                         bool
 		}{
-			{"coherent", issuer, issuer, api, api, true, true},
-			{"slug", issuer, issuer, "https://api.other.ghe.com:8443", "https://api.other.ghe.com:8443", false, false},
-			{"port", issuer, issuer, "https://api.acme.ghe.com", "https://api.acme.ghe.com", false, false},
-			{"token", issuer, "https://other.ghe.com:8443", api, api, false, false},
-			{"list", issuer, issuer, api, "https://api.acme.ghe.com", true, false},
-			{"list-public", issuer, issuer, api, "https://api.github.com", true, false},
-			{"insecure", "http://acme.ghe.com:8443", issuer, api, api, false, false},
-			{"api-as-issuer", api, api, api, api, false, false},
-			{"no-emu", "https://ghe.com", "https://ghe.com", "https://api.ghe.com", "https://api.ghe.com", false, false},
+			{"coherent", issuer, issuer, api, api, true},
+			{"slug", issuer, issuer, "https://api.other.ghe.com:8443", "https://api.other.ghe.com:8443", false},
+			{"port", issuer, issuer, "https://api.acme.ghe.com", "https://api.acme.ghe.com", false},
+			{"token", issuer, "https://other.ghe.com:8443", api, api, false},
+			{"list", issuer, issuer, api, "https://api.acme.ghe.com", false},
+			{"list-public", issuer, issuer, api, "https://api.github.com", false},
+			{"insecure", "http://acme.ghe.com:8443", issuer, api, api, false},
+			{"api-as-issuer", api, api, api, api, false},
+			{"no-emu", "https://ghe.com", "https://ghe.com", "https://api.ghe.com", "https://api.ghe.com", false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f.expectReads(t, 2, 1)
 				u := grantURLs(tc.auth, tc.user)
 				u.TokenURL, u.OrgsURL = tc.token+"/token", tc.list+"/orgs"
 				host, err := ConfiguredGrantAuthority("github", u, "")
-				if host != "" || (err == nil) != tc.offline {
-					t.Errorf("offline host = %q, err = %v, want unsupported = %t", host, err, tc.offline)
+				if host != "" || (err == nil) != tc.valid {
+					t.Errorf("offline host = %q, err = %v, want unsupported = %t", host, err, tc.valid)
 				}
 				c := grantClient("github", u, f.transport)
-				checkGrantProfile(t, grantProfile(t, c, c, "ok"), "github", "", tc.paired)
+				checkGrantProfile(t, grantProfile(t, c, c, "ok"), "github", "", tc.valid)
 			})
 		}
 	})
@@ -602,7 +606,8 @@ func testGrantList(t *testing.T, provider, name string) {
 	if *p != before {
 		t.Error("list changed profile evidence")
 	}
-	checkGrantProfile(t, p, provider, wantHost, name != "list-uncertain")
+	badList := provider == "github" && (name == "list-origin" || name == "list-invalid" || name == "list-unsafe-config")
+	checkGrantProfile(t, p, provider, wantHost, name != "list-uncertain" && !badList)
 }
 
 func TestGitLabMembershipLister_Transport(t *testing.T) {

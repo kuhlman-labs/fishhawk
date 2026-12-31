@@ -37,6 +37,7 @@ type fakeAuthRepo struct {
 	sessions map[string]*auth.Session
 	byHash   map[string]*auth.Session
 
+	rejectReceipt   bool
 	signInErr       error
 	authenticateErr error
 	revokeErr       error
@@ -72,7 +73,7 @@ func (i *fakeAdmissionIssuer) SignIn(ctx context.Context, provider string, p aut
 }
 
 func (i *fakeAdmissionIssuer) StoredAdmission() (auth.StoredAdmission, bool) {
-	return i.receipt, i.receipt.SessionID != uuid.Nil
+	return i.receipt, i.receipt.SessionID != uuid.Nil && !i.repo.rejectReceipt
 }
 
 func (f *fakeAuthRepo) SignIn(_ context.Context, provider string, p auth.GitHubProfile, accountID uuid.UUID) (*auth.User, *auth.Session, error) {
@@ -332,6 +333,54 @@ func TestGitHubLogin_RedirectsAndSetsStateCookie(t *testing.T) {
 	}
 	if !state.HttpOnly || !state.Secure {
 		t.Errorf("state cookie missing HttpOnly/Secure: %+v", state)
+	}
+}
+
+func TestGitHubCallbackGrantFailure(t *testing.T) {
+	for _, name := range []string{"conflict", "storage", "receipt", "revoke-error"} {
+		t.Run(name, func(t *testing.T) {
+			s, repo := newAuthServer(t)
+			var log bytes.Buffer
+			s.cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+			switch name {
+			case "conflict":
+				repo.signInErr = fmt.Errorf("recheck: %w", account.ErrGrantConflict)
+			case "storage":
+				repo.signInErr = errors.New("storage failure")
+			default:
+				repo.rejectReceipt = true
+				if name == "revoke-error" {
+					repo.revokeErr = errors.New("revoke failed")
+				}
+			}
+			w := callbackRequest(t, s)
+			assertNoAuthCookies(t, w)
+			if name == "conflict" {
+				assertAccessDeniedLocation(t, w, accessDeniedNoAccount)
+				if w.Code != http.StatusFound || !strings.Contains(log.String(), "no admitting account") {
+					t.Errorf("conflict status=%d log=%s", w.Code, log.String())
+				}
+			} else if w.Code != http.StatusInternalServerError {
+				t.Errorf("status=%d, want 500", w.Code)
+			}
+			if repo.signInErr != nil {
+				if len(repo.sessions) != 0 || len(repo.users) != 0 {
+					t.Fatal("sign-in error left a session or user")
+				}
+				return
+			}
+			if len(repo.sessions) != 1 {
+				t.Fatal("missing committed session")
+			}
+			for _, s := range repo.sessions {
+				if repo.revokeErr == nil && s.RevokedAt == nil {
+					t.Error("rejected receipt left a live session")
+				}
+			}
+			if repo.revokeErr != nil && !strings.Contains(log.String(), "failed to revoke session after rejected admission receipt") {
+				t.Errorf("missing revocation failure log: %s", log.String())
+			}
+		})
 	}
 }
 

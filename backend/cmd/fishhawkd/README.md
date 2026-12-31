@@ -18,13 +18,13 @@ SQL (`docs/deploy/gitlab.md`, `docs/deploy/self-hosted.md`).
 
 | Command | Flags | Effect |
 |---|---|---|
-| `account create` | `--db`, `--provider` (**required**, `github`\|`gitlab`), `--account-key` (**required**), `--display-name`, `--granularity` | Upsert one `accounts` row (idempotent on `provider,account_key`). `--granularity` defaults per provider — `organization` for github, `group` for gitlab — and must be one of `enterprise\|organization\|group\|user`. `user` is the personal-namespace tier: `account_key` is the owner's exact login. Personal auto-join needs an enabled policy and no membership list (E44.35 / #2925). Re-running without `--display-name` clears the stored name; `home_region` (owned by the region pin) is never touched — see the account README's omitted-field convention. |
+| `account create` | `--db`, `--provider` (**required**, `github`\|`gitlab`), `--account-key` (**required**), `--display-name`, `--granularity` | Upsert one `accounts` row (idempotent on `provider,account_key`). `--granularity` defaults per provider — `organization` for github, `group` for gitlab — and must be one of `enterprise\|organization\|group\|user`. `user` is the personal-namespace tier: `account_key` is the owner's exact login. Personal auto-join needs an enabled policy and valid endpoint configuration, but no successful list read (E44.35 / #2925). Re-running without `--display-name` clears the stored name; `home_region` (owned by the region pin) is never touched — see the account README's omitted-field convention. |
 | `account list` | `--db`, `--provider` (filter) | Render the registered accounts. |
 | `installation register` | `--db`, `--provider` (**required**), `--account-key` (**required**), `--installation-ref` (**required**), `--project-path` (**required for `--provider gitlab`**), `--forge-base-url`, `--oauth-base-url` | Upsert one `installations` row under the named account (idempotent on `provider,installation_ref`). **FAILS CLOSED** naming the `account create` remedy when the account does not exist — it never materializes it. |
 | `installation list` | `--db`, `--provider` (filter) | Render each installation with its owning `account_key` and `PROJECT_PATH` (the impact-inventory read the auth-change checklist asks for). |
-| `member invite` | Login, optional selection, proof or `--unbound`, optional `--role admin\|member` | Without a selection, create a new grant or fail if occupied. A selected active grant can change role or convert from `auto_join` to `invited` with unchanged binding. Default role is `member`. No `--origin`. Create the account first. |
+| `member invite` | Login, optional selection, proof or `--unbound`, optional `--role admin\|member` | Without a selection, create a new grant or fail if occupied. A selected active grant can change role or convert from `auto_join` to `invited` with unchanged binding. Converting enterprise auto-join with proof also enrolls the holder. Specify `--role` for an existing admin. Otherwise the default is `member`. No `--origin`. Create the account first. |
 | `member list` | Optional `--provider` and/or `--account-key`, or exact login and selection | Show ID, revision, key, provider, current or retired login, role, origin, state and binding or unbound warning. Exact lookup can inspect history by its former login. |
-| `member bind` | Login, selection, proof, at most one of `--new-member-ref LOGIN`, `--renew`, `--replace` | Enroll by default, rename the same holder, renew a revoked current row, or replace a revoked bound holder with a different ID on the same host as a fresh invited member. Only unbound renewal on unsupported authorities or enterprise auto-join accepts `--unbound` instead of proof. |
+| `member bind` | Login, selection, proof, at most one of `--new-member-ref LOGIN`, `--renew`, `--replace` | Enroll by default, rename the same holder, renew a revoked current row, or replace a revoked bound holder with a fresh invited member on a different host or ID. Unsupported authorities accept `--unbound` for replacement or unbound renewal. Enterprise auto-join also accepts unbound renewal. |
 | `member revoke` | Login, selection, optional proof or `--acknowledge-login-only` | Use stored proof, enroll a verified holder during removal, or explicitly acknowledge the limits of a login-only revocation. Repeat with a fresh selection to end remaining matching sessions. |
 
 The database operator owns these one-shot flags (ADR-161 D1). All four
@@ -40,7 +40,7 @@ for the shared syntax.
   authority and positive decimal ID independently with a forge administrator
   and the person. Mirror effective web OAuth endpoints, including `serve`
   overrides, in the environment. The command makes no forge request.
-  Unsupported configurations permit explicit unbound invitations. Login
+  Unsupported configurations permit explicit unbound invitations and replacements. Login
   reuse can transfer unbound access. Unbound grants cannot qualify for ratification.
 - A committed change prints the resulting row and `ended_sessions`, including
   zero. Enrollment ends conflicting linked sessions. Revoke and replacement

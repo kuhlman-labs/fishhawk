@@ -280,13 +280,9 @@ func (w *admissionWalk) evalAutoJoin(ctx context.Context, store MembershipStore,
 		if w.occupied[p.ID] != 0 {
 			continue
 		}
-		// An EMU short code permits only an unbound automatic grant.
-		// Keep the original observation on the admission for issuance.
-		mint := w.claim
-		if p.Granularity == granularityEnterprise {
-			mint.ForgeHost = nil
-		}
-		g, err := store.MintAutoJoinGrant(ctx, p, mint)
+		// The writer needs the verified host for reservations even when
+		// enterprise policy requires the inserted grant to stay unbound.
+		g, err := store.MintAutoJoinGrant(ctx, p, w.claim)
 		if err != nil {
 			return fmt.Errorf("auth: mint auto-join grant: %w", err)
 		}

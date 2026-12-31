@@ -112,13 +112,18 @@ error or unexplained miss fails resolution, even after a personal match.
 - On a supported authority, bind to the paired profile observation. A new
   list-derived grant also needs a direct list from the paired authority,
   including every GitLab page. A redirected or mismatched list cannot
-  establish a new binding or alter the session observation.
+  establish a new binding or alter the session observation. A malformed
+  or mismatched list endpoint blocks even personal grant creation. Public
+  GitHub requires the OAuth host `github.com` and API host `api.github.com`.
+  A misplaced public endpoint disables new grants and logs the setting name.
 - A complete configuration incapable of proof (HTTP, split OAuth hosts or a
   coherent GitHub residency pair) supports unbound invitations and automatic
   grants. `ConfiguredGrantAuthority` shares the web defaults and endpoint
   checks with offline commands. Unreadable or incomplete configuration
   cannot authorize creation. Enterprise auto-join always stays unbound,
-  even with proof. Enterprise invitations follow ordinary invitation rules.
+  even with proof. Check reservations on the observed host when available.
+  A selected invitation with proof converts enterprise auto-join to an
+  ordinary bound invitation.
 - An uncertain exchange or profile read, including a successful redirect,
   creates or renews no grant. Existing unbound rows can still admit by
   current login and their ordinary predicate. A recycled login can inherit
@@ -171,12 +176,12 @@ provisioning remain deferred to the v1 SSO/SAML roadmap.
 | Eligible invitation | skip list dispatch entirely, even if the provider has no registered lister |
 | No lister | only eligible invitations or personal accounts can admit |
 | List error | retain an admitted personal account, otherwise return 502 `membership_resolution_failed` |
-| No admitting account | log the denial and redirect (302) to `Config.AuthAccessDeniedRedirect` (default `/access-denied`) with only `reason=no_admitting_account` and no session |
+| No admitting account or selected grant changed or vanished before issuance | log the denial and redirect (302) to `Config.AuthAccessDeniedRedirect` (default `/access-denied`) with only `reason=no_admitting_account` and no session |
 | Underscore-bearing login on github.com posture | no enterprise key derived at all → no enterprise admission (spoofing guard) |
 | EMU posture, login with no underscore / empty half (`alice_`, `_acme`) | no enterprise key contributed; org auto-join unaffected |
 | GitLab group response is non-200, undecodable, exceeds 50 pages or exceeds 4 MiB on a page | reject the whole list as a list error, never admit from a partial result |
 | Grant lookup, policy read or automatic insert fails | 502 `membership_resolution_failed` even if another account qualified |
-| Missing admission capability, invalid selection, failed preparation or sign-in, missing or inconsistent receipt | 500 `internal_error` before mirror purge or session and CSRF cookies |
+| Missing admission capability, invalid selection, failed preparation, other sign-in errors or rejected receipt | 500 `internal_error` before mirror purge or session and CSRF cookies. On receipt rejection, attempt to revoke the issued session and log cleanup failure. |
 | Session with no resolvable account (deleted account → FK SET NULL, or a pre-gate session) | `/v0/auth/me` 403 `account_unresolved` |
 
 **`/user/orgs` caveat.** Third-party application restrictions or the single
