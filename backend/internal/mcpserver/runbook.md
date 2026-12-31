@@ -1438,8 +1438,10 @@ event for the same head. The separate `merge_candidate_verify_failure_signal`
 event records the excerpt before upload, so it can contain more than the audit
 row. The redacted log (at most 8 MiB) stays only on the runner host. An older
 path can disappear after seven days or sooner when the directory exceeds
-256 MiB and cleanup removes the oldest logs first. For an implement stage,
-the review prompt's gate evidence has a bounded excerpt for each non-passed run.
+256 MiB. Cleanup removes the oldest logs first, skipping logs modified less
+than an hour ago. Recent logs or failed removals can leave the directory
+above 256 MiB. For an implement stage, the review prompt's gate evidence has
+a bounded excerpt for each non-passed run.
 Read the failing row, re-run that named check at the SAME head, and if it passes
 treat the red as a flake: re-run only the verify (`fishhawk_rebase_run_branch`
 with `rerun_failed_verify` and a `reason`) and file the flake, naming that row.

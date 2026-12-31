@@ -218,7 +218,7 @@ func testVerifyOutputAge(t *testing.T) {
 		f, err := os.Open(leaf)
 		requireOutputOK(t, err)
 		defer f.Close()
-		_, err = s.sweep(f, filepath.Base(current), uid, boundary, true)
+		_, err = s.sweep(f, filepath.Base(current), uid, now, true)
 		requireOutputOK(t, err)
 	}
 	sweep(os.Geteuid() + 1)
@@ -289,7 +289,7 @@ func testVerifyOutputSizePressure(t *testing.T) {
 		f, err := os.Open(dir)
 		requireOutputOK(t, err)
 		defer f.Close()
-		pruned, err := store.sweep(f, "", uid, boundary, true)
+		pruned, err := store.sweep(f, "", uid, now, true)
 		requireOutputOK(t, err)
 		return pruned
 	}
@@ -933,4 +933,53 @@ func TestMergeCandidateVerify_OutputRetention(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unfinished newest with older removals denied", func(t *testing.T) {
+		root := outputRoot(t)
+		dir := outputLeaf(root)
+		requireOutputOK(t, os.Mkdir(dir, 0700))
+		sparseOutputFiles(t, dir, 268435456, now.Add(-2*time.Hour))
+		path := filepath.Join(dir, writing)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		requireOutputOK(t, err)
+		defer f.Close()
+		_, err = f.WriteString("unfinished")
+		requireOutputOK(t, err)
+		requireOutputOK(t, os.Chtimes(path, now, now))
+		s := hostVerifyOutput
+		s.now = func() time.Time { return now }
+		s.unlink = func(fd int, name string, flags int) error {
+			if name != writing {
+				return unix.EPERM
+			}
+			return unix.Unlinkat(fd, name, flags)
+		}
+		_, pruned, w, cleanup := s.save(root, "new")
+		requireOutputOK(t, w)
+		got, err := os.ReadFile(path)
+		if !errors.Is(cleanup, unix.EPERM) || pruned.files != 0 || err != nil || string(got) != "unfinished" {
+			t.Errorf("older removals denied: cleanup=%v pruned=%+v unfinished=%q read=%v (update runner README and MCP runbook)", cleanup, pruned, got, err)
+		}
+	})
+
+	t.Run("one hour boundary", func(t *testing.T) {
+		root := outputRoot(t)
+		dir := outputLeaf(root)
+		requireOutputOK(t, os.Mkdir(dir, 0700))
+		sparseOutputFiles(t, dir, 268435456, now)
+		exact, younger := filepath.Join(dir, a), filepath.Join(dir, b)
+		hour := now.Add(-time.Hour)
+		seedOutputFile(t, exact, hour)
+		seedOutputFile(t, younger, hour.Add(time.Nanosecond))
+		s := hostVerifyOutput
+		s.now = func() time.Time { return now }
+		_, _, w, cleanup := s.save(root, "new")
+		requireOutputOK(t, w)
+		requireOutputOK(t, cleanup)
+		_, err := os.Stat(exact)
+		got, readErr := os.ReadFile(younger)
+		if !os.IsNotExist(err) || readErr != nil || string(got) != "keep" {
+			t.Errorf("one hour old: stat=%v, one ns younger: content=%q read=%v (update runner README and MCP runbook)", err, got, readErr)
+		}
+	})
 }

@@ -151,7 +151,7 @@ func (s verifyOutputStore) save(base, redacted string) (path string, pruned veri
 	// Exclude this name even if exclusive creation collides with an old peer.
 	defer func() {
 		var sweepErr error
-		pruned, sweepErr = s.sweep(dir, name, uid, s.now().Add(-7*24*time.Hour), writeErr == nil)
+		pruned, sweepErr = s.sweep(dir, name, uid, s.now(), writeErr == nil)
 		cleanupErr = errors.Join(cleanupErr, sweepErr)
 	}()
 	file, err := unix.Openat(fd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
@@ -169,7 +169,9 @@ func (s verifyOutputStore) save(base, redacted string) (path string, pruned veri
 	return filepath.Join(dir.Name(), name), pruned, nil, nil
 }
 
-func (s verifyOutputStore) sweep(dir *os.File, current string, uid int, cutoff time.Time, saved bool) (verifyOutputPruned, error) {
+func (s verifyOutputStore) sweep(dir *os.File, current string, uid int, now time.Time, saved bool) (verifyOutputPruned, error) {
+	ageCutoff := now.Add(-7 * 24 * time.Hour)
+	sizeCutoff := now.Add(-time.Hour)
 	type peer struct {
 		name     string
 		modified time.Time
@@ -204,7 +206,7 @@ func (s verifyOutputStore) sweep(dir *os.File, current string, uid int, cutoff t
 			continue
 		}
 		modified := time.Unix(st.Mtim.Unix())
-		if modified.Before(cutoff) {
+		if modified.Before(ageCutoff) {
 			if e := s.unlink(fd, name, 0); e == nil || e == unix.ENOENT {
 				total -= st.Size
 			} else {
@@ -212,7 +214,8 @@ func (s verifyOutputStore) sweep(dir *os.File, current string, uid int, cutoff t
 			}
 			continue // A failed age removal stays charged but is never retried.
 		}
-		if saved {
+		// A recent peer may still be open for writing under its final name.
+		if saved && !modified.After(sizeCutoff) {
 			peers = append(peers, peer{name, modified, st.Size})
 		}
 	}
