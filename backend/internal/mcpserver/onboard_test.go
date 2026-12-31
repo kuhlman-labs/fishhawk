@@ -2730,7 +2730,7 @@ func TestDoctor_IdentityFields_E2E_ThroughRealServer(t *testing.T) {
 func TestDoctorToolDescription_DescribesHostRungs(t *testing.T) {
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
 	for _, want := range []string{
-		"seven rungs", "credential —", "model_credential —", "env:FISHHAWK_API_TOKEN", "mcp_route_request_bearer",
+		"eight rungs", "credential —", "model_credential —", "env:FISHHAWK_API_TOKEN", "mcp_route_request_bearer",
 		"shadowed_stored_login", "report.scopes.subject", "claude auth status --json", "within 72h",
 		"not_applicable", "run_bound_token", "not_local_stdio_process", "no expiry reported",
 	} {
@@ -2854,7 +2854,7 @@ func TestDoctor_HostDispatchBudgetRung(t *testing.T) {
 // description documents the rung, its statuses and both budget sources.
 func TestDoctorToolDescription_DescribesHostDispatchBudget(t *testing.T) {
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
-	for _, want := range []string{"seven rungs", "host_dispatch_budget —", "budget_blocked", "ok (", "blocked (", "absent (", "unverified (",
+	for _, want := range []string{"eight rungs", "host_dispatch_budget —", "budget_blocked", "ok (", "blocked (", "absent (", "unverified (",
 		"not_applicable (", "live_spec", "admission_spec", "budget_override", "not budget-gated"} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_doctor description lacks %q", want)
@@ -3941,7 +3941,7 @@ func TestDoctor_DeprecatedConfigRung_ShippedScopedPrepass(t *testing.T) {
 // description documents the seventh rung, its statuses and its scope.
 func TestDoctorToolDescription_DescribesDeprecatedConfig(t *testing.T) {
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
-	for _, want := range []string{"seven rungs", "deprecated_config —", "ONLY this MCP process's own environment", "replacement_field", "read_by", "none |", "set (", "not_applicable (", "never a value", "FISHHAWK_GATE_IMAGE advice"} {
+	for _, want := range []string{"eight rungs", "deprecated_config —", "ONLY this MCP process's own environment", "replacement_field", "read_by", "none |", "set (", "not_applicable (", "never a value", "FISHHAWK_GATE_IMAGE advice"} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_doctor description lacks %q", want)
 		}
@@ -3957,5 +3957,372 @@ func TestDoctorOutput_DeprecatedConfigSchemaStatesScope(t *testing.T) {
 	}
 	if tag := f.Tag.Get("jsonschema"); !strings.Contains(tag, "ONLY this MCP process's own environment") || !strings.Contains(tag, "never a value") {
 		t.Errorf("DeprecatedConfig jsonschema = %q, want it to state the environment scope and that no value is reported", tag)
+	}
+}
+
+const (
+	doctorPreviewWarning  = "FISHHAWK_ACCEPTANCE_PREVIEW_* is deprecated. Use target.provision."
+	doctorRegistryWarning = "FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_* is deprecated. Use target.provision."
+)
+
+func checkDoctorProvisionJSON(t *testing.T, raw json.RawMessage, want any) {
+	t.Helper()
+	var got, expected any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("invalid doctor/status member %q: %v", raw, err)
+	}
+	if err := json.Unmarshal([]byte(mustMarshalJSON(t, want)), &expected); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("got %s, want %s (check both MCP and shim README migration guidance)", raw, mustMarshalJSON(t, want))
+	}
+}
+
+func clearDoctorProvisionEnv(t *testing.T) {
+	t.Helper()
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if key == "FISHHAWK_RUNNER_SPEC_PROVISIONERS" || strings.HasPrefix(key, "FISHHAWK_ACCEPTANCE_PREVIEW_") || strings.HasPrefix(key, "FISHHAWK_ACCEPTANCE_PROVISIONER_") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestDoctor_SpecProvisionEnvironment(t *testing.T) {
+	clearDoctorProvisionEnv(t)
+	const (
+		p      = "FISHHAWK_ACCEPTANCE_PREVIEW_"
+		n      = "FISHHAWK_ACCEPTANCE_PROVISIONER_"
+		supply = "FISHHAWK_RUNNER_SPEC_PROVISIONERS"
+	)
+	r := &runResolver{localHostRungs: true}
+	hd := doctorHostDispatch{}
+	for _, tc := range []struct{ value, want string }{
+		{"absent", "off"}, {"", "off"}, {"0", "off"}, {"true", "off"}, {" 1", "off"}, {"1 ", "off"}, {"1", "on"},
+	} {
+		t.Run("switch_"+tc.value, func(t *testing.T) {
+			if tc.value != "absent" {
+				t.Setenv(supply, tc.value)
+			}
+			got := r.acceptanceProvisioningRung("Acme/Widgets", hd)
+			if got.Interactive.Supply != tc.want || got.EntitlementEntry != "Acme/Widgets" || got.EntitlementEntryReason != "" {
+				t.Fatalf("switch %q: %s", tc.value, mustMarshalJSON(t, got))
+			}
+		})
+	}
+	key128 := p + strings.Repeat("K", 128-len(p))
+	var ordered []string
+	for i := range 17 {
+		ordered = append(ordered, fmt.Sprintf("%sDEV_%02d", n, i))
+	}
+	for _, tc := range []struct {
+		name                    string
+		keys, preview, registry []string
+		omitP, omitN            int
+		warnings                []string
+	}{
+		{"near_matches", []string{p, n, "X" + p + "CMD", "FISHHAWK_ACCEPTANCE_PROVISIONERX_CMD", "FISHHAWK_GATE_SCOPED_PREPASS"}, []string{}, []string{}, 0, 0, []string{}},
+		{"preview_empty", []string{p + "CMD"}, []string{p + "CMD"}, []string{}, 0, 0, []string{doctorPreviewWarning}},
+		{"registry_only", []string{n + "dev_CMD"}, []string{}, []string{n + "dev_CMD"}, 0, 0, []string{doctorRegistryWarning}},
+		{"teardown_only", []string{n + "DEV_TEARDOWN_CMD"}, []string{}, []string{n + "DEV_TEARDOWN_CMD"}, 0, 0, []string{doctorRegistryWarning}},
+		{"timeout_only", []string{p + "TIMEOUT_SECS"}, []string{p + "TIMEOUT_SECS"}, []string{}, 0, 0, []string{doctorPreviewWarning}},
+		{"both_sorted", []string{n + "Z_READY_TIMEOUT_SECS", p + "TIMEOUT_SECS", p + "TEARDOWN_CMD", p + "CMD", n + "A_CMD", p + "READY_TIMEOUT_SECS"},
+			[]string{p + "CMD", p + "READY_TIMEOUT_SECS", p + "TEARDOWN_CMD", p + "TIMEOUT_SECS"}, []string{n + "A_CMD", n + "Z_READY_TIMEOUT_SECS"}, 0, 0, []string{doctorPreviewWarning, doctorRegistryWarning}},
+		{"only_omissions", []string{p + "x-y", n + "µ_CMD", n + "A\nCMD"}, []string{}, []string{}, 1, 2, []string{doctorPreviewWarning, doctorRegistryWarning}},
+		{"byte_limits", []string{key128 + "B", key128}, []string{key128}, []string{}, 1, 0, []string{doctorPreviewWarning}},
+		{"sixteen", ordered[:16], []string{}, ordered[:16], 0, 0, []string{doctorRegistryWarning}},
+		{"seventeen", append([]string{ordered[16]}, ordered[:16]...), []string{}, ordered[:16], 0, 1, []string{doctorRegistryWarning}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range tc.keys {
+				value := "do-not-echo-this-hook"
+				if tc.name == "preview_empty" {
+					value = ""
+				}
+				t.Setenv(key, value)
+			}
+			out := r.acceptanceProvisioningRung("Group/Sub/Widgets", hd)
+			if out.EntitlementEntryReason != "owner_name_required" || strings.Contains(mustMarshalJSON(t, out), `"entitlement_entry":`) {
+				t.Fatalf("nested entitlement guidance = %+v", out)
+			}
+			checkDoctorProvisionJSON(t, []byte(mustMarshalJSON(t, out.Interactive)), map[string]any{
+				"supply": "off", "warnings": tc.warnings, "deprecated_variables": map[string]any{
+					"preview":     map[string]any{"names": tc.preview, "omitted": tc.omitP},
+					"provisioner": map[string]any{"names": tc.registry, "omitted": tc.omitN},
+				},
+			})
+		})
+	}
+	// A process cannot retain duplicate assignments. A runner env slice can.
+	obs := scanAcceptanceProvisioning([]string{p + "CMD=first", p + "CMD=second", n + "bad-key=x", n + "bad-key=y", p + "NO_ASSIGNMENT"})
+	if !reflect.DeepEqual(obs.DeprecatedVariables.Preview.Names, []string{p + "CMD"}) || obs.DeprecatedVariables.Provisioner.Omitted != 1 {
+		t.Fatalf("duplicate keys: %+v", obs)
+	}
+	t.Setenv(hostDispatchStateDirEnv, t.TempDir())
+	t.Setenv("FISHHAWK_GATE_SCOPED_PREPASS", "always")
+	t.Setenv(n+"DEV_CMD", "canary-registered")
+	t.Setenv("FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", "Acme/Widgets")
+	_, srv := newDoctorFakeBackend(t)
+	withFakeClaude(t, nil, `{"loggedIn":true}`, nil)
+	out, raw := doctorViaNewServer(t, Config{BackendURL: srv.URL, APIToken: "fhk_x", LocalHostRungs: true}, "Acme/Widgets")
+	if out.DeprecatedConfig.Status != "set" || len(out.DeprecatedConfig.Variables) != 1 || out.DeprecatedConfig.Variables[0].Variable != "FISHHAWK_GATE_SCOPED_PREPASS" ||
+		strings.Contains(raw, "canary-registered") || strings.Contains(raw, "acceptance_provision_entitlement") || strings.Count(raw, n+"DEV_CMD") != 1 ||
+		!reflect.DeepEqual(out.AcceptanceProvisioning.Interactive.Warnings, []string{doctorRegistryWarning}) {
+		t.Fatalf("dynamic and registered deprecations must stay separate: %s", raw)
+	}
+}
+
+func TestDoctor_SpecProvisionPosture(t *testing.T) {
+	clearDoctorProvisionEnv(t)
+	t.Setenv("FISHHAWK_RUNNER_SPEC_PROVISIONERS", "1")
+	t.Setenv("FISHHAWK_ACCEPTANCE_PREVIEW_PRIVATE", "interactive-canary")
+	_, srv := newDoctorFakeBackend(t)
+	const (
+		empty       = `{"names":[],"omitted":0}`
+		good        = `{"runner_switch_on":true,"deprecated_variables":{"preview":` + empty + `,"provisioner":` + empty + `}}`
+		absent      = "no_trusted_status"
+		unreadable  = "unreadable_status"
+		unavailable = "observation_unavailable"
+	)
+	write := func(t *testing.T, dir, host, observation string, tick, completed time.Time) {
+		t.Helper()
+		file := map[string]any{"last_tick_at": tick, "last_complete_tick_at": completed,
+			"run_refusals": map[string]any{"r": map[string]any{"run_id": "r", "code": "budget_blocked"}}}
+		if host != "" {
+			file["host"] = host
+		}
+		if observation != "" {
+			file["acceptance_provisioning"] = json.RawMessage(observation)
+		}
+		hdoWrite(t, dir, file)
+	}
+	for _, tc := range []struct{ name, reason string }{
+		{"http", "not_local_stdio_process"}, {"run_bound", "run_bound_token"},
+		{"missing", absent}, {"wrong_owner", absent}, {"symlink_dir", absent},
+		{"symlink_file", unreadable}, {"unreadable", unreadable}, {"malformed", unreadable},
+		{"stale", "stale_status"}, {"stale_pass", "stale_status"}, {"future", "future_status"}, {"future_pass", "future_status"},
+		{"missing_host", unavailable}, {"empty_bounded_host", unavailable}, {"pre_change", unavailable},
+		{"fresh_false", ""}, {"fresh_true", ""}, {"bounded_host", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			r := hlDispatcherDoctorResolver(t, srv, dir)
+			reads := 0
+			r.hostDispatchOwner = func(fi os.FileInfo) (int, bool) {
+				reads++
+				if tc.name == "wrong_owner" {
+					return os.Getuid() + 1, true
+				}
+				return fileOwnerUID(fi)
+			}
+			tick, completed := hdoNow, hdoNow
+			host, obs := "build\ner", good
+			switch tc.name {
+			case "http":
+				r.localHostRungs = false
+			case "run_bound":
+				r.runBoundToken = true
+			case "stale":
+				tick = hdoNow.Add(-time.Hour)
+			case "stale_pass":
+				completed = hdoNow.Add(-time.Hour)
+			case "future":
+				tick = hdoNow.Add(time.Hour)
+			case "future_pass":
+				completed = hdoNow.Add(time.Hour)
+			case "missing_host":
+				host = ""
+			case "empty_bounded_host":
+				host = "\n\t"
+			case "pre_change":
+				obs = ""
+			case "bounded_host":
+				host = strings.Repeat("x", 301)
+			case "fresh_false":
+				obs = strings.Replace(good, "true", "false", 1)
+			}
+			write(t, dir, host, obs, tick, completed)
+			path := filepath.Join(dir, hostDispatchStatusFile)
+			switch tc.name {
+			case "missing":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "malformed":
+				hdoWriteRaw(t, dir, []byte(`{"acceptance_provisioning":`+good))
+			case "symlink_dir", "symlink_file", "unreadable":
+				if tc.name == "symlink_dir" {
+					path = dir
+				}
+				if err := os.Rename(path, path+".real"); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "unreadable" {
+					if err := os.Mkdir(path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Symlink(path+".real", path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, out, err := r.doctor(t.Context(), nil, DoctorInput{Repo: "Acme/Widgets"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := out.AcceptanceProvisioning
+			if tc.name == "http" || tc.name == "run_bound" {
+				if reads != 0 {
+					t.Fatalf("ineligible status reads = %d", reads)
+				}
+				checkDoctorProvisionJSON(t, []byte(mustMarshalJSON(t, got)), map[string]any{
+					"status": "not_applicable", "reason": tc.reason, "entitlement_entry": "Acme/Widgets",
+					"runner_variable": "FISHHAWK_RUNNER_SPEC_PROVISIONERS", "entitlement_variable": "FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", "replacement_field": "target.provision",
+				})
+				return
+			}
+			if got.Status != "ok" || got.Interactive.Supply != "on" {
+				t.Fatalf("local settings: %+v", got)
+			}
+			if tc.reason != "" {
+				checkDoctorProvisionJSON(t, []byte(mustMarshalJSON(t, got.Dispatcher)), map[string]string{"supply": "unknown", "reason": tc.reason})
+				return
+			}
+			want := "on"
+			if tc.name == "fresh_false" {
+				want = "off"
+			}
+			wantHost := "builder"
+			if tc.name == "bounded_host" {
+				wantHost = strings.Repeat("x", 300)
+			}
+			if d := got.Dispatcher; d.Supply != want || d.Host != wantHost || d.Reason != "" || len(d.Warnings) != 0 || out.HostDispatchBudget.Status != "blocked" {
+				t.Fatalf("fresh dispatcher: %+v budget: %+v", d, out.HostDispatchBudget)
+			}
+		})
+	}
+
+	// Build invalid observations independently of the scanner. Each sits
+	// next to usable label and budget evidence in a real status file.
+	const p = "FISHHAWK_ACCEPTANCE_PREVIEW_"
+	var tooMany []string
+	for i := range 17 {
+		tooMany = append(tooMany, fmt.Sprintf("%s%02d", p, i))
+	}
+	names := func(keys ...string) string {
+		return strings.Replace(good, `"names":[]`, `"names":`+mustMarshalJSON(t, keys), 1)
+	}
+	for name, obs := range map[string]string{
+		"null": "null", "wrong_type": `"bad-type"`, "partial": `{"runner_switch_on":true}`,
+		"absent_switch":  strings.Replace(good, `"runner_switch_on":true,`, "", 1),
+		"null_switch":    strings.Replace(good, "true", "null", 1),
+		"switch_type":    strings.Replace(good, "true", `"true"`, 1),
+		"absent_family":  strings.Replace(good, `,"provisioner":`+empty, "", 1),
+		"absent_names":   strings.Replace(good, `"names":[],`, "", 1),
+		"null_names":     strings.Replace(good, "[]", "null", 1),
+		"missing_count":  strings.Replace(good, `,"omitted":0`, "", 1),
+		"null_count":     strings.Replace(good, ":0", ":null", 1),
+		"negative":       strings.Replace(good, ":0", ":-1", 1),
+		"fractional":     strings.Replace(good, ":0", ":0.5", 1),
+		"wrong_family":   names("FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_CMD"),
+		"wrong_registry": strings.Replace(good, `"provisioner":`+empty, `"provisioner":{"names":["FISHHAWK_ACCEPTANCE_PREVIEW_CMD"],"omitted":0}`, 1),
+		"bare_prefix":    names(p), "unsafe": names(p + "BAD-KEY"), "duplicate": names(p+"A", p+"A"),
+		"unsorted": names(p+"B", p+"A"), "excess": names(tooMany...), "oversized": names(p + strings.Repeat("X", 129-len(p))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			write(t, dir, "builder", obs, hdoNow, hdoNow)
+			st, err := ReadHostDispatcherStatus(dir)
+			if err != nil || st.AcceptanceProvisioning != nil || strings.Contains(mustMarshalJSON(t, st), "acceptance_provisioning") {
+				t.Fatalf("invalid observation survived read or poisoned status: %+v, %v", st, err)
+			}
+			r := hlDispatcherDoctorResolver(t, srv, dir)
+			_, out, err := r.doctor(t.Context(), nil, DoctorInput{Repo: "Acme/Widgets"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.HostLabel.DispatcherLabel != "builder" || out.HostDispatchBudget.Status != "blocked" || out.HostDispatchBudget.Refusals[0].RunID != "r" {
+				t.Fatalf("lost unrelated evidence: %+v %+v", out.HostLabel, out.HostDispatchBudget)
+			}
+			checkDoctorProvisionJSON(t, []byte(mustMarshalJSON(t, out.AcceptanceProvisioning.Dispatcher)), map[string]string{"supply": "unknown", "reason": unavailable})
+		})
+	}
+}
+
+func TestDoctor_SpecProvisionSchema(t *testing.T) {
+	for _, tool := range listRegisteredTools(t) {
+		if tool.Name != "fishhawk_doctor" {
+			continue
+		}
+		type node struct {
+			Properties map[string]node `json:"properties"`
+			Items      *node           `json:"items"`
+			Type       any             `json:"type"`
+		}
+		var schema node
+		if err := json.Unmarshal([]byte(mustMarshalJSON(t, tool.OutputSchema)), &schema); err != nil {
+			t.Fatal(err)
+		}
+		rung := schema.Properties["acceptance_provisioning"].Properties
+		if len(schema.Properties) != 9 || len(rung) != 9 || schema.Properties["report"].Properties["acceptance_provisioning"].Type != nil {
+			t.Fatalf("unexpected doctor schema: %+v", rung)
+		}
+		for _, k := range []string{"status", "reason", "entitlement_variable", "entitlement_entry", "entitlement_entry_reason", "runner_variable", "replacement_field"} {
+			if rung[k].Type != "string" {
+				t.Errorf("missing string %s", k)
+			}
+		}
+		for _, key := range []string{"interactive", "dispatcher"} {
+			launcher := rung[key].Properties
+			if launcher["supply"].Type != "string" || launcher["host"].Type != "string" || launcher["reason"].Type != "string" || launcher["warnings"].Items == nil || launcher["warnings"].Items.Type != "string" {
+				t.Fatalf("%s schema=%+v", key, launcher)
+			}
+			for _, family := range []string{"preview", "provisioner"} {
+				fields := launcher["deprecated_variables"].Properties[family].Properties
+				if fields["omitted"].Type != "integer" || fields["names"].Items == nil || fields["names"].Items.Type != "string" {
+					t.Fatalf("%s %s schema=%+v", key, family, fields)
+				}
+			}
+		}
+		hdoContainsAll(t, "doctor", tool.Description, "acceptance_provisioning —", "target.provision", "FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS", "FISHHAWK_RUNNER_SPEC_PROVISIONERS=1", "owner_name_required")
+		return
+	}
+	t.Fatal("fishhawk_doctor missing from tools/list")
+}
+
+// Pin the setup names against emitted guidance without freezing the prose.
+func TestDoctor_SpecProvisionMigration(t *testing.T) {
+	clearDoctorProvisionEnv(t)
+	t.Setenv("FISHHAWK_ACCEPTANCE_PREVIEW_CMD", "")
+	t.Setenv("FISHHAWK_ACCEPTANCE_PROVISIONER_DEV_CMD", "")
+	r := &runResolver{localHostRungs: true}
+	rung := r.acceptanceProvisioningRung("Acme/Widgets", doctorHostDispatch{})
+	facts := []string{rung.EntitlementVariable, rung.RunnerVariable + "=1", rung.ReplacementField, "acceptance_provisioning"}
+	for _, warning := range rung.Interactive.Warnings {
+		facts = append(facts, strings.Fields(warning)[0])
+	}
+	for _, section := range []struct{ path, start, end string }{
+		{"README.md", "  - `acceptance_provisioning`", "  **Host-local gating"},
+		{"../../cmd/fishhawk-mcp-shim/README.md", "### Acceptance provisioner registrations", "\n#"},
+	} {
+		path := section.path
+		data, err := os.ReadFile(filepath.Join(pkgSrcDir, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, body, found := strings.Cut(string(data), section.start)
+		if !found {
+			t.Fatalf("%s missing section %q", path, section.start)
+		}
+		body, _, _ = strings.Cut(body, section.end)
+		body = section.start + body
+		for _, fact := range facts {
+			if !strings.Contains(body, fact) {
+				t.Errorf("%s missing %q: update backend/internal/mcpserver/README.md and backend/cmd/fishhawk-mcp-shim/README.md alongside docs/acceptance-preview.md, docs/spec/workflow-v2.md and backend/internal/server/docs/acceptance.md", path, fact)
+			}
+		}
 	}
 }

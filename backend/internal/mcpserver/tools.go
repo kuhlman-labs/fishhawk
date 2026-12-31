@@ -224,76 +224,67 @@ func (r *runResolver) resolveWorkingDir(in string) (string, error) {
 	return abs, nil
 }
 
-// resolveWorkingDirForRun is the run-aware working_dir resolver the four
-// runner-spawning verbs (dispatch_stage, run_stage, run_children, drive_run)
-// call in place of the bare resolveWorkingDir (E66.42 / #2482). It layers the
-// run's start_run-bound checkout onto the #2479 transport-conditional gate so a
-// driving loop passes the path ONCE and every later verb inherits it. The
-// precedence ladder:
-//
-//   - Explicit non-empty input: validate it through resolveWorkingDir exactly
-//     as #2479 does, then REFUSE when the run carries a non-empty binding that
-//     differs after filepath.Clean on both sides — executing a run's later
-//     stage against a different checkout is the #1866 contamination shape and
-//     the run branch lineage is already anchored to the original tree. The
-//     refusal names both paths, both remedies, and the symlink caveat.
-//   - Empty input with a non-empty binding: feed the BINDING through
-//     resolveWorkingDir so the absolute check, the cleaning and the error text
-//     are byte-identical to the explicit path — inheritance cannot bypass the
-//     gate (a relative or empty binding is refused just like an explicit one).
-//   - Empty input AND empty binding: REFUSE when the run is a decomposition
-//     child whose runner_kind is local (E48.100 / #2547) — the shape that
-//     otherwise silently resolves to the calling process's cwd (#1866), since
-//     a child minted before this change carries no binding to inherit. Unlike
-//     #2479's admission this refusal is transport-INDEPENDENT: the stdio
-//     cwd fall-through is precisely the hole being closed, so refusing only
-//     over HTTP would leave it open where it actually bites. Otherwise fall
-//     through to resolveWorkingDir(""), which refuses over HTTP per #2479 and
-//     resolves the process cwd on stdio.
-//
-// The run read FAILS CLOSED over the HTTP transport (Condition 1 / #2482): a
-// GetRun failure there means the binding — the property the conflict and
-// inheritance checks depend on — is UNKNOWN, so a conflicting or omitted value
-// must be refused rather than executed, regardless of whether an explicit input
-// was supplied. On stdio a read failure degrades to today's behavior: an
-// explicit value is self-validating and an omitted value resolves to the
-// process cwd.
-func (r *runResolver) resolveWorkingDirForRun(ctx context.Context, runUUID uuid.UUID, in string) (string, error) {
-	runObj, readErr := r.runForWorkingDir(ctx, runUUID)
-	if readErr != nil {
-		if r.httpTransport {
-			return "", fmt.Errorf(
-				"cannot read run %s to resolve its bound working_dir; refusing over the HTTP MCP transport rather than risk executing against the wrong checkout (Condition 1 / #2482): %w", runUUID, readErr)
-		}
-		// stdio degrade: an unreadable run leaves the binding empty, so an
-		// explicit input is used verbatim and an omitted input falls through
-		// to the process cwd below (today's behavior).
-		runObj = nil
-	}
-	var boundDir string
-	if runObj != nil {
-		boundDir = runObj.WorkingDir
-	}
+// dispatchDir retains provenance even if an ordinary stage later uses cwd.
+// A failed binding read on stdio leaves run nil, as before #5991.
+type dispatchDir struct {
+	path, source string
+	run          *Run
+}
 
-	if in != "" {
-		resolved, err := r.resolveWorkingDir(in)
-		if err != nil {
-			return "", err
-		}
-		if boundDir != "" && filepath.Clean(boundDir) != filepath.Clean(resolved) {
-			return "", conflictingWorkingDirError(boundDir, resolved)
-		}
-		return resolved, nil
-	}
-	if boundDir != "" {
-		// Inherit: run the binding through the SAME gate an explicit path
-		// takes, so a relative/empty binding is refused identically.
-		return r.resolveWorkingDir(boundDir)
-	}
-	if err := refuseUnboundLocalDecompositionChild(runUUID, runObj); err != nil {
-		return "", err
+func (d dispatchDir) provided() bool {
+	return d.source == "explicit" || d.source == "inherited"
+}
+
+// ordinaryPath is deliberately lazy. Admission may settle an acceptance
+// stage without any checkout, and target.provision never accepts implicit cwd.
+func (d dispatchDir) ordinaryPath(r *runResolver) (string, error) {
+	if d.provided() {
+		return d.path, nil
 	}
 	return r.resolveWorkingDir("")
+}
+
+func (r *runResolver) resolveWorkingDirForRun(ctx context.Context, runUUID uuid.UUID, in string) (string, error) {
+	d, err := r.resolveDispatchDir(ctx, runUUID, in)
+	if err != nil {
+		return "", err
+	}
+	return d.ordinaryPath(r)
+}
+
+// resolveDispatchDir applies the #2479 transport and #2482 binding guards
+// before any admission. Only an omitted, unbound directory gets the implicit
+// source, including the HTTP and local child errors eligible for a read-only
+// spec diagnosis. Never specialize another error (including a conflict).
+func (r *runResolver) resolveDispatchDir(ctx context.Context, runUUID uuid.UUID, in string) (dispatchDir, error) {
+	run, err := r.runForWorkingDir(ctx, runUUID)
+	if err != nil && r.httpTransport {
+		return dispatchDir{}, fmt.Errorf(
+			"cannot read run %s to resolve its bound working_dir; refusing over the HTTP MCP transport rather than risk executing against the wrong checkout (Condition 1 / #2482): %w", runUUID, err)
+	}
+	d := dispatchDir{run: run}
+	var bound string
+	if run != nil {
+		bound = run.WorkingDir
+	}
+	switch {
+	case in != "":
+		d.source = "explicit"
+		d.path, err = r.resolveWorkingDir(in)
+		if err == nil && bound != "" && filepath.Clean(bound) != filepath.Clean(d.path) {
+			return d, conflictingWorkingDirError(bound, d.path)
+		}
+	case bound != "":
+		d.source = "inherited"
+		d.path, err = r.resolveWorkingDir(bound)
+	default:
+		d.source = "implicit"
+		err = refuseUnboundLocalDecompositionChild(runUUID, run)
+		if err == nil && r.httpTransport {
+			_, err = r.resolveWorkingDir("")
+		}
+	}
+	return d, err
 }
 
 // refuseUnboundLocalDecompositionChild is rung 3's transport-independent
@@ -2064,7 +2055,7 @@ type GetRunStatusOutput struct {
 	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Every non-terminal run carries at least one action; terminal runs carry the state with no actions. Display-only — never gates the run"`
 
 	Run         Run          `json:"run"`
-	Stages      []Stage      `json:"stages" jsonschema:"ordered by sequence ascending"`
+	Stages      []Stage      `json:"stages" jsonschema:"ordered by sequence ascending. On acceptance, acceptance_provision_entitlement identifies target.provision. In run_preview, runner_supply is unknown for a future launcher"`
 	RecentAudit []AuditEntry `json:"recent_audit" jsonschema:"time-descending; item 0 is the most recent"`
 	// ImplementReviews surfaces implement-review agent verdicts (ADR-027
 	// impl 2/2) so the human reviewer sees the diff-review outcome before
@@ -2433,6 +2424,10 @@ criteria — mergeable, but say so in your merge verdict), acceptance_undecidabl
 mergeable with NO arbitration, but say which went undecided in your merge
 verdict), or acceptance_skipped_out_of_scope.
 
+On acceptance, stages[].acceptance_provision_entitlement identifies
+target.provision. A run_preview before a suggested local dispatch reports
+runner_supply unknown for a future launcher. Check its settings before launch.
+
 Also returns plan_review_status + implement_review_status — each a
 ReviewStatus whose status is one of none/pending/complete/skipped/failed.
 Re-polling this tool is the AUTHORITATIVE way to reach a terminal review
@@ -2723,12 +2718,12 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 	// the acceptance dispatch it is a precondition for, so the ritual stops
 	// living in operator memory. Off the SAME recent slice already fetched — no
 	// extra round-trip. The provisioning resolves from the acceptance stage
-	// row's declared provisioner (#3796); the fold is a no-op when the spawned
+	// row (#3796). A future launcher's spec supply is unknown. The fold skips when the
 	// runner provisions itself (a registered provisioner or the legacy
 	// variable). The SHA degrades to omitted when it has aged out of the
 	// bounded window. Wired at BOTH nextActionsFor call sites (here and
 	// run_stage.go) so the two snapshot surfaces cannot diverge.
-	foldAcceptancePreviewAdvisory(runRow, resolveAcceptanceProvisioning(r.getenv, acceptanceProvisionerOf(stages)), latestReportedHeadSHA(recent), nextActions)
+	foldAcceptancePreviewAdvisory(runRow, resolveStageProvisioning(firstAcceptanceStage(stages), runRow.Repo, nil, r.getenv), latestReportedHeadSHA(recent), nextActions)
 
 	// Best-effort decomposed-parent children status (#1147). Cost-gated so an
 	// ordinary run pays nothing: only a decomposed parent (no parent_run_id,
