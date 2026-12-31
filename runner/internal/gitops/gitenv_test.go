@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -512,5 +513,259 @@ func TestRetryLockContention_StopsOnContextDone(t *testing.T) {
 	}
 	if !IsLockContention(err.Error()) {
 		t.Errorf("error %q lost the last lock-contention failure", err)
+	}
+}
+
+// Independently decode the last assignment of each variable, including empty values.
+func assertEffectiveConfig(t *testing.T, env []string, want [][2]string) {
+	t.Helper()
+	values := map[string]string{}
+	for _, e := range env {
+		k, v, _ := strings.Cut(e, "=")
+		values[k] = v
+	}
+	if values["GIT_TERMINAL_PROMPT"] != "0" || values["GIT_ASKPASS"] != "/bin/false" {
+		t.Error("non-interactive pins lost")
+	}
+	if values["GIT_CONFIG_COUNT"] != strconv.Itoa(len(want)) {
+		t.Fatalf("effective count = %q, want %d", values["GIT_CONFIG_COUNT"], len(want))
+	}
+	for i, kv := range want {
+		key, okK := values["GIT_CONFIG_KEY_"+strconv.Itoa(i)]
+		val, okV := values["GIT_CONFIG_VALUE_"+strconv.Itoa(i)]
+		if !okK || !okV || key != kv[0] || val != kv[1] {
+			t.Errorf("config slot %d: missing or wrong entry for %s", i, kv[0])
+		}
+	}
+}
+
+func withOperatorConfig(t *testing.T, check func(*testing.T, [][2]string)) {
+	t.Helper()
+	for _, n := range []string{"0", "1"} {
+		t.Run("inherited="+n, func(t *testing.T) {
+			isolateProcessGitConfig(t)
+			t.Setenv("GIT_CONFIG_COUNT", n)
+			var want [][2]string
+			if n == "1" {
+				t.Setenv("GIT_CONFIG_KEY_0", "safe.directory")
+				t.Setenv("GIT_CONFIG_VALUE_0", "*")
+				want = append(want, [2]string{"safe.directory", "*"})
+			}
+			check(t, append(want, [2]string{"maintenance.auto", "false"}, [2]string{"gc.auto", "0"}))
+		})
+	}
+}
+
+func TestGitCommandEnvironment(t *testing.T) {
+	isolateProcessGitConfig(t)
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "safe.directory")
+	t.Setenv("GIT_CONFIG_VALUE_0", "/work")
+	t.Setenv("GIT_CONFIG_KEY_7", "stale.value")
+	t.Setenv("GIT_CONFIG_VALUE_7", "unused")
+	denied := strings.Fields("UNRELATED_CANARY FISHHAWK_API_TOKEN GH_TOKEN GITHUB_TOKEN FISHHAWK_GITLAB_TOKEN OPENAI_API_KEY GOOGLE_APPLICATION_CREDENTIALS GIT_TRACE GIT_TRACE2_EVENT GIT_UNLISTED GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_CONFIG_PARAMETERS GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL JAVA_HOME HUSKY GOFLAGS CC CGO_CFLAGS")
+	for _, k := range denied {
+		t.Setenv(k, "canary")
+	}
+	t.Setenv("XDG_GIT_MARKER", "allowed")
+	factory := func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		c := exec.CommandContext(ctx, "/bin/sh", "-c", `printf '%s|%s|%s' "$XDG_GIT_MARKER" "${UNRELATED_CANARY-}" "${FACTORY_CANARY-}"`)
+		c.Env = []string{"FACTORY_CANARY=leaked"}
+		return c
+	}
+	out, err := NewCommand(t.Context(), CommandOptions{Cmd: factory}, "version").Output()
+	if err != nil || string(out) != "allowed||" {
+		t.Fatalf("child marker|ambient|factory = %q, %v", out, err)
+	}
+
+	allowed := strings.Fields(`HOME PATH USER LOGNAME SHELL TMPDIR LANG LC_MESSAGES XDG_CONFIG_HOME
+ SSH_AUTH_SOCK SSH_ASKPASS SSH_ASKPASS_REQUIRE GNUPGHOME GPG_TTY DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+ GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM TMP TEMP TERM TZ SSH_AGENT_PID GPG_AGENT_INFO
+ GIT_SSH_COMMAND GIT_SSH GIT_SSH_VARIANT GIT_ALLOW_PROTOCOL GIT_PROTOCOL_FROM_USER GIT_LFS_SKIP_SMUDGE
+ GIT_PROXY_COMMAND GIT_HTTP_PROXY_AUTHMETHOD HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+ SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS GIT_SSL_NO_VERIFY GIT_SSL_CAINFO GIT_SSL_CAPATH GIT_SSL_CERT
+ GIT_SSL_KEY GIT_SSL_CERT_PASSWORD_PROTECTED GIT_PROXY_SSL_CAINFO GIT_PROXY_SSL_CERT GIT_PROXY_SSL_KEY
+ KRB5CCNAME KRB5_CONFIG SSH_SK_PROVIDER XAUTHORITY`)
+	for _, k := range allowed {
+		t.Setenv(k, "test="+k)
+	}
+	for _, policy := range []CommandPolicy{Ordinary, Materialize, Transport, Strict, SignerProbe, FinalCommit, OrdinaryPush} {
+		opts := CommandOptions{Policy: policy, Binary: "/bin/true"}
+		opts.Env = append(IdentityEnv("explicit", "explicit@example.org"), "GIT_INDEX_FILE=private", "LANG=C", "LC_ALL=C")
+		child := NewCommand(t.Context(), opts, "version")
+		for k, v := range map[string]string{"GIT_INDEX_FILE": "private", "GIT_AUTHOR_NAME": "explicit", "GIT_COMMITTER_EMAIL": "explicit@example.org", "LANG": "C", "LC_ALL": "C"} {
+			if got, _ := lookupEnv(child.Env, k); got != v {
+				t.Errorf("policy %d: wrong explicit %s", policy, k)
+			}
+		}
+		opts.Env = nil
+		cmd := NewCommand(t.Context(), opts, "version")
+		assertEffectiveConfig(t, cmd.Env, [][2]string{{"safe.directory", "/work"}, {"maintenance.auto", "false"}, {"gc.auto", "0"}})
+		for _, k := range allowed {
+			if got, _ := lookupEnv(cmd.Env, k); got != "test="+k {
+				t.Errorf("policy %d: lost %s", policy, k)
+			}
+		}
+		for _, k := range append(denied, "GIT_CONFIG_KEY_7", "GIT_CONFIG_VALUE_7") {
+			if _, ok := lookupEnv(cmd.Env, k); ok {
+				t.Errorf("policy %d: leaked %s", policy, k)
+			}
+		}
+	}
+}
+
+func TestGitCommandPolicy(t *testing.T) {
+	settings := []string{"core.hooksPath=/dev/null", "core.fsmonitor=false", "core.editor=true", "sequence.editor=true", "core.pager=cat", "commit.gpgsign=false", "credential.helper=", "core.commentChar=#"}
+	for _, tc := range []struct {
+		policy CommandPolicy
+		omit   []int
+		args   []string
+	}{
+		{Ordinary, []int{6}, []string{"--literal-pathspecs", "add", "--", "file"}},
+		{Ordinary, []int{6}, []string{"-C", "dir", "-c", "user.name=bot", "commit", "--no-verify"}},
+		{Materialize, []int{6}, []string{"checkout-index", "--stdin"}},
+		{Transport, []int{6}, []string{"-c", "protocol.version=2", "fetch", "origin"}},
+		{SignerProbe, []int{5, 6}, []string{"config", "--get", "commit.gpgsign"}},
+		{FinalCommit, []int{0, 5, 6}, []string{"commit", "--signoff"}},
+		{OrdinaryPush, []int{0, 6}, []string{"-c", "remote.fishhawk-url-push-untracked.pushurl=local", "push", "local"}},
+		{Strict, nil, []string{"ls-remote", "--get-url", "origin"}},
+	} {
+		want := []string{"git"}
+		for i, setting := range settings {
+			if !slices.Contains(tc.omit, i) {
+				want = append(want, "-c", setting)
+			}
+		}
+		want = append(want, tc.args...)
+		for _, extra := range [][]string{nil, ConfigEnv([2]string{"http.x.extraheader", "synthetic"})} {
+			cmd := NewCommand(t.Context(), CommandOptions{Policy: tc.policy, Env: extra}, tc.args...)
+			if !slices.Equal(cmd.Args, want) {
+				t.Errorf("policy %d: got %q want %q", tc.policy, cmd.Args, want)
+			}
+			cmd.Args[2] = "mutated"
+		}
+	}
+	var all []string
+	for _, setting := range settings {
+		all = append(all, "-c", setting)
+	}
+	if !slices.Equal(HardeningArgs(), all) {
+		t.Error("mixed calls mutated HardeningArgs")
+	}
+}
+
+func TestGitCommandCount(t *testing.T) {
+	for _, raw := range []string{"x", "-1", "+1", "-0", " 1", ""} {
+		t.Setenv("GIT_CONFIG_COUNT", raw)
+		cmd := NewCommand(t.Context(), CommandOptions{}, "version")
+		if raw == "" {
+			assertEffectiveConfig(t, cmd.Env, [][2]string{{"maintenance.auto", "false"}, {"gc.auto", "0"}})
+		} else if cmd.Err == nil || !strings.Contains(cmd.Err.Error(), "GIT_CONFIG_COUNT") {
+			t.Errorf("count %q error = %v", raw, cmd.Err)
+		}
+	}
+}
+
+func TestGitCommandEffectiveConfig(t *testing.T) {
+	const header = "http.https://forge.invalid/.extraheader"
+	const fresh = "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46ZnJlc2g="
+	pins := [][2]string{{"maintenance.auto", "false"}, {"gc.auto", "0"}}
+	operator := [][2]string{{"safe.directory", "/work"}, {"test.value", "a=b"}, {"test.value", ""}, {header, "stale"}}
+	for _, tc := range []struct {
+		name    string
+		entries [][2]string
+	}{
+		{"zero", nil}, {"operator", operator}, {"pinned", append(slices.Clone(operator), pins...)},
+	} {
+		for _, install := range []bool{false, true} {
+			t.Run(tc.name+"/install="+strconv.FormatBool(install), func(t *testing.T) {
+				isolateProcessGitConfig(t)
+				repo := maskedMaintenanceRepo(t)
+				mustGit(t, repo, "config", "gc.auto", "1")
+				t.Setenv("GIT_CONFIG_COUNT", strconv.Itoa(len(tc.entries)))
+				for i, kv := range append(slices.Clone(tc.entries), [2]string{"test.inactive", "never"}) {
+					t.Setenv("GIT_CONFIG_KEY_"+strconv.Itoa(i), kv[0])
+					t.Setenv("GIT_CONFIG_VALUE_"+strconv.Itoa(i), kv[1])
+				}
+				t.Setenv("GIT_CONFIG_KEY_20", "test.inactive")
+				t.Setenv("GIT_CONFIG_VALUE_20", "never")
+				if install {
+					if err := InstallProcessGitConfig(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("GIT_CONFIG_PARAMETERS", "'maintenance.auto=true' 'gc.auto=23' '"+header+"=competing'")
+				for key, want := range map[string]string{"maintenance.auto": "true", "gc.auto": "23", header: "competing"} {
+					if got := gitConfigGetEnv(t, repo, nil, key); got != want {
+						t.Fatalf("fixture parameters ineffective for %s: %q", key, got)
+					}
+				}
+				overlay, err := authConfigEnv("https://forge.invalid/repo", "fresh")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, extra := range [][]string{nil, overlay, nil} {
+					want := slices.Clone(pins)
+					headers := ""
+					if len(tc.entries) > 0 {
+						want = append(slices.Clone(operator), pins...)
+						headers = "stale\n"
+					}
+					if extra != nil {
+						want = append(want, [2]string{header, ""}, [2]string{header, fresh})
+						headers += "\n" + fresh + "\n"
+					}
+					read := func(key, wantOut string) {
+						t.Helper()
+						cmd := NewCommand(t.Context(), CommandOptions{Dir: repo, Env: extra}, "config", "--get-all", key)
+						assertEffectiveConfig(t, cmd.Env, want)
+						for _, k := range []string{"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_KEY_20", "GIT_CONFIG_VALUE_20"} {
+							if _, present := lookupEnv(cmd.Env, k); present {
+								t.Errorf("unexpected %s", k)
+							}
+						}
+						out, err := cmd.Output()
+						if wantOut == "" {
+							var ee *exec.ExitError
+							if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+								t.Errorf("expected absent config %s, got %q, %v", key, out, err)
+							}
+						} else if err != nil || string(out) != wantOut {
+							t.Errorf("config %s: got %q, %v, want %q", key, out, err, wantOut)
+						}
+					}
+					read("maintenance.auto", "false\ntrue\nfalse\n")
+					read("gc.auto", "1\n0\n")
+					read(header, headers)
+					read("test.inactive", "")
+					if len(tc.entries) > 0 {
+						read("safe.directory", "/work\n")
+						read("test.value", "a=b\n\n")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestGitCommandOverlay(t *testing.T) {
+	parent := []string{"GIT_CONFIG_COUNT=x", "GIT_CONFIG_COUNT=0", "GIT_CONFIG_KEY_2=old.key", "GIT_CONFIG_VALUE_2=stale"}
+	extra := []string{"GIT_CONFIG_COUNT=3", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=test.key", "GIT_CONFIG_VALUE_0=first", "GIT_CONFIG_VALUE_0=", "GIT_CONFIG_KEY_1=inactive", "GIT_CONFIG_PARAMETERS=override"}
+	env, err := commandEnv(parent, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffectiveConfig(t, env, [][2]string{{"maintenance.auto", "false"}, {"gc.auto", "0"}, {"test.key", ""}})
+	for _, key := range []string{"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_KEY_3"} {
+		if _, ok := lookupEnv(env, key); ok {
+			t.Errorf("unexpected %s", key)
+		}
+	}
+	cmd := NewCommand(t.Context(), CommandOptions{Env: []string{"GIT_CONFIG_COUNT=-2"}, Cmd: func(context.Context, string, ...string) *exec.Cmd {
+		t.Fatal("invalid overlay reached factory")
+		return nil
+	}}, "version")
+	if err := cmd.Run(); err == nil || !strings.Contains(err.Error(), "GIT_CONFIG_COUNT") {
+		t.Errorf("overlay count error: %v", err)
 	}
 }
