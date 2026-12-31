@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2182,4 +2183,327 @@ func TestClearanceResolveScope_EmptyTopLevelScope(t *testing.T) {
 	ok := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/e/top.yaml"}, []string{"pkg/e/e.yaml"}))
 	set, ev = f.resolve(t, ok)
 	assertClearanceScope(t, set, ev, "", "pkg/e/e.yaml", "pkg/e/top.yaml")
+}
+
+func TestWatchClearanceSubmittedScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, other, peerPath string
+		submitted             *plan.Plan
+		want                  []string
+		collision             bool
+	}{
+		{"second stage only", "old.go", "shared.go", overlapPlan("shared.go"), []string{"shared.go", "shared_test.go"}, true},
+		{"other stages only", "shared.go", "shared.go", overlapPlan("new.go"), []string{"new.go", "new_test.go"}, false},
+		{"sub-plan only", "old.go", "shared.go", clearanceScopePlan([]string{"new.go"}, []string{"shared.go"}), []string{"new.go", "new_test.go", "shared.go", "shared_test.go"}, true},
+		{"sibling only", "old.go", "shared_test.go", overlapPlan("shared.go"), []string{"shared.go", "shared_test.go"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchClearanceFixture(t)
+			r := f.seedPlannedRun(t, run.StateRunning, overlapPlan(tc.other))
+			f.seedClearanceApprovalBody(t, r.ID, map[string]any{"add_scope_files": []string{"overlay.go"}})
+			stage := f.rr.seedStage(r.ID, 1, run.StageStateRunning)
+			body, err := json.Marshal(tc.submitted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version := "standard_v1"
+			created, err := f.art.Create(t.Context(), artifact.CreateParams{StageID: stage.ID, Kind: artifact.KindPlan, SchemaVersion: &version, Content: body})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A later upload supersedes this one before the check runs.
+			seedBudgetPlanArtifact(t, f.art, stage.ID, overlapPlan(tc.other))
+			peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan(tc.peerPath))
+			// Only the Create input is authoritative, even if the returned
+			// metadata carries a different copy of the plan.
+			binding := *created
+			binding.Content, _ = json.Marshal(overlapPlan(tc.other))
+			set, ev := clearanceSubmittedScope(r.ID, stage, &binding, body)
+			assertClearanceScope(t, set, ev, "", tc.want...)
+			pairs := f.s.watchClearancePairs(t.Context(), r, set)
+			p := pairFor(pairs, peer.ID)
+			if pairs.Unknown() || (p != nil && p.Class == watchClearancePairCode) != tc.collision {
+				t.Fatalf("pairs = %+v, want collision %t", pairs, tc.collision)
+			}
+		})
+	}
+
+	id, sid := uuid.New(), uuid.New()
+	stage := &run.Stage{RunID: id, ID: sid, Type: run.StageTypePlan}
+	created := &artifact.Artifact{StageID: sid, Kind: artifact.KindPlan}
+	valid, _ := json.Marshal(overlapPlan("valid.go"))
+	for _, tc := range []struct {
+		name     string
+		runID    uuid.UUID
+		stage    *run.Stage
+		artifact *artifact.Artifact
+		body     []byte
+	}{
+		{"missing stage", id, nil, created, valid},
+		{"missing artifact", id, stage, nil, valid},
+		{"non-plan stage", id, &run.Stage{RunID: id, ID: sid, Type: run.StageTypeImplement}, created, valid},
+		{"wrong run", uuid.New(), stage, created, valid},
+		{"empty run ids", uuid.Nil, &run.Stage{ID: sid, Type: run.StageTypePlan}, created, valid},
+		{"wrong kind", id, stage, &artifact.Artifact{StageID: sid, Kind: artifact.KindPullRequest}, valid},
+		{"wrong stage", id, stage, &artifact.Artifact{StageID: uuid.New(), Kind: artifact.KindPlan}, valid},
+		{"empty stage ids", id, &run.Stage{RunID: id, Type: run.StageTypePlan}, &artifact.Artifact{Kind: artifact.KindPlan}, valid},
+		{"absent scope", id, stage, created, []byte(`{}`)},
+		{"null scope", id, stage, created, []byte(`{"scope":null}`)},
+		{"empty scope", id, stage, created, []byte(`{"scope":{"files":[]}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set, ev := clearanceSubmittedScope(tc.runID, tc.stage, tc.artifact, tc.body)
+			assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+		})
+	}
+}
+
+// clearanceSnapshotRepo returns independent snapshots for one run. A decision
+// made just after ListByRun must not move a path between two separate reads.
+type clearanceSnapshotRepo struct {
+	scopeamendment.Repository
+	mu      sync.Mutex
+	runID   uuid.UUID
+	items   []*scopeamendment.Amendment
+	approve uuid.UUID
+	reads   int
+}
+
+func (r *clearanceSnapshotRepo) ListByRun(ctx context.Context, id uuid.UUID) ([]*scopeamendment.Amendment, error) {
+	if id != r.runID {
+		return r.Repository.ListByRun(ctx, id)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reads++
+	out := make([]*scopeamendment.Amendment, len(r.items))
+	for i, a := range r.items {
+		if a != nil {
+			row := *a
+			row.Paths = append([]scopeamendment.PathEntry(nil), a.Paths...)
+			out[i] = &row
+			if r.approve != uuid.Nil && a.ID == r.approve {
+				a.Status = scopeamendment.StatusApproved
+			}
+		}
+	}
+	return out, nil
+}
+
+func clearanceRequest(id uuid.UUID, path string) *scopeamendment.Amendment {
+	return &scopeamendment.Amendment{
+		ID: uuid.New(), RunID: id, StageID: uuid.New(), Status: scopeamendment.StatusPending,
+		Paths: []scopeamendment.PathEntry{{Path: path, Operation: "modify"}},
+	}
+}
+
+func TestWatchClearanceAmendmentSnapshot(t *testing.T) {
+	t.Run("approval between reads", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.yaml"))
+		first := clearanceRequest(r.ID, "shared.yaml")
+		second := clearanceRequest(r.ID, "second.yaml")
+		repo := &clearanceSnapshotRepo{Repository: f.sa, runID: r.ID, items: []*scopeamendment.Amendment{first, second}, approve: first.ID}
+		f.s.cfg.ScopeAmendmentRepo = repo
+		set, ev := f.s.clearanceEffectiveScope(t.Context(), r, second)
+		pairs := f.s.watchClearancePairs(t.Context(), r, set)
+		p := pairFor(pairs, peer.ID)
+		if repo.reads != 1 || p == nil || p.Class != watchClearancePairCode {
+			t.Fatalf("subject reads = %d, pairs = %+v, want one read and a code collision", repo.reads, pairs)
+		}
+		assertClearanceScope(t, set, ev, "", "base.yaml", "second.yaml", "shared.yaml")
+	})
+	for _, status := range []scopeamendment.Status{scopeamendment.StatusApproved, scopeamendment.StatusPending, scopeamendment.StatusDenied, scopeamendment.StatusLapsed} {
+		t.Run(string(status), func(t *testing.T) {
+			f := newOverlapFixture(t)
+			r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+			trigger := clearanceRequest(r.ID, "trigger.yaml")
+			other := clearanceRequest(r.ID, "other.go")
+			other.Status = status
+			other.Paths[0].Operation = "create"
+			f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{runID: r.ID, items: []*scopeamendment.Amendment{trigger, other}}
+			set, ev := f.s.clearanceEffectiveScope(t.Context(), r, trigger)
+			if status == scopeamendment.StatusApproved || status == scopeamendment.StatusPending {
+				assertClearanceScope(t, set, ev, "", "base.yaml", "other.go", "other_test.go", "trigger.yaml")
+			} else {
+				assertClearanceScope(t, set, ev, "", "base.yaml", "trigger.yaml")
+			}
+		})
+	}
+	t.Run("approved trigger uses stored paths", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+		trigger := clearanceRequest(r.ID, "stale.yaml")
+		stored := *trigger
+		stored.Status = scopeamendment.StatusApproved
+		stored.Paths = []scopeamendment.PathEntry{{Path: "removed.go", Operation: "delete"}}
+		f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{runID: r.ID, items: []*scopeamendment.Amendment{&stored}}
+		set, ev := f.s.clearanceEffectiveScope(t.Context(), r, trigger)
+		assertClearanceScope(t, set, ev, "", "base.yaml", "removed.go", "removed_test.go")
+	})
+	t.Run("pending peer only", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.yaml"))
+		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("peer.yaml"))
+		f.seedAmendment(t, peer.ID, scopeamendment.StatusPending, "shared.yaml")
+		if got := f.pairs(t, r); len(got.Pairs) != 0 || got.Unknown() {
+			t.Fatalf("pending peer produced pairs %+v", got)
+		}
+	})
+	t.Run("watch status approved only", func(t *testing.T) {
+		f := newWatchStatusFixture(t)
+		a, _ := f.wstPlanRun("", run.StateRunning, wsNow, "shared.yaml")
+		b, stage := f.wstPlanRun("", run.StateRunning, wsNow, "other.yaml")
+		f.amendment(b.ID, stage.ID, "shared.yaml", "pending")
+		sec, _ := watchClearanceStatusOverlapTRead(f)
+		if sec.ScannedRuns != 2 || len(sec.Pairs) != 0 || len(sec.Unknown) != 0 {
+			t.Fatalf("pending request changed watch status overlap: %+v", sec)
+		}
+		f.sar.mu.Lock()
+		f.sar.rows[f.sar.order[0]].Status = scopeamendment.StatusApproved
+		f.sar.mu.Unlock()
+		sec, _ = watchClearanceStatusOverlapTRead(f)
+		if len(sec.Pairs) != 1 || sec.Pairs[0].PathCount != 1 {
+			t.Fatalf("approved overlap between %s and %s missing: %+v", a.ID, b.ID, sec)
+		}
+	})
+	t.Run("malformed earlier pending request", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+		trigger := clearanceRequest(r.ID, "trigger.yaml")
+		bad := clearanceRequest(r.ID, "../bad.yaml")
+		f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{runID: r.ID, items: []*scopeamendment.Amendment{bad, trigger}}
+		set, ev := f.s.clearanceEffectiveScope(t.Context(), r, trigger)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	})
+	t.Run("failed read", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+		f.sa.failRun = r.ID
+		set, ev := f.s.clearanceEffectiveScope(t.Context(), r, clearanceRequest(r.ID, "trigger.yaml"))
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+	})
+	t.Run("missing trigger", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+		trigger := clearanceRequest(r.ID, "same.yaml")
+		other := *trigger
+		other.ID = uuid.New()
+		f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{runID: r.ID, items: []*scopeamendment.Amendment{&other}}
+		set, ev := f.s.clearanceEffectiveScope(t.Context(), r, trigger)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	})
+}
+
+func TestWatchClearanceMalformedScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, op string
+	}{
+		{"empty path", "", "modify"},
+		{"blank path", "  ", "modify"},
+		{"absolute path", "/outside", "create"},
+		{"double dot", "pkg/a..b", "delete"},
+		{"invalid operation", "other.go", "rename"},
+		{"missing operation", "other.go", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+			trigger := clearanceRequest(r.ID, "disjoint.yaml")
+			trigger.Paths = append(trigger.Paths, scopeamendment.PathEntry{Path: tc.path, Operation: tc.op})
+			f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{Repository: f.sa, runID: r.ID, items: []*scopeamendment.Amendment{trigger}}
+			set, ev := f.s.clearanceEffectiveScope(t.Context(), r, trigger)
+			assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+
+			p := overlapPlan("disjoint.yaml")
+			p.Scope.Files = append(p.Scope.Files, plan.ScopeFile{Path: tc.path, Operation: plan.FileOperation(tc.op)})
+			peer := f.seedPlannedRun(t, run.StateRunning, p)
+			set, ev = f.resolve(t, peer)
+			assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(trigger, row *scopeamendment.Amendment)
+	}{
+		{"wrong owner", func(_, a *scopeamendment.Amendment) { a.RunID = uuid.New() }},
+		{"wrong trigger run", func(tr, _ *scopeamendment.Amendment) { tr.RunID = uuid.New() }},
+		{"bad trigger stage", func(_, a *scopeamendment.Amendment) { a.StageID = uuid.New() }},
+		{"empty trigger stage", func(tr, a *scopeamendment.Amendment) { tr.StageID, a.StageID = uuid.Nil, uuid.Nil }},
+		{"empty trigger id", func(tr, a *scopeamendment.Amendment) { tr.ID, a.ID = uuid.Nil, uuid.Nil }},
+		{"missing paths", func(_, a *scopeamendment.Amendment) { a.Paths = nil }},
+		{"unknown status", func(_, a *scopeamendment.Amendment) { a.Status = "invalid" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+			trigger := clearanceRequest(r.ID, "disjoint.yaml")
+			row := *trigger
+			tc.change(trigger, &row)
+			f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{runID: r.ID, items: []*scopeamendment.Amendment{&row}}
+			set, ev := f.s.clearanceEffectiveScope(t.Context(), r, trigger)
+			assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+		})
+	}
+	t.Run("nil row beside trigger", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+		trigger := clearanceRequest(r.ID, "trigger.yaml")
+		f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{runID: r.ID, items: []*scopeamendment.Amendment{nil, trigger}}
+		set, ev := f.s.clearanceEffectiveScope(t.Context(), r, trigger)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	})
+	t.Run("approved child", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"base.yaml"}, []string{"slice.yaml"}))
+		child := f.clearanceSliceChild(t, r, 0)
+		bad := clearanceRequest(child.ID, "../bad.go")
+		bad.Status = scopeamendment.StatusApproved
+		f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{Repository: f.sa, runID: child.ID, items: []*scopeamendment.Amendment{bad}}
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	})
+	t.Run("approved peer", func(t *testing.T) {
+		f := newWatchClearanceFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("base.yaml"))
+		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("peer.yaml"))
+		bad := clearanceRequest(peer.ID, "/bad.go")
+		bad.Status = scopeamendment.StatusApproved
+		f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{Repository: f.sa, runID: peer.ID, items: []*scopeamendment.Amendment{bad}}
+		got := f.pairs(t, r)
+		if !got.Unknown() || !hasEvidence(got.Evidence, watchClearanceEvidenceScopeUnresolved) {
+			t.Fatalf("bad approved path produced %+v, want unknown", got)
+		}
+	})
+	t.Run("invalid slice entry moved away", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		p := clearanceScopePlan([]string{"base.yaml"}, []string{"keep.yaml", "moved.yaml"})
+		p.Decomposition.SubPlans[0].Scope.Files[1].Operation = "invalid"
+		parent := f.seedPlannedRun(t, run.StateRunning, p)
+		f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"move_scope_files_to_slice": map[string][]string{"1": {"moved.yaml"}}})
+		set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	})
+	stage := &run.Stage{RunID: uuid.New(), ID: uuid.New(), Type: run.StageTypePlan}
+	created := &artifact.Artifact{StageID: stage.ID, Kind: artifact.KindPlan}
+	t.Run("corrupt bytes", func(t *testing.T) {
+		set, ev := clearanceSubmittedScope(stage.RunID, stage, created, []byte("{"))
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+	})
+	duplicate := clearanceScopePlan([]string{"base.yaml"}, []string{"base.yaml"})
+	duplicate.Decomposition.SubPlans[0].Scope.Files[0].Operation = "invalid"
+	for name, p := range map[string]*plan.Plan{
+		"blank beside valid":            overlapPlan("keep.yaml", ""),
+		"absent sub-plan scope":         clearanceScopePlan([]string{"base.yaml"}, nil),
+		"empty sub-plan scope":          clearanceScopePlan([]string{"base.yaml"}, []string{}),
+		"empty top with valid sub-plan": clearanceScopePlan(nil, []string{"sub.yaml"}),
+		"duplicate with bad operation":  duplicate,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body, _ := json.Marshal(p)
+			set, ev := clearanceSubmittedScope(stage.RunID, stage, created, body)
+			assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+		})
+	}
 }
