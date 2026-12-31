@@ -106,11 +106,28 @@ off argv and disk and out of independent local commands, including the commit.
 
 | Operation | Command settings |
 | --- | --- |
-| Ordinary plumbing, staging, scratch commits, worktree operations, checkout, reset, stash, apply, fetch and remote reads | Seven `-c` settings before the subcommand. `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.editor=true`, `sequence.editor=true`, `core.pager=cat`, `commit.gpgsign=false` and `core.commentChar=#`. |
-| Signer configuration read and signed `commit-tree` probe | Omit the signing override. Hooks remain disabled. |
-| Final `CommitAndPush` commit | Omit hook and signing overrides so hooks, signing and sign-off work together. |
-| Ordinary push, including retries | Omit the hook override so pre-push can upload Git LFS objects. The hook can see the push's command settings, including a fresh header. |
-| Conflict resolution helpers, acceptance commit and `PushCommittedBranch` including destination checks | All eight `HardeningArgs` pairs, adding the `credential.helper=` reset even without a token. |
+| Ordinary plumbing, staging, scratch commits, worktree operations, checkout, reset, stash, apply, fetch and remote reads | Eight `-c` settings before the subcommand. `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.editor=true`, `sequence.editor=true`, `core.pager=cat`, `commit.gpgsign=false`, `core.commentChar=#` and `log.showSignature=false`. |
+| Signer configuration read and signed `commit-tree` probe | Omit the signing override and pin the signature programs. Hooks remain disabled. |
+| Final `CommitAndPush` commit | Omit hook and signing overrides so hooks, signing and sign-off work together. Pin the signature programs. |
+| Ordinary push, including retries | Omit the hook override so pre-push can upload Git LFS objects. The hook can see the push's command settings, including a fresh header. Pin the signature programs. |
+| Conflict resolution helpers, acceptance commit and `PushCommittedBranch` including destination checks | All nine `HardeningArgs` pairs, adding the `credential.helper=` reset even without a token. Pin the signature programs. |
+
+The program that signs with the operator's key is the operator's choice, not
+the repository's. Pinned calls first read `gpg.program`,
+`gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program` and
+`gpg.ssh.defaultKeyCommand` from system, global and `GIT_CONFIG_*` settings
+and pass all five with `-c`. A program the operator doesn't name is Git's
+default program, and an unset key command stays empty. Values in the
+repository's or worktree's config, including files they include, have no
+effect. A signer named only there stops working: name it in the global config.
+Before a committed verify gate the runner logs the ignored setting's name. If
+the read fails, the command doesn't start. `gpg.format`, `user.signingkey` and
+`commit.gpgsign` still follow the repository.
+
+A failed command's error can include output from hooks and helpers. The runner
+replaces the fresh header, its base64 part and the token in it. A value that
+was changed before printing and a bare token under eight characters aren't
+covered.
 
 All other calls retain credential helpers, including token-backed pushes,
 second-host lookups from hooks, `checkout-index`, `apply --3way` and partial

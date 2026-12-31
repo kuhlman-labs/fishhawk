@@ -163,7 +163,7 @@ func provisionAcceptanceTree(ctx context.Context, repoDir, headSHA, runID, stage
 		if out, ferr := fetchCmd.CombinedOutput(); ferr != nil {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"acceptance_tree_fetch_failed","run_id":%q,"stage_id":%q,"head_sha":%q,"detail":%q}`+"\n",
-				runID, stageID, headSHA, strings.TrimSpace(string(out)))
+				runID, stageID, headSHA, strings.TrimSpace(gitops.RedactAuthHeader(string(out), authEnv)))
 		}
 	}
 

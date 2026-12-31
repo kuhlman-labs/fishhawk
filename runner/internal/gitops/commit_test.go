@@ -5635,6 +5635,7 @@ func TestHardeningArgs(t *testing.T) {
 		// the conflict-resolution gate compares, so without it the runner-side
 		// normalization is a guess about the repository's configuration.
 		"core.commentChar=#",
+		"log.showSignature=false", // signature program spawn
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("HardeningArgs missing %q: %v", want, args)

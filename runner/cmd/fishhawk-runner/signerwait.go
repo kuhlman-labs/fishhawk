@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
 )
 
 const (
 	signerWarning      = "Signer unavailable before verification. Unlock or restart the signer."
+	signerProgramHint  = "Name the signing program in your global Git config"
 	signerWaiting      = "Waiting for the commit signer. Unlock or restart the signer."
 	signerStateWaiting = "Waiting for confirmation of run state before committing."
 	signerWaitLimit    = 2 * time.Hour
@@ -25,7 +27,7 @@ const (
 
 var (
 	errSignerCancelled    = errors.New("run cancelled while waiting for the commit signer")
-	errSignerNoAnswer     = errors.New("commit signer didn't answer. Nothing was committed. Unlock or restart the signer")
+	errSignerNoAnswer     = errors.New("commit signer didn't answer. Nothing was committed. Unlock or restart the signer. " + signerProgramHint)
 	errSignerStateUnknown = errors.New("run state unknown at the signer wait limit. No commit was attempted")
 )
 
@@ -62,6 +64,12 @@ func (s *signerWait) beforeVerify(ctx context.Context, cfg config) {
 		return
 	}
 	s.checked = true
+	rctx, cancel := context.WithTimeout(ctx, signerReadBudget)
+	ignored := gitops.IgnoredSignerSettings(rctx, cfg.workingDir)
+	cancel()
+	for _, name := range ignored {
+		_, _ = fmt.Fprintf(s.tee.diag, "Repository setting %s ignored. "+signerProgramHint+".\n", name)
+	}
 	if s.probe(ctx, cfg, signerProbeBudget) != signerReady && ctx.Err() == nil {
 		s.tee.warning = signerWarning
 		s.status(signerWarning, true)

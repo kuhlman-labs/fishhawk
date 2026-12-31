@@ -2582,10 +2582,43 @@ func (p *Pusher) runOutEnv(ctx context.Context, dir string, env []string, gitArg
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		// A push hook's output is part of stderr. Redact before shortening.
 		return "", fmt.Errorf("git %s: %w (stderr: %s)",
-			strings.Join(gitArgs, " "), err, strings.TrimSpace(stderr.String()))
+			strings.Join(gitArgs, " "), err, strings.TrimSpace(RedactAuthHeader(stderr.String(), env)))
 	}
 	return stdout.String(), nil
+}
+
+// RedactAuthHeader replaces the credential authConfigEnv put into env, in the
+// three forms a hook can print unchanged: the header, its base64 part and the
+// decoded token. A hook that alters the value isn't covered.
+func RedactAuthHeader(text string, env []string) string {
+	const minSecret = 8 // shorter values would hit ordinary words
+	for _, entry := range env {
+		name, header, _ := strings.Cut(entry, "=")
+		index, ok := strings.CutPrefix(name, "GIT_CONFIG_VALUE_")
+		if !ok {
+			continue
+		}
+		key, _ := lookupEnv(env, "GIT_CONFIG_KEY_"+index)
+		if !strings.HasSuffix(strings.ToLower(key), ".extraheader") {
+			continue
+		}
+		secrets := []string{header}
+		if i := strings.LastIndexByte(header, ' '); i >= 0 {
+			secrets = append(secrets, header[i+1:])
+			if raw, err := base64.StdEncoding.DecodeString(header[i+1:]); err == nil {
+				_, token, _ := strings.Cut(string(raw), ":")
+				secrets = append(secrets, string(raw), token)
+			}
+		}
+		for _, secret := range secrets { // longest first
+			if len(secret) >= minSecret {
+				text = strings.ReplaceAll(text, secret, "[REDACTED:push-credential]")
+			}
+		}
+	}
+	return text
 }
 
 func orDefault(v, fallback string) string {
@@ -2756,6 +2789,8 @@ const InertHooksPath = "/dev/null"
 //     out-of-set edit from the observation itself.
 //   - core.editor / sequence.editor / core.pager — each spawns a process.
 //   - commit.gpgsign — signing spawns `gpg.program`.
+//   - log.showSignature — `log` and `show` spawn a signature program to check
+//     signed commits. The runner never reads that output.
 //   - credential.helper — an empty value RESETS the helper list (git-config(1)),
 //     so no agent-configured helper binary runs while a push token is in scope.
 //
@@ -2792,6 +2827,7 @@ func HardeningArgs() []string {
 		"-c", "commit.gpgsign=false",
 		"-c", "credential.helper=",
 		"-c", "core.commentChar=#",
+		"-c", "log.showSignature=false",
 	}
 }
 

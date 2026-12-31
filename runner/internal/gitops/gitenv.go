@@ -2,9 +2,11 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +28,10 @@ import (
 // repository-local config, and are never written to any config file.
 var maintenancePins = [][2]string{{"maintenance.auto", "false"}, {"gc.auto", "0"}}
 
+// signerReadGrace bounds the wait for a pipe left open after the signer
+// settings were read.
+const signerReadGrace = 250 * time.Millisecond
+
 // gitConfigCountVar is git's command-scope config entry count (git >= 2.31).
 const gitConfigCountVar = "GIT_CONFIG_COUNT"
 
@@ -34,13 +40,15 @@ const gitConfigCountVar = "GIT_CONFIG_COUNT"
 // credential helpers. Only previously protected operations reset them.
 type CommandPolicy uint8
 
-// Ordinary, Materialize and Transport share the same seven settings.
+// Ordinary, Materialize and Transport share the same eight settings.
 // Distinct names keep the intent explicit at each call site.
 const (
 	Ordinary    CommandPolicy = iota
 	Materialize               // checkout, hard reset, apply and worktree add
 	Transport                 // fetch and network ls-remote
-	SignerProbe               // signing configuration and signed commit-tree
+
+	// The policies from here on pin the signature programs (signerPins).
+	SignerProbe // signing configuration and signed commit-tree
 	FinalCommit
 	OrdinaryPush
 	Strict // conflict resolution, acceptance commit and guarded publication
@@ -65,13 +73,107 @@ func NewCommand(ctx context.Context, opts CommandOptions, args ...string) *exec.
 	if err != nil {
 		return &exec.Cmd{Err: err, Env: []string{}}
 	}
+	prefix := commandPrefix(opts.Policy)
+	if opts.Policy >= SignerProbe {
+		signer, _, err := signerPins(ctx, opts, args)
+		if err != nil {
+			return &exec.Cmd{Err: err, Env: []string{}}
+		}
+		prefix = append(prefix, signer...)
+	}
 	factory := opts.Cmd
 	if factory == nil {
 		factory = exec.CommandContext
 	}
-	cmd := factory(ctx, orDefault(opts.Binary, "git"), append(commandPrefix(opts.Policy), args...)...)
+	cmd := factory(ctx, orDefault(opts.Binary, "git"), append(prefix, args...)...)
 	cmd.Dir, cmd.Env = opts.Dir, env
 	return cmd
+}
+
+// signerSettings are Git's settings that name a signature program, as Git
+// prints them, with the value that applies when the operator sets none. That is
+// Git's default program. An empty key command runs nothing and signs nothing.
+// The first two are one setting to Git.
+var signerSettings = [][2]string{
+	{"gpg.program", "gpg"},
+	{"gpg.openpgp.program", "gpg"},
+	{"gpg.x509.program", "gpgsm"},
+	{"gpg.ssh.program", "ssh-keygen"},
+	{"gpg.ssh.defaultkeycommand", ""},
+}
+
+// signerPins reads the signature programs once and pins every one of them,
+// even when nothing names it, so a later config change has no effect. The
+// program that uses the operator's key is the operator's choice: only system,
+// global and command-scope values count. Values from the repository or its
+// worktree, including files they include, are ignored and returned by setting
+// name. A failed read fails the command instead of leaving the choice open.
+func signerPins(ctx context.Context, opts CommandOptions, args []string) (pins, ignored []string, err error) {
+	read := []string{"config", "--show-scope", "-z", "--get-regexp", `^gpg\.`}
+	// Conditional includes in the operator's config depend on the directory.
+	if len(args) > 1 && args[0] == "-C" {
+		read = append([]string{"-C", args[1]}, read...)
+	}
+	cmd := NewCommand(ctx, CommandOptions{Dir: opts.Dir, Binary: opts.Binary, Env: opts.Env}, read...)
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = signerReadGrace
+	}
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 && len(out) == 0 {
+		err = nil // nothing matches
+	}
+	if exit != nil && err != nil {
+		// Hide the exit code. Callers would take it for their own command's.
+		return nil, nil, fmt.Errorf("gitops: read signer settings: %v", err)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("gitops: read signer settings: %w", err)
+	}
+	fields := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+	if len(out) == 0 {
+		fields = nil
+	}
+	if len(fields)%2 != 0 {
+		return nil, nil, errors.New("gitops: read signer settings: unexpected output")
+	}
+	trusted := map[string]string{}
+	for i := 0; i < len(fields); i += 2 {
+		key, value, _ := strings.Cut(fields[i+1], "\n")
+		if !slices.ContainsFunc(signerSettings, func(s [2]string) bool { return s[0] == key }) {
+			continue
+		}
+		switch fields[i] {
+		case "system", "global", "command":
+			if key == "gpg.program" {
+				key = "gpg.openpgp.program"
+			}
+			trusted[key] = value
+		default:
+			if !slices.Contains(ignored, key) {
+				ignored = append(ignored, key)
+			}
+		}
+	}
+	for _, s := range signerSettings {
+		key, value := s[0], s[1]
+		if key == "gpg.program" {
+			key = "gpg.openpgp.program"
+		}
+		if set, ok := trusted[key]; ok {
+			value = set // even if empty, as Git would
+		}
+		pins = append(pins, "-c", s[0]+"="+value)
+	}
+	return pins, ignored, nil
+}
+
+// IgnoredSignerSettings names the signature program settings in dir's
+// repository config that signing Git calls ignore. It returns fixed setting
+// names, never a value.
+func IgnoredSignerSettings(ctx context.Context, dir string) []string {
+	_, ignored, _ := signerPins(ctx, CommandOptions{Dir: dir}, nil)
+	return ignored
 }
 
 func commandPrefix(policy CommandPolicy) []string {

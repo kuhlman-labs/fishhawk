@@ -331,13 +331,14 @@ progress acknowledgement expired. A stage without a committed gate, including
 
 Each check reads `commit.gpgsign` in the prepared worktree. False or unset
 skips signing. Unreadable configuration counts as unavailable without
-requesting a signature. When enabled, Git uses its configured format, key
-and program to sign a parentless empty-tree commit with the stage identity.
-The object is unreachable. The check runs no commit hooks and changes no
-refs, index, files or configuration. The probe uses the
-[shared Git environment](../../README.md#runner-git-environment-6704),
-including operator system, global and counted configuration, signing services
-and the runner's non-interactive and identity settings. Inherited
+requesting a signature. When enabled, Git uses its configured format and key
+and the operator's program (never one named in the repository's config) to
+sign a parentless empty-tree commit with the stage identity. The object is
+unreachable. The check runs no commit hooks and changes no refs, index,
+files or configuration. The probe uses the [shared Git
+environment](../../README.md#runner-git-environment-6704), including
+operator system, global and counted configuration, signing services and the
+runner's non-interactive and identity settings. Inherited
 `GIT_CONFIG_PARAMETERS` is never passed on. It could override counted
 settings. Only the final commit and ordinary push receive hook toolchains.
 

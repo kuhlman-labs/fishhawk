@@ -31,7 +31,10 @@ func installTestSigner(t *testing.T, repo, body string) string {
 	signerScript(t, dir+"/sign", fmt.Sprintf("dir='%s'\n", dir)+body)
 	tgit(t, repo, "config", "gpg.format", "ssh")
 	tgit(t, repo, "config", "user.signingkey", key)
-	tgit(t, repo, "config", "gpg.ssh.program", dir+"/sign")
+	// The program counts only in the operator's own config.
+	t.Setenv("GIT_CONFIG_GLOBAL", dir+"/global")
+	tgit(t, repo, "config", "--global", "gpg.ssh.program", dir+"/sign")
+	tgit(t, repo, "config", "--global", "maintenance.auto", "false") // replaces the suite's global config
 	tgit(t, repo, "config", "commit.gpgsign", "true")
 	return dir
 }
@@ -56,7 +59,6 @@ echo private-signer-diagnostic >&2
 if test -e "$dir/refuse"; then exit 1; fi
 exec ssh-keygen "$@"`)
 	t.Setenv("UNLISTED_SIGNER_TEST", "leaked")
-	t.Setenv("GIT_CONFIG_GLOBAL", dir+"/global")
 	tgit(t, repo, "config", "--global", "maintenance.auto", "false")
 	tgit(t, repo, "config", "--global", "commit.gpgsign", "true")
 	tgit(t, repo, "config", "--unset", "commit.gpgsign")
