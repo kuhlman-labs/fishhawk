@@ -6871,6 +6871,64 @@ func TestDriveRun_MissingRunner(t *testing.T) {
 	}
 }
 
+func TestDriveRun_MissingRunnerAcceptance(t *testing.T) {
+	const missing = "fishhawk-runner not on PATH"
+	for _, name := range []string{"round_hold", "dispatched", "settle_then_gate", "settle_then_launch"} {
+		t.Run(name, func(t *testing.T) {
+			f := driveFeatureChangeAcceptanceFake(nil, true)
+			f.stages = f.stages[:3] // No pending review to keep the settled run polling.
+			reads := 0
+			var readAfterSettlement bool
+			f.setOnStages(func(f *driveFakeBackend) {
+				reads++
+				readAfterSettlement = f.stateOf("acceptance") == "succeeded"
+				if readAfterSettlement && name == "settle_then_launch" {
+					f.setState("implement", "awaiting_host_dispatch")
+				}
+			})
+			f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome {
+				return AutoDriveOutcome{DecisionRequired: true, DecisionState: "merge"}
+			})
+			switch name {
+			case "round_hold":
+				f.seedImplementReviewStarted(2)
+			case "dispatched":
+				f.stages[2].State = "dispatched"
+				f.stages[2].UpdatedAt = time.Now()
+			default:
+				f.admissionShortCircuit = true
+			}
+
+			r, srv := newDriveResolver(t, f, &spawnRecorder{})
+			defer srv.Close()
+			r.driveSpawn = nil
+			r.driveMaxWallclock = timescale.D(250 * time.Millisecond)
+			r.drivePollInterval = 10 * time.Millisecond
+			calls := captureAllArgv(t)
+			withFakeExecutable(t, t.TempDir(), false)
+			withFakeRunnerMissing(t)
+			_, out, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.gateCalls != 0 || len(f.recordedActs) != 0 || f.hostDispatchCalledN != 0 || len(*calls) != 0 {
+				t.Errorf("gates=%d acts=%d markers=%d launches=%d", f.gateCalls, len(f.recordedActs), f.hostDispatchCalledN, len(*calls))
+			}
+			if f.admissionShortCircuit {
+				if f.admissionCalledN != 1 || !readAfterSettlement || len(out.StepsTaken) != 1 ||
+					out.StepsTaken[0].Stage != "acceptance" || err == nil || !strings.Contains(err.Error(), missing) {
+					t.Fatalf("expected retained lookup error after settlement (drive_run.go tool text and README.md admission): admissions=%d out=%+v err=%v", f.admissionCalledN, out, err)
+				}
+				return
+			}
+			warnings := strings.Join(out.Warnings, " ")
+			if err != nil || reads < 2 || f.admissionCalledN != 0 || out.StoppedReason != stoppedTimeout ||
+				!strings.Contains(warnings, missing) || name == "round_hold" && !strings.Contains(warnings, hdRefuseImplementReviewInFlight) {
+				t.Fatalf("expected polling and missing runner warning (drive_run.go tool text and README.md admission): reads=%d admissions=%d out=%+v err=%v", reads, f.admissionCalledN, out, err)
+			}
+		})
+	}
+}
+
 func TestDriveRun_UnboundStdioDecision(t *testing.T) {
 	f := newDriveFake("running", []Stage{stg(drivePlanID, "plan", "awaiting_approval", 0)})
 	f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome {
@@ -6884,6 +6942,74 @@ func TestDriveRun_UnboundStdioDecision(t *testing.T) {
 	if err != nil || out.ResolvedWorkingDir != dir || out.NextActions == nil || len(out.NextActions.Actions) == 0 ||
 		out.NextActions.Actions[0].Params["working_dir"] != dir || f.hostDispatchCalledN != 0 {
 		t.Fatalf("stdio decision lost cwd %q: %+v err=%v", dir, out, err)
+	}
+}
+
+func TestDriveRun_SpecProvisionDecisionReplay(t *testing.T) {
+	t.Setenv(specProvisionersEnv, "1")
+	dir := specProvisionCheckout(t, "x/y")
+	t.Chdir(dir)
+	for _, name := range []string{"implicit", "explicit", "audit_failure"} {
+		t.Run(name, func(t *testing.T) {
+			f := driveFeatureChangeAcceptanceFake(nil, true)
+			f.setState("implement", "awaiting_approval")
+			f.stages[2].AcceptanceProvisionEntitlement = "enabled"
+			f.admissionNeedsTarget = true
+			host, _ := countingHealthz(t, probeExpectedSHA)
+			f.admissionTargetHosts = []string{host}
+			f.admissionExpectedHeadSHA = probeExpectedSHA
+			driveSettleAcceptanceOnSpawn(f)
+			f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome {
+				f.setState("implement", "succeeded") // Acceptance is due on the next pass.
+				if name == "audit_failure" {
+					f.auditErrCategory = CategoryRunAutoDriven
+					return AutoDriveOutcome{Acted: true, Action: "approve"}
+				}
+				return AutoDriveOutcome{DecisionRequired: true, DecisionState: "implement_awaiting_approval"}
+			})
+			rec := &spawnRecorder{}
+			r, srv := newDriveResolver(t, f, rec)
+			defer srv.Close()
+			r.driveMaxWallclock = timescale.D(2 * time.Second)
+			in := DriveRunInput{RunID: f.runID.String()}
+			if name == "explicit" {
+				in.WorkingDir = dir
+			}
+			_, out, err := r.driveRun(t.Context(), nil, in)
+			want := "decision_required:implement_awaiting_approval"
+			if name == "audit_failure" {
+				want = stoppedDispatchCheckFailed
+			}
+			if err != nil || out.StoppedReason != want || out.ResolvedWorkingDir != dir || out.NextActions == nil || len(out.NextActions.Actions) == 0 {
+				t.Fatalf("expected ordinary stop: %+v err=%v", out, err)
+			}
+			for _, action := range out.NextActions.Actions {
+				if got, ok := action.Params["working_dir"]; ok != (name == "explicit") || got != in.WorkingDir {
+					t.Errorf("suggested directory lost provenance (README.md acceptance dispatch): %+v", action)
+				}
+			}
+			if name == "audit_failure" {
+				return
+			}
+			var replay DriveRunInput
+			if err := json.Unmarshal(mustMarshal(t, out.NextActions.Actions[0].Params), &replay); err != nil {
+				t.Fatal(err)
+			}
+			_, out, err = r.driveRun(t.Context(), nil, replay)
+			if err != nil || f.admissionCalledN != 1 {
+				t.Fatalf("replay failed to reach acceptance: %+v err=%v", out, err)
+			}
+			if name == "explicit" {
+				if out.StoppedReason != stoppedMerged || len(f.recordedActs) != 1 || f.hostDispatchCalledN != 1 ||
+					len(rec.list()) != 1 || !argvHasPair(rec.argvFor("acceptance"), "--working-dir", dir) {
+					t.Errorf("explicit checkout lost on replay: %+v launches=%v", out, rec.list())
+				}
+			} else if out.StoppedReason != stoppedAcceptanceNeedsTarget || len(out.StepsTaken) != 1 ||
+				!strings.Contains(out.StepsTaken[0].Note, "acceptance_provisioner_checkout_mismatch") ||
+				len(f.recordedActs) != 0 || f.hostDispatchCalledN != 0 || len(rec.list()) != 0 {
+				t.Errorf("replay promoted cwd: stop=%s acts=%d markers=%d launches=%v", out.StoppedReason, len(f.recordedActs), f.hostDispatchCalledN, rec.list())
+			}
+		})
 	}
 }
 

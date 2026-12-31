@@ -413,7 +413,10 @@ fishhawk_get_run_status and act on its next_actions before ending the turn
 (#5214).
 
 Drive checks for a runner before the loop. Acceptance can still settle
-without one. A gate call or launch requires it. A target.provision launch needs
+without one. A pass that selects no stage or a non-acceptance stage returns
+the lookup error, as does acceptance admission without settlement. A drive
+waiting on the implement review round or a dispatched acceptance reports
+the error as a warning at timeout. A target.provision launch needs
 the run repository in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS on fishhawkd,
 FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 in the launcher and an explicit or bound
 matching checkout. On acceptance_needs_target, follow the code and repair in
@@ -469,7 +472,7 @@ func (r *runResolver) driveAttachGateBlocks(ctx context.Context, out *DriveRunOu
 
 // driveRunLoop is the drive loop proper; driveRun wraps it with the hand-off
 // captain + precedent enrichment.
-func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest, in DriveRunInput) (*mcp.CallToolResult, DriveRunOutput, error) {
+func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest, in DriveRunInput) (res *mcp.CallToolResult, out DriveRunOutput, err error) {
 	if in.RunID == "" {
 		return nil, DriveRunOutput{}, errors.New("run_id is required")
 	}
@@ -585,7 +588,18 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	}
 	var progress float64
 
-	out := DriveRunOutput{RunID: runUUID.String(), ResolvedWorkingDir: d.path}
+	out = DriveRunOutput{RunID: runUUID.String(), ResolvedWorkingDir: d.path}
+
+	// Replaying a suggested cwd would turn it into an explicit checkout.
+	// Cover every stop, including failures before acceptance admission.
+	var omitImplicitDir bool
+	defer func() {
+		if omitImplicitDir && out.NextActions != nil {
+			for _, action := range out.NextActions.Actions {
+				delete(action.Params, "working_dir")
+			}
+		}
+	}()
 
 	spawned := map[string]bool{}        // stage IDs spawned this invocation (idempotency guard)
 	dispatchedCount := map[string]int{} // stage ID -> dispatch count (fixup_redispatch discriminator)
@@ -630,10 +644,14 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	var lastRoundHoldStatus *ReviewStatus
 	var lastRoundHoldRun *Run
 	var lastRoundHoldStages []Stage
+	var acceptanceWaitErr error
 
 	for {
 		if time.Now().After(deadline) {
 			out.StoppedReason = stoppedTimeout
+			if acceptanceWaitErr != nil {
+				out.Warnings = append(out.Warnings, acceptanceWaitErr.Error())
+			}
 			if lastRoundHold != "" {
 				out.Warnings = append(out.Warnings, fmt.Sprintf(
 					"max_minutes elapsed while the acceptance stage was held by the implement review round (%s); acceptance dispatches once the round settles", lastRoundHold))
@@ -651,6 +669,8 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			out.Warnings = append(out.Warnings, "context cancelled: "+ctx.Err().Error())
 			return nil, out, nil
 		}
+
+		acceptanceWaitErr = nil
 
 		// Read the run via fetchRunDriveView (the SAME GET /v0/runs/{id}, richer
 		// decode carrying derived_status): the drive taxonomy keys the acceptance
@@ -737,13 +757,16 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			})
 		}
 
+		omitImplicitDir = !d.provided() && slices.ContainsFunc(stages, func(st Stage) bool {
+			return isSpecProvisionStage(st) && !stageStateIsTerminal(st.State)
+		})
 		disp := driveDispatchableStage(stages, spawned, acceptancePendingDerived)
 		if disp == nil || disp.Type != "acceptance" {
 			if binaryErr != nil {
 				return nil, out, binaryErr
 			}
-			// Ordinary stdio stops also advertise cwd for resumption. Keep
-			// d.path unchanged so acceptance never inherits that fallback.
+			// Ordinary stdio stops can report cwd. Keep d.path unchanged
+			// so acceptance never inherits that fallback.
 			if in.WorkingDir == "" {
 				in.WorkingDir, err = d.ordinaryPath(r)
 				if err != nil {
@@ -811,6 +834,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			}
 			lastRoundHold, lastRoundHoldStatus, lastRoundHoldRun, lastRoundHoldStages = accHold, accSt, runRow, stages
 			if accHold != "" {
+				acceptanceWaitErr = binaryErr
 				stall = 0
 				driveSleep(ctx, pollInterval)
 				continue
@@ -886,6 +910,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 					// threshold next iteration. Deliberately NOT a one-shot spawned[] mark —
 					// leaving the stage dispatchable lets this guard re-trip once the
 					// threshold passes mid-invocation.
+					acceptanceWaitErr = binaryErr
 					driveSleep(ctx, pollInterval)
 					continue
 				}
