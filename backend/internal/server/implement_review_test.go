@@ -5438,3 +5438,59 @@ func TestReviewConcernThreads_ExcludeOutcomeAndJudgement(t *testing.T) {
 		}
 	}
 }
+
+func (f *fanInFixture) seedLaterParentFixup() {
+	prior := advisoryImplementStarted(reviewRoundOriginConsolidated, "release", repairPriorHead)
+	prior.ReviewedHead = &planreview.ReviewedHead{Status: "recorded", Kind: "compare_head", Origin: "consolidated", BaseSHA: "release", SHA: repairPriorHead, DiffMode: "full", Files: []string{"survives.go", "reverted.go", "grant.go", "new.go"}}
+	f.appendRow(&f.impl.ID, "implement_review_started", prior)
+	cr := f.s.cfg.ConcernRepo.(*fakeConcernRepo)
+	row := seedConcernRow(f.t, cr, f.parent.ID, f.impl.ID, concern.StageKindImplement, 1, firstRepairNote)
+	if err := cr.MarkAddressedPending(f.t.Context(), []uuid.UUID{row.ID}, "repair"); err != nil {
+		f.t.Fatal(err)
+	}
+	f.appendRow(&f.impl.ID, CategoryStageFixupTriggered, map[string]string{"prior_state": "succeeded"})
+	f.recordFirstRepairPush()
+}
+
+func TestParentScopeProvenance_FixupDelta(t *testing.T) {
+	for _, base := range []string{"release", "stable"} {
+		t.Run(base, func(t *testing.T) {
+			grants := []string{"grant.go", "missing.go"}
+			if base == "stable" {
+				grants = grants[:1]
+			}
+			paths := []string{"survives.go", "old.go", "repair.go", "never.go", "reverted.go", "base-only.go"}
+			f, g, row := parentScopeFixture(t, paths, grants)
+			row["base_ref"] = base
+			f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+			f.seedLaterParentFixup()
+			delta := scopeCompare("repair.go", "reverted.go")
+			delta.Files[1].Status = "removed"
+			delta.Patch = strings.Replace(delta.Patch, "@@ -0,0 +1 @@\n+hunk-reverted.go", "@@ -1 +0,0 @@\n-hunk-reverted.go", 1)
+			g.spans[scopeDelta] = delta
+			net := base + "..." + fanInHead
+			for _, key := range []string{net, "stale..." + fanInHead} {
+				files := []string{"survives.go", "grant.go", "repair.go", "new.go"}
+				if key != net {
+					files = append(files, "base-only.go")
+				}
+				c := scopeCompare(files...)
+				c.Files[3].Status, c.Files[3].PreviousPath = "renamed", "old.go"
+				g.spans[key] = c
+			}
+			f.startRepairReview(false)
+			text, rh := checkParentScope(t, f, fanInHead, "", paths[3:], grants[1:])
+			g.checkReads(t, scopeDelta, scopeDelta, net)
+			block := scopeBlock(t, text)
+			if !strings.Contains(block, "old.go (plan scope, TOUCHED as the SOURCE side of a rename -> new.go in the consolidated change. The rename need not appear in the changed-file list above.") || strings.Contains(block, "IS shown") {
+				t.Errorf("slice-only rename must not claim to appear above: %s", block)
+			}
+			if !strings.Contains(text, "DELTA re-review") || !strings.Contains(text, "hunk-repair.go") || !strings.Contains(text, "-hunk-reverted.go") || strings.Contains(text, "hunk-survives.go") || strings.Contains(text, "hunk-new.go") || strings.Contains(text, "R old.go -> new.go") {
+				t.Error("display changed from the repair and revert delta")
+			}
+			if rh.SHA != fanInHead || rh.BaseSHA != repairPriorHead || rh.DiffMode != "delta" || strings.Join(rh.Files, ",") != "repair.go,reverted.go" || len(rh.OmittedFiles)+len(rh.PartialFiles) > 0 {
+				t.Errorf("reviewed_head %+v", rh)
+			}
+		})
+	}
+}

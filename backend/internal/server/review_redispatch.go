@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -790,6 +791,12 @@ func (s *Server) redispatchImplementRound(ctx context.Context, runID uuid.UUID, 
 		)
 		return redispatchSlugCompareFailed
 	}
+	if payload.RoundOrigin == reviewRoundOriginConsolidated {
+		ctx = withReviewRoundSource(ctx, reviewRoundSource{
+			Origin: payload.RoundOrigin, BaseSHA: payload.RoundBaseSHA, FilesComplete: cmp.FilesComplete,
+			HeadUnresolvedReason: consolidatedReplayHeadReason(payload, cmp.HeadSHA, cmp.CommitsTruncated),
+		})
+	}
 	diff := consolidatedReviewDiff(cmp)
 	var gateEvidence *prompt.GateEvidence
 	if payload.RoundOrigin == reviewRoundOriginFixupPush {
@@ -806,6 +813,29 @@ func (s *Server) redispatchImplementRound(ctx context.Context, runID uuid.UUID, 
 	// A re-dispatched round owns no stage edge; its outcome is not read.
 	s.runImplementReviews(ctx, runID, stageID, diff, nil, payload.HeadSHA, gateEvidence)
 	return ""
+}
+
+// A successful fetch by SHA cannot show that SHA was the original tip.
+// Keep historical uncertainty across successive replays, independently
+// of this fetch's file proof and the top-level dedup key.
+func consolidatedReplayHeadReason(p planreview.ReviewStartedPayload, fresh string, capped bool) string {
+	h := p.ReviewedHead
+	switch {
+	case h != nil && h.Status == planreview.ReviewedHeadUnknown && h.UnknownReason != "":
+		return h.UnknownReason
+	case h == nil || h.Status != planreview.ReviewedHeadRecorded || h.Kind != planreview.ReviewedHeadKindCompareHead ||
+		h.Origin != reviewRoundOriginConsolidated || h.UnknownReason != "" ||
+		strings.TrimSpace(h.SHA) == "" || h.SHA != p.HeadSHA || strings.TrimSpace(h.BaseSHA) == "" || h.BaseSHA != p.RoundBaseSHA:
+		return "replay_head_unproven"
+	case fresh == "":
+		return reviewedHeadReasonCompareNoCommits
+	case capped:
+		return reviewedHeadReasonCompareCommitsTruncated
+	case fresh != p.HeadSHA:
+		return "replay_head_unproven"
+	default:
+		return ""
+	}
 }
 
 // redactedBundleForHead loads the stage's newest REDACTED trace bundle whose
