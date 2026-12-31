@@ -284,6 +284,10 @@ type mergeCandidateVerifiedPayload struct {
 	// void row is itself a not_executed verdict, so every ADR-090 reader
 	// already treats the head as re-triggerable without consulting it.
 	VoidsSequence int64 `json:"voids_sequence,omitempty"`
+	// NotStarted is set ONLY by the server, on a not_executed row for a pass that
+	// lost the race to a later stage and never started. Such a row uses up no
+	// retry, so it is decided by this field: the reason text may be a runner's.
+	NotStarted bool `json:"not_started,omitempty"`
 	// GateShape and GateShapeSource (#5498) name the form of an EXECUTED
 	// pass. Stamped ONLY on passed and failed rows (mergeCandidateGateShape):
 	// "full" with source "contracted", because the runner's merge-candidate
@@ -349,6 +353,8 @@ type mergeCandidateOutputEvidence struct {
 	// slot-grant refusal settled the pass under; recorded as the row's
 	// merge_window_id. nil records nothing.
 	MergeWindowID *uuid.UUID
+	// NotStarted: see mergeCandidateVerifiedPayload. No runner report sets it.
+	NotStarted bool
 }
 
 // mergeCandidateActor is the audit actor a trigger records. Request-bound
@@ -543,6 +549,31 @@ func (s *Server) prepareMergeCandidateVerify(ctx context.Context, runID, implID 
 		}
 	}
 	return &mergeCandidatePreparation{held, release, r, rows, impl}, nil
+}
+
+// mergeCandidateReasonLaterStageAtWork leads the not_executed reason of a pass
+// that never started because a later stage went to work after its trigger. The
+// text is for people; the row's not_started field is what decides.
+const mergeCandidateReasonLaterStageAtWork = "later_stage_at_work"
+
+// laterStageNextStep ends the text for a person who takes over a fix-up that was
+// refused for a stage at work. The refusal before it names the stage.
+const laterStageNextStep = ". Then route the fix-up with fishhawk_fixup_stage."
+
+// laterStageAtWork reports that an implement stage was not reopened because a
+// stage after it is at work (ADR-115 D1). That is a reason to wait, never a
+// failure: a caller that acts by itself changes and spends nothing and tries
+// again.
+func laterStageAtWork(err error) bool {
+	return errors.As(err, new(run.LaterStageAtWorkError))
+}
+
+// heldByStageOrder reports that a retry was refused by the order of the stages, in
+// either direction: a later stage is at work, or the retry would resume child runs
+// behind an unfinished implement stage. Nothing has failed; the caller waits.
+func heldByStageOrder(err error) bool {
+	var ahead run.ImplementNotFinishedError
+	return laterStageAtWork(err) || errors.As(err, &ahead)
 }
 
 // previewMergeCandidateVerify is the forge-free structural check shared by
@@ -918,13 +949,16 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 					return nil, verifyWindowRefusal(&mergequeue.MergeWindowBarrierError{Window: *window})
 				}
 			}
-			return nil, &mergeCandidateVerifyRefusal{Public: "the implement stage could not be re-opened for merge-candidate verify", Reason: "cannot re-open implement for merge-candidate verify: " + err.Error()}
+			return nil, &mergeCandidateVerifyRefusal{Transient: laterStageAtWork(err), Public: "the implement stage could not be re-opened for merge-candidate verify", Reason: "cannot re-open implement for merge-candidate verify: " + err.Error()}
 		}
 		priorState = preview.PriorState
 		if preview.ReparkedReview != nil {
 			reviewStageID = preview.ReparkedReview.ID.String()
 		}
 	} else if priorState == run.StageStateSucceeded {
+		if err := run.RefuseReopenBeforeWork(stages, impl); err != nil {
+			return nil, &mergeCandidateVerifyRefusal{Transient: true, Public: "the implement stage could not be re-opened for merge-candidate verify", Reason: err.Error()}
+		}
 		if review := s.openReviewStageFor(ctx, runID); review != nil {
 			reviewStageID = review.ID.String()
 		}
@@ -958,14 +992,18 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		// as in flight with nothing running. Best-effort: a failed append
 		// leaves the live trigger, which the next start for this head answers
 		// as in_flight and the reap path recovers (D8).
-		if _, rerr := s.recordMergeCandidateVerified(ctx, runID, impl.ID, mergeCandidateResultNotExecuted,
-			"reopen_failed: "+err.Error(), "", audit.ActorSystem, mergeCandidateSystemSubject); rerr != nil {
+		reason, ev := "reopen_failed: ", mergeCandidateOutputEvidence{NotStarted: laterStageAtWork(err)}
+		if ev.NotStarted {
+			reason = mergeCandidateReasonLaterStageAtWork + ": "
+		}
+		if _, rerr := s.recordMergeCandidateVerifiedEvidence(ctx, runID, impl.ID, mergeCandidateResultNotExecuted,
+			reason+err.Error(), ev, audit.ActorSystem, mergeCandidateSystemSubject); rerr != nil {
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 				"merge-candidate verify: settling the un-reopened trigger failed",
 				slog.String("run_id", runID.String()),
 				slog.String("error", rerr.Error()))
 		}
-		return nil, &mergeCandidateVerifyRefusal{Public: "the implement stage could not be re-opened for merge-candidate verify", Reason: "re-opening the implement stage for the merge-candidate verify pass failed (" + err.Error() + ")"}
+		return nil, &mergeCandidateVerifyRefusal{Transient: laterStageAtWork(err), Public: "the implement stage could not be re-opened for merge-candidate verify", Reason: "re-opening the implement stage for the merge-candidate verify pass failed (" + err.Error() + ")"}
 	}
 
 	if first {
@@ -1177,6 +1215,7 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 		RunnerTrainCapability: ev.TrainCapability,
 		PatchCoverageOutcome:  mergeCandidatePatchCoverage(result, ev.PatchCoverageOutcome),
 		MergeWindowID:         ev.MergeWindowID,
+		NotStarted:            ev.NotStarted,
 	})
 	if err != nil {
 		return nil, err
@@ -1220,6 +1259,16 @@ func (s *Server) recordMergeCandidateVerifiedEvidenceAt(ctx context.Context, run
 				slog.String("error", rerr.Error()))
 		}
 		return &mergeCandidateVerifiedRecord{Trigger: trigger, Result: result, TrainCapability: ev.TrainCapability}, nil
+	}
+	if ev.NotStarted && trigger.isTrain() {
+		// Nothing runs for the candidate, so an operator merge window must not wait
+		// for it. The caller holds the stage admission fence; the pump finishes a
+		// step that fails here (returnUnstartedTrainPass).
+		if rerr := s.mergeCandidateQueueReturnToPrePass(ctx, runID, trigger); rerr != nil {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+				"merge-candidate queue: returning a train pass that never started to its place failed; the next pump retries",
+				slog.String("run_id", runID.String()), slog.String("error", rerr.Error()))
+		}
 	}
 	// ADR-150 D1 (#5648 R2): a capability observation is stored only when it
 	// can change the base's depth answer.

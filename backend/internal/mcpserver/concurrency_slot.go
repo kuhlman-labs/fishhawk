@@ -340,8 +340,8 @@ func classifySlotPoll(res *HostDispatchResult, err error) (out slotPollOutcome, 
 	if !errors.As(err, &ae) {
 		return slotKeepWaiting, true, nil
 	}
-	if ae.StatusCode >= 500 {
-		return slotKeepWaiting, false, nil
+	if ae.StatusCode >= 500 || ae.Details["reason"] == "implement_not_finished" {
+		return slotKeepWaiting, false, nil // the implement stage was reopened: the stage's turn comes after it
 	}
 	return slotTerminal, false, nil
 }

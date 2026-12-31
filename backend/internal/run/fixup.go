@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // ErrFixupNotApplicable is returned by FixupStage when the stage's
@@ -297,9 +298,13 @@ type FixupDecision struct {
 // The orchestrator handoff lives in the handler, not here: run depends
 // on nothing external, so inverting that would create a cycle.
 //
-// Partial-failure safety (#780): on the push_and_open_pr flow the review
-// re-park is performed FIRST, so the implement succeeded → pending
-// re-open is the LAST mutation. A re-park failure returns before the
+// The Postgres repository moves all these stages in one transaction
+// (fixupReopener): no reader sees review or acceptance pending beside an
+// implement stage that still reads succeeded, and a refusal moves none of them.
+//
+// Partial-failure safety (#780) for a repository without that capability: on
+// the push_and_open_pr flow the review re-park is performed FIRST, so the
+// implement succeeded → pending re-open is the LAST mutation. A re-park failure returns before the
 // implement stage is touched, leaving it succeeded (never orphaned in
 // pending without its review gate re-parked, which would let a later
 // dispatch re-run implement without the fix-up concerns). The #5249
@@ -321,6 +326,15 @@ func FixupStage(ctx context.Context, repo Repository, stageID uuid.UUID, opts Fi
 		return nil, err
 	}
 
+	if r, ok := repo.(fixupReopener); ok {
+		moved, err := r.reopenForFixup(ctx, adm)
+		if err != nil {
+			return nil, fmt.Errorf("FixupStage: re-open for the fix-up: %w", err)
+		}
+		return adm.decision(opts, moved.implement, moved.review, moved.acceptance, moved.reparked), nil
+	}
+
+	// Without that capability (in-memory fakes) the stages move one by one.
 	// Partial-failure ordering (#780 + E31.8): re-park the review stage
 	// FIRST, re-open the acceptance stage SECOND, and re-open the implement
 	// stage LAST, so a mid-sequence failure never strands a pending implement
@@ -384,6 +398,56 @@ func FixupStage(ctx context.Context, repo Repository, stageID uuid.UUID, opts Fi
 	}
 
 	return adm.decision(opts, updated, reviewToRepark, reopenedAcceptance, reparkedAcceptance), nil
+}
+
+// fixupReopener moves every stage of an admitted fix-up in one transaction.
+type fixupReopener interface {
+	reopenForFixup(ctx context.Context, adm *fixupAdmission) (fixupReopened, error)
+}
+
+// fixupReopened holds the rows after the move, nil where the admission named none.
+type fixupReopened struct {
+	implement, review, acceptance, reparked *Stage
+}
+
+var _ fixupReopener = (*postgresRepo)(nil)
+
+func (r *postgresRepo) reopenForFixup(ctx context.Context, adm *fixupAdmission) (fixupReopened, error) {
+	var out fixupReopened
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := lockRunStageOrder(ctx, tx, adm.stage.RunID); err != nil {
+			return err
+		}
+		toPending := func(s *Stage) (*Stage, error) {
+			moved, err := transitionStageTx(ctx, tx, s.ID, StageStatePending, nil, nil, "")
+			if err != nil {
+				return nil, fmt.Errorf("%s %s → pending: %w", s.Type, s.State, err)
+			}
+			return moved, nil
+		}
+		var err error
+		if adm.reviewToRepark != nil {
+			if out.review, err = toPending(adm.reviewToRepark); err != nil {
+				return err
+			}
+		}
+		if out.acceptance = adm.acceptance; out.acceptance != nil && out.acceptance.State == StageStateSucceeded {
+			if out.acceptance, err = toPending(out.acceptance); err != nil {
+				return err
+			}
+		}
+		if parked := adm.parkedAcceptance; parked != nil {
+			if out.reparked, err = retryStageTx(ctx, tx, parked.ID, StageStatePending); err != nil {
+				return fmt.Errorf("acceptance failed (category C) → pending: %w", err)
+			}
+		}
+		out.implement, err = toPending(adm.stage)
+		return err
+	})
+	if err != nil {
+		return fixupReopened{}, err
+	}
+	return out, nil
 }
 
 // RestoreReparkedAcceptance puts an acceptance stage a #5249 fix-up re-parked
@@ -650,7 +714,7 @@ func admitFixup(ctx context.Context, repo Repository, stageID uuid.UUID, opts Fi
 			if tail == "" {
 				tail = fixupAcceptanceBlockerTail
 			}
-			review, parked, err := findOpenReviewStage(ctx, repo, stage.RunID, tail, opts.TolerateUndispatchedAcceptance, opts.AdmitInfraParkedAcceptance)
+			review, parked, err := findOpenReviewStage(ctx, repo, stage.RunID, stage.ID, tail, opts.TolerateUndispatchedAcceptance, opts.AdmitInfraParkedAcceptance)
 			if err != nil {
 				return nil, err
 			}
@@ -700,6 +764,18 @@ func admitFixup(ctx context.Context, repo Repository, stageID uuid.UUID, opts Fi
 	if opts.PriorPassCount >= opts.MaxPasses && !opts.ForceAdditionalPass {
 		return nil, fmt.Errorf("%w: %d of %d fix-up passes already used",
 			ErrFixupBudgetExhausted, opts.PriorPassCount, opts.MaxPasses)
+	}
+
+	// Every other order of stages: the repository refuses the re-open as well, but
+	// here nothing has been recorded or spent yet.
+	if stage.State.IsTerminal() {
+		stages, err := repo.ListStagesForRun(ctx, stage.RunID)
+		if err != nil {
+			return nil, fmt.Errorf("FixupStage: list stages for run: %w", err)
+		}
+		if err := RefuseReopenBeforeWork(stages, stage); err != nil {
+			return nil, err
+		}
 	}
 
 	adm := &fixupAdmission{
@@ -885,7 +961,7 @@ func RestoreFixupStage(ctx context.Context, repo Repository, implementStageID uu
 // other shape keeps its refusal and wording. The MCP next_actions mirror
 // (mcpserver acceptanceParkFixupAction) and the review_action_hint gate
 // exemption KEEP-IN-SYNC with this branch.
-func findOpenReviewStage(ctx context.Context, repo Repository, runID uuid.UUID, acceptanceBlockerTail string, tolerateUndispatchedAcceptance, admitInfraParkedAcceptance bool) (*Stage, *Stage, error) {
+func findOpenReviewStage(ctx context.Context, repo Repository, runID, implementStageID uuid.UUID, acceptanceBlockerTail string, tolerateUndispatchedAcceptance, admitInfraParkedAcceptance bool) (*Stage, *Stage, error) {
 	stages, err := repo.ListStagesForRun(ctx, runID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("FixupStage: list stages for run: %w", err)
@@ -925,6 +1001,13 @@ func findOpenReviewStage(ctx context.Context, repo Repository, runID uuid.UUID, 
 			// review to re-park: it is still pending, and acceptance runs
 			// after the re-opened implement settles.
 			return nil, nil, nil
+		}
+		// One already at work also answers LaterStageAtWorkError, which adds the
+		// remedy for a runner that is gone and tells an automatic caller to wait.
+		if atWork(acc.State) {
+			return nil, nil, fmt.Errorf("%w: implement stage succeeded but the review gate has not opened yet: %w. %s", ErrFixupNotApplicable,
+				LaterStageAtWorkError{ImplementStageID: implementStageID, StageID: acc.ID, StageType: acc.Type, StageState: acc.State},
+				AcceptanceBlockerAdvisory("", acc.State, false, acceptanceBlockerTail))
 		}
 		// (a) A not-yet-terminal acceptance stage runs ahead of review, so the
 		// review gate cannot open until it settles. Split the guidance by what

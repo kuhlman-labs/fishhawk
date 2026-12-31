@@ -1111,12 +1111,12 @@ func (r *deployCASRunRepo) casCalls() []casTransitionCall {
 	return append([]casTransitionCall(nil), r.fromCalls...)
 }
 
-// --- 7. Reject leg deliberately unchanged ---
+// --- 7. Reject leg not anchored on the observed state ---
 
 // TestApproveAdvanceCAS_RejectLegUnchanged pins that the reject leg is
-// deliberately left on run.FailStage (operator binding condition 6): a reject
+// not anchored like the approve leg (operator binding condition 6): a reject
 // still fails the stage category D, and a reject of an already-succeeded
-// (terminal) stage is still refused by FailStage's own guards. No CAS anchored
+// (terminal) stage is still refused by run.FailStage's guards, which run.RejectStage shares. No CAS anchored
 // on awaiting_approval was introduced on this path.
 func TestApproveAdvanceCAS_RejectLegUnchanged(t *testing.T) {
 	h := newApproveCASHarness(t)

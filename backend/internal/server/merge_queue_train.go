@@ -65,10 +65,19 @@ const (
 	// trainNEClamp: the runner lacks the train capability — no re-trigger;
 	// D1 clamps the base to depth 1 and the sweep rebuilds.
 	trainNEClamp
-	// trainNENothing: our own supersede or a merge window's return to place
-	// — nothing.
+	// trainNENothing: our own supersede, a merge window's return to place or a
+	// pass that never started because a later stage was at work — nothing.
 	trainNENothing
 )
+
+// trainNotExecutedClass classifies a not_executed row. A pass that never started
+// is known by the server's own field, never by the reason text.
+func (p mergeCandidateVerifiedPayload) trainNotExecutedClass() trainNotExecutedClass {
+	if p.NotStarted {
+		return trainNENothing
+	}
+	return trainNotExecutedClassOf(p.Reason)
+}
 
 // trainNotExecutedClassOf classifies a not_executed reason by its leading
 // token (the text before the first ':').
@@ -223,7 +232,7 @@ func (s *Server) trainRowsForCandidate(ctx context.Context, runID uuid.UUID, cid
 		p.Sequence = e.Sequence
 		out.verdicts = append(out.verdicts, p)
 		out.lastVerdictSq = e.Sequence
-		if p.Result == mergeCandidateResultNotExecuted && trainNotExecutedClassOf(p.Reason) == trainNERetry {
+		if p.Result == mergeCandidateResultNotExecuted && p.trainNotExecutedClass() == trainNERetry {
 			out.retryNE = append(out.retryNE, p)
 		}
 	}
@@ -273,7 +282,7 @@ func (r trainCandidateRows) newest() *mergeCandidateVerifiedPayload {
 func (r trainCandidateRows) retryBoundReached() bool {
 	n := r.newest()
 	return len(r.retryNE) >= 2 && n != nil && n.Result == mergeCandidateResultNotExecuted &&
-		trainNotExecutedClassOf(n.Reason) == trainNERetry
+		n.trainNotExecutedClass() == trainNERetry
 }
 
 // parked reports K1's park: the retry bound is reached and no trigger
@@ -308,17 +317,45 @@ func (s *Server) trainPullVerdicts(ctx context.Context, cs mergequeue.CandidateS
 				s.trainSweepWarn(ctx, base, "record verdict", err, slog.String("candidate_id", c.ID.String()))
 			}
 		case mergeCandidateResultNotExecuted:
-			switch trainNotExecutedClassOf(v.Reason) {
+			switch v.trainNotExecutedClass() {
 			case trainNERebuild: // D3 fetch-failure class: invalidate and rebuild, no re-trigger
 				s.invalidateTrainCandidate(ctx, cs, base, c, mergequeue.CausePassNotExecuted)
 			case trainNERetry:
 				if rows.parked() {
 					s.surfaceTrainPark(ctx, base, c, rows, res)
 				}
+			case trainNENothing:
+				if v.NotStarted && c.PassStartedAt != nil {
+					s.returnUnstartedTrainPass(ctx, base, c)
+				}
 			}
 		}
 	}
 	s.trainEjectOnRed(ctx, cs, base, res)
+}
+
+// returnUnstartedTrainPass clears the start stamp of a candidate whose newest pass
+// never started, when the settlement could not do it itself. The stamp would make
+// an operator merge window wait for a pass that does not exist. It re-reads the
+// chain under the stage admission fence, so it never clears the stamp of a pass
+// another pump has started meanwhile.
+func (s *Server) returnUnstartedTrainPass(ctx context.Context, base mergequeue.Base, c mergequeue.Candidate) {
+	impl, err := s.implementStageStrict(ctx, c.RunID)
+	if err != nil || impl == nil {
+		return
+	}
+	ctx, unlock, ok := s.tryHoldStageAdmission(ctx, impl.ID, stageAdmissionTryWait)
+	if !ok {
+		return
+	}
+	defer unlock()
+	rows, err := s.trainRowsFor(ctx, c.RunID, c.ID)
+	if err != nil || rows.inFlight() || rows.newest() == nil || !rows.newest().NotStarted {
+		return
+	}
+	if _, err := s.mergeWindows.starter.ReturnCandidateToPrePass(ctx, c.ID); err != nil {
+		s.trainSweepWarn(ctx, base, "clear the start of a pass that never started", err, slog.String("candidate_id", c.ID.String()))
+	}
 }
 
 // surfaceTrainPark records K1's park: a WARN log every pump and, once per
@@ -524,7 +561,7 @@ func (s *Server) trainStartPasses(ctx context.Context, cs mergequeue.CandidateSt
 			continue // started (a parked pass counts as started; positions behind stay held under D6)
 		}
 		if n := rows.newest(); n != nil && n.Result == mergeCandidateResultNotExecuted {
-			switch trainNotExecutedClassOf(n.Reason) {
+			switch n.trainNotExecutedClass() {
 			case trainNEClamp, trainNERebuild: // never re-triggered
 				continue
 			}

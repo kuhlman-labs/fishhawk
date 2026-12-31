@@ -512,3 +512,48 @@ func TestReviveRun_NotFound(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
 	}
 }
+
+// The order of the stages is checked before the first retry is used up.
+func TestReviveRun_OrderRefusesBeforeAnyRetry(t *testing.T) {
+	implement := func(seq int) *run.Stage {
+		return reviveStage(uuid.Nil, seq, run.StageTypeImplement, run.FailureC, "boom")
+	}
+	working := reviveStage(uuid.Nil, 3, run.StageTypeAcceptance, run.FailureC, "")
+	working.State, working.FailureCategory, working.FailureReason = run.StageStateRunning, nil, nil
+	unfinished := implement(0)
+	unfinished.State, unfinished.FailureCategory, unfinished.FailureReason = run.StageStateRunning, nil, nil
+	for name, c := range map[string]struct {
+		stages   []*run.Stage
+		children bool
+		want     string
+	}{
+		"a later stage works":               {[]*run.Stage{reviveStage(uuid.Nil, 0, run.StageTypeReview, run.FailureC, "x"), implement(1), working}, false, "fishhawk_reap_stage"},
+		"children behind a failed one":      {[]*run.Stage{implement(0), implement(1)}, true, "fishhawk_retry_stage"},
+		"children behind an unfinished one": {[]*run.Stage{unfinished, implement(1)}, true, "fishhawk_retry_stage"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := reviveFailedRun(c.stages...)
+			repo.hasChildren = c.children
+			_, err := run.ReviveRun(t.Context(), repo, repo.run.ID)
+			if !errors.Is(err, run.ErrReviveNotApplicable) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%v; want a refusal that names %s", err, c.want)
+			}
+			for _, s := range repo.stages {
+				if s.SelfRetryCount != 0 {
+					t.Errorf("stage %d used up a retry", s.Sequence)
+				}
+			}
+		})
+	}
+	// An implement stage whose gate ran out of time goes back to the gate, not to work.
+	gate := reviveStage(uuid.Nil, 1, run.StageTypeImplement, run.FailureD, "sla_timeout: 5h elapsed (deadline 4h)")
+	atGate := reviveFailedRun(gate, working)
+	if _, err := run.ReviveRun(t.Context(), atGate, atGate.run.ID); err != nil || atGate.stages[0].State != run.StageStateAwaitingApproval {
+		t.Errorf("back to the gate: %s, %v", atGate.stages[0].State, err)
+	}
+	// Without child runs both implement stages wait for their turn.
+	repo := reviveFailedRun(implement(0), implement(1))
+	if _, err := run.ReviveRun(t.Context(), repo, repo.run.ID); err != nil {
+		t.Errorf("two implement stages: %v", err)
+	}
+}

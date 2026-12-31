@@ -1976,7 +1976,9 @@ func TestGuardedStageEdge_VerdictWriterNoDeadlock_PG(t *testing.T) {
 	stages := make([]uuid.UUID, rounds)
 	attempts := make([]string, rounds)
 	for i := range rounds {
-		stages[i], attempts[i] = e.addRunningStage(t, i+2)
+		// Downwards, below the seam's own stage: a stage does not start behind an
+		// implement stage that is still at work.
+		stages[i], attempts[i] = e.addRunningStage(t, -i-1)
 	}
 	errCh := make(chan error, rounds*2)
 	var wg sync.WaitGroup

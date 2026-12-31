@@ -130,6 +130,8 @@ This README is an INDEX (split 2026-10-29). Each section below lives, verbatim, 
 
 ### [Host dispatch, decomposition, stage lifecycle and fix-ups](docs/dispatch.md)
 
+A new or renamed function that moves a stage, or locks a stage or a run row, also needs its line in `backend/internal/run/testdata/stage_order_callers.txt` or `stage_order_rows.txt` (`run/README.md` § Stage order); `TestStageOrder_Lists` fails otherwise.
+
 - Writer-side anchor intent marker + gate (`operator_visible.go`, #3406)
 - Preview/dev-mode host-dispatch refusal (`devmode.go`, E72.13 / #3500)
 - Interim host memory hold (`host_dispatch.go`, E85.11 / [#4330](https://github.com/kuhlman-labs/fishhawk/issues/4330))

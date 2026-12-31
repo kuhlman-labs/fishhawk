@@ -298,6 +298,10 @@ func TestMergeQueueResumeVerifying_RedispatchRefusals(t *testing.T) {
 			mqrvVerdict(w, r, "a1", mergeCandidateResultNotExecuted, "runner_failed: crashed")
 			mqrvVerdict(w, r, "a1", mergeCandidateResultNotExecuted, mergeCandidateReasonRunnerCapabilityMissing+": stale runner")
 		}},
+		// Only the server's own field exempts a pass that never started.
+		{"RedispatchReasonNotTrusted", true, func(w *mqmWorld, r *mcqRun) {
+			mqrvVerdict(w, r, "a1", mergeCandidateResultNotExecuted, mergeCandidateReasonLaterStageAtWork+": written by a runner")
+		}},
 		{"RedispatchRequiresIntent", false, func(w *mqmWorld, r *mcqRun) {
 			mqrvVerdict(w, r, "a1", mergeCandidateResultNotExecuted, "runner_failed: crashed")
 		}},

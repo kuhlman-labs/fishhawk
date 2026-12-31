@@ -80,6 +80,7 @@ type conflictResolutionRefusal struct {
 	FailedPass   int
 	FailedReason string
 	Preflight    bool
+	Recorded     bool // the trigger and its not_started settlement are on record
 }
 
 // startConflictResolutionPass is the rebase verb's 202 arm (E64.62 / #3202).
@@ -125,6 +126,9 @@ type conflictResolutionRefusal struct {
 //     concurrent writer), so FixupStage's own admission refuses;
 //   - a repository READ fails inside FixupStage's own admission;
 //   - a TransitionStage WRITE fails in FixupStage's mutation phase.
+//
+// One changed precondition costs nothing: a later stage that went to work in the
+// window. The trigger is settled with not_started and its slot is given back.
 func (s *Server) startConflictResolutionPass(r *http.Request, runID uuid.UUID,
 	branch, baseRef, headSHA string) (*conflictResolutionStart, *conflictResolutionRefusal) {
 	ctx := r.Context()
@@ -146,7 +150,8 @@ func (s *Server) startConflictResolutionPass(r *http.Request, runID uuid.UUID,
 	// BUDGET. Count every prior trigger for this stage — a trigger CONSUMED by
 	// a later failure still counts, because the pass it authorized ran. The
 	// failure entry only supplies the wording.
-	prior, ok := s.countStageEntries(ctx, runID, impl.ID, CategoryStageConflictResolutionTriggered)
+	// A pass that never started because a later stage was at work does not count.
+	prior, ok := s.countConflictResolutionPasses(ctx, runID, impl.ID)
 	if !ok {
 		return nil, &conflictResolutionRefusal{Reason: "the conflict-resolution budget could not be read from the audit chain; refusing to authorize a pass on an uncertain count"}
 	}
@@ -219,6 +224,16 @@ func (s *Server) startConflictResolutionPass(r *http.Request, runID uuid.UUID,
 	// FixupStage's own admission, or a write failure): the trigger is already
 	// recorded, so the slot is spent, loudly.
 	if _, err := run.FixupStage(ctx, s.cfg.RunRepo, impl.ID, reopenOpts); err != nil {
+		if laterStageAtWork(err) {
+			// A later stage went to work since the pre-flight: a reason to wait, so
+			// the slot is given back.
+			reason := "the implement stage was not re-opened: " + stripFixupSentinel(err)
+			werr := s.writeConflictResolutionFailedAudit(context.WithoutCancel(ctx), runID, impl.ID, &trigger, reason, true)
+			if werr == nil {
+				return nil, &conflictResolutionRefusal{Preflight: true, Recorded: true, Reason: reason + "; NO conflict-resolution budget was spent"}
+			}
+			err = fmt.Errorf("%w; giving the slot back failed: %w", err, werr)
+		}
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"conflict resolution: re-opening the implement stage failed; the trigger is recorded and the budget slot is spent",
 			slog.String("run_id", runID.String()),
@@ -323,7 +338,11 @@ func (ref *conflictResolutionRefusal) message() string {
 		if ref.Preflight {
 			route = conflictResolutionPreflightFallback + route
 		}
-		return "the run branch conflicts with the advanced base; the merge was REFUSED and NOTHING was written (no merge commit, no audit entry, no check re-post). No conflict-resolution pass could be started: " +
+		written := "NOTHING was written (no merge commit, no audit entry, no check re-post)"
+		if ref.Recorded {
+			written = "nothing was written to the branch (the pass that did not start is on record)"
+		}
+		return "the run branch conflicts with the advanced base; the merge was REFUSED and " + written + ". No conflict-resolution pass could be started: " +
 			ref.Reason + ". " + route
 	}
 	msg := fmt.Sprintf("the run branch conflicts with the advanced base; the merge was REFUSED and NOTHING was written (no merge commit, no audit entry, no check re-post). Conflict-resolution pass %d already ran and was REFUSED", ref.FailedPass)
@@ -371,6 +390,28 @@ func (s *Server) countStageEntries(ctx context.Context, runID, stageID uuid.UUID
 	for _, e := range entries {
 		if e.StageID != nil && *e.StageID == stageID {
 			n++
+		}
+	}
+	return n, true
+}
+
+// countConflictResolutionPasses counts the stage's triggers without those settled
+// as not_started.
+func (s *Server) countConflictResolutionPasses(ctx context.Context, runID, stageID uuid.UUID) (int, bool) {
+	n, ok := s.countStageEntries(ctx, runID, stageID, CategoryStageConflictResolutionTriggered)
+	if !ok || n == 0 {
+		return n, ok
+	}
+	settled, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryStageConflictResolutionFailed)
+	if err != nil {
+		return n, true // without them every trigger counts
+	}
+	for _, e := range settled {
+		var p struct {
+			NotStarted bool `json:"not_started"`
+		}
+		if n > 0 && e.StageID != nil && *e.StageID == stageID && json.Unmarshal(e.Payload, &p) == nil && p.NotStarted {
+			n--
 		}
 	}
 	return n, true

@@ -3459,6 +3459,9 @@ func (s *Server) triageAcceptanceFailure(ctx context.Context, runID uuid.UUID, s
 			s.releaseDeferredAcceptanceFixup(ctx, runID)
 			return disposition
 		}
+		if deferReason != "" {
+			reason += "; no fix-up was routed: " + deferReason
+		}
 	case acceptanceClass2:
 		disposition = s.routeAcceptanceClass2(ctx, runID, stage)
 	case acceptanceClass5:
@@ -3545,6 +3548,9 @@ func buildPlanReviewMisses(acc acceptanceBody, criteria []plan.AcceptanceCriteri
 // the reason to record; the caller writes the entry and the round's settle
 // releases it (acceptance_fixup_deferral.go). A spent budget still degrades
 // to fixup_unavailable_paged immediately, so a page is never delayed.
+//
+// The reason is also set, without a deferral, when a later stage is at work: it
+// names that stage and what to do, for the person who is paged.
 func (s *Server) routeAcceptanceClass1(ctx context.Context, runID uuid.UUID, stage *run.Stage, acc acceptanceBody, criteria []plan.AcceptanceCriterion, criterionIDs []string, reason string) (string, *acceptanceFixupDeferral, string) {
 	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
 	if err != nil {
@@ -3593,6 +3599,9 @@ func (s *Server) routeAcceptanceClass1(ctx context.Context, runID uuid.UUID, sta
 			slog.String("run_id", runID.String()),
 			slog.String("implement_stage_id", implement.ID.String()),
 			slog.String("error", ferr.Error()))
+		if laterStageAtWork(ferr) {
+			return acceptanceDispositionFixupUnavailable, nil, ferr.Error() + laterStageNextStep
+		}
 		return acceptanceDispositionFixupUnavailable, nil, ""
 	}
 	return acceptanceDispositionFixupDispatched, nil, ""

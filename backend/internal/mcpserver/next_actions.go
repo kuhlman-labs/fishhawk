@@ -4613,6 +4613,9 @@ func conflictResolutionSignalIn(recent []AuditEntry) conflictResolutionSignal {
 	if newest == nil {
 		return conflictResolutionSignal{}
 	}
+	if started, _ := newest.Payload.(map[string]any); started["not_started"] == true {
+		return conflictResolutionSignal{} // the pass never ran and its budget was given back
+	}
 	sig := conflictResolutionSignal{
 		Present:   true,
 		Triggered: newest.Category == auditCategoryConflictResolutionTriggered,

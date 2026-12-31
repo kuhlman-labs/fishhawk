@@ -273,7 +273,8 @@ type mergeQueueVerifyingDecision struct {
 	// database decides (intent, one runner_failed verdict, no live stage or
 	// trigger, implement stage at its review gate); the PR head is checked
 	// in-lock.
-	redispatch bool
+	redispatch       bool
+	redispatchReason string
 	// why explains a hold (logs only).
 	why string
 }
@@ -331,7 +332,10 @@ func (s *Server) decideMergeQueueResumeVerifying(ctx context.Context, e mergeque
 	if err != nil {
 		return mergeQueueVerifyingDecision{}, err
 	}
-	d.redispatch = ok
+	d.redispatch, d.redispatchReason = ok, mergeQueueResumeReasonRunnerFailed
+	if verdict.NotStarted {
+		d.redispatchReason = mergeCandidateReasonLaterStageAtWork
+	}
 	if !ok {
 		d.why = why
 	}
@@ -340,12 +344,13 @@ func (s *Server) decideMergeQueueResumeVerifying(ctx context.Context, e mergeque
 
 // mergeQueueRedispatchEligible decides the database-side re-dispatch
 // preconditions for a not_executed newest verdict: the entry carries merge
-// intent; the verdict's reason starts with runner_failed:; the head carries
-// EXACTLY ONE such DEPTH-1 runner_failed not_executed verdict (the
+// intent; the verdict is not_started, or its reason starts with
+// runner_failed:; the head carries at most ONE DEPTH-1 runner_failed
+// not_executed verdict, and exactly one unless the pass never started (the
 // at-most-once bound: the re-dispatched pass failing the same way makes two;
 // a train candidate's row, ADR-150 D3, is never counted: #5648); the run has
 // no live stage or trigger (R7); the implement stage is succeeded or
-// awaiting_approval; and no operator merge window stands on the entry's base
+// awaiting_approval and no later stage is at work; and no operator merge window stands on the entry's base
 // (ADR-156 X2: the pass start would refuse at the barrier, so the redispatch
 // row is never written while a window stands; a window read error holds the
 // same way). why names the first unmet precondition.
@@ -354,7 +359,8 @@ func (s *Server) mergeQueueRedispatchEligible(ctx context.Context, e mergequeue.
 	if e.MergeIntentAt == nil {
 		return false, "the entry carries no operator merge intent", nil
 	}
-	if !strings.HasPrefix(verdict.Reason, mergeCandidateRunnerFailedReasonPrefix) {
+	// A re-dispatch that lost the race to a later stage never ran: it is tried again.
+	if !verdict.NotStarted && !strings.HasPrefix(verdict.Reason, mergeCandidateRunnerFailedReasonPrefix) {
 		return false, "the not_executed verdict is not a crashed runner's (" + mergeCandidateRunnerFailedReasonPrefix + ")", nil
 	}
 	rows, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, e.RunID, CategoryMergeCandidateVerified)
@@ -371,7 +377,7 @@ func (s *Server) mergeQueueRedispatchEligible(ctx context.Context, e mergequeue.
 			failed++
 		}
 	}
-	if failed != 1 {
+	if failed > 1 || failed == 0 && !verdict.NotStarted {
 		return false, fmt.Sprintf("the head carries %d runner_failed not_executed verdicts; the resume re-dispatches only the first", failed), nil
 	}
 	if live, why := s.mergeQueueRunStageLive(ctx, e.RunID); live {
@@ -383,6 +389,13 @@ func (s *Server) mergeQueueRedispatchEligible(ctx context.Context, e mergequeue.
 	}
 	if impl.State != run.StageStateSucceeded && impl.State != run.StageStateAwaitingApproval {
 		return false, "the implement stage is " + string(impl.State) + ", not at its review gate", nil
+	}
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, e.RunID)
+	if err != nil {
+		return false, "", err
+	}
+	if err := run.RefuseReopenBeforeWork(stages, impl); err != nil { // no redispatch row while it could not start
+		return false, err.Error(), nil
 	}
 	win, err := s.mergeWindowStandsFor(ctx, e.Base())
 	if err != nil {
@@ -446,7 +459,7 @@ func (s *Server) mergeQueueResumeLiveEntry(ctx context.Context, e mergequeue.Ent
 //   - a live trigger names the head → hold, nothing written.
 //   - not_executed → record_unverified when the phase is verifying, then
 //     redispatch_pass ONLY when the entry carries merge intent, the head
-//     carries exactly one runner_failed not_executed verdict, the run has no
+//     carries exactly one runner_failed not_executed verdict (or its pass never started), the run has no
 //     live stage or trigger (R7), the implement stage is at its review gate
 //     and the PR's head is the anchored head; otherwise hold for the
 //     operator's fishhawk_rebase_run_branch, as ADR-092 does.
@@ -490,7 +503,7 @@ func (s *Server) mergeQueueResumeVerifying(ctx context.Context, e mergequeue.Ent
 			return nil
 		}
 		d2, err := s.decideMergeQueueResumeVerifying(lctx, cur)
-		if err != nil || d2.action != d.action || d2.reason != d.reason || d2.source != d.source || d2.redispatch != d.redispatch {
+		if err != nil || d2.action != d.action || d2.reason != d.reason || d2.source != d.source || d2.redispatch != d.redispatch || d2.redispatchReason != d.redispatchReason {
 			log(slog.LevelInfo, "merge queue resume: the verifying evidence changed under the lock; the entry holds")
 			return nil
 		}
@@ -537,7 +550,7 @@ func (s *Server) mergeQueueResumeVerifying(ctx context.Context, e mergequeue.Ent
 		}
 		if d.redispatch {
 			s.mergeQueueResumeRedispatch(lctx, cur, func() bool {
-				return record(mergeQueueResumeActionRedispatchPass, mergeQueueResumeReasonRunnerFailed, "")
+				return record(mergeQueueResumeActionRedispatchPass, d.redispatchReason, "")
 			})
 		}
 		return nil

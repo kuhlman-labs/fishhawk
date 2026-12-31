@@ -3385,7 +3385,7 @@ func TestRebaseFixupWarnings(t *testing.T) {
 			impl := crImplementStage(t, sd)
 			active := impl
 			if tc.name == "conflict_handoff" {
-				active = &run.Stage{ID: uuid.New(), RunID: sd.runID, Type: run.StageTypeImplement, Sequence: 3}
+				active = &run.Stage{ID: uuid.New(), RunID: sd.runID, Type: run.StageTypeImplement, Sequence: impl.Sequence - 1} // before it: a stage after it would hold the re-open
 				sd.rr.getStages[active.ID] = active
 				sd.rr.stagesByRunID[sd.runID] = append(sd.rr.stagesByRunID[sd.runID], active)
 			}

@@ -216,7 +216,8 @@ func TestSlotWaiter_NoSpawnWhenAnotherSessionWins(t *testing.T) {
 }
 
 func TestSlotWaiter_RetriesTransient(t *testing.T) {
-	for name, transient := range map[string]markerAnswer{"5xx": unavailableAnswr, "transport": transportAnswer, "500": {err: &apiError{StatusCode: 500, Code: "internal_error"}}} {
+	for name, transient := range map[string]markerAnswer{"5xx": unavailableAnswr, "transport": transportAnswer, "500": {err: &apiError{StatusCode: 500, Code: "internal_error"}},
+		"implement reopened": {err: &apiError{StatusCode: 409, Code: "dispatch_not_admissible", Details: map[string]any{"reason": "implement_not_finished"}}}} {
 		t.Run(name, func(t *testing.T) {
 			m := &seqMarker{answers: []markerAnswer{transient, transient, admittedAnswer}}
 			rec := &slotSpawnRecorder{}

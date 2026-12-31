@@ -1,0 +1,105 @@
+# Every function outside package run that moves a stage, and what it does when the
+# order of the stages refuses the move (ADR-115 D1). TestStageOrder_Lists finds the
+# callers in the source and fails when one is missing here or gone there.
+#
+#   start    puts a waiting stage to work       restore  back to the gate, no work
+#   reopen   puts a finished stage back         settle   ends or parks a stage
+#   resume   continues an unfinished stage      other    no move of a run
+#
+# Creating a stage and deleting a pending acceptance stage move nothing and are not here.
+#
+# Ending a stage that is parked for the host walks through dispatched, which counts as
+# a start: behind an unfinished implement stage it is refused and the stage stays. A
+# person's rejection ends such a stage in one step (run.RejectStage).
+#
+# Only the function that calls the mover is listed, not the wrappers above it.
+#
+# A start or a reopening says whether it tries again, hands over or ends, and what
+# it has spent by then. The rule: it waits, and it spends nothing.
+childcompletion.Sweeper.resolveParent | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+concurrency.PostgresStore.admitTx | start | refused → the stage keeps its state and its place in the queue; the caller answers 409 implement_not_finished. No slot is taken
+devfixtures.applyStage | other | test data for development; a refusal ends the seeding with an error
+devfixtures.finishSeedPlan | other | test data for development; a refusal ends the seeding with an error
+dispatchwatchdog.Ticker.handleStage | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+mcpserver.runResolver.retryStage | other | an HTTP client with a method of the same name
+mcpserver.runResolver.reviveRun | other | an HTTP client with a method of the same name
+orchestrator.Orchestrator.advanceOnce | start | refused → no-op for the run; the end of the implement stage advances it again. Nothing is spent
+orchestrator.Orchestrator.dispatchAutoMergeStage | start | refused → no-op for the run; the end of the implement stage advances it again. Nothing is spent
+orchestrator.Orchestrator.dispatchStage | start | refused → no-op for the run; the end of the implement stage advances it again. Nothing is spent
+orchestrator.Orchestrator.fanoutIfDecomposed | start | moves the implement stage itself to its children. Checked before the children are created; if an earlier implement stage is reopened in between, they exist already and the next advance goes on with them
+orchestrator.Orchestrator.maybeAdvanceDecomposedParent | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+orchestrator.Orchestrator.walkAcceptanceToSucceededFrom | start | refused → no-op for the run; the end of the implement stage advances it again. No budget is spent; the row of a fan-in without a verification may be on record already, once per stage
+server.Server.advanceDeployStageTerminal | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.advanceImplementStageAfterPR | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.advancePlanApprove | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.advanceStage | start | an approve: refused → 409 before the vote is recorded; in the moment after it the answer names the way out. A rejection always ends the stage
+server.Server.advanceStageAfterTrace | start | the trace of a stage nobody dispatched: refused → a warning in the log, the stage keeps its state. The trace is stored and its cost counted, as for every accepted trace
+server.Server.amendScopeCompleteness | resume | an unfinished stage goes back to pending, which the order never refuses; its start is checked later. The amendment is recorded first
+server.Server.beginMergeCandidateVerifyPass | reopen | checked before the trigger → transient, the next pump tries again. A race lost after it is settled not_started, which uses up neither the train retry nor the one re-dispatch. If that row cannot be written, the trigger stays open like after every failed settlement
+server.Server.casTransitionFromObserved | start | refused → 409 before the vote is recorded; in the moment after it the answer names the way out. Nothing else is spent
+server.Server.dispatchPlanReviews | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.exemptScopeCompleteness | resume | an unfinished stage goes back to pending, which the order never refuses; its start is checked later
+server.Server.failAcceptanceProvisionStage | settle | ends the stage. If it is still parked for the host behind a reopened implement stage, the end is refused: a warning in the log, the stage stays parked and starts later. Nothing is spent
+server.Server.failCommsStage | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.failDeployTrigger | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.failGroomingStage | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.failPullRequestStageWith | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.failScopeCompleteness | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.failStageCategoryB | settle | ends the stage. If it is still parked for the host behind a reopened implement stage, the end is refused: a warning in the log, the stage stays parked and starts later. Nothing is spent
+server.Server.failStageCategoryC | settle | ends the stage. If it is still parked for the host behind a reopened implement stage, the end is refused: a warning in the log, the stage stays parked and starts later. Nothing is spent
+server.Server.failStageEnvironmentIncapableRunner | settle | ends the stage. If it is still parked for the host behind a reopened implement stage, the end is refused: a warning in the log, the stage stays parked and starts later. Nothing is spent
+server.Server.failUpkeepStage | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.guardPlanTicketReference | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.handleAnswerClarification | resume | an unfinished stage goes back to pending, which the order never refuses; its start is checked later
+server.Server.handleClarificationRequest | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.handleHostDispatchStage | start | refused → 409 implement_not_finished; the local slot waiter keeps waiting, a person dispatches again. No slot is taken
+server.Server.handlePullRequestReopened | restore | review cancelled → its gate: no work, never refused
+server.Server.handleRecoverDecompositionChild | reopen | a child run has no stage after implement; otherwise the refusal with the remedy. Nothing is spent
+server.Server.handleRedriveChild | reopen | a child run has no stage after implement; otherwise the refusal with the remedy. Nothing is spent
+server.Server.handleRevisePlan | reopen | a plan stage at its gate, not implement: the order between plan and the rest is PlanNotSucceededError
+server.Server.handleReviveRun | reopen | a person gets 422 with the remedy, checked for every failed stage before the first one is reopened. Only a stage that starts in the moment after that can leave earlier stages reopened, as with every failure in the middle; a second revive goes on from there
+server.Server.handleShipPlan | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.handleShipTrace | settle | ends the stage. If it is still parked for the host behind a reopened implement stage, the end is refused: a warning in the log, the stage stays parked and starts later. Nothing is spent
+server.Server.markStageRunningOnPromptFetch | start | refused → a warning in the log, the prompt is still served (on the list of the waiting-stage change)
+server.Server.maybeRecoverConflictResolutionFailure | restore | puts the review back to its gate and then the failed implement stage to its gate or to succeeded: no work, and a failed implement stage does not hold the review
+server.Server.maybeRecoverFixupFailure | restore | puts the review back to its gate and then the failed implement stage to its gate or to succeeded: no work, and a failed implement stage does not hold the review
+server.Server.parkAmendmentPendingStage | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.parkScopeCompletenessStage | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.recordDispatchAndPark | start | the deploy stage is dispatched already, so no implement stage before it can be reopened; a refusal cannot come from the order
+server.Server.recordForeignCommitViolation | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.refuseMergeCandidatePassToIncapableRunner | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.refusePlanDecompositionSplit | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.refusePlanInvalid | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.refuseTrainCandidatePassToIncapableRunner | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.reopenAcceptanceOnFixupPush | reopen | an acceptance stage, not implement: waits for its turn afterwards
+server.Server.reopenPlanStageUnderBudget | reopen | a plan stage, not implement: the order between plan and the rest is PlanNotSucceededError. The budget and the reopening are one transaction
+server.Server.reparkReviewGateAfterHeadMove | start | review back to its gate after a head move: refused → a warning in the log; the review stays pending, and the advance at the end of the implement stage moves it to its gate
+server.Server.resolveReviewStageOnMerge | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.restoreMergeWindowRefusedStage | restore | puts the review back to its gate and then the failed implement stage to its gate or to succeeded: no work, and a failed implement stage does not hold the review
+server.Server.resumeAmendmentPark | resume | an unfinished stage goes back to pending, which the order never refuses; its start is checked later
+server.Server.retryAcceptanceOutcomeUnknown | reopen | an acceptance stage, not implement: waits for its turn afterwards
+server.Server.retryStageAs | reopen | a person gets 422 with the remedy, also when the retry would resume child runs behind an unfinished implement stage; auto-drive waits and tries again. Refused before the retry is counted
+server.Server.routeAcceptanceClass2 | reopen | an acceptance stage, not implement, so it is reopened and the triage counts it; its start waits for its turn afterwards
+server.Server.runConsolidation | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.settleMergeCandidatePassNotExecutedWith | restore | puts the review back to its gate and then the failed implement stage to its gate or to succeeded: no work, and a failed implement stage does not hold the review
+server.Server.settleMergeCandidateVerifyStage | restore | the implement stage that ran the verification goes to succeeded: an end of work, never refused
+server.Server.settleMergeWindowPass | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.settleStage | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.settleStaleMergeCandidatePass | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.settleTrainTriggerSuperseded | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.startConflictResolutionPass | reopen | checked before the trigger → 422 with the remedy. A race lost after it is settled not_started, which gives the one pass back; if that row cannot be written, the answer says that the pass is spent
+server.Server.supersedeParkedStagesOnMerge | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.supersedeStrandedStagesOnMerge | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.transitionStageAtAttempt | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.transitionStageAtAttemptGuarded | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.transitionStageAtIdentity | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+server.Server.triggerThenReopenFixup | reopen | checked before the trigger, so nothing is spent. A person gets the refusal with the remedy; auto-drive waits and tries again; acceptance triage, a deferred acceptance fix-up and a failed merge pass hand over with a text. A race lost after the trigger refunds the pass (#4815), within the known limit in run/README.md
+server.Server.walkStageToRunningForPark | start | the trace of a stage nobody dispatched: refused → a warning in the log, the stage keeps its state. The trace is stored and its cost counted, as for every accepted trace
+server.failStageForReap | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+sla.Ticker.handleStage | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage
+stalesweep.applyOne | settle | cancels a stage of an ended or stale run, also a waiting one: never refused by the order
+webhook.Dispatcher.Handle | start | the first stage of a new run: nothing is before it
+webhook.Dispatcher.handleCIFailureRetry | start | the first stage of a new run: nothing is before it
+webhook.Dispatcher.handleGitLabCIRetry | start | the first stage of a new run: nothing is before it
+webhook.Dispatcher.handleGitLabCreateRun | start | the first stage of a new run: nothing is before it
+webhook.Dispatcher.handleRunnerActionFailed | settle | ends or parks the stage; refused only for one that is parked for the host behind an unfinished implement stage

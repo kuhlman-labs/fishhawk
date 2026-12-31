@@ -51,6 +51,8 @@ Stages without an agent reviewer are unchanged; for the operator's approval all 
 
 A `deploy`-stage approve is gated PRE-`Submit` by `checkDeployPreflight`, which resolves the deploy stage's pre-flight constraints from the run's cached spec and refuses `422` on violation, advancing the stage `awaiting_deploy_approval → dispatched` (NOT `succeeded` — the delegating executor still has to fire) on a pass.
 
+`SubmitParams.Admit` runs in the transaction that records a new decision, before it is recorded. A `deploy` approve passes `run.AdmitStart` there: behind an unfinished implement stage nothing is recorded and the answer is `409 implement_not_finished`. The vote and the start are two transactions. If implement is reopened between them, the deploy does not start and the vote stays on record. The table is append-only and holds one decision per person, so another approver has to approve then; with a single approver, cancel the run and start a new one. Test: `TestPostgres_Submit_Admit`.
+
 **Deploy-gate authorization (ADR-038 / #1390)**: a deploy-stage `approve` additionally requires the `write:deploy` scope on top of the handler's baseline `write:approvals` — an operator bearer holding `write:approvals` but missing `write:deploy` is refused `403 insufficient_scope` (`required_scope: write:deploy`) before `checkDeployPreflight` runs.
 
 - Cookie sessions (no token scope list) are exempt, and the requirement is approve-only (a deploy `reject` and every plan/implement/review approval are unchanged).
