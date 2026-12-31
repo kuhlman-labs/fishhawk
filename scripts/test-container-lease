@@ -1058,6 +1058,7 @@ fi
 cl_child='FISHHAWK_TEST_LIB_ONLY=1 . "$1"
 shift
 cd "$1" || exit 99
+ROOT="$PWD"
 shift
 LANE_STOP_GRACE=0.3
 CL_MODS="$*"
@@ -1180,6 +1181,8 @@ fi
 lib_loop() {
   ( cd "$lroot" || exit 99
     set -euo pipefail
+    # Sourcing set ROOT to this repository, where the backend module is split (#5802).
+    ROOT="$lroot"
     PATH="$lbin:$PATH"; TMPDIR="$tmproot/ltmp"; export PATH TMPDIR
     modules() { printf '%s\n' ./backend ./mid ./last; }
     _arm_container_lease() { :; }

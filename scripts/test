@@ -857,6 +857,19 @@ TEST_TIMEOUT="${FISHHAWK_TEST_TIMEOUT:-20m}"
 RUNNER_MAIN="./cmd/fishhawk-runner"
 RUNNER_SPLIT='^TestRun'
 
+# backend/internal/server is split by the first letter after `Test`. CI runs it
+# in four legs (#6731): three take the letters below, the fourth skips all of
+# them and so takes the rest. By per-test times of 2026-12-31 each has 24 to 26 %
+# (parallel tests cost far less than their own times say). The full loops run two
+# halves (#5802): legs a and b, then the rest. Only capital letters and rising
+# ranges are allowed, and no letter twice: ci-test-leg --check-partition fails
+# otherwise.
+SERVER_PKG="./internal/server"
+SERVER_A='AN-R'
+SERVER_B='BCT-V'
+SERVER_C='D-M'
+SERVER_HALF="^Test[$SERVER_A$SERVER_B]"
+
 # --------------------------------------------------------------------------
 # Module lanes (#5819)
 #
@@ -1008,11 +1021,18 @@ _lane_cleanup() {
 # _loop_argv <i> <p>: set LOOP_ARGV to module i's exact go test argv at -p <p>.
 # Both modes share it, so the sequential argv is today's, byte for byte. The
 # runner module goes through scripts/go-test-split (#6573), which replaces
-# ./... and joins the parts' profiles into the module's one LOOP_PROF file.
+# ./... and joins the parts' profiles into the module's one LOOP_PROF file. So
+# does the backend module, for its internal/server (#5802).
 _loop_argv() {
-  local i="$1" p="$2"
-  if [ "$(_absorb_norm_dir "${LOOP_MODS[$i]}")" = "runner" ]; then
+  local i="$1" p="$2" mod
+  mod="$(_absorb_norm_dir "${LOOP_MODS[$i]}")"
+  LOOP_ARGV=()
+  if [ "$mod" = "runner" ]; then
     LOOP_ARGV=("$ROOT/scripts/go-test-split" "$RUNNER_MAIN" "$RUNNER_SPLIT")
+  elif [ "$mod" = "backend" ] && [ -d "$ROOT/backend/$SERVER_PKG" ]; then
+    LOOP_ARGV=("$ROOT/scripts/go-test-split" --halves-in-turn "$SERVER_PKG" "$SERVER_HALF")
+  fi
+  if [ "${#LOOP_ARGV[@]}" -gt 0 ]; then
     if [ "$LOOP_KIND" = "cov" ] && [ -n "${LOOP_PKGS[$i]:-}" ]; then
       LOOP_ARGV+=("${LOOP_PROF[$i]}" -race -p "$p" -timeout "$TEST_TIMEOUT" -covermode=atomic \
         "-coverpkg=${LOOP_PKGS[$i]}")
@@ -2420,8 +2440,8 @@ _absorb_attest_token_ok() {
 # own `[build failed]` / `[setup failed]` marker. `other`: no `FAIL<TAB>` package
 # line at all, i.e. a module-level error (go.mod, toolchain) where no package
 # ran; or a scripts/go-test-split run (#6573) in which a part failed without one,
-# or whose three parts did not all report an exit status: another part's flake
-# must not hide a lost one. `tests`: otherwise. `unclassified`: no log (no nonce-mode log dir).
+# or whose three parts did not all report go test's exit status 0 or 1: another
+# part's flake must not hide a lost one. `tests`: otherwise. `unclassified`: no log (no nonce-mode log dir).
 _absorb_classify_log() {
   local log="$1" parts
   if [ -z "$log" ] || [ ! -f "$log" ]; then
@@ -2438,7 +2458,9 @@ _absorb_classify_log() {
     return 0
   fi
   if grep -q '^scripts/test: split ' "$log" 2>/dev/null; then
-    parts="$(grep -c '^scripts/test: split .*: exit [0-9][0-9]*, [0-9][0-9]*s$' "$log" 2>/dev/null)" || parts=0
+    # Counted by name: a repeated line must not stand in for a missing part.
+    # LC_ALL=C: a byte that is no valid UTF-8 would stop sed.
+    parts="$(LC_ALL=C sed -n 's/^scripts\/test: split \(.*\): exit [01], [0-9][0-9]*s$/\1/p' "$log" 2>/dev/null | sort -u | wc -l | tr -d ' ')" || parts=0
     if [ "$parts" != "3" ]; then
       echo other
       return 0
