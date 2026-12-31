@@ -15,6 +15,17 @@ FAIL=0
 pass() { print "PASS: $1"; PASS=$(( PASS + 1 )) }
 fail() { print "FAIL: $1"; FAIL=$(( FAIL + 1 )) }
 
+# No row may depend on the settings of whoever runs this file: a verify gate
+# exports some FISHHAWK_* names, a developer's shell has others, and scripts/dev
+# reads or names them (#6717). Names that a .zshenv sets without an export count
+# as well. Before the library is loaded, because it keeps what it was launched
+# with. The two invented names are the control: without the loop, the rows that
+# compare a reload's warnings exactly fail on every host.
+export FISHHAWK_TEST_CALLER_SETTING=1 AWS_TEST_CALLER_SETTING=1
+for caller_name in ${(k)parameters}; do
+  case "$caller_name" in FISHHAWK*|AWS_*) unset "$caller_name" ;; esac
+done
+
 # Source the library. scripts/dev enables `set -e`; turn it back off so the
 # assertions below (which run commands expected to fail) don't abort the test.
 DEV_LIB_ONLY=1 source "${REPO_ROOT}/scripts/dev"
@@ -77,10 +88,6 @@ HD_STATE_DIR="${hd_global_dir}/state"
 HD_BIN="${hd_global_dir}/bin/fishhawk-mcp"
 HD_SHARE_NOTICE_FILE="${hd_global_dir}/host-dispatch-share-default-notice"
 export FISHHAWK_DEV_HOST_DISPATCH=0
-# A developer shell's dispatcher sizing (#5530), host declaration (ADR-104 A3)
-# and fishhawkd host-capacity default (ADR-094 A5) must not change any row's
-# argv or env assertions.
-unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY FISHHAWK_HOST_IMPLEMENT_LIMIT FISHHAWKD_DEFAULT_HOST_CAPACITY FISHHAWK_HOST_GROUP_LIMITS FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS
 
 # A high port with no LISTEN socket, for the port-preflight fixtures (#965,
 # E69.6 / #2917). Prints nothing when it cannot find one in eight draws, so
