@@ -2412,6 +2412,14 @@ func TestFanInRecovery_PreStart(t *testing.T) {
 				if (tc == "no_agents" || tc == "no_command") && hold.HeadSHA != fanInHead {
 					t.Fatalf("release lost head: %+v", hold)
 				}
+				if !f.impl.State.IsTerminal() {
+					// The recovery hold does not cover these repairs, but the implement
+					// stage is reopened and has still to run.
+					if w := postHostDispatch(t, f.s, f.parent.ID, acc.ID, withHostDispatchOperator); w.Code != 409 || !strings.Contains(w.Body.String(), hostDispatchReasonImplementNotFinished) || f.slots.calls != 0 {
+						t.Fatalf("behind a reopened implement stage: %d %s", w.Code, w.Body)
+					}
+					f.impl.State = run.StageStateSucceeded
+				}
 				if w := postHostDispatch(t, f.s, f.parent.ID, acc.ID, withHostDispatchOperator); w.Code != 200 || f.state(acc.ID) != run.StageStateDispatched || f.slots.calls != 1 {
 					t.Fatalf("release %d %s", w.Code, w.Body)
 				}

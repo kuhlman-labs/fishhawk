@@ -1463,9 +1463,8 @@ func fixupTriggerNotRecorded(cause error) error {
 // trusted to name (and a concurrent writer may have moved the stage). Only
 // when that read fails does it fall back to the preview's pre-trigger state,
 // saying so in source_failure_reason and a WARN log. No transition is made
-// here, so the row claims no restoration; on the push_and_open_pr flow a
-// review stage FixupStage re-parked before the implement re-open failed stays
-// pending and the row carries no restored_review_* keys (residual, #5043).
+// here, so the row claims no restoration. FixupStage moves all its stages in
+// one Postgres transaction, so there is nothing else to restore.
 //
 // It runs on a context detached from cancellation, so a request that ended
 // mid-flight still settles. A failed settle append is the existing WARN log in

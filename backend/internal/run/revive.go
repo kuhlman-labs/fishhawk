@@ -200,6 +200,37 @@ func ReviveRun(ctx context.Context, repo Repository, runID uuid.UUID) (*ReviveDe
 		}
 	}
 
+	// The order of the stages, also before any mutation: a refusal halfway would
+	// already have used up the retries of the stages before it.
+	for _, s := range failed {
+		if s.Type != StageTypeImplement || *s.FailureCategory == FailureD { // D goes back to its gate, not to work
+			continue
+		}
+		if err := RefuseReopenBeforeWork(stages, s); err != nil {
+			return nil, fmt.Errorf("ReviveRun: %w", err)
+		}
+		ahead := UnfinishedImplementAhead(stages, s)
+		if ahead == nil && failed[0] != s {
+			for _, f := range failed { // it will be unfinished once it is re-parked
+				if f.Type == StageTypeImplement && f.Sequence < s.Sequence {
+					ahead = f
+					break
+				}
+			}
+		}
+		if ahead == nil {
+			continue
+		}
+		children, err := repo.ListRuns(ctx, ListRunsFilter{DecomposedFrom: &runID, Limit: 1})
+		if err != nil {
+			return nil, fmt.Errorf("ReviveRun: detect decomposed parent: %w", err)
+		}
+		if len(children) > 0 {
+			return nil, fmt.Errorf("ReviveRun: %w; wait until the earlier implement stage has finished, or retry it first with fishhawk_retry_stage if it failed",
+				ImplementNotFinishedError{StageID: s.ID, ImplementStageID: ahead.ID, ImplementState: ahead.State})
+		}
+	}
+
 	// Every failed stage is retryable. Re-park each via the existing
 	// RetryStage per-category targets (reusing its decomposed-parent
 	// awaiting_children restore, #1891). No orchestrator handoff — revive

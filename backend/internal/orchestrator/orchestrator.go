@@ -556,7 +556,29 @@ func (o *Orchestrator) AdvanceAfterFirstReviewStart(ctx context.Context, runID u
 	return o.advance(ctx, runID, afterFirstReviewStart, nil)
 }
 
+// advance walks the run once. A start that the repository refuses because an
+// implement stage was reopened after the walk had read the stages is a hold like
+// any other: the end of that stage advances the run again.
 func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, mode advanceMode, retry *retryDispatch) (Outcome, error) {
+	out, err := o.advanceOnce(ctx, runID, mode, retry)
+	var held run.ImplementNotFinishedError
+	if errors.As(err, &held) {
+		o.logImplementHold(ctx, runID, held.StageID, held.ImplementStageID, held.ImplementState)
+		return OutcomeNoOp, nil
+	}
+	return out, err
+}
+
+func (o *Orchestrator) logImplementHold(ctx context.Context, runID, stageID, implementID uuid.UUID, state run.StageState) {
+	o.logger().LogAttrs(ctx, slog.LevelInfo, "orchestrator advance no-op: stage held until the implement stage has finished",
+		slog.String("run_id", runID.String()),
+		slog.String("stage_id", stageID.String()),
+		slog.String("implement_stage_id", implementID.String()),
+		slog.String("implement_state", string(state)),
+	)
+}
+
+func (o *Orchestrator) advanceOnce(ctx context.Context, runID uuid.UUID, mode advanceMode, retry *retryDispatch) (Outcome, error) {
 	if o.Runs == nil {
 		return OutcomeNoOp, errors.New("orchestrator: Runs is nil")
 	}
@@ -747,6 +769,10 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, mode advanc
 	// the decomposition / consolidated-PR / dispatch block so no
 	// fireDispatch / workflow_dispatch can fire for a deploy stage.
 	if next.Type == run.StageTypeDeploy {
+		if held := run.UnfinishedImplementAhead(stages, next); held != nil {
+			o.logImplementHold(ctx, r.ID, next.ID, held.ID, held.State)
+			return OutcomeNoOp, nil
+		}
 		if _, err := o.Runs.TransitionStage(ctx, next.ID, run.StageStateAwaitingDeployApproval, nil); err != nil {
 			return OutcomeNoOp, fmt.Errorf("orchestrator: park deploy stage at pre-execution gate: %w", err)
 		}
@@ -811,6 +837,15 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, mode advanc
 			}
 			return OutcomeNoOp, nil
 		}
+	}
+
+	// No stage starts behind an unfinished implement stage (ADR-115 D1). Checked
+	// here and not at the top: for a decomposed parent the steps above open the PR
+	// and start the first review round while implement is at work, and they start
+	// no stage.
+	if held := run.UnfinishedImplementAhead(stages, next); held != nil {
+		o.logImplementHold(ctx, r.ID, next.ID, held.ID, held.State)
+		return OutcomeNoOp, nil
 	}
 
 	// E38.3 (#1657): auto-terminate a degenerate acceptance stage. When the
@@ -2296,6 +2331,12 @@ func (o *Orchestrator) TryShortCircuitAcceptance(ctx context.Context, runID, sta
 		return nil, false, nil
 	}
 
+	// After the fan-in hold, whose remedy is the more exact one. The marker, called
+	// next, refuses the same stage and says why.
+	if run.UnfinishedImplementAhead(stages, target) != nil {
+		return nil, false, nil
+	}
+
 	// POINT OF NO RETURN (binding condition 1, #1936): from here the walk may
 	// mutate stage state, so it runs on a context that a client disconnect or the
 	// handler's own timeout can no longer cancel. context.WithoutCancel keeps the
@@ -2311,6 +2352,9 @@ func (o *Orchestrator) TryShortCircuitAcceptance(ctx context.Context, runID, sta
 		o.RecordFanInHoldRelease(c, r, target, hold)
 	}
 	sc, liveValidationRequired, err := o.tryShortCircuitAcceptanceCore(mutationCtx, r, stages, target, hold.HeadSHA, recordRelease)
+	if errors.As(err, new(run.ImplementNotFinishedError)) { // reopened since the read above
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
 	}

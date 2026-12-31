@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // Decision is the closed set of values a submission can carry.
@@ -99,6 +100,11 @@ type SubmitParams struct {
 	// it: Submit locks the stage row and records the decision only while the
 	// stage is still the same.
 	Observed *ObservedStage
+
+	// Admit, when set, runs in the transaction that records a new decision, before
+	// it is recorded and before any row is locked. Its error is returned as it is
+	// and nothing is recorded. It is not called for a decision that already exists.
+	Admit func(ctx context.Context, tx pgx.Tx) error
 }
 
 // ObservedStage is a plan stage as a decision found it.

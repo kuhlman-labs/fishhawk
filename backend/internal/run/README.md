@@ -163,8 +163,57 @@ the next dispatch.
 A request about one attempt puts its number into the context (`internal/stagepin`). `transitionStageTx`, `RetryStage`,
 `artifact.Create` and audit appends with `CurrentAttemptOnly` compare it under the stage row lock and refuse the write
 with `stagepin.SupersededError` once the stage is in another attempt. A context without a number changes nothing.
-`PinnedStageReopener` spends a retry budget entry and reopens the stage in one such transaction. Lock order: the stage
-(`FOR NO KEY UPDATE`), then the run. Tests: `TestMigrate_StageExecution`, `TestPlanUpload_*`.
+`PinnedStageReopener` spends a retry budget entry and reopens the stage in one such transaction. Lock order: the
+stage order lock (below), the stage (`FOR NO KEY UPDATE`), then the run. Tests: `TestMigrate_StageExecution`, `TestPlanUpload_*`.
+
+## Stage order (ADR-115 D1)
+
+Within one run, stages keep their dependency order. For an `implement` stage the repository enforces both halves for
+every caller, in the transaction that moves the stage (`refuseOutOfOrder`, `stage_order.go`):
+
+- a stage starts only when no implement stage BEFORE it is unfinished (`ImplementNotFinishedError`);
+- a finished implement stage goes back to work only when no stage AFTER it is `dispatched`, `running`,
+  `awaiting_children` or `awaiting_deployment` (`LaterStageAtWorkError`). A stage that waits for its turn or for a person
+  does not block it; it stays parked and starts once implement has finished again.
+
+A stage that already started goes on; only starts and reopenings are checked. Other implement stages count by their
+place in the run, not by being there. Restoring a stage to its gate or to `succeeded` puts nothing to work and is free.
+
+**Lock order: the stage order lock, the stage row, the run row** (slot admission takes its group locks before all three).
+A transaction outside this package that locks a stage row before it moves the stage takes `LockStageOrder` first.
+The stage order lock is a transaction-scoped advisory lock per run (`lockStageOrder`). Without it a start and a reopening
+at the same moment would each read the other's old state. An audit append locks the run and then needs the stage; it
+never takes this lock, so it cannot close a cycle with it.
+
+`LaterStageAtWorkError` names the stage and the remedy: wait, or `fishhawk_reap_stage` when its runner is gone. It also
+matches `ErrFixupNotApplicable`, `ErrRetryNotApplicable`, `ErrRedriveNotApplicable` and `ErrReviveNotApplicable`, so a person's request gets the
+usual answer. A caller that acts by itself treats it as "wait and try again", never as a failure of the stage or the run.
+
+`ReviveRun` checks the order for every failed stage before it reopens the first one, so a refusal uses up no retry. A
+retry that would resume child runs behind an unfinished implement stage answers "not applicable" as well.
+
+**Known limit.** A fix-up is refused before its trigger, and nothing is spent. When a later stage starts in the moment
+between trigger and reopening, the trigger is settled like every other failed reopening (#4815): the pass is refunded, but
+the refund towards the absolute limit is capped at three, and acceptance triage, which does not look at refunds, has used
+its one automatic fix-up. That case goes to a person; nothing wrong starts.
+
+A person's rejection has to hold: `RejectStage` ends the stage in one transaction by the state it has locked, and one that
+is parked for the host in one step (`ValidStageRejectTransition`, category D only). `FailStage` walks through `dispatched`, which is a start, so a failure
+report cannot end a stage that waits behind an unfinished implement stage; the stage stays and starts later.
+
+`AdmitStart` gives another transaction the same answer under the same lock. The approval of a deploy uses it
+(`approval.SubmitParams.Admit`), so no vote is recorded for a deploy that may not start.
+
+`FixupStage` moves implement, review and acceptance in one transaction (`reopenForFixup`), so nobody reads a review or
+acceptance stage that waits again beside an implement stage that still reads finished.
+
+Two lists in `testdata/` name every place: `stage_order_rows.txt` each function that locks or writes a stage or a run row,
+with its lock order, and `stage_order_callers.txt` each caller that moves a stage, with what it does when it is refused and
+what it has spent by then. `TestStageOrder_Lists` builds both from the source and fails on a place that is on neither.
+**A change in any package that adds such a function, or renames one, edits these files too:**
+`backend/internal/run/testdata/stage_order_rows.txt` and `backend/internal/run/testdata/stage_order_callers.txt`. Put them
+into the plan's file list from the start. One sorted line per function, named by package and function.
+Tests: `TestStageOrder_*`, `TestLaterStageAtWorkError`.
 
 ## Stage progress heartbeat store (`StageProgressStore`, E48.96 / #2541)
 
@@ -454,7 +503,7 @@ It refuses with `ErrFixupNotApplicable` (non-implement stage / wrong state / no 
 | (f) implement not yet at its gate (#5212) | the implement stage itself is `pending` / `awaiting_host_dispatch` (`pendingImplementFixupRefusal`) | ONE conditional message: if a pass is queued on this stage (a decomposed parent's fan-in or merge-candidate verify pass, an earlier fix-up, or a retry), dispatch it with `fishhawk_dispatch_stage` (stage implement), let it settle at the review gate, then route the fix-up — waiting consumes no budget; otherwise the stage has not run yet and a fix-up applies only after implement has run and its review gate is open. It does NOT claim which case holds: no stage field discriminates them (a fan-in pass reaches `pending` without ever entering `running`, and a re-open resets `ended_at`). Every other non-admitted implement state keeps the generic wording |
 | (e) category-C acceptance park (#5249) | acceptance `failed` with `failure_category` C, review exactly `pending`, and `FixupOptions.AdmitInfraParkedAcceptance` set | **admits** — no refusal. Without the opt-in, or with any other category / review state, the call falls through to (b)/(c) with today's wording |
 
-**Fix-up over a category-C acceptance park (#5249).** A change that breaks the acceptance preview parks the run with acceptance failed/C (#4356) and review still `pending`; a retry re-fails on the same head, so only a fix-up cures it. Branch (e) admits it on the OPERATOR route only (`server.handleFixupStage` sets `AdmitInfraParkedAcceptance`; the opt-in is route-keyed, so a run-bound token on its own run and a delegated `may_route_fixup` caller get it too, matching the category-C self-retry). `FixupStage` re-parks acceptance `failed → pending` with `RetryStage` (clearing the failure metadata) BEFORE re-opening implement LAST and leaves review pending; `FixupDecision.ReparkedAcceptance` reports it and `stage_fixup_triggered` records `reparked_acceptance_stage_id`, `acceptance_reparked_from: "failed_c"` and `reparked_acceptance_failure_reason`. That entry is appended before any stage moves, so a failed append aborts with acceptance still parked. If the implement re-open fails, or the re-dispatch fails and the server's fix-up recovery restores implement, `RestoreReparkedAcceptance` puts acceptance back to failed/C with its original reason over the base `pending → failed` edge (best-effort; it refuses unless acceptance is still `pending`, atomically via the `StageCASTransitioner` compare-and-swap on the production repo, so a dispatch that lands mid-restore is left alone). The server recovery records the outcome on `stage_fixup_recovered` (`reparked_acceptance_stage_id`, `acceptance_restored`, `acceptance_restore_error`). The restored park is a FRESH #4356 park episode, not the original: the re-park's `RetryStage` bumped `self_retry_count` and the restore stamps a new `ended_at`, so `ReadInfraParkHistory` counts the original `stage_infra_parked` row as a prior park. The next Advance therefore parks again (one more park spent) or, when the original park was the last one in budget, FAILS the run terminally (`InfraParkBudgetExhausted`) — the same arithmetic as leaving acceptance pending and re-failing it on the unchanged head. When the restore does not land, the run sits at implement succeeded / acceptance pending / review pending, and the operator exit is to dispatch (or retry) the acceptance stage. The fix-up neither consumes nor resets the #4356 park budget: a post-fix-up category-C failure at the budget boundary FAILS the run (`ClassifyInfraFailurePark` → `InfraParkBudgetExhausted`).
+**Fix-up over a category-C acceptance park (#5249).** A change that breaks the acceptance preview parks the run with acceptance failed/C (#4356) and review still `pending`; a retry re-fails on the same head, so only a fix-up cures it. Branch (e) admits it on the OPERATOR route only (`server.handleFixupStage` sets `AdmitInfraParkedAcceptance`; the opt-in is route-keyed, so a run-bound token on its own run and a delegated `may_route_fixup` caller get it too, matching the category-C self-retry). `FixupStage` re-parks acceptance `failed → pending` with `RetryStage` (clearing the failure metadata) BEFORE re-opening implement LAST and leaves review pending; `FixupDecision.ReparkedAcceptance` reports it and `stage_fixup_triggered` records `reparked_acceptance_stage_id`, `acceptance_reparked_from: "failed_c"` and `reparked_acceptance_failure_reason`. That entry is appended before any stage moves, so a failed append aborts with acceptance still parked. If the implement re-open fails, Postgres rolls back every stage of the fix-up (only an in-memory repository undoes it by compensating writes). If the re-dispatch fails and the server's fix-up recovery restores implement, `RestoreReparkedAcceptance` puts acceptance back to failed/C with its original reason over the base `pending → failed` edge (best-effort; it refuses unless acceptance is still `pending`, atomically via the `StageCASTransitioner` compare-and-swap on the production repo, so a dispatch that lands mid-restore is left alone). The server recovery records the outcome on `stage_fixup_recovered` (`reparked_acceptance_stage_id`, `acceptance_restored`, `acceptance_restore_error`). The restored park is a FRESH #4356 park episode, not the original: the re-park's `RetryStage` bumped `self_retry_count` and the restore stamps a new `ended_at`, so `ReadInfraParkHistory` counts the original `stage_infra_parked` row as a prior park. The next Advance therefore parks again (one more park spent) or, when the original park was the last one in budget, FAILS the run terminally (`InfraParkBudgetExhausted`) — the same arithmetic as leaving acceptance pending and re-failing it on the unchanged head. When the restore does not land, the run sits at implement succeeded / acceptance pending / review pending, and the operator exit is to dispatch (or retry) the acceptance stage. The fix-up neither consumes nor resets the #4356 park budget: a post-fix-up category-C failure at the budget boundary FAILS the run (`ClassifyInfraFailurePark` → `InfraParkBudgetExhausted`).
 
 `blockingAcceptanceStage` (a non-terminal acceptance stage, else nil) and `AcceptanceIsDispatchable` (spawn-attempt-free states) are the two predicates the split reads. The MCP surfaces mirror this rule in `mcpserver.fixupGateOpen` under a KEEP IN SYNC comment; `backend/internal/integration/mcp/fixup_test.go` is the machine check that the mirror and this endpoint still agree.
 
@@ -552,7 +601,7 @@ Both name the already-shipped #1068/#1044 operator-vouched patch path (commit th
 
 The third plan-gate verdict alongside approve/reject — re-plan IN PLACE against a binding operator design constraint, instead of approving as-is or rejecting to a fresh-run replan. The plan-stage analogue of the implement-review fix-up (#762): a bounded, operator-gated re-open of a HEALTHY gate.
 
-`revise.go`'s `RevisePlanStage(ctx, repo, stageID, opts)` re-opens the plan stage parked at `awaiting_approval` via a dedicated `stageReviseTransitions` table in `transition.go` (`awaiting_approval → pending`, kept SEPARATE from `stageFixupTransitions`/`stageRetryTransitions` because a revise re-opens a PLAN stage — no failure to clear, no review/implement stage touched — and consulted by `TransitionStage` in addition to `ValidStageTransition`). A plan stage that has `succeeded` is never reopened: the repository refuses that with `ErrPlanStageSettled` under the row lock, so a later stage may rely on it. Every write that can start a stage (out of `pending`, `awaiting_host_dispatch` or `awaiting_deploy_approval`, and a retry into `awaiting_children`) goes through `refuseStartBehindPlan` in its own transaction and returns `PlanNotSucceededError` while a plan stage ahead has not succeeded; `TestPlanHold_NoOtherStageWriter` fails for a new writer without it. A stage that is held cannot be failed from `awaiting_host_dispatch` either; cancel the run. On postgres the `plan_revised` entry and the re-opening are one transaction (`PlanReviser`): a revision whose stage has left the gate, or is there with a later plan, returns `ErrReviseNotApplicable` and records nothing.
+`revise.go`'s `RevisePlanStage(ctx, repo, stageID, opts)` re-opens the plan stage parked at `awaiting_approval` via a dedicated `stageReviseTransitions` table in `transition.go` (`awaiting_approval → pending`, kept SEPARATE from `stageFixupTransitions`/`stageRetryTransitions` because a revise re-opens a PLAN stage — no failure to clear, no review/implement stage touched — and consulted by `TransitionStage` in addition to `ValidStageTransition`). A plan stage that has `succeeded` is never reopened: the repository refuses that with `ErrPlanStageSettled` under the row lock, so a later stage may rely on it. Every write that can start a stage (out of `pending`, `awaiting_host_dispatch` or `awaiting_deploy_approval`, and a retry into `awaiting_children`) goes through `refuseOutOfOrder` in its own transaction and returns `PlanNotSucceededError` while a plan stage ahead has not succeeded; `TestPlanHold_NoOtherStageWriter` fails for a new writer without it. A stage that is held cannot be failed from `awaiting_host_dispatch` either; cancel the run. On postgres the `plan_revised` entry and the re-opening are one transaction (`PlanReviser`): a revision whose stage has left the gate, or is there with a later plan, returns `ErrReviseNotApplicable` and records nothing.
 
 Refusals:
 
@@ -697,7 +746,7 @@ Before #4186, cancelling a decomposed parent transitioned only the parent, so ev
 
 `StageTerminalObserver` / `TerminalRunObserver` are optional post-commit hooks on the postgres repo, installed through the `StageTerminalObservable` / `TerminalRunObservable` capabilities (kept off `Repository`; nil clears). fishhawkd installs `scopeamendment.InstallLapseHooks` there; the hooks fire on EVERY terminal state, and the lapse predicate (`scopeamendment.StageStateLapses` / `RunStateLapses`) then skips `failed` — a failed stage or failed run stays recoverable on `fishhawk_retry_stage`.
 
-- **Fired by:** `transitionStage` (`TransitionStage`, `TransitionStageFrom`, `TransitionStageFromAttempt` — every `FailStage`, cancel, trace-upload and fix-up recovery path), `TransitionStageFromAttemptGuarded`, `FailScopeParkAndAppend` and `SupersedeStrandedStageOnMerge`, whenever the committed stage state is terminal; `TransitionRun` whenever the committed run state is terminal. A same-state re-application fires again, so an observer must be idempotent.
+- **Fired by:** `transitionStage` (`TransitionStage`, `TransitionStageFrom`, `TransitionStageFromAttempt` — every `FailStage`, cancel, trace-upload and fix-up recovery path), `TransitionStageFromAttemptGuarded`, `RejectStage`, `FailScopeParkAndAppend` and `SupersedeStrandedStageOnMerge`, whenever the committed stage state is terminal; `TransitionRun` whenever the committed run state is terminal. A same-state re-application fires again, so an observer must be idempotent.
 - **Not fired by:** the transaction-scoped `TransitionStageFromTx` / `TransitionStageFromLiveRunTx` (their only caller, `concurrency.Admit`, moves to dispatched), `RetryStage`, `RetryRun`, `ReviveRunOnReopen` (they leave a terminal state), or a refused transition.
 - **Contract:** runs AFTER the transaction commits, synchronously on the caller's goroutine, best-effort — it returns nothing, so it can never fail or roll back the transition. It takes its own locks in its own transaction, so a caller must not invoke a transition while holding a run-row lock in an open transaction on another connection.
 

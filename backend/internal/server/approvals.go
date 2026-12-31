@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
@@ -1011,7 +1012,7 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Plan hold: approving a deploy starts it.
-		if !s.refuseDeployBehindPlan(w, r, stage) {
+		if !s.refuseDeployOutOfOrder(w, r, stage) {
 			return
 		}
 		if !s.checkDeployPreflight(w, r, stage, req.Comment) {
@@ -1086,6 +1087,11 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var aerr *approveActionError
+		var behind run.ImplementNotFinishedError
+		if !errors.As(err, &aerr) && errors.As(err, &behind) {
+			s.writeDeployBehindImplement(w, r, stage, behind.ImplementStageID, behind.ImplementState)
+			return
+		}
 		if errors.As(err, &aerr) && aerr.failedAt == gateActionAdvance {
 			// Raced second approval (E50.15 / #2656): the approve advance is a
 			// compare-and-swap anchored on the state this request observed, so a
@@ -1093,6 +1099,13 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 			// instead of silently re-running the post-approval hooks. Rendered
 			// as the endpoint's ALREADY-DOCUMENTED 409 invalid_state_transition
 			// — the losing approval is recorded, but it did not advance the run.
+			var held run.ImplementNotFinishedError
+			if errors.As(aerr.err, &held) {
+				s.writeError(w, r, http.StatusConflict, "implement_not_finished",
+					"the approval is recorded, but the implement stage was reopened in the same moment, so the deploy did not start; a recorded approval cannot be given again, so once that stage has finished, another approver has to approve, or cancel this run and start a new one",
+					map[string]any{"stage_id": stageID.String(), "implement_stage_id": held.ImplementStageID.String(), "implement_state": string(held.ImplementState)})
+				return
+			}
 			if overtakenDecision(aerr.err) {
 				s.writeError(w, r, http.StatusConflict, "invalid_state_transition", overtakenDecisionMessage,
 					map[string]any{"stage_id": stageID.String()})
@@ -1331,14 +1344,19 @@ func (s *Server) approveStageAs(ctx context.Context, id Identity, p approveActio
 	if subject != realSubject {
 		onBehalfOf = realSubject
 	}
-	res, err := s.cfg.ApprovalRepo.Submit(ctx, approval.SubmitParams{
+	submit := approval.SubmitParams{
 		StageID:         p.Stage.ID,
 		ApproverSubject: subject,
 		Decision:        p.Decision,
 		Comment:         p.CommentPtr,
 		Surface:         approval.SurfaceAPI,
 		Observed:        observedPlanStage(p.Stage, p.PlanArtifactID),
-	})
+	}
+	if p.Stage.Type == run.StageTypeDeploy && p.Decision == approval.DecisionApprove {
+		// Approving a deploy starts it, so the vote is recorded only when it may start.
+		submit.Admit = func(ctx context.Context, tx pgx.Tx) error { return run.AdmitStart(ctx, tx, p.Stage.ID) }
+	}
+	res, err := s.cfg.ApprovalRepo.Submit(ctx, submit)
 	if err != nil {
 		return nil, err
 	}
@@ -2456,8 +2474,8 @@ func (s *Server) findPriorApproval(ctx context.Context, stageID uuid.UUID, subje
 
 // advanceStage applies the state-machine transition for the
 // decision: approve → succeeded, reject → failed-D. The reject
-// path delegates to run.FailStage so the failure pattern is
-// identical to the SLA path and the trace-time policy path
+// path delegates to run.RejectStage, whose failure pattern is the one of
+// run.FailStage: identical to the SLA path and the trace-time policy path
 // (E8.1 #39).
 //
 // NOTE (ADR-038 / #1384): a DEPLOY-stage approve does NOT route through here.
@@ -2483,10 +2501,9 @@ func (s *Server) findPriorApproval(ctx context.Context, stageID uuid.UUID, subje
 // approve there unless the gate is open, the stage has succeeded, or it is running
 // with a plan of its current attempt.
 //
-// The REJECT leg is deliberately left on
-// run.FailStage, which already CASes internally (backend/internal/run/failure.go,
-// re-anchoring on the actual state) and additionally refuses a terminal stage via
-// ValidStageTransition. It needs no change here.
+// The REJECT leg is not anchored on the observed state: run.RejectStage ends the
+// stage by the state it has locked, and refuses a finished stage and a fan-in park
+// like run.FailStage.
 //
 // So a recorded reject stops a plan stage whatever arrives after the vote, unless
 // the stage has already finished.
@@ -2513,8 +2530,7 @@ func (s *Server) advanceStage(ctx context.Context, stage *run.Stage, decision ap
 		// run.FailureReasonGateRejected is the shared constant the campaign
 		// settle classifier (run.PlanRejected, #5379) keys on: a plan stage
 		// failed with it settles its campaign item `replanning`, not failed.
-		return run.FailStage(ctx, s.cfg.RunRepo, stage.ID,
-			run.FailureD, run.FailureReasonGateRejected)
+		return run.RejectStage(ctx, s.cfg.RunRepo, stage.ID, run.FailureReasonGateRejected)
 	}
 	// Unreachable — decision was validated earlier.
 	return nil, errors.New("approval: unknown decision (programmer error)")
@@ -2588,10 +2604,11 @@ func (s *Server) advanceForDecision(ctx context.Context, stage *run.Stage, decis
 	return s.advanceStage(ctx, stage, decision, planArtifactID)
 }
 
-// refuseDeployBehindPlan answers the approval of a deploy stage that waits
-// behind an unfinished plan stage, before the vote is recorded. The repository
-// refuses the start as well (run.PlanNotSucceededError).
-func (s *Server) refuseDeployBehindPlan(w http.ResponseWriter, r *http.Request, stage *run.Stage) bool {
+// refuseDeployOutOfOrder answers the approval of a deploy stage that waits
+// behind an unfinished plan or implement stage, before the vote is recorded. The
+// repository refuses the start as well (run.PlanNotSucceededError,
+// run.ImplementNotFinishedError).
+func (s *Server) refuseDeployOutOfOrder(w http.ResponseWriter, r *http.Request, stage *run.Stage) bool {
 	stages, err := s.cfg.RunRepo.ListStagesForRun(r.Context(), stage.RunID)
 	if err != nil {
 		s.refuseDeploy(w, r, stage, "deploy_preflight_unevaluable",
@@ -2605,7 +2622,17 @@ func (s *Server) refuseDeployBehindPlan(w http.ResponseWriter, r *http.Request, 
 			map[string]any{"stage_id": stage.ID.String(), "plan_stage_id": held.ID.String(), "plan_state": string(held.State)})
 		return false
 	}
+	if held := run.UnfinishedImplementAhead(stages, stage); held != nil {
+		s.writeDeployBehindImplement(w, r, stage, held.ID, held.State)
+		return false
+	}
 	return true
+}
+
+func (s *Server) writeDeployBehindImplement(w http.ResponseWriter, r *http.Request, deploy *run.Stage, implementID uuid.UUID, state run.StageState) {
+	s.writeError(w, r, http.StatusConflict, "implement_not_finished",
+		"the implement stage before this deploy is open again or not finished; no approval was recorded, approve once it has finished",
+		map[string]any{"stage_id": deploy.ID.String(), "implement_stage_id": implementID.String(), "implement_state": string(state)})
 }
 
 // checkApproverAuthorization returns true when subject is allowed

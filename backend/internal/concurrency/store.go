@@ -26,14 +26,14 @@ import (
 // waiting and no lock can outlive its transaction. The full lock order a
 // marker call takes is: the server's per-stage admission mutex
 // (orchestrator.LockStageAdmission — a process-local sync.Mutex that holds NO
-// pooled connection or transaction) → the group advisory locks → the stage row
-// (FOR UPDATE) → the run row (only on paths that already take stage-then-run,
+// pooled connection or transaction) → the group advisory locks → the run's stage
+// order lock (run.LockStageOrder, Admit only) → the stage row (FOR UPDATE) → the run row (only on paths that already take stage-then-run,
 // such as ResumeAwaitingInputAndAppend; Admit itself never locks a run row —
 // on the admit path it READS the run's state with a plain SELECT, #4035).
 // Promote takes the same group locks BLOCKING (pg_advisory_xact_lock), in the
 // same sorted order, and then the same stage row, slot rows and (through its
 // Record callback's audit append) run row, so it follows the one documented
-// order; Admit never waits on a lock, so no wait-for cycle can form.
+// order; Admit never waits on a group lock, so no wait-for cycle can form.
 //
 // Tenancy: Admit and StatusForStages run on the raw pool with NO tenant GUC
 // set, under the runtime role (a superuser today, which bypasses RLS). They
@@ -400,6 +400,13 @@ WHERE st.id = $1 AND st.run_id = $2`, req.StageID, req.RunID).Scan(&acct, &round
 	}
 	if s.afterLock != nil {
 		s.afterLock(ctx, hit)
+	}
+
+	// The CAS in step (7) runs under the run's stage order lock, which comes before
+	// any stage row; taking it only there could deadlock with a transition of the
+	// same stage.
+	if err := run.LockStageOrder(ctx, tx, req.StageID); err != nil {
+		return Admission{}, fmt.Errorf("concurrency: %w", err)
 	}
 
 	// (3) Stage row lock + drift check, on BOTH paths. Every slot-row write

@@ -24027,6 +24027,14 @@ paths:
         the state CAS, so the stage keeps its state, and the idempotent
         already-`dispatched` arm is not checked.
 
+        **Implement hold (ADR-115 D1).** A `pending` or
+        `awaiting_host_dispatch` stage sequenced after an unfinished
+        `implement` stage returns 409 `dispatch_not_admissible` with
+        `details.reason` `implement_not_finished` (plus
+        `details.implement_stage_id` and `details.implement_state`). The
+        stage keeps its state and starts once the implement stage has
+        finished. The idempotent already-`dispatched` arm is not checked.
+
         **Decomposed-parent acceptance (#4080).** An `acceptance` stage of a
         run that has decomposed children is refused 409
         `acceptance_integration_incomplete` — on every state arm, the
@@ -24379,6 +24387,12 @@ paths:
               is refused with `details.reason` `plan_not_succeeded`,
               `details.plan_stage_id` and `details.plan_state`, BEFORE the
               state CAS; finish the plan stage and its approval first.
+              Also the implement hold (ADR-115 D1): a `pending` or
+              `awaiting_host_dispatch` stage sequenced after an unfinished
+              `implement` stage is refused with `details.reason`
+              `implement_not_finished`, `details.implement_stage_id` and
+              `details.implement_state`; it keeps its state and starts once
+              that stage has finished.
               Also the superseded merge-candidate pass refusal (#4811): an
               `implement` stage in either admissible arm whose live
               verify-only pass was triggered for a head the run has since
@@ -35262,6 +35276,16 @@ paths:
               is recorded and nothing is deployed; `details` carry
               `{stage_id, plan_stage_id, plan_state}`. Finish the plan stage
               and its approval first.
+            - `implement_not_finished` — an `approve` on a deploy stage
+              behind an unfinished implement stage; nothing is deployed, and
+              `details` carry `{stage_id, implement_stage_id,
+              implement_state}`. No approval row is recorded; approve once
+              that stage has finished. Only if the implement stage was
+              reopened between the vote and the start, which are two
+              transactions, is the vote on record. Votes are append-only, so
+              the same person cannot give it again: another approver has to
+              approve the deploy, or cancel the run and start a new one. The
+              message says so.
             - `plan_exclusivity_unverifiable` — #5392: the
               decomposition / split_proposal exclusivity check found no
               plan artifact on the plan stage under approval

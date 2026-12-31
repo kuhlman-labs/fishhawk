@@ -39,11 +39,14 @@ type PinnedStageReopener interface {
 
 var _ PinnedStageReopener = (*postgresRepo)(nil)
 
-// inPinnedStageTx runs fn with the stage row and then the run row locked, after
-// comparing the attempt. This is the documented stage, then run order; see
+// inPinnedStageTx runs fn under the stage order lock with the stage row and then
+// the run row locked, after comparing the attempt. This is the documented order; see
 // TransitionStageFromAttemptGuarded for why the first lock is the weaker one.
 func (r *postgresRepo) inPinnedStageTx(ctx context.Context, stageID, runID uuid.UUID, fn func(tx pgx.Tx, from StageState) error) error {
 	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := lockStageOrder(ctx, tx, stageID); err != nil {
+			return err
+		}
 		state, err := stagepin.LockTx(ctx, tx, stageID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -85,17 +88,51 @@ func (r *postgresRepo) ReopenStageUnderBudget(ctx context.Context, stageID uuid.
 			}
 			from = StageStateRunning
 		}
-		if _, err := transitionStageTx(ctx, tx, stageID, StageStateFailed,
-			&StageCompletion{FailureCategory: &cat, FailureReason: &reason}, &from, ""); err != nil {
+		failed, err := transitionStageTx(ctx, tx, stageID, StageStateFailed,
+			&StageCompletion{FailureCategory: &cat, FailureReason: &reason}, &from, "")
+		if err != nil {
 			return err
 		}
-		var err error
-		out, err = retryLockedStage(ctx, tx, stageID, StageStateFailed, StageStatePending)
+		out, err = retryLockedStage(ctx, tx, stageID, failed.Type, StageStateFailed, StageStatePending)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+var _ StageRejecter = (*postgresRepo)(nil)
+
+func (r *postgresRepo) RejectStage(ctx context.Context, stageID uuid.UUID, reason string) (*Stage, error) {
+	var out *Stage
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := lockStageOrder(ctx, tx, stageID); err != nil {
+			return err
+		}
+		row, err := rundb.New(tx).LockStageForUpdate(ctx, stageID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock stage: %w", err)
+		}
+		if err := refuseFail(stageID, StageState(row.State)); err != nil {
+			return err
+		}
+		if StageState(row.State) == StageStateDispatched { // as FailStage does
+			if _, err := transitionStageTx(ctx, tx, stageID, StageStateRunning, nil, nil, ""); err != nil {
+				return err
+			}
+		}
+		cat := FailureD
+		out, err = transitionStageTx(ctx, tx, stageID, StageStateFailed, &StageCompletion{FailureCategory: &cat, FailureReason: &reason}, nil, "")
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("RejectStage: %w", err)
+	}
+	r.notifyStageTerminal(ctx, out)
 	return out, nil
 }
 

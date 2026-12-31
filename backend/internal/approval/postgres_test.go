@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
@@ -307,5 +308,40 @@ func TestPostgres_ListForStage_OrderedBySubmitTime(t *testing.T) {
 		if a.ApproverSubject != want[i] {
 			t.Errorf("[%d] = %q, want %q", i, a.ApproverSubject, want[i])
 		}
+	}
+}
+
+// Admit decides in the transaction of the decision: its refusal comes back as it is
+// and records nothing, and a decision that exists already is not checked again.
+func TestPostgres_Submit_Admit(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := approval.NewPostgresRepository(pool)
+	_, stageID := seedRunAndStage(t, pool)
+	refusal, calls := errors.New("not now"), 0
+	submit := func(ctx context.Context, admit error) (*approval.SubmitResult, error) {
+		return repo.Submit(ctx, approval.SubmitParams{
+			StageID: stageID, ApproverSubject: "@a", Decision: approval.DecisionApprove,
+			Admit: func(ctx context.Context, tx pgx.Tx) error {
+				calls++
+				if _, err := tx.Exec(ctx, "SELECT 1"); err != nil {
+					t.Error(err)
+				}
+				return admit
+			},
+		})
+	}
+	if _, err := submit(t.Context(), refusal); !errors.Is(err, refusal) || votes(t, repo, stageID) != 0 {
+		t.Fatalf("refused: %v, %d votes; want none", err, votes(t, repo, stageID))
+	}
+	if res, err := submit(t.Context(), nil); err != nil || !res.Inserted {
+		t.Fatalf("admitted: %+v, %v", res, err)
+	}
+	if res, err := submit(t.Context(), refusal); err != nil || res.Inserted || calls != 2 {
+		t.Errorf("repeated: %+v, %v after %d checks; want the first decision and no check", res, err, calls)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := submit(ended, nil); err == nil {
+		t.Error("an ended request recorded a decision")
 	}
 }

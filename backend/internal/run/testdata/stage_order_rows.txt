@@ -1,0 +1,115 @@
+# Every function of the backend that locks or writes a stage or a run row, with its
+# steps in the order of the source, helpers included. TestStageOrder_Lists builds the
+# list from the source and fails when it differs.
+#
+#   order   the stage order lock of the run      stage!  writes the state of a stage
+#   stage   locks a stage row                    stage~  writes something else of it
+#   run     locks a run row                      run~    writes a run row
+#   stage+  adds a stage (which also locks its   run+    adds a run
+#           run row against deletion)            any     a table named only at run time
+#
+# The rule: order, then stage, then run. A line that writes a state without the order
+# lock, or takes the run first, needs the reason as a third column. Functions that
+# only append an audit entry are left out; the test still checks that none of them
+# takes the order lock after a row.
+#
+# Methods that only call another one, such as TransitionStage, are not repeated.
+#
+# What the search cannot see, so look for it in a review: SQL in triggers, a
+# transaction that reaches a helper through a field instead of a parameter, a mover
+# called through a function value or another name, and the order at run time (loops,
+# several runs in one transaction).
+approval.postgresRepo.Submit | stage | the approve of a deploy goes through submitAdmitted, whose callback (AdmitStart) takes the order lock first and which then locks no stage row; this lock is the one of an observed plan stage
+artifact.postgresRepo.Create | stage
+audit.AppendChainedAnchoredTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedDedupedTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedFamilyDispositionBatchTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedFamilyWindowCloseTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedGroomingDispositionBatchTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedGroomingWindowCloseTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedGuardedStampedTx | stage run
+audit.AppendChainedGuardedTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedTx | stage run
+audit.AppendChainedUnderBudgetTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedUpkeepDispositionBatchTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.AppendChainedUpkeepWindowCloseTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.lockCurrentAttempt | stage
+audit.lockGuardedRun | run
+audit.postgresRepo.AppendChained | stage run
+audit.postgresRepo.AppendChainedAnchored | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedDeduped | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedFamilyDispositionBatch | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedFamilyWindowClose | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedGroomingDispositionBatch | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedGroomingWindowClose | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedGuarded | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedGuardedStamped | stage run
+audit.postgresRepo.AppendChainedUnderBudget | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedUpkeepDispositionBatch | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.postgresRepo.AppendChainedUpkeepWindowClose | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.windowCloseTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+audit.windowDispositionBatchTx | run stage | the stage lock needs CurrentAttemptOnly, which only AppendChained gets, or a caller that holds the stage already
+concurrency.PostgresStore.Admit | order stage stage!
+concurrency.PostgresStore.Promote | stage
+concurrency.PostgresStore.admitTx | order stage stage!
+concurrency.PostgresStore.promoteTx | stage
+mcptoken.lockBinding | stage run
+mcptoken.postgresRepo.Issue | stage run
+receiptcutover.ownerSession.acquire | run
+repoidentity.bindRow | any any~ | no stage; the binding rows of one repository, runs among them
+repoidentity.compareRow | any any~ | no stage; the binding rows of one repository, runs among them
+repoidentity.store.apply | any any~ | no stage; the binding rows of one repository, runs among them
+repoidentity.store.writeBinding | any any~ | no stage; the binding rows of one repository, runs among them
+run.AdmitStart | order
+run.CreateRunTx | run+
+run.CreateStageTx | stage+
+run.LockRecoveryTx | order stage run
+run.LockStageOrder | order
+run.PlanDefectProof.lockLineage | stage run
+run.PlanDefectProof.reprove | stage
+run.RedriveChildTx | order stage run stage! run~
+run.TransitionStageFromLiveRunTx | order stage stage!
+run.TransitionStageFromTx | order stage stage!
+run.createRun | run+
+run.createStage | stage+
+run.lockDefectRun | run
+run.lockRecoveryRows | order stage run
+run.lockRunStageOrder | order
+run.lockStageOrder | order
+run.postgresRepo.AddRunCost | run~
+run.postgresRepo.AppendPlanDefect | stage run
+run.postgresRepo.CreateRun | run+
+run.postgresRepo.CreateStage | stage+
+run.postgresRepo.DeletePendingAcceptanceStage | stage~
+run.postgresRepo.ParkAwaitingInputAndAppend | order stage run stage!
+run.postgresRepo.ParkScopeCompletenessAndAppend | stage stage! run | running → awaiting_scope_decision: neither starts nor reopens
+run.postgresRepo.RebuildPlanDefectsForRun | run
+run.postgresRepo.RecordStageProgress | stage~
+run.postgresRepo.RejectStage | order stage stage!
+run.postgresRepo.ReopenStageUnderBudget | order stage run stage!
+run.postgresRepo.ResolveRunnerKind | run run~
+run.postgresRepo.ResumeAwaitingInputAndAppend | stage stage! run | awaiting_input → pending: an unfinished stage, so not a reopening; its start is checked later
+run.postgresRepo.RetryRun | run run~
+run.postgresRepo.RetryStage | order stage stage!
+run.postgresRepo.RevisePlanStageAndAppend | order stage run stage!
+run.postgresRepo.ReviveRunOnReopen | stage run stage! run~ | review cancelled → awaiting_approval in a cancelled run: puts nothing to work
+run.postgresRepo.SetRunPredictedRuntimeMinutes | run~
+run.postgresRepo.SetRunPullRequestURL | run~
+run.postgresRepo.SupersedeStrandedStageOnMerge | stage stage! | ends a stage
+run.postgresRepo.TransitionRun | run run~
+run.postgresRepo.TransitionStageFromAttemptGuarded | order stage run stage!
+run.postgresRepo.TransitionStageFromLiveRun | order stage stage!
+run.postgresRepo.TransitionStageFromPlan | order stage stage!
+run.postgresRepo.decideScopePark | order stage stage! run
+run.postgresRepo.inPinnedStageTx | order stage run
+run.postgresRepo.reopenForFixup | order stage stage!
+run.postgresRepo.transitionStage | order stage stage!
+run.retryLockedRun | run~
+run.retryLockedStage | stage! | called with all locks held; its callers are listed
+run.retryStageTx | order stage stage!
+run.transitionStageTx | order stage stage!
+server.Server.approveStageAs | order
+server.Server.handleShipPullRequest | run~
+server.Server.recordCost | run~
+server.Server.recordReviewerCost | run~
+stagepin.LockTx | stage
