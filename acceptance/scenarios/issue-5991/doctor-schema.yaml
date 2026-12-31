@@ -5,16 +5,14 @@ steps: |-
     GET /v0/dev/fixtures then POST {"scenario":"trace-upload-target"} there. Take R from run_id of runs entry target-run or the sole run and P=/v0/runs/R. POST {} to P/signing-key, POST {} to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key, then POST identical {} to P/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. POST /mcp JSON-RPC 2.0 id 1, Content-Type application/json, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method matching method and Mcp-Name matching tool name on calls. Prefix params._meta keys protocolVersion 2026-07-28, clientCapabilities {} and clientInfo {"name":"acceptance","version":"1"} with io.modelcontextprotocol/. Parse SSE data.result. Use tools/list following nextCursor in params.cursor until absent. Inspect fishhawk_doctor description and outputSchema.properties including host_capacity. At the root of the sanctioned read-only candidate, export GOPROXY=off GOFLAGS=-buildvcs=false. Run the following targeted checks and examine verbose subtest output.
     cd backend && go test -count=1 -v -run '^(TestDoctorHostChecksSchema|TestDoctor_SpecProvisionSchema)$' ./internal/mcpserver
     Verify the following behavior. Discovery places acceptance_provisioning with report and the seven existing rungs. Keep governing.implement_ceiling, group_checks and gate_container_bound under host_capacity.
+steps_carried_from: head 998a543172455ff5d054946d21f5e0d7f862508d recorded_at 2026-12-31T04:22:21Z
 assertions:
-    expected: Discovery places acceptance_provisioning with report and the seven existing rungs. Keep governing.implement_ceiling, group_checks and gate_container_bound under host_capacity.
-    observed_at_record: Live tools/list exposed all nine properties. The description names target.provision and both settings. All three capacity fields remained nested as required. Both schema tests passed.
-    repro_handle: |-
-        GET /v0/dev/fixtures then POST {"scenario":"trace-upload-target"} there. Take R from run_id of runs entry target-run or the sole run and P=/v0/runs/R. POST {} to P/signing-key, POST {} to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key, then POST identical {} to P/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. POST /mcp JSON-RPC 2.0 id 1, Content-Type application/json, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method matching method and Mcp-Name matching tool name on calls. Prefix params._meta keys protocolVersion 2026-07-28, clientCapabilities {} and clientInfo {"name":"acceptance","version":"1"} with io.modelcontextprotocol/. Parse SSE data.result. Use tools/list following nextCursor in params.cursor until absent. Inspect fishhawk_doctor description and outputSchema.properties including host_capacity. At the root of the sanctioned read-only candidate, export GOPROXY=off GOFLAGS=-buildvcs=false. Run the following targeted checks and examine verbose subtest output.
-        cd backend && go test -count=1 -v -run '^(TestDoctorHostChecksSchema|TestDoctor_SpecProvisionSchema)$' ./internal/mcpserver
-        Verify the following behavior. Discovery places acceptance_provisioning with report and the seven existing rungs. Keep governing.implement_ceiling, group_checks and gate_container_bound under host_capacity.
+    expected: Discovery lists acceptance_provisioning, report and seven existing rungs. host_capacity retains governing.implement_ceiling, group_checks and gate_container_bound.
+    observed_at_record: Live fishhawk_doctor had nine top-level properties, all three capacity paths and the provisioning description. Both schema tests passed.
+    repro_handle: POST /v0/runs/49236769-137e-4381-a31a-cff6a38655ef/mcp-token POST /mcp
 origin:
     issue: 5991
     pr: 6716
     run_id: b6fa8029-636e-430e-b676-db9571fa6dd3
-    head_sha: 998a543172455ff5d054946d21f5e0d7f862508d
-    recorded_at: 2026-12-31T04:22:21Z
+    head_sha: 30d92f4c31eaa0430f5212971aa1f3c8ee15e66e
+    recorded_at: 2026-12-31T05:37:22Z

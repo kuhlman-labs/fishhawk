@@ -5,16 +5,14 @@ steps: |-
     At the root of the sanctioned read-only candidate, export GOPROXY=off GOFLAGS=-buildvcs=false. Run the following targeted checks and examine verbose subtest output.
     cd backend && go test -count=1 -v -run '^Test(Shim_SpecSupplyLauncherOnly|ShimSourcesProvisionerFamilyFromDotenv|ReadDotenv_SpecSupplyExcluded)$' ./cmd/fishhawk-mcp-shim && sed -n '228,248p' cmd/fishhawk-mcp-shim/README.md && sed -n '350,385p;2080,2113p' internal/mcpserver/README.md
     Verify the following behavior. Only launcher supply reaches the child. Preserve existing named registration precedence during migration.
+steps_carried_from: head 998a543172455ff5d054946d21f5e0d7f862508d recorded_at 2026-12-31T04:22:21Z
 assertions:
-    expected: Only launcher supply reaches the child. Preserve existing named registration precedence during migration.
-    observed_at_record: Real child cases absent, empty, zero and one passed, as did named registration and dotenv exclusion. Both READMEs limit legacy support to draining pinned runs and preserve explicit launcher values.
-    repro_handle: |-
-        At the root of the sanctioned read-only candidate, export GOPROXY=off GOFLAGS=-buildvcs=false. Run the following targeted checks and examine verbose subtest output.
-        cd backend && go test -count=1 -v -run '^Test(Shim_SpecSupplyLauncherOnly|ShimSourcesProvisionerFamilyFromDotenv|ReadDotenv_SpecSupplyExcluded)$' ./cmd/fishhawk-mcp-shim && sed -n '228,248p' cmd/fishhawk-mcp-shim/README.md && sed -n '350,385p;2080,2113p' internal/mcpserver/README.md
-        Verify the following behavior. Only launcher supply reaches the child. Preserve existing named registration precedence during migration.
+    expected: Only launcher supply reaches the child. Named registrations keep launcher precedence during migration.
+    observed_at_record: Real-child absent, empty, zero and one cases passed, as did named registration, per-key precedence and dotenv exclusion. Both guides retain registrations until pinned runs drain.
+    repro_handle: cd backend && go test -count=1 -v -run '^Test(Shim_SpecSupplyLauncherOnly|ShimSourcesProvisionerFamilyFromDotenv|ReadDotenv_SpecSupplyExcluded)$' ./cmd/fishhawk-mcp-shim && sed -n '228,248p' cmd/fishhawk-mcp-shim/README.md && sed -n '350,385p;2080,2113p' internal/mcpserver/README.md && sed -n '2114,2119p' internal/mcpserver/README.md
 origin:
     issue: 5991
     pr: 6716
     run_id: b6fa8029-636e-430e-b676-db9571fa6dd3
-    head_sha: 998a543172455ff5d054946d21f5e0d7f862508d
-    recorded_at: 2026-12-31T04:22:21Z
+    head_sha: 30d92f4c31eaa0430f5212971aa1f3c8ee15e66e
+    recorded_at: 2026-12-31T05:37:22Z
