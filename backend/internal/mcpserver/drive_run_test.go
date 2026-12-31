@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -6458,7 +6459,7 @@ func TestResolveImplementReviewNotStartedShape_ReadsOnlyWhenUnknown(t *testing.T
 	stages := append([]Stage(nil), f.stages...)
 	f.mu.Unlock()
 	for _, na := range []*NextActions{
-		implementReviewNotStartedNextActions(run, implementReviewShapeDecomposedParent),
+		implementReviewNotStartedNextActions(run, implementReviewShapeDecomposedParent, Stage{}),
 		{State: "implement_review_pending"},
 	} {
 		beforeState, beforeActions := na.State, strings.Join(actionNames(na), ",")
@@ -6828,5 +6829,374 @@ func checkDriveInspection(t *testing.T, out DriveRunOutput, id uuid.UUID) {
 	na := out.NextActions
 	if na == nil || len(na.Actions) == 0 || na.Actions[0].Action != "fishhawk_get_run_status" || len(na.Actions[0].Params) != 1 || na.Actions[0].Params["run_id"] != id.String() {
 		t.Fatalf("want status with run_id alone, got %+v", na)
+	}
+}
+
+func (c *detachedSpecCase) drive(ctx context.Context, r *runResolver, noBinary bool) (DriveRunOutput, error) {
+	if !noBinary {
+		r.driveSpawn = c.rec.spawn
+	}
+	r.driveMaxWallclock = timescale.D(3 * time.Second)
+	r.drivePollInterval = time.Millisecond
+	_, out, err := r.driveRun(ctx, nil, DriveRunInput{RunID: c.in.RunID, WorkingDir: c.in.WorkingDir, GitHubRepo: c.in.GitHubRepo, BaseBranch: c.in.BaseBranch})
+	return out, err
+}
+
+func TestDriveRun_MissingRunner(t *testing.T) {
+	for _, stage := range []Stage{stg(drivePlanID, "plan", "awaiting_approval", 0), stg(driveImplID, "implement", "awaiting_host_dispatch", 1)} {
+		t.Run(stage.Type, func(t *testing.T) {
+			f := newDriveFake("running", []Stage{stage})
+			f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome {
+				f.setState("plan", "succeeded")
+				f.runState = "succeeded"
+				return AutoDriveOutcome{Acted: true, Action: "approve"}
+			})
+			r, srv := newDriveResolver(t, f, &spawnRecorder{})
+			defer srv.Close()
+			r.driveSpawn = nil
+			r.driveMaxWallclock = timescale.D(2 * time.Second)
+			argv := captureArgv(t)
+			oldExe, oldLook := runStageExecutable, runStageLookPath
+			defer func() { runStageExecutable, runStageLookPath = oldExe, oldLook }()
+			runStageExecutable = func() (string, error) { return "", os.ErrNotExist }
+			runStageLookPath = func(string) (string, error) { return "", os.ErrNotExist }
+			_, _, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if err == nil || !strings.Contains(err.Error(), "fishhawk-runner not on PATH") || f.gateCalls != 0 ||
+				len(f.recordedActs) != 0 || f.hostDispatchCalledN != 0 || len(*argv) != 0 || f.stages[0].State != stage.State {
+				t.Fatalf("err=%v gates=%d acts=%d markers=%d argv=%v state=%s", err, f.gateCalls, len(f.recordedActs), f.hostDispatchCalledN, *argv, f.stages[0].State)
+			}
+		})
+	}
+}
+
+func TestDriveRun_MissingRunnerAcceptance(t *testing.T) {
+	const missing = "fishhawk-runner not on PATH"
+	for _, name := range []string{"round_hold", "dispatched", "settle_then_gate", "settle_then_launch"} {
+		t.Run(name, func(t *testing.T) {
+			f := driveFeatureChangeAcceptanceFake(nil, true)
+			f.stages = f.stages[:3] // No pending review to keep the settled run polling.
+			reads := 0
+			var readAfterSettlement bool
+			f.setOnStages(func(f *driveFakeBackend) {
+				reads++
+				readAfterSettlement = f.stateOf("acceptance") == "succeeded"
+				if readAfterSettlement && name == "settle_then_launch" {
+					f.setState("implement", "awaiting_host_dispatch")
+				}
+			})
+			f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome {
+				return AutoDriveOutcome{DecisionRequired: true, DecisionState: "merge"}
+			})
+			switch name {
+			case "round_hold":
+				f.seedImplementReviewStarted(2)
+			case "dispatched":
+				f.stages[2].State = "dispatched"
+				f.stages[2].UpdatedAt = time.Now()
+			default:
+				f.admissionShortCircuit = true
+			}
+
+			r, srv := newDriveResolver(t, f, &spawnRecorder{})
+			defer srv.Close()
+			r.driveSpawn = nil
+			r.driveMaxWallclock = timescale.D(250 * time.Millisecond)
+			r.drivePollInterval = 10 * time.Millisecond
+			calls := captureAllArgv(t)
+			withFakeExecutable(t, t.TempDir(), false)
+			withFakeRunnerMissing(t)
+			_, out, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.gateCalls != 0 || len(f.recordedActs) != 0 || f.hostDispatchCalledN != 0 || len(*calls) != 0 {
+				t.Errorf("gates=%d acts=%d markers=%d launches=%d", f.gateCalls, len(f.recordedActs), f.hostDispatchCalledN, len(*calls))
+			}
+			if f.admissionShortCircuit {
+				if f.admissionCalledN != 1 || !readAfterSettlement || len(out.StepsTaken) != 1 ||
+					out.StepsTaken[0].Stage != "acceptance" || err == nil || !strings.Contains(err.Error(), missing) {
+					t.Fatalf("expected retained lookup error after settlement (drive_run.go tool text and README.md admission): admissions=%d out=%+v err=%v", f.admissionCalledN, out, err)
+				}
+				return
+			}
+			warnings := strings.Join(out.Warnings, " ")
+			if err != nil || reads < 2 || f.admissionCalledN != 0 || out.StoppedReason != stoppedTimeout ||
+				!strings.Contains(warnings, missing) || name == "round_hold" && !strings.Contains(warnings, hdRefuseImplementReviewInFlight) {
+				t.Fatalf("expected polling and missing runner warning (drive_run.go tool text and README.md admission): reads=%d admissions=%d out=%+v err=%v", reads, f.admissionCalledN, out, err)
+			}
+		})
+	}
+}
+
+func TestDriveRun_UnboundStdioDecision(t *testing.T) {
+	f := newDriveFake("running", []Stage{stg(drivePlanID, "plan", "awaiting_approval", 0)})
+	f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome {
+		return AutoDriveOutcome{DecisionRequired: true, DecisionState: "plan_awaiting_approval"}
+	})
+	r, srv := newDriveResolver(t, f, &spawnRecorder{})
+	defer srv.Close()
+	dir := t.TempDir()
+	r.getwd = func() (string, error) { return dir, nil }
+	_, out, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: f.runID.String()})
+	if err != nil || out.ResolvedWorkingDir != dir || out.NextActions == nil || len(out.NextActions.Actions) == 0 ||
+		out.NextActions.Actions[0].Params["working_dir"] != dir || f.hostDispatchCalledN != 0 {
+		t.Fatalf("stdio decision lost cwd %q: %+v err=%v", dir, out, err)
+	}
+}
+
+func TestDriveRun_SpecProvisionDecisionReplay(t *testing.T) {
+	t.Setenv(specProvisionersEnv, "1")
+	dir := specProvisionCheckout(t, "x/y")
+	t.Chdir(dir)
+	for _, name := range []string{"implicit", "explicit", "audit_failure"} {
+		t.Run(name, func(t *testing.T) {
+			f := driveFeatureChangeAcceptanceFake(nil, true)
+			f.setState("implement", "awaiting_approval")
+			f.stages[2].AcceptanceProvisionEntitlement = "enabled"
+			f.admissionNeedsTarget = true
+			host, _ := countingHealthz(t, probeExpectedSHA)
+			f.admissionTargetHosts = []string{host}
+			f.admissionExpectedHeadSHA = probeExpectedSHA
+			driveSettleAcceptanceOnSpawn(f)
+			f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome {
+				f.setState("implement", "succeeded") // Acceptance is due on the next pass.
+				if name == "audit_failure" {
+					f.auditErrCategory = CategoryRunAutoDriven
+					return AutoDriveOutcome{Acted: true, Action: "approve"}
+				}
+				return AutoDriveOutcome{DecisionRequired: true, DecisionState: "implement_awaiting_approval"}
+			})
+			rec := &spawnRecorder{}
+			r, srv := newDriveResolver(t, f, rec)
+			defer srv.Close()
+			r.driveMaxWallclock = timescale.D(2 * time.Second)
+			in := DriveRunInput{RunID: f.runID.String()}
+			if name == "explicit" {
+				in.WorkingDir = dir
+			}
+			_, out, err := r.driveRun(t.Context(), nil, in)
+			want := "decision_required:implement_awaiting_approval"
+			if name == "audit_failure" {
+				want = stoppedDispatchCheckFailed
+			}
+			if err != nil || out.StoppedReason != want || out.ResolvedWorkingDir != dir || out.NextActions == nil || len(out.NextActions.Actions) == 0 {
+				t.Fatalf("expected ordinary stop: %+v err=%v", out, err)
+			}
+			for _, action := range out.NextActions.Actions {
+				if got, ok := action.Params["working_dir"]; ok != (name == "explicit") || got != in.WorkingDir {
+					t.Errorf("suggested directory lost provenance (README.md acceptance dispatch): %+v", action)
+				}
+			}
+			if name == "audit_failure" {
+				return
+			}
+			var replay DriveRunInput
+			if err := json.Unmarshal(mustMarshal(t, out.NextActions.Actions[0].Params), &replay); err != nil {
+				t.Fatal(err)
+			}
+			_, out, err = r.driveRun(t.Context(), nil, replay)
+			if err != nil || f.admissionCalledN != 1 {
+				t.Fatalf("replay failed to reach acceptance: %+v err=%v", out, err)
+			}
+			if name == "explicit" {
+				if out.StoppedReason != stoppedMerged || len(f.recordedActs) != 1 || f.hostDispatchCalledN != 1 ||
+					len(rec.list()) != 1 || !argvHasPair(rec.argvFor("acceptance"), "--working-dir", dir) {
+					t.Errorf("explicit checkout lost on replay: %+v launches=%v", out, rec.list())
+				}
+			} else if out.StoppedReason != stoppedAcceptanceNeedsTarget || len(out.StepsTaken) != 1 ||
+				!strings.Contains(out.StepsTaken[0].Note, "acceptance_provisioner_checkout_mismatch") ||
+				len(f.recordedActs) != 0 || f.hostDispatchCalledN != 0 || len(rec.list()) != 0 {
+				t.Errorf("replay promoted cwd: stop=%s acts=%d markers=%d launches=%v", out.StoppedReason, len(f.recordedActs), f.hostDispatchCalledN, rec.list())
+			}
+		})
+	}
+}
+
+func TestDriveRun_SpecProvisionQueuedResume(t *testing.T) {
+	t.Setenv(specProvisionersEnv, "1")
+	dir := specProvisionCheckout(t, specDispatchRepo)
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	c := newDetachedSpecCase(t)
+	id := uuid.MustParse(c.in.RunID)
+	run := c.fb.getRunByID[id]
+	run.WorkingDir, run.DefaultBranch = link, "main"
+	c.fb.getRunByID[id] = run
+	_, r := newQueuedMarkerResolver(t, c.srv)
+	waiters := captureSlotWaiterStarts(t)
+	out, err := c.drive(t.Context(), r, false)
+	if err != nil || out.StoppedReason != stoppedAwaitingConcurrencySlot || len(*waiters) != 1 ||
+		out.NextActions == nil || len(out.NextActions.Actions) != 2 {
+		t.Fatalf("queue: %+v err=%v", out, err)
+	}
+	prepared, err := (*waiters)[0].prepare(nil)
+	if err != nil || !argvHasPair(prepared.argv, "--working-dir", dir) {
+		t.Fatalf("queued runner lost checked path %q: %v err=%v", dir, prepared.argv, err)
+	}
+	resume := out.NextActions.Actions[1]
+	if out.ResolvedWorkingDir != link || resume.Action != "fishhawk_drive_run" || resume.Params["working_dir"] != link {
+		t.Errorf("lost binding %q: dir=%q resume=%+v", link, out.ResolvedWorkingDir, resume)
+	}
+	c.fb.mu.Lock()
+	c.fb.stagesByRun[id][1].State = "succeeded"
+	c.fb.mu.Unlock()
+	_, replay, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: resume.Params["run_id"], WorkingDir: resume.Params["working_dir"]})
+	if err != nil || replay.StoppedReason != stoppedMerged || replay.ResolvedWorkingDir != link {
+		t.Fatalf("replay: %+v err=%v", replay, err)
+	}
+}
+
+func TestDriveRun_SpecProvision(t *testing.T) {
+	detachedSpecChecks(t, true)
+}
+
+func checkDriveSpecResult(t *testing.T, out DriveRunOutput, code string, settle bool, dir string, omitted bool) {
+	t.Helper()
+	if len(out.StepsTaken) != 1 || out.StepsTaken[0].Stage != "acceptance" || out.StepsTaken[0].Kind != "dispatch" {
+		t.Errorf("expected one acceptance step, got %+v", out)
+		return
+	}
+	note := out.StepsTaken[0].Note
+	if code == "" {
+		if out.StoppedReason != stoppedMerged || settle && !strings.Contains(note, "No runner spawned, no act recorded") || !settle && out.ResolvedWorkingDir != dir {
+			t.Errorf("settle=%t, drive=%+v", settle, out)
+		}
+		return
+	}
+	na := out.NextActions
+	if out.StoppedReason != "acceptance_needs_target" || na == nil || na.State != out.StoppedReason || len(na.Actions) == 0 {
+		t.Errorf("want acceptance_needs_target (%s), got %+v", code, out)
+		return
+	}
+	dispatch := na.Actions[len(na.Actions)-1]
+	if dispatch.Action != "fishhawk_dispatch_stage" || dispatch.Params["stage"] != "acceptance" || omitted && (dispatch.Params["working_dir"] != "" || out.ResolvedWorkingDir != "") {
+		t.Errorf("wrong dispatch %+v dir=%q", dispatch, out.ResolvedWorkingDir)
+	}
+	if !strings.Contains(strings.Join(out.Warnings, " "), note) {
+		t.Errorf("missing warning for %q", note)
+	}
+	texts := []string{note}
+	for _, action := range na.Actions {
+		texts = append(texts, action.Precondition, action.Reason)
+	}
+	for _, text := range texts {
+		assertSpecProvisionSetup(t, text, specDispatchRepo)
+		if !strings.Contains(text, code+":") || strings.Contains(text, "CANARY") || strings.Contains(text, "_CMD") || strings.Contains(text, "target.provisioner") {
+			t.Errorf("wrong repair for %s: %s", code, text)
+		}
+	}
+	if code == "spec_provisioner_capability_missing" || code == "acceptance_provisioner_not_enabled" {
+		if len(na.Actions) != 2 || na.Actions[0].Action != "run_preview" || na.Actions[0].Params["provisioner_source"] != "spec_argv" {
+			t.Errorf("missing preview before dispatch: %+v", na)
+		}
+	} else if len(na.Actions) != 1 {
+		t.Errorf("preview despite both consents: %+v", na)
+	}
+}
+
+func TestDriveRun_SpecProvisionQueuedPrepare(t *testing.T) {
+	detachedSpecQueuedChecks(t, true)
+}
+
+func TestDriveRun_SpecProvisionSafeDetail(t *testing.T) {
+	detachedSpecSafeDetail(t, true)
+}
+
+func TestDriveRun_SpecProvisionHeldDeadline(t *testing.T) {
+	t.Setenv(specProvisionersEnv, "1")
+	c := newDetachedSpecCase(t)
+	id := uuid.MustParse(c.in.RunID)
+	at := time.Now()
+	stages := c.fb.stagesByRun[id]
+	stages[0].DispatchedAt, stages[0].ReviewAgentsConfigured = &at, driveIntPtr(1)
+	r := newResolver(c.srv, nil)
+	r.driveSpawn = c.rec.spawn
+	r.driveMaxWallclock = timescale.D(250 * time.Millisecond)
+	r.drivePollInterval = 20 * time.Millisecond
+	_, out, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: c.in.RunID, BaseBranch: "main"})
+	na := out.NextActions
+	if err != nil || out.StoppedReason != stoppedTimeout || na == nil || strings.Join(actionNames(na), ",") != "fishhawk_get_run_status,run_preview,fishhawk_dispatch_stage" {
+		t.Fatalf("deadline lost held dispatch advice: %+v actions=%+v err=%v", out, na, err)
+	}
+	if na.Actions[1].Params["runner_supply"] != "unknown" || na.Actions[1].Params["acceptance_provision_entitlement"] != "enabled" ||
+		len(c.fb.admissionCalledByID) != 0 || len(c.rec.snapshot()) != 0 || c.acts.Load() != 0 {
+		t.Errorf("unexpected launcher inference or effects: %+v", na)
+	}
+	assertSpecProvisionSetup(t, na.Actions[2].Reason, specDispatchRepo)
+}
+
+func TestDriveRun_SpecProvisionAfterOrdinary(t *testing.T) {
+	dir := specProvisionCheckout(t, specDispatchRepo)
+	t.Chdir(dir)
+	old := runStageGitRemoteOriginURL
+	t.Cleanup(func() { runStageGitRemoteOriginURL = old })
+	for _, name := range []string{"implicit", "explicit", "settled", "origin_refusal", "origin_settled"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(specProvisionersEnv, "1")
+			c := newDetachedSpecCase(t)
+			id := uuid.MustParse(c.in.RunID)
+			stages := c.fb.stagesByRun[id]
+			stages[0].State = "awaiting_host_dispatch"
+			in := DriveRunInput{RunID: c.in.RunID, BaseBranch: "main"}
+			if name == "explicit" {
+				in.WorkingDir = dir
+			}
+			if name == "settled" || name == "origin_settled" {
+				c.fb.admissionShortCircuit = true
+			}
+			r := newResolver(c.srv, nil)
+			r.driveMaxWallclock = timescale.D(3 * time.Second)
+			r.drivePollInterval = time.Millisecond
+			detect := 0
+			badOrigin := strings.HasPrefix(name, "origin_")
+			runStageGitRemoteOriginURL = func(string) (string, error) {
+				detect++
+				if badOrigin {
+					return "https://origin-canary.invalid/owner-canary/repo-canary.git", nil
+				}
+				return "https://github.com/Other/Auto.git", nil
+			}
+			r.driveSpawn = func(binary string, argv, env []string, runID, stageID string, report detachedFailureReporter, probe detachedStageStateProbe) (string, error) {
+				c.fb.mu.Lock()
+				defer c.fb.mu.Unlock()
+				if stageID == stages[0].ID {
+					stages[0].State = "succeeded"
+				}
+				return c.rec.spawn(binary, argv, env, runID, stageID, report, probe)
+			}
+			_, out, err := r.driveRun(t.Context(), nil, in)
+			calls := c.rec.snapshot()
+			if err != nil || len(calls) < 1 || detect != 1 || (!badOrigin && !argvHasPair(calls[0].argv, "--github-repo", "Other/Auto")) || !argvHasPair(calls[0].argv, "--working-dir", dir) ||
+				c.fb.admissionCalledByID[uuid.MustParse(c.in.StageID)] != 1 {
+				t.Fatalf("ordinary launch count=%d detects=%d drive=%+v err=%v", len(calls), detect, out, err)
+			}
+			switch name {
+			case "origin_refusal":
+				if out.StoppedReason != stoppedAcceptanceNeedsTarget || len(calls) != 1 {
+					t.Fatalf("expected spec refusal: %+v", out)
+				}
+				hdoContainsNone(t, "drive result", string(mustMarshal(t, out)), "origin-canary", "owner-canary", "repo-canary", "origin auto-detect")
+			case "origin_settled":
+				if out.StoppedReason != stoppedMerged || !strings.Contains(strings.Join(out.Warnings, " "), "origin auto-detect failed") {
+					t.Errorf("ordinary warning lost on settlement: %+v", out)
+				}
+			case "implicit":
+				if len(calls) != 1 || len(out.StepsTaken) != 2 || out.StoppedReason != "acceptance_needs_target" || out.ResolvedWorkingDir != "" || strings.Contains(string(mustMarshal(t, out)), dir) ||
+					!strings.Contains(out.StepsTaken[1].Note, "acceptance_provisioner_checkout_mismatch") {
+					t.Errorf("promoted cwd: %+v", out)
+				}
+			case "explicit":
+				if len(calls) != 2 || !argvHasPair(calls[1].argv, "--github-repo", specDispatchRepo) || !argvHasPair(calls[1].argv, "--working-dir", dir) {
+					t.Error("spec dispatch inherited ordinary repository detection")
+				}
+			case "settled":
+				if len(calls) != 1 || out.ResolvedWorkingDir != "" || out.StoppedReason != stoppedMerged || stages[1].State != "succeeded" {
+					t.Errorf("failed to settle: %+v", out)
+				}
+			}
+		})
 	}
 }

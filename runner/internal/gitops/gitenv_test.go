@@ -557,6 +557,10 @@ func withOperatorConfig(t *testing.T, check func(*testing.T, [][2]string)) {
 }
 
 func TestGitCommandEnvironment(t *testing.T) {
+	inert, err := exec.LookPath("true") // no config to read, so Git's default signers
+	if err != nil {
+		t.Fatal(err)
+	}
 	isolateProcessGitConfig(t)
 	t.Setenv("GIT_CONFIG_COUNT", "1")
 	t.Setenv("GIT_CONFIG_KEY_0", "safe.directory")
@@ -590,7 +594,7 @@ func TestGitCommandEnvironment(t *testing.T) {
 		t.Setenv(k, "test="+k)
 	}
 	for _, policy := range []CommandPolicy{Ordinary, Materialize, Transport, Strict, SignerProbe, FinalCommit, OrdinaryPush} {
-		opts := CommandOptions{Policy: policy, Binary: "/bin/true"}
+		opts := CommandOptions{Policy: policy, Binary: inert}
 		opts.Env = append(IdentityEnv("explicit", "explicit@example.org"), "GIT_INDEX_FILE=private", "LANG=C", "LC_ALL=C")
 		child := NewCommand(t.Context(), opts, "version")
 		for k, v := range map[string]string{"GIT_INDEX_FILE": "private", "GIT_AUTHOR_NAME": "explicit", "GIT_COMMITTER_EMAIL": "explicit@example.org", "LANG": "C", "LC_ALL": "C"} {
@@ -615,7 +619,10 @@ func TestGitCommandEnvironment(t *testing.T) {
 }
 
 func TestGitCommandPolicy(t *testing.T) {
-	settings := []string{"core.hooksPath=/dev/null", "core.fsmonitor=false", "core.editor=true", "sequence.editor=true", "core.pager=cat", "commit.gpgsign=false", "credential.helper=", "core.commentChar=#"}
+	isolateProcessGitConfig(t)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	settings := []string{"core.hooksPath=/dev/null", "core.fsmonitor=false", "core.editor=true", "sequence.editor=true", "core.pager=cat", "commit.gpgsign=false", "credential.helper=", "core.commentChar=#", "log.showSignature=false"}
 	for _, tc := range []struct {
 		policy CommandPolicy
 		omit   []int
@@ -634,6 +641,11 @@ func TestGitCommandPolicy(t *testing.T) {
 		for i, setting := range settings {
 			if !slices.Contains(tc.omit, i) {
 				want = append(want, "-c", setting)
+			}
+		}
+		if tc.policy >= SignerProbe {
+			for _, s := range signerSettings {
+				want = append(want, "-c", s[0]+"="+s[1])
 			}
 		}
 		want = append(want, tc.args...)

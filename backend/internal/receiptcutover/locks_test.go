@@ -3,6 +3,7 @@ package receiptcutover
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -41,9 +42,11 @@ func expectedLocks(t *testing.T, db *fixture) []lockSample {
 
 type lockTrial struct {
 	sessionProbe
-	s        *ownerSession
-	tx       pgx.Tx
-	cancelAt int
+	s            *ownerSession
+	tx           pgx.Tx
+	cancelAt     int
+	clock        trialClock
+	installation *trialCompletion
 }
 
 // Cancel only the selected pgx operation, leaving the budget and the
@@ -61,22 +64,51 @@ func (a *lockTrial) TraceQueryStart(ctx context.Context, c *pgx.Conn, d pgx.Trac
 func newLockTrial(t *testing.T, db *fixture, read func() clockSample) *lockTrial {
 	t.Helper()
 	_, c := sessionClaim(t, db)
-	b := startBudgetWithClock(t.Context(), c.attempt, read)
-	a := &lockTrial{}
+	return openLockTrial(t, db, c, read)
+}
+
+func openLockTrial(t *testing.T, db *fixture, c claimedAttempt, read func() clockSample) *lockTrial {
+	t.Helper()
+	a := &lockTrial{clock: trialClock{read: read}}
+	b := a.clock.start(t.Context(), c.attempt)
 	a.configure = func(cfg *pgx.ConnConfig) { cfg.Tracer = a }
 	s, err := a.factory().open(migrationURL(t, db), c, b)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%v%s", err, a.clock.diagnostic(b))
 	}
 	a.s = s
 	t.Cleanup(func() {
-		if !s.conn.IsClosed() {
-			if err := s.release(a.tx); err != nil {
-				t.Error(err)
+		cleanupSession(t, s.conn.IsClosed(), func() error { return s.release(a.tx) })
+		if t.Failed() {
+			if a.installation != nil {
+				t.Log(a.installation)
+			}
+			if detail := a.clock.diagnostic(b); detail != "" {
+				t.Logf("%v%s", errClock, detail)
 			}
 		}
 	})
 	return a
+}
+
+type cleanupReporter interface {
+	Failed() bool
+	Error(...any)
+	Log(...any)
+}
+
+func cleanupSession(t cleanupReporter, closed bool, release func() error) {
+	if closed {
+		return
+	}
+	failed := t.Failed()
+	if err := release(); err != nil {
+		if failed {
+			t.Log("follow-up rollback after earlier failure:", err)
+		} else {
+			t.Error(err)
+		}
+	}
 }
 
 func (a *lockTrial) acquire() error {
@@ -89,8 +121,8 @@ func (a *lockTrial) finish(t *testing.T, db *fixture) {
 	t.Helper()
 	err := a.s.release(a.tx)
 	requireSessionExit(t, db, a.s)
-	if err != nil || a.tx == nil || a.queries[len(a.queries)-1] != "rollback" {
-		t.Fatalf("expected explicit owner rollback, got %v SQL=%v", err, a.queries)
+	if err != nil || a.tx == nil || lastQuery(a.queries) != "rollback" {
+		t.Fatalf("expected explicit owner rollback, got %v statements=%d", err, len(a.queries))
 	}
 	requireLocks(t, db.reader, a.s.identity.PID)
 }
@@ -162,7 +194,7 @@ func TestCutoverLockOrder(t *testing.T) {
 			t.Fatalf("expected session lock before READ COMMITTED, got %v", q)
 		}
 		for i := 1; i < len(q); i += 2 {
-			if q[i] != refreshQuery || a.deadlines[i].IsZero() || a.deadlines[i+1].IsZero() ||
+			if q[i] != refreshQuery || a.deadlineAt(i).IsZero() || a.deadlineAt(i+1).IsZero() ||
 				(i > 3 && !strings.HasPrefix(q[i+1], "LOCK TABLE ONLY public.")) {
 				t.Fatalf("missing bounded refresh or ONLY at step %d: %v", i, q)
 			}
@@ -311,7 +343,7 @@ func checkLockFailures(t *testing.T, db *fixture) {
 				if err := a.s.release(a.tx); err != nil {
 					t.Fatal(err)
 				}
-				if a.tx != nil && a.queries[len(a.queries)-1] != "rollback" {
+				if a.tx != nil && lastQuery(a.queries) != "rollback" {
 					t.Fatal("missing rollback after partial acquisition")
 				}
 			}
@@ -339,12 +371,12 @@ func TestCutoverLastLock(t *testing.T) {
 		// cleared Complete before the observer saw the last wait.
 		elapsed := a.s.claim.Acquisition / 2
 		a.afterQuery = func() {
-			sql := a.queries[len(a.queries)-1]
+			sql := lastQuery(a.queries)
 			switch {
 			case strings.HasPrefix(sql, "LOCK TABLE ONLY public.run_terminal_clocks "):
-				atElapsed(b, elapsed/2)
+				a.clock.atElapsed(b, elapsed/2)
 			case strings.HasPrefix(sql, "LOCK TABLE ONLY public.receipt_cutover_observation "):
-				atElapsed(b, elapsed)
+				a.clock.atElapsed(b, elapsed)
 			}
 		}
 		_, release := peerTransaction(t, db.writer)
@@ -379,14 +411,14 @@ func TestCutoverLastLock(t *testing.T) {
 			count := len(a.queries)
 			limit := a.s.claim.Acquisition
 			if name == "late-request" {
-				atElapsed(b, limit)
+				a.clock.atElapsed(b, limit)
 			}
 			a.afterQuery = func() {
-				if a.queries[len(a.queries)-1] == upgrade {
+				if lastQuery(a.queries) == upgrade {
 					if name == "timely-upgrade" {
-						atElapsed(b, limit/2)
+						a.clock.atElapsed(b, limit/2)
 					} else {
-						atElapsed(b, limit)
+						a.clock.atElapsed(b, limit)
 					}
 				}
 			}
@@ -414,6 +446,41 @@ func TestCutoverLastLock(t *testing.T) {
 				requireSessionExit(t, db, a.s)
 			}
 			before.requireChanges(t, snapshot(t, db))
+		})
+	}
+}
+
+type cleanupLog struct {
+	failed          bool
+	logged, problem string
+}
+
+func (l *cleanupLog) Failed() bool      { return l.failed }
+func (l *cleanupLog) Log(args ...any)   { l.logged = strings.TrimSpace(fmt.Sprintln(args...)) }
+func (l *cleanupLog) Error(args ...any) { l.problem = fmt.Sprint(args...); l.failed = true }
+
+func checkTrialCleanup(t *testing.T) {
+	lost := errors.New("rollback unconfirmed")
+	for _, tc := range []struct {
+		name            string
+		failed          bool
+		err             error
+		logged, problem string
+	}{
+		{"follow-up", true, lost, "follow-up rollback after earlier failure: rollback unconfirmed", ""},
+		{"standalone", false, lost, "", "rollback unconfirmed"},
+		{"success", false, nil, "", ""},
+		{"after-failure", true, nil, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &cleanupLog{failed: tc.failed}
+			calls := 0
+			release := func() error { calls++; return tc.err }
+			cleanupSession(log, false, release)
+			cleanupSession(log, true, release)
+			if calls != 1 || log.logged != tc.logged || log.problem != tc.problem || log.failed != (tc.failed || tc.err != nil) {
+				t.Errorf("releases=%d report=%+v", calls, log)
+			}
 		})
 	}
 }

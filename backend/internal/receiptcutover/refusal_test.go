@@ -28,7 +28,7 @@ const (
 
 // Match the whole pgx trace. A premature ALTER followed by a perfect
 // rollback would be invisible even to the independent xmin snapshots.
-func refusalTrace(t *testing.T, a *driverTrial, last, recheck string) {
+func refusalTrace(t traceReporter, a *driverTrial, last, recheck string) {
 	t.Helper()
 	want := []string{sessionQuery}
 	if last != "startup" {
@@ -66,12 +66,12 @@ func refusalTrace(t *testing.T, a *driverTrial, last, recheck string) {
 		}
 	}
 	for i, q := range a.queries {
-		if i >= len(want) || q != want[i] || a.deadlines[i].IsZero() {
-			t.Fatalf("unexpected or unbounded statement %d: %.65q, expected stop at %.45q", i+1, q, last)
+		if i >= len(want) || q != want[i] || a.deadlineAt(i).IsZero() {
+			t.Fatalf("unexpected or unbounded statement %d: %.65q, expected stop at %.45q, %s", i+1, q, last, a.completed.Load())
 		}
 	}
 	if len(a.queries) != len(want) {
-		t.Fatalf("stopped after %d statements, want %d through %.45q", len(a.queries), len(want), last)
+		t.Fatalf("stopped after %d statements, want %d through %.45q, %s", len(a.queries), len(want), last, a.completed.Load())
 	}
 }
 
@@ -87,8 +87,8 @@ func requireDenied(t *testing.T, a *driverTrial, r result, err error, problem st
 	t.Helper()
 	if a.auth.claims.Load() != claims || a.auth.grants.Load() != grants || a.auth.reads.Load() != 0 ||
 		a.b != nil || a.dials.Load() != 0 || len(a.queries) != 0 || r != (result{Outcome: refused}) {
-		t.Fatalf("claim boundary crossed: claims=%d grants=%d reads=%d dials=%d SQL=%d outcome=%s",
-			a.auth.claims.Load(), a.auth.grants.Load(), a.auth.reads.Load(), a.dials.Load(), len(a.queries), r.Outcome)
+		t.Fatalf("claim boundary crossed: claims=%d grants=%d reads=%d dials=%d SQL=%d, %s",
+			a.auth.claims.Load(), a.auth.grants.Load(), a.auth.reads.Load(), a.dials.Load(), len(a.queries), a.completed.Load())
 	}
 	requireOutcome(t, r, err, refused, "claim: "+problem)
 }
@@ -122,7 +122,7 @@ func checkRefusal(t *testing.T, db *fixture, a *driverTrial, problem, last strin
 		reads = 1
 	}
 	if a.auth.reads.Load() != reads {
-		t.Fatalf("authority rechecks=%d, want %d", a.auth.reads.Load(), reads)
+		t.Fatalf("authority rechecks=%d, want %d, %s", a.auth.reads.Load(), reads, a.completed.Load())
 	}
 }
 
@@ -300,7 +300,7 @@ func refusalProofs(t *testing.T, db *fixture) {
 			before := snapshot(t, db)
 			r, err := a.run(t.Context())
 			refusalTrace(t, a, sessionQuery, sessionQuery)
-			requireSessionExit(t, db, &ownerSession{budget: a.b, identity: a.id})
+			requireSessionExit(t, db, a.exitSession(t))
 			requireLocks(t, db.reader, a.id.PID)
 			before.requireChanges(t, snapshot(t, db))
 			requireOutcome(t, r, err, aborted, "preflight: authority recheck failed")
@@ -849,7 +849,7 @@ func raceAttempt(t *testing.T) {
 	}
 	requireDenied(t, lose.a, lose.r, lose.err, "authority claim failed", 1, 0)
 	if !win.reserved {
-		t.Fatal("dial before durable exclusive consumption")
+		t.Fatalf("dial before durable exclusive consumption: %s", win.a.completed.Load())
 	}
 	requireOutcome(t, win.r, win.err, committed, "")
 	requirePublication(t, db, win.a, win.r, lower, before)

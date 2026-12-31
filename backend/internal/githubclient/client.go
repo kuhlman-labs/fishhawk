@@ -2506,8 +2506,13 @@ func (c *Client) ComparePatch(ctx context.Context, scope forge.CredentialScope,
 	result.CommitsTruncated = body.TotalCommits > len(body.Commits)
 
 	var patch strings.Builder
+	// GitHub can omit oversized hunks while still listing every file.
+	result.FilesComplete = body.Files != nil && len(body.Files) < compareFilesCap
 	result.Files = make([]ComparePatchFile, 0, len(body.Files))
 	for _, f := range body.Files {
+		if strings.TrimSpace(f.Filename) == "" {
+			result.FilesComplete = false
+		}
 		result.Files = append(result.Files, ComparePatchFile{
 			Path:         f.Filename,
 			Status:       f.Status,

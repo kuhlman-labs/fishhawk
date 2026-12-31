@@ -1636,3 +1636,32 @@ func TestRerunReview_DocsOnlySkipThenRerunStartsRound(t *testing.T) {
 		t.Errorf("response = %+v, want a conflict_resolution round", resp)
 	}
 }
+
+func TestRerunReview_ParentScope(t *testing.T) {
+	for _, name := range []string{"resolved", "original_head_unknown"} {
+		t.Run(name, func(t *testing.T) {
+			f, g, row := parentScopeFixture(t, []string{"fresh.go"}, []string{"missing.go"})
+			g.spans[scopeNet] = scopeCompare("fresh.go")
+			pl := recordedScopeRound()
+			reason := ""
+			if name == "original_head_unknown" {
+				pl.ReviewedHead.Status, pl.ReviewedHead.UnknownReason, pl.ReviewedHead.SHA = "head_unknown", "compare_commits_truncated", ""
+				reason = "parent_round_unresolved"
+			}
+			f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+			f.appendRow(&f.impl.ID, "implement_review_started", pl)
+			seq := int64(len(f.au.appended))
+			f.appendRow(&f.impl.ID, "implement_review_failed", planreview.ReviewFailedPayload{Reason: "provider quota exhausted", Authority: planreview.AuthorityAdvisory})
+			rec := postRerun(t, f.s, f.parent.ID.String(), rerunOperator())
+			if rec.Code != http.StatusOK {
+				t.Fatalf("rerun %d %s", rec.Code, rec.Body)
+			}
+			text, rh := checkParentScope(t, f, fanInHead, reason, nil, []string{"missing.go"})
+			starts, _ := startedAfter(t, f.au, f.parent.ID, "implement_review_started", seq)
+			if len(starts) != 1 || starts[0].RerunOf != seq || starts[0].RedispatchOf != 0 || rh.Status != pl.ReviewedHead.Status || rh.SHA != pl.ReviewedHead.SHA || rh.UnknownReason != pl.ReviewedHead.UnknownReason || strings.Join(rh.Files, ",") != "fresh.go" || !strings.Contains(text, "hunk-fresh.go") {
+				t.Errorf("lineage or proof lost: %+v %+v", starts, rh)
+			}
+			g.checkReads(t, scopeNet)
+		})
+	}
+}

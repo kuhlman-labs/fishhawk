@@ -463,3 +463,117 @@ func TestResolveEscalations_ReviewersOnlyFiringAuditsWithoutRaise(t *testing.T) 
 		}
 	}
 }
+
+func TestImplementReview_EscalationPersona_ParentSlice(t *testing.T) {
+	for _, name := range strings.Fields("net_only earlier_fixup_only static_only static_only_complete static_and_escalated plan_only child_list_error net_compare_error complete_net_without_old_path partial_only partial_empty_pass partial_rename_source partial_copy_source partial_error partial_mismatch partial_no_stage no_match no_reviewer_escalation duplicate_sources") {
+		t.Run(name, func(t *testing.T) {
+			grants := []string{"supplemental-grant.go"}
+			f, g, row := parentScopeFixture(t, []string{"supplemental-plan.go"}, grants)
+			opts := drSpecOpts("")
+			staticOnly := name == "static_only" || name == "static_only_complete"
+			neither := name == "no_reviewer_escalation" || name == "plan_only"
+			if staticOnly || name == "static_and_escalated" {
+				opts.attachOn = "implement"
+			} else if name == "plan_only" {
+				opts.attachOn = "plan"
+			}
+			if !staticOnly && !neither {
+				opts.escalatePaths = []string{"backend/internal/audit/**"}
+			}
+			specBytes := personaSpec(opts)
+			persona := approvingFake()
+			s, _, r, _, docs := personaImplRun(t, specBytes, f.reviewer, persona, "codex/"+personaAgentModel)
+			seedDecisionRecord(t, docs)
+			f.parent.WorkflowSpec, f.parent.DocumentBaseCommit = specBytes, r.DocumentBaseCommit
+			f.s.cfg.PlanReviewers, f.s.cfg.DocumentResolver = s.cfg.PlanReviewers, s.cfg.DocumentResolver
+			f.appendRow(nil, lineageIntegrationLedgerCategory, row)
+			const old = "integrated..." + fanInHead
+			if name != "partial_no_stage" {
+				f.appendRow(&f.impl.ID, "fixup_pushed", map[string]string{"base_sha": "integrated", "head_sha": repairPriorHead})
+				f.recordFirstRepairPush()
+			}
+			g.spans[old] = scopeCompare("earlier.go")
+			sensitive := scopeCompare(drChangePath, "supplemental-plan.go", grants[0])
+			switch name {
+			case "net_only":
+				g.spans[scopeNet] = scopeCompare(drChangePath)
+			case "duplicate_sources":
+				g.spans[scopeNet], g.spans[old] = scopeCompare(drChangePath), sensitive
+			case "no_match":
+			case "earlier_fixup_only", "static_only", "static_only_complete", "static_and_escalated", "no_reviewer_escalation", "plan_only", "child_list_error", "net_compare_error", "complete_net_without_old_path":
+				g.spans[old] = sensitive
+				switch name {
+				case "child_list_error":
+					f.s.cfg.RunRepo = scopeChildFault{f.rr, false}
+				case "net_compare_error":
+					g.failed = scopeNet
+				case "complete_net_without_old_path", "static_only_complete":
+				default:
+					g.spans[scopeNet].FilesComplete = false
+				}
+			default:
+				g.spans[scopeNet] = sensitive
+				switch name {
+				case "partial_error":
+					g.failed = scopeNet
+				case "partial_mismatch":
+					sensitive.HeadSHA = "other"
+				default:
+					sensitive.FilesComplete = false
+					sensitive.Truncated = true
+					if name == "partial_empty_pass" {
+						// Only supplemental paths can trigger via_diff_only.
+						g.spans[scopeDelta] = scopeCompare()
+					}
+					if name == "partial_rename_source" || name == "partial_copy_source" {
+						file := &sensitive.Files[0]
+						file.Path, file.Status, file.PreviousPath = "dest.go", "renamed", drChangePath
+						if name == "partial_copy_source" {
+							file.Status = "copied"
+						}
+					}
+				}
+			}
+			ctx := withReviewRoundSource(t.Context(), reviewRoundSource{Origin: reviewRoundOriginFixupPush, BaseSHA: repairPriorHead})
+			f.s.runImplementReviews(ctx, f.parent.ID, f.impl.ID, consolidatedReviewDiff(g.spans[scopeDelta]), nil, fanInHead, nil)
+			f.s.waitBackgroundReviews()
+			calls := reviewerCalls(persona)
+			attached := decodePersonaAttached(t, f.au)
+			started := decodeStarted(t, f.au, "implement_review_started")
+			reads := []string{scopeNet, old}
+			if name == "child_list_error" {
+				reads = reads[1:]
+			}
+			if neither || name == "partial_no_stage" {
+				reads = reads[:1]
+			}
+			g.checkReads(t, reads...)
+			if name == "no_match" || neither {
+				if len(calls) != 0 || len(attached) != 0 || started.ConfiguredAgents != 1 || len(started.Personas) != 0 {
+					t.Errorf("unexpected persona calls=%d attachments=%v start=%+v", len(calls), attached, started)
+				}
+				return
+			}
+			attachmentOK := len(attached) == 1 && len(attached[0].Attachments) == 1 && attached[0].Attachments[0].ViaDiffOnly && attached[0].Attachments[0].Persona == personaTestName
+			if staticOnly {
+				attachmentOK = len(attached) == 0
+			}
+			if len(calls) != 1 || !attachmentOK || started.ConfiguredAgents != 2 || !slices.Equal(started.Personas, []string{personaTestName}) {
+				t.Errorf("persona calls=%d attachments=%v configured=%d names=%v%s", len(calls), attached, started.ConfiguredAgents, started.Personas, scopeDocHint)
+			}
+			if len(calls) == 1 && !strings.Contains(calls[0], drAuditBody) {
+				t.Error("sensitive path lost governing decision record ADR-101" + scopeDocHint)
+			}
+			reason := "cumulative_compare_truncated"
+			switch name {
+			case "net_only", "duplicate_sources", "complete_net_without_old_path", "static_only_complete":
+				reason = ""
+			case "child_list_error":
+				reason = "parentage_unavailable"
+			case "net_compare_error", "partial_error", "partial_mismatch":
+				reason = "cumulative_compare_failed"
+			}
+			checkParentScope(t, f, fanInHead, reason, []string{"supplemental-plan.go"}, grants)
+		})
+	}
+}

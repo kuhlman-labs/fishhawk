@@ -267,7 +267,7 @@ func TestObserverIndependence(t *testing.T) {
 			select {
 			case <-trace.inserted:
 			case <-call.done:
-				t.Fatalf("owner stopped before INSERT: %v", call.err)
+				t.Fatalf("owner stopped before INSERT: %s", a.completed.Load())
 			case <-time.After(cutoverWindow()):
 				t.Fatal("driver waited for observer before INSERT")
 			}
@@ -308,11 +308,11 @@ func TestObserverIndependence(t *testing.T) {
 				want = obs.publishedStatus()
 			}
 			a.checkExit(t, db, r, true, 1, 0)
-			last := a.deadlines[len(a.deadlines)-1]
+			first, last := a.deadlineAt(0), a.deadlineAt(len(a.deadlines)-1)
 			if a.owner.reader == obs.proof.reader || a.b.transport == obs.o.session.transport ||
 				a.b.failure != nil || !a.b.stopped || a.b.total != a.want.Total || a.b.acquisition != a.want.Acquisition ||
-				a.deadlines[0].After(r.Acquisition.Started.Add(a.want.Acquisition)) ||
-				!last.After(a.deadlines[0]) || last.After(r.Acquisition.Started.Add(a.want.Total)) || obs.probe.dials.Load() != 1 {
+				first.IsZero() || first.After(r.Acquisition.Started.Add(a.want.Acquisition)) ||
+				!last.After(first) || last.After(r.Acquisition.Started.Add(a.want.Total)) || obs.probe.dials.Load() != 1 {
 				t.Fatalf("shared verifier reader=%t shared socket=%t watchdog=%v stopped=%t observer dials=%d",
 					a.owner.reader == obs.proof.reader, a.b.transport == obs.o.session.transport, a.b.failure, a.b.stopped, obs.probe.dials.Load())
 			}

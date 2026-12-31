@@ -315,7 +315,7 @@ type allowedSpawnSite struct {
 var agentSpawnSiteAllowlist = map[string]allowedSpawnSite{
 	"cmd/fishhawk-runner/agentbin.go:probeVersionCmd": {1, "agent binary `--version` probe: no session, no shell tool, nothing to mark"},
 	"cmd/fishhawk-runner/main.go:execBoundedHostArgv": {1, "verify-gate argv under the sanitized gate env"},
-	"internal/gitops/gitenv.go:NewCommand":            {2, "Git command factory and non-spawning error command for invalid configuration"},
+	"internal/gitops/gitenv.go:NewCommand":            {3, "Git command factory and non-spawning error commands for invalid configuration"},
 	"internal/netsandbox/netsandbox.go:probeExec":     {1, "sandbox-exec availability probe"},
 	"internal/gateiso/sandbox.go:sandboxProbeExec":    {1, "gate-isolation sandbox availability probe"},
 	"internal/gateiso/runtime.go:DefaultProbes":       {1, "container runtime probe"},

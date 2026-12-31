@@ -798,3 +798,25 @@ func TestProvisionAcceptanceTree_RebasedHead_ExcludesRetiredScenarios(t *testing
 		t.Errorf("RetiredExcluded at the seed S = %d, want 0 (the un-advanced tree lacks B's retirement)", got)
 	}
 }
+
+// A credential helper still runs on this fetch and sees the runner's header.
+func TestProvisionAcceptanceTree_HidesFetchCredential(t *testing.T) {
+	redirectAcceptanceTreeDir(t)
+	const token = "synthetic-token-value"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="x"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	repo, _, _ := verifiedTreeRepo(t)
+	tgit(t, repo, "remote", "set-url", "origin", srv.URL)
+	tgit(t, repo, "config", "credential.helper", "!echo helper-ran >&2; git config --get-all http."+srv.URL+"/.extraheader >&2; :")
+	var log strings.Builder
+	provisionAcceptanceTree(t.Context(), repo, "0123456789abcdef0123456789abcdef01234567", "run1", "stage1", func() []string {
+		return gitops.AuthEnvForRemote(t.Context(), repo, gitops.DefaultRemote, token)
+	}, &log)()
+	b64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	if got := log.String(); !strings.Contains(got, "helper-ran") || !strings.Contains(got, "[REDACTED:push-credential]") || strings.Contains(got, b64) {
+		t.Fatal("fetch log lacks the helper's output or the redaction, or shows the credential")
+	}
+}

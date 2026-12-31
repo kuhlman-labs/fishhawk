@@ -1581,6 +1581,16 @@ func implementReviewShapeOf(run *Run, impl *Stage) implementReviewRoundShape {
 	return implementReviewShapeUnknown
 }
 
+// A suggested dispatch can run under a different launcher. Only the
+// server's entitlement verdict is known at this point.
+func specDispatchAdvice(run *Run, acceptance Stage) string {
+	code := ""
+	if acceptance.AcceptanceProvisionEntitlement != "enabled" {
+		code = specProvisionNotEnabled
+	}
+	return specProvisionRemedy(code, run.Repo)
+}
+
 // implementReviewNotStartedNextActions is the implement_review_not_started arm
 // (#5298): the workflow declares implement agent reviewers
 // (review_agents_configured > 0) but no round is recorded for the implement
@@ -1595,7 +1605,7 @@ func implementReviewShapeOf(run *Run, impl *Stage) implementReviewRoundShape {
 // fishhawk_rerun_review, never an acceptance dispatch: a missed decomposed
 // parent must not be steered to acceptance with no consolidated review, and on
 // any other run the verb refuses write-free.
-func implementReviewNotStartedNextActions(run *Run, shape implementReviewRoundShape) *NextActions {
+func implementReviewNotStartedNextActions(run *Run, shape implementReviewRoundShape, acceptance Stage) *NextActions {
 	const hold = "the workflow declares implement agent reviewers but no review round is recorded for the implement stage's current head; acceptance dispatches once the round starts and settles"
 	if shape == implementReviewShapeNotDecomposed && run.RunnerKind == "github_actions" {
 		return &NextActions{State: "implement_review_not_started", Actions: []SuggestedAction{
@@ -1616,13 +1626,19 @@ func implementReviewNotStartedNextActions(run *Run, shape implementReviewRoundSh
 			Reason:       "starts a decomposed parent's first consolidated implement review round (#4282); acceptance then dispatches once that round settles",
 		})
 	case implementReviewShapeNotDecomposed:
-		actions = append(actions, SuggestedAction{
+		dispatch := SuggestedAction{
 			Action:       "fishhawk_dispatch_stage",
 			Params:       map[string]string{"run_id": run.ID, "stage": "acceptance"},
 			Precondition: "the implement review round was never recorded for the implement stage's current head (no implement_review_started row: the plan failed to load or the review prompt build failed at trace time), so no round will start on its own and fishhawk_rerun_review refuses no_review_round. Read the run status first and accept that acceptance then runs with no implement agent review",
 			Consumes:     consumesNone,
 			Reason:       "dispatches the held acceptance stage by hand; the host dispatcher keeps holding it while the round is missing. Pass auto_preview=true only when the acceptance stage declares a registered target.provisioner or FISHHAWK_ACCEPTANCE_PREVIEW_CMD is set on this host: otherwise auto_preview refuses preview_unconfigured (declare target: {provisioner: none} for an externally managed target), and the host dispatcher refuses an undeclared stage the same way",
-		})
+		}
+		if isSpecProvisionStage(acceptance) {
+			remedy := specDispatchAdvice(run, acceptance)
+			dispatch.Precondition += ". " + remedy
+			dispatch.Reason = "Dispatch the held acceptance stage by hand only after checking the missing implement review. " + remedy
+		}
+		actions = append(actions, dispatch)
 	default:
 		actions = append(actions, SuggestedAction{
 			Action:       "fishhawk_rerun_review",
@@ -1704,7 +1720,7 @@ func implementStageNextActions(run *Run, impl, review, acceptance *Stage, implem
 		// and fishhawk_drive_run hold acceptance (implement_review_not_started).
 		// Name that hold rather than offering an acceptance dispatch they refuse.
 		if implementReviewStatus != nil && implementReviewStatus.Status == "none" && implementReviewExpected(impl) && acceptance != nil && (acceptance.State == "pending" || acceptance.State == "awaiting_host_dispatch") {
-			return implementReviewNotStartedNextActions(run, implementReviewShapeOf(run, impl))
+			return implementReviewNotStartedNextActions(run, implementReviewShapeOf(run, impl), *acceptance)
 		}
 		if hint != nil {
 			// #3116: recommending fishhawk_fixup_stage is only legal while the
@@ -2528,7 +2544,7 @@ func dispatchOrPollActions(run *Run, stageType string, stage *Stage) []Suggested
 		// opt-in. The acceptance stage files no scope amendments, but the
 		// long-run + free-session rationale is the same one that makes dispatch
 		// the implement default (#1247).
-		return []SuggestedAction{
+		actions := []SuggestedAction{
 			{
 				Action:       "fishhawk_dispatch_stage",
 				Params:       map[string]string{"run_id": run.ID, "stage": "acceptance"},
@@ -2544,6 +2560,12 @@ func dispatchOrPollActions(run *Run, stageType string, stage *Stage) []Suggested
 				Reason:       "blocks to terminal and returns the full events list in one call — choose this only when you do not need the session free while acceptance runs",
 			},
 		}
+		if stage != nil && isSpecProvisionStage(*stage) {
+			remedy := specDispatchAdvice(run, *stage)
+			actions[0].Precondition = "The implement review is settled and the checkout is clean. " + remedy
+			actions[1].Precondition = "Choose this to block until acceptance settles. " + actions[0].Precondition
+		}
+		return actions
 	}
 	reason := fmt.Sprintf("the %s stage is waiting for the operator host to dispatch it (runner_kind local)", stageType)
 	precondition := "the run's runner_kind is local and the stage has not started"

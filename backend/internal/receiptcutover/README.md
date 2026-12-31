@@ -235,7 +235,17 @@ Only `drift` uses the [three workers](refusal_parallel_test.go). Run the
 serial cases through cleanup first. Each drift needs its own clone and
 committed defect so the separate ADR-179 owner session sees what the
 writer witnessed. Review SQL, witness, indirect reads and cleanup before
-admitting a new name. Unknown cases stay serial.
+admitting or changing a case. Unknown cases stay serial.
+
+`TestCutoverRefusalSchedule/inventory` checks dispatch completeness, name
+multiplicities and the serial set. It scans pooled SQL for explicit role,
+user, group, membership, ownership, default-privilege, GRANT and REVOKE
+statements only. Dropping and recreating a routine can change its access
+list without any such keyword, so review those cases manually. The
+`/serial` test checks ordering and exclusion through cleanup, and `/bound`
+checks the three-worker limit. The live counter must see every child
+selected by `-run` and finish with zero active cases. A filter can select
+no drifts.
 
 | Cases | Writes and reads | Schedule |
 | --- | --- | --- |
@@ -270,6 +280,25 @@ All three pooled families share these isolation checks.
 All other suites stay outside this pool, including `waitForLock` and
 observer PID probes, timed waits, migration latches, `TestCutoverOneConnection`
 environment changes and the `TestCutoverBoundary` directory change.
+
+## Timeout isolation
+
+`TestCutoverTimeouts` overlaps at most four blocking subtests through
+cleanup and joins them all. Only selected children create fixtures. Each
+owns a clone, sessions, temporary ledger, clone-derived migration key and
+its own writer, blockers and observer as needed. Witnesses use the clone
+and backend PID, with backend start for identity checks. No child changes
+roles, membership, environment, working directory or package state.
+Late COMMIT, stalled clients and migrations run separately.
+
+Use the old name on a base older than this change.
+
+| Old filter | Current filter |
+| --- | --- |
+| `TestCutoverAcquisitionTimeout/deadline` | `TestCutoverTimeouts/acquisition/deadline` |
+| `TestCutoverAcquisitionTimeout/tighter-lock-timeout` | `TestCutoverTimeouts/acquisition/tighter-lock-timeout` |
+| `TestCutoverTotalTimeout` | `TestCutoverTimeouts/total` |
+| `TestCutoverPastAcquisition` | `TestCutoverTimeouts/past-acquisition` |
 
 ## Integrated verification
 
@@ -332,7 +361,7 @@ verbose evidence checks on the integrated tree.
 ```sh
 FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -timeout 20m -covermode=atomic -cover ./backend/internal/receiptcutover/
 FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^TestServe_ReceiptCutoverInert$' ./backend/cmd/fishhawkd/
-FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^Test(ObserverSession|ObserverTime|CutoverAtomic|CutoverLateCommit|CutoverTotalTimeout|CutoverReceiptKeyOccupancy)$' ./backend/internal/receiptcutover/
+FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^Test(ObserverSession|ObserverTime|CutoverAtomic|CutoverLateCommit|CutoverReceiptKeyOccupancy)$|^TestCutoverTimeouts$/^total$' ./backend/internal/receiptcutover/
 FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^Test(PG16PrincipalProfile|ReceiptKey.*|MigrateDown_ReceiptKeyOccupancyReversal)$' ./backend/internal/postgres/
 ```
 
@@ -352,7 +381,8 @@ For the latch require first upper < total (3 or 15 s) ≤ confirming lower
 row and XID. Log the interval count and accumulated positive monotonic
 minus wall differences through the confirming stamp. Confirm by twice
 the original total, join COMMIT by three times and finish by four times.
-The stalled INSERT case must return unknown without publication.
+The stalled INSERT in `TestCutoverTimeouts/total` must return unknown
+without publication.
 
 Check both packages appear in `backend-rest` and report actual job headroom
 against 30 minutes. The package target is four minutes within the 20-minute
@@ -364,6 +394,12 @@ atomic coverage.
 | 2026-12-28 Docker bootstrap | `e5d031ef` | — | 1 | 192.793 s | — | — | 0.46 s |
 | 2026-12-28 Docker bootstrap | `225e5452` | — | 5 | 269.595 s | — | — | 0.38 s |
 | 2026-12-30 bootstrap, one observation on a host with Docker | `eb298927` → same base + Go digest `d5f98aafc89d` | 143 | 5 | 315.627 → 263.524 s | 99.8% → 99.8% | −52.103 s | Unmeasured on both |
+| 2026-12-31 Docker bootstrap, one observation | `4e4f0d2e617a` → same base + Go digest `ecbf45b75482` | 144 | 5 | Carried over from before this build, 239.346 and 245.309 s (neither measured alongside candidate) → 303.595 s | 99.8% both → 99.8% | +64.249 s vs first, +58.286 s vs nearest | Unmeasured |
+
+The December 31 runs used PostgreSQL 16.16, Go 1.27.4 and
+`GOFLAGS=-trimpath` on the same host with varying load. The candidate
+exceeded 240 s by **63.595 s**. The goal stays open on #6578. One
+observation cannot establish a stable margin.
 
 In the December 30 pair, separate scale-5 JSON runs measured
 `TestCutoverRefusals/drift` at **97.21 → 34.16 s** (−63.05 s) and
@@ -384,15 +420,16 @@ without raising timeouts or dropping a profile.
 
 At scale 5 use verbose top-level test times with race and atomic coverage.
 Sum all new `TestObserver*` times and positive growth of each extended
-test over the base. Count each test once, excluding nested rows. Include
-the startup rejection witness in `TestCutoverOutcome`. The limit is
+test over the base. Count each test once. For the total trial count only
+`TestCutoverTimeouts/total`, excluding its parent. Otherwise exclude nested
+rows. Include the startup rejection witness in `TestCutoverOutcome`. The limit is
 **+6.00 s**. Keep whole-package observations separate. Reuse existing
 writer waits and add only 100 ms (500 ms at scale 5) past the latch
 deadline to cover clock error. Three short trials exercise independence
 under a blocked reply, cancellation and a read error.
 
 ```sh
-FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -covermode=atomic -cover -run '^Test(Observer.*|Cutover(Atomic|Abort|LostReply|LateCommit|TotalTimeout|Boundary|Outcome))$' ./backend/internal/receiptcutover/
+FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -covermode=atomic -cover -run '^Test(Observer.*|Cutover(Atomic|Abort|LostReply|LateCommit|Boundary|Outcome))$|^TestCutoverTimeouts$/^total$' ./backend/internal/receiptcutover/
 ```
 
 | Date and profile | Base → candidate | New tests | Extended test growth | Added |

@@ -57,8 +57,8 @@ func probeSigner(parent context.Context, cfg config, budget time.Duration) signe
 		var tree string
 		tree, err = git(gitops.Ordinary, "mktree") // nil stdin reads EOF
 		if err == nil {
-			// Parentless, unreachable, and hook-free. Leave format, key and
-			// program selection entirely to Git.
+			// Parentless, unreachable, and hook-free. Git selects the format
+			// and key. NewCommand pins the operator's program.
 			_, err = git(gitops.SignerProbe, "commit-tree", "-S", "-m", "Fishhawk signer availability check", tree)
 		}
 	} else if err == nil && enabled == "false" {

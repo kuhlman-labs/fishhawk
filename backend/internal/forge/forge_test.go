@@ -138,6 +138,24 @@ func TestRepoRef_StringIgnoresIDAndHost(t *testing.T) {
 	}
 }
 
+func TestComparePatchResult_FilesComplete(t *testing.T) {
+	var result forge.ComparePatchResult
+	if result.FilesComplete {
+		t.Fatal("zero-value comparison must leave file coverage unknown")
+	}
+	result = assignIdentical[forge.ComparePatchResult](t, githubclient.ComparePatchResult{FilesComplete: true})
+	if !result.FilesComplete {
+		t.Fatal("GitHub alias lost FilesComplete")
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "FilesComplete") {
+		t.Errorf("internal FilesComplete leaked into JSON: %s", data)
+	}
+}
+
 // TestMovedTypesAreIdenticalAcrossSpellings pins the alias posture at
 // the type level: an alias is the SAME type, so a value built under one
 // spelling must be assignable to a variable of the other with no

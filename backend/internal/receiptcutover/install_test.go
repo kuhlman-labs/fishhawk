@@ -42,10 +42,10 @@ func TestCutoverInstall(t *testing.T) {
 	lower := value[time.Time](t, db.reader, "SELECT clock_timestamp()")
 	offset := len(a.queries)
 	start := time.Now()
-	err = checked.install()
+	err = a.recordInstall(checked.install())
 	t.Logf("checked installation=%s", time.Since(start))
 	s.identity = id
-	requireInstallTrace(t, &a.sessionProbe, offset, installedQuery)
+	requireInstallTrace(t, &a.sessionProbe, offset, installedQuery, a.installation)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,26 +94,38 @@ func TestCutoverInstall(t *testing.T) {
 	crossReadRun(t, db, run)
 }
 
+func (a *lockTrial) recordInstall(err error) error {
+	status := outcome("install-succeeded")
+	if err != nil {
+		status = "install-failed"
+	}
+	a.installation = &trialCompletion{status, err, a.clock.diagnostic(a.s.budget)}
+	return err
+}
+
 // Every operation, including the last read, needs a bounded refresh.
 // Check the exact prefix on failure, even when all writes rolled back.
-func requireInstallTrace(t *testing.T, a *sessionProbe, offset int, last string) {
+func requireInstallTrace(t traceReporter, a *sessionProbe, offset int, last string, installation *trialCompletion) {
 	t.Helper()
+	if offset > len(a.queries) {
+		t.Fatalf("missing installation trace at offset %d, %s", offset, installation)
+	}
 	got := a.queries[offset:]
 	for i, query := range []string{permitObservation, insertObservation, permitClocks, createTracker,
 		relationQuery, keyQuery, trackingQuery, installedQuery} {
 		j := i * 2
 		if len(got) < j+2 || got[j] != refreshQuery || got[j+1] != query ||
-			a.deadlines[offset+j].IsZero() || a.deadlines[offset+j+1].IsZero() {
-			t.Fatalf("missing or unbounded installation operation %d, saw %d statements", i+1, len(got))
+			a.deadlineAt(offset+j).IsZero() || a.deadlineAt(offset+j+1).IsZero() {
+			t.Fatalf("missing or unbounded installation operation %d, saw %d statements, %s", i+1, len(got), installation)
 		}
 		if query == last {
 			if len(got) != j+2 {
-				t.Fatalf("continued past %.30q with %.40q", last, got[j+2])
+				t.Fatalf("continued past %.30q with %.40q, %s", last, got[j+2], installation)
 			}
 			return
 		}
 	}
-	t.Fatal("unknown installation step")
+	t.Fatalf("unknown installation step, %s", installation)
 }
 
 // Wrap just this transaction. Record the request before fault injection,
@@ -195,11 +207,11 @@ func TestCutoverInstallFaults(t *testing.T) {
 			}
 			offset := len(p.queries)
 			inject(t, p, a)
-			err = checked.install()
+			err = a.recordInstall(checked.install())
 			if err == nil || err.Error() != want {
 				t.Fatalf("want %q, got %v (ready=%t, statements=%d)", want, err, err == nil, len(p.queries)-offset)
 			}
-			requireInstallTrace(t, &p.sessionProbe, offset, last)
+			requireInstallTrace(t, &p.sessionProbe, offset, last, a.installation)
 			if p.witness != nil && !p.witnessed {
 				t.Fatal("fault did not reach the completed write")
 			}
@@ -267,10 +279,10 @@ func TestCutoverInstallFaults(t *testing.T) {
 					t.Fatalf("locked reading failed or extended cutoff: %v", err)
 				}
 				offset := len(p.queries)
-				if err = checked.install(); !errors.Is(err, errServerTime) {
+				if err = a.recordInstall(checked.install()); !errors.Is(err, errServerTime) {
 					t.Fatalf("expected server time refusal at insert, got %v", err)
 				}
-				requireInstallTrace(t, &p.sessionProbe, offset, insertObservation)
+				requireInstallTrace(t, &p.sessionProbe, offset, insertObservation, a.installation)
 			} else if !errors.Is(err, errServerTime) || checked != nil || len(p.queries) != 1 || p.queries[0] != sessionQuery || f.auth.reads.Load() != 0 {
 				t.Fatalf("expected server time refusal before preflight, got %v after %d statements", err, len(p.queries))
 			}
@@ -464,8 +476,8 @@ func TestCutoverInstallFaults(t *testing.T) {
 	}
 	trial("client/expired", installedQuery, errTotal.Error(), func(_ *testing.T, _ *installProbe, a *lockTrial) {
 		a.afterQuery = func() {
-			if a.queries[len(a.queries)-1] == installedQuery {
-				atElapsed(a.s.budget, a.s.claim.Total+time.Second)
+			if lastQuery(a.queries) == installedQuery {
+				a.clock.atElapsed(a.s.budget, a.s.claim.Total+time.Second)
 			}
 		}
 	})

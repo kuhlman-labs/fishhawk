@@ -552,10 +552,12 @@ type ComparePatchResult struct {
 	// Files is every changed file the comparison reported, with its
 	// forge word-form status.
 	Files []ComparePatchFile
-	// Truncated is set when the forge capped the comparison — the file list
-	// reached the documented 300-file ceiling, or a changed file's patch
-	// body was omitted (oversized diff). The review under-reviews when
-	// this is set, so the caller surfaces it loudly rather than silently.
+	// FilesComplete is positive evidence that Files enumerates the whole
+	// change. False covers both unknown and incomplete lists. This says
+	// nothing about rename sources, commit coverage or visible patch text.
+	FilesComplete bool `json:"-"`
+	// Truncated warns of a GitHub file cap or oversized patch omission,
+	// or a GitLab compare timeout. It is independent of FilesComplete.
 	Truncated bool
 	// TruncationReason names which cap tripped, for the degradation
 	// log/audit. Empty when Truncated is false.

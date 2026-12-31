@@ -491,7 +491,7 @@ func TestMergeBase_ProviderAgnosticArgv(t *testing.T) {
 	if gotName != "git" {
 		t.Errorf("binary = %q, want %q (local git, no forge API)", gotName, "git")
 	}
-	want := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.editor=true", "-c", "sequence.editor=true", "-c", "core.pager=cat", "-c", "commit.gpgsign=false", "-c", "core.commentChar=#", "merge-base", "origin/main", "HEAD"}
+	want := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.editor=true", "-c", "sequence.editor=true", "-c", "core.pager=cat", "-c", "commit.gpgsign=false", "-c", "core.commentChar=#", "-c", "log.showSignature=false", "merge-base", "origin/main", "HEAD"}
 	if !reflect.DeepEqual(gotArgs, want) {
 		t.Errorf("argv = %v, want %v (local merge-base, not a forge compare endpoint)", gotArgs, want)
 	}

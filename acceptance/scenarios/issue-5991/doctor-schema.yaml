@@ -1,0 +1,17 @@
+id: scenario:issue-5991/doctor-schema
+statement: The fishhawk_doctor tool advertises acceptance_provisioning beside report and the seven existing rungs. The governing implement ceiling, group checks and gate advice remain under host_capacity.
+verify_hint: Inspect the localhost POST /mcp tools/list result, fishhawk_doctor description and outputSchema.properties using the discovery fixture in acceptance/scenarios/issue-5746/doctor-schema.yaml. TestDoctorHostChecksSchema and TestDoctor_SpecProvisionSchema pin this shape.
+steps: |-
+    GET /v0/dev/fixtures and POST {"scenario": "trace-upload-target"} there. From runs.target-run or the sole run take R=run_id and stage IDs by key. Set P=/v0/runs/R. POST {} to P/signing-key. Sign bytes by POSTing them to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key. Send the identical bytes with signature in X-Fishhawk-Signature. Sign {} and POST it to P/mcp-token. Use token as Bearer. POST /mcp JSON-RPC 2.0 id 1 with Content-Type application/json, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method set to method and Mcp-Name set to tool name for calls. Prefix params._meta keys protocolVersion 2026-07-28, clientCapabilities {} and clientInfo {"name":"acceptance","version":"1"} with io.modelcontextprotocol/. Read SSE data.result. Use tools/list following nextCursor in params.cursor until absent. Inspect fishhawk_doctor description and outputSchema.properties including host_capacity.  In the sanctioned read-only candidate at 85bcd905d1e55fb790a36d4b36bdf8ae414053f8 export GOPROXY=off GOFLAGS=-buildvcs=false and set D to a writable temporary directory. Run each command from the repository root and inspect its output.
+    cd backend && go test -count=1 -v -run '^(TestDoctorHostChecksSchema|TestDoctor_SpecProvisionSchema)$' ./internal/mcpserver
+    Check that Discovery places acceptance_provisioning beside report and seven existing rungs. host_capacity retains governing.implement_ceiling, group_checks and gate_container_bound.
+assertions:
+    expected: Discovery places acceptance_provisioning beside report and seven existing rungs. host_capacity retains governing.implement_ceiling, group_checks and gate_container_bound.
+    observed_at_record: HTTP 200. Doctor described acceptance_provisioning and advertised all nine properties with the three capacity fields nested correctly. TestDoctorHostChecksSchema and TestDoctor_SpecProvisionSchema passed.
+    repro_handle: cd backend && go test -count=1 -v -run '^(TestDoctorHostChecksSchema|TestDoctor_SpecProvisionSchema)$' ./internal/mcpserver
+origin:
+    issue: 5991
+    pr: 6716
+    run_id: b6fa8029-636e-430e-b676-db9571fa6dd3
+    head_sha: 85bcd905d1e55fb790a36d4b36bdf8ae414053f8
+    recorded_at: 2026-12-31T11:58:02Z
