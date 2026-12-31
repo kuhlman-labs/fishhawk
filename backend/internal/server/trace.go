@@ -51,6 +51,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spendalert"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/unpricedmodel"
 	"github.com/kuhlman-labs/fishhawk/pricing"
@@ -166,6 +167,9 @@ func (s *Server) writeTraceAccepted(w http.ResponseWriter, r *http.Request, runI
 	}
 	if s.cfg.RunRepo != nil {
 		if stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID); err == nil && stage != nil && stage.RunID == runID {
+			// The state of another attempt would tell this runner to push: recorded in the
+			// pin, so that attemptWriter answers 409 instead.
+			_ = stagepin.Check(r.Context(), stageID, stage.Attempt())
 			resp.StageState = string(stage.State)
 			resp.StageFailureKind = traceStageFailureKind(stage)
 		}
@@ -188,8 +192,13 @@ func (s *Server) writeTraceRefused(w http.ResponseWriter, r *http.Request, runID
 		StageState:       string(run.StageStateFailed),
 		StageFailureKind: traceFailureKindTraceRejected,
 	}
-	if stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID); err == nil && stage != nil && stage.RunID != runID {
-		resp.StageState, resp.StageFailureKind = "", ""
+	if stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID); err == nil && stage != nil {
+		if stage.RunID != runID {
+			resp.StageState, resp.StageFailureKind = "", ""
+		}
+		// As in writeTraceAccepted: after this answer the runner may still report a
+		// failure, which must not reach the next attempt.
+		_ = stagepin.Check(r.Context(), stageID, stage.Attempt())
 	}
 	s.writeJSON(w, r, http.StatusAccepted, resp)
 }
@@ -309,6 +318,14 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 				map[string]any{"stage_id": stageID.String(), "run_id": runID.String()})
 			return
 		}
+		// A runner that was given up for lost can still send its trace after the
+		// stage was reopened. It must not start, fail or finish the new attempt.
+		pinned, pr, ok := s.pinTraceUpload(w, r, runID, stage, variant, body)
+		if !ok {
+			return
+		}
+		defer pinned.finish()
+		w, r = pinned, pr
 	}
 
 	contentHash := sha256Hex(body)
@@ -381,8 +398,12 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 
 	// Audit: append a chained entry tying the upload to this run's
 	// prior history, with the plan hold decided under the row-lock on runs.
+	// Refused like the check above when the stage was reopened since.
 	upload, heldByPlan, err := s.appendTraceUploaded(r.Context(), runID, stageID, variant, tracePass(body, contentHash), auditFields)
 	if err != nil {
+		if planUploadOvertaken(r.Context(), stageID) {
+			s.recordRefusedTraceCost(r.Context(), runID, stageID, variant, body)
+		}
 		// Bundle is already stored; failing here would leave us
 		// with a stored bundle and no audit record. We surface
 		// 500 so the runner retries (idempotent at the storage
@@ -661,6 +682,14 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 	s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
 }
 
+// recordRefusedTraceCost counts what the runner of a refused trace has spent. The
+// money is gone whatever becomes of the trace, and the run's budget must see it.
+func (s *Server) recordRefusedTraceCost(ctx context.Context, runID, stageID uuid.UUID, variant tracestore.Variant, body []byte) {
+	if variant == tracestore.VariantRaw {
+		s.recordCost(context.WithoutCancel(ctx), runID, stageID, body)
+	}
+}
+
 // tracePass identifies the pass a bundle belongs to: the time in its manifest,
 // which the runner sets once for the raw and the redacted variant. A manifest
 // without a time is recognised by its content only, so just a repeat matches.
@@ -719,7 +748,7 @@ func (s *Server) appendTraceUploaded(ctx context.Context, runID, stageID uuid.UU
 		return json.Marshal(fields)
 	}
 	systemKind := audit.ActorKind("system")
-	p := audit.ChainAppendParams{RunID: runID, StageID: &stageID, Timestamp: time.Now().UTC(), Category: "trace_uploaded", ActorKind: &systemKind}
+	p := forCurrentAttempt(ctx, audit.ChainAppendParams{RunID: runID, StageID: &stageID, Timestamp: time.Now().UTC(), Category: "trace_uploaded", ActorKind: &systemKind})
 	if atomic, ok := s.cfg.AuditRepo.(audit.GuardedStampAppender); ok {
 		e, err := atomic.AppendChainedGuardedStamped(ctx, p, stamp)
 		return e, held, err
@@ -1158,7 +1187,11 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	// ArtifactRepo is nil (minimal config) planArtifactExists returns
 	// true so this gate is a no-op and the prior trace-driven behavior is
 	// preserved.
-	if stage.Type == run.StageTypePlan && !s.planArtifactExists(r.Context(), stageID) {
+	//
+	// Only a plan of this attempt counts: an earlier one was given up, and would
+	// open the gate, or without a gate start the next stage, before the runner has
+	// sent its own.
+	if stage.Type == run.StageTypePlan && !s.planArtifactExists(r.Context(), stage) {
 		return false
 	}
 
@@ -1221,8 +1254,7 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	if !stage.RequiresApproval {
 		terminal = run.StageStateSucceeded
 	}
-	if _, err := s.cfg.RunRepo.TransitionStage(r.Context(), stageID,
-		terminal, nil); err != nil {
+	if _, err := s.settleStage(r.Context(), stageID, terminal); err != nil {
 		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
 			"trace upload: transition to terminal failed",
 			slog.String("run_id", runID.String()),
@@ -1241,7 +1273,7 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	// next dispatch — fire the orchestrator ourselves so the next
 	// stage (typically a human-led review) gets picked up. Best-
 	// effort: a failure here logs but doesn't unwind the upload.
-	if !stage.RequiresApproval && s.cfg.Orchestrator != nil {
+	if !stage.RequiresApproval && s.cfg.Orchestrator != nil && !s.stageReopened(r.Context(), stageID) {
 		if _, err := s.cfg.Orchestrator.Advance(r.Context(), runID); err != nil {
 			s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
 				"trace upload: orchestrator advance after gateless stage failed",
@@ -1272,7 +1304,10 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 }
 
 // planArtifactExists reports whether a valid standard_v1 plan artifact
-// has been stored for the stage (#603). It mirrors the Kind == plan +
+// has been stored in the stage's current attempt (#603). A plan without an
+// attempt number is not known to be of it. A stored plan and its number never
+// change, and the caller's transition compares the attempt under the stage lock.
+// It mirrors the Kind == plan +
 // SchemaVersion == standard_v1 filter in prompt.go::tryLoadPlanForRun so
 // the trace handler's plan-stage advancement gate and the prompt builder
 // agree on what counts as a usable plan.
@@ -1283,15 +1318,15 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 // than advancing it past a human gate with no plan — because the
 // plan-upload handler is the authoritative driver of the terminal
 // transition and will advance the stage once a valid plan lands.
-func (s *Server) planArtifactExists(ctx context.Context, stageID uuid.UUID) bool {
+func (s *Server) planArtifactExists(ctx context.Context, stage *run.Stage) bool {
 	if s.cfg.ArtifactRepo == nil {
 		return true
 	}
-	arts, err := s.cfg.ArtifactRepo.ListForStage(ctx, stageID)
+	arts, err := s.cfg.ArtifactRepo.ListForStage(ctx, stage.ID)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"plan-stage gate: list artifacts failed — leaving stage in running",
-			slog.String("stage_id", stageID.String()),
+			slog.String("stage_id", stage.ID.String()),
 			slog.String("error", err.Error()),
 		)
 		return false
@@ -1301,6 +1336,9 @@ func (s *Server) planArtifactExists(ctx context.Context, stageID uuid.UUID) bool
 			continue
 		}
 		if a.SchemaVersion == nil || *a.SchemaVersion != "standard_v1" {
+			continue
+		}
+		if a.Execution == nil || *a.Execution != stage.Attempt() {
 			continue
 		}
 		return true
@@ -1397,9 +1435,7 @@ func (*Server) fixupPushGated(bundleBytes []byte) bool {
 //
 //   - The notifier isn't wired (no GitHub client / no ExternalURL).
 //   - No standard_v1 plan artifact is attached to the run yet — the
-//     runner may have transitioned the stage before posting the
-//     plan body. (Today the trace upload happens after the plan
-//     POST, but defensive against that ordering changing.)
+//     runner sends the trace before the plan body.
 //   - The notifier itself decides to skip (non-issue-triggered run,
 //     dedup hit).
 func (s *Server) notifyPlanReady(ctx context.Context, runID uuid.UUID, stage *run.Stage) {
@@ -2571,8 +2607,9 @@ func (s *Server) advanceAfterFailure(r *http.Request, runID, stageID uuid.UUID) 
 	// own recorded failure category and reason are passed through instead,
 	// which is what the stage_conflict_resolution_failed entry records.
 	//
-	// An overtaken plan upload failed nothing: the stage is in another attempt.
-	if planUploadOvertaken(r.Context(), stageID) {
+	// The stage is in another attempt: this failure decides nothing about the run
+	// any more, and Advance would start what comes after the stage.
+	if s.stageReopened(r.Context(), stageID) {
 		return
 	}
 	if s.maybeRecoverConflictResolutionFailure(r.Context(), runID, stageID,
@@ -6399,6 +6436,12 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// produces exactly one terminal entry, so the round settles at this count.
 	roundSeq, recorded := s.emitReviewStarted(ctx, runID, stageID, "implement_review_started", authority, reviewersCfg.AgentCount()+len(personaInvs), personaNames(personaInvs), headSHA, treeSHA, changeID, reviewedHead)
 	reviewDispatchMu.Unlock()
+	// The stage was reopened: a review of the earlier attempt's change is one
+	// nobody decides on (see runPlanReviews).
+	if planUploadOvertaken(ctx, stageID) {
+		treeCleanup()
+		return reviewDispatchOutcome{}
+	}
 	if recorded && roundSeq > 0 && first != nil && first.wake {
 		s.wakeFirstFanInAcceptance(context.WithoutCancel(ctx), runID, first.acceptance)
 	}
@@ -6435,7 +6478,8 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 			defer s.bgReviews.Done()
 			defer treeCleanup()
 			// Advisory: nothing reads this outcome. An interrupted round is the boot sweep's.
-			_ = s.runImplementReviewLoopOutcome(reviewCtx, runID, stageID, invocations, authority, promptText, authorModel, "", "", "", stageBudget, treeDir, roundSeq, conventionRound)
+			// Verdicts and costs stay recordable after the stage is reopened.
+			_ = s.runImplementReviewLoopOutcome(stagepin.Without(reviewCtx), runID, stageID, invocations, authority, promptText, authorModel, "", "", "", stageBudget, treeDir, roundSeq, conventionRound)
 		}()
 		return reviewDispatchOutcome{}
 	}

@@ -40,8 +40,8 @@ func runFetchedPlan(t *testing.T, fu *fakeUploader) (int, string) {
 	return code, stderr.String()
 }
 
-// The prompt request names the attempt the host started the runner for, the plan
-// the one the prompt answered with.
+// The prompt request names the attempt the host started the runner for, the trace
+// and the plan the one the prompt answered with.
 func TestRun_NamesItsAttempt(t *testing.T) {
 	t.Setenv(stageExecutionEnv, "6")
 	fu := newFakeUploader(t)
@@ -50,6 +50,9 @@ func TestRun_NamesItsAttempt(t *testing.T) {
 	}
 	if fu.gotPromptArgs.StageExecution != "6" || fu.gotPlanArgs.StageExecution != 7 {
 		t.Errorf("prompt names %q and plan %d, want 6 and 7", fu.gotPromptArgs.StageExecution, fu.gotPlanArgs.StageExecution)
+	}
+	if len(fu.gotShipCalls) != 2 || fu.gotShipCalls[0].StageExecution != 7 || fu.gotShipCalls[1].StageExecution != 7 {
+		t.Errorf("traces = %+v, want two that name attempt 7", fu.gotShipCalls)
 	}
 }
 

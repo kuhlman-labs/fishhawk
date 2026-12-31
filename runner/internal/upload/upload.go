@@ -593,6 +593,9 @@ type ShipArgs struct {
 	Variant    string // "raw" or "redacted"
 	Bundle     []byte
 	PrivateKey ed25519.PrivateKey
+	// StageExecution is the attempt the trace belongs to, from the prompt
+	// response. 0 sends no StageExecutionHeader.
+	StageExecution int
 	// Bundle stays the baseline. ChildBundle is the optional complete redacted variant.
 	ChildBundle []byte
 	ChildPR     *ChildPRDelivery
@@ -689,6 +692,9 @@ func (c *Client) ShipTrace(ctx context.Context, args ShipArgs) (*ShipResult, err
 		}
 		req.Header.Set("Content-Type", "application/gzip")
 		req.Header.Set("X-Fishhawk-Signature", sigHex)
+		if args.StageExecution > 0 {
+			req.Header.Set(StageExecutionHeader, strconv.Itoa(args.StageExecution))
+		}
 		req.Header.Set("Accept", "application/json")
 		// Set Content-Length explicitly so server-side limits engage
 		// before we stream a giant body. The server caps at 64 MiB.
@@ -727,6 +733,10 @@ func (c *Client) ShipTrace(ctx context.Context, args ShipArgs) (*ShipResult, err
 		case resp.StatusCode == http.StatusNotFound:
 			_ = resp.Body.Close()
 			return nil, ErrNotFound
+		case resp.StatusCode == http.StatusConflict:
+			err := conflictError("ship trace", resp)
+			_ = resp.Body.Close()
+			return nil, err
 		case resp.StatusCode >= 500:
 			lastErr = statusError("ship trace", resp)
 			_ = resp.Body.Close()
@@ -2214,8 +2224,8 @@ func statusError(op string, resp *http.Response) error {
 	return statusErrorFromBody(op, resp, readBriefBody(resp))
 }
 
-// StageExecutionHeader names the attempt of the stage a prompt request or a plan
-// upload belongs to. Byte-identical to the backend's stageExecutionHeader
+// StageExecutionHeader names the attempt of the stage a prompt request, a trace
+// or a plan upload belongs to. Byte-identical to the backend's stageExecutionHeader
 // (backend/internal/server/plan_execution.go), as are the two words a prompt
 // request can send instead of a number.
 const (

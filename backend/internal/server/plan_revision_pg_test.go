@@ -208,10 +208,20 @@ func (f *planRevision) state(want run.StageState) {
 
 func (f *planRevision) trace() {
 	f.t.Helper()
-	for _, variant := range []string{"raw", "redacted"} {
-		f.call(http.MethodPost, "/v0/runs/"+f.run.String()+"/trace?stage_id="+f.plan.String()+"&variant="+variant,
-			[]byte("bundle"), "bundle", http.StatusAccepted)
+	attempt := ""
+	if f.number > 0 {
+		attempt = strconv.Itoa(f.number)
 	}
+	for _, variant := range []string{"raw", "redacted"} {
+		f.traceAs(attempt, f.plan, variant, []byte("bundle"), http.StatusAccepted)
+	}
+}
+
+// traceAs sends one trace; an empty attempt names none.
+func (f *planRevision) traceAs(attempt string, stage uuid.UUID, variant string, bundle []byte, want int) string {
+	f.t.Helper()
+	return f.callAs(attempt, http.MethodPost, "/v0/runs/"+f.run.String()+"/trace?stage_id="+stage.String()+"&variant="+variant,
+		bundle, string(bundle), want)
 }
 
 func (f *planRevision) upload(body []byte, want int) string {

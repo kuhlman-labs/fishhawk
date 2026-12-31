@@ -366,6 +366,11 @@ func (f *planRevision) overtake(upload func()) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	// An upload that waits for the stage must not hold the run: whoever reopens the
+	// stage takes both, the stage first.
+	if _, err := tx.Exec(ctx, "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE NOWAIT", f.run); err != nil {
+		f.t.Fatal(err)
+	}
 	f.reopenIn(tx)
 	if err := tx.Commit(ctx); err != nil {
 		f.t.Fatal(err)
@@ -597,6 +602,79 @@ func TestPlanUpload_OvertakenRepairLeavesNoEntry(t *testing.T) {
 	if n := len(f.entries(CategoryGroomingReportRecorded)); n != 0 {
 		t.Errorf("entries = %d, want none", n)
 	}
+}
+
+// beforeAttempts makes the run's rows look the way migration 0144 leaves
+// existing ones: every stage in attempt 2, and no attempt on a stored plan.
+func (f *planRevision) beforeAttempts() {
+	f.t.Helper()
+	for _, q := range []string{"UPDATE stages SET execution = 2 WHERE run_id = $1",
+		"UPDATE artifacts SET execution = NULL WHERE stage_id IN (SELECT id FROM stages WHERE run_id = $1)"} {
+		if _, err := f.pool.Exec(f.t.Context(), q, f.run); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+// A plan that was at its gate before stages counted their attempts, with its
+// reviews done, is approved, rejected and revised as before.
+func TestPlanFromBeforeAttempts(t *testing.T) {
+	parked := func(t *testing.T) (*planRevision, string) {
+		f := newPlanRevision(t)
+		id := f.attempt(secondPlan(t))
+		f.beforeAttempts()
+		return f, id
+	}
+	approve := func(id string) string { return `{"decision":"approve","plan_artifact_id":"` + id + `"}` }
+
+	t.Run("approve", func(t *testing.T) {
+		f, id := parked(t)
+		calls := len(f.reviewer.calls)
+		f.implementsB(id, approve(id))
+		if len(f.reviewer.calls) != calls || len(f.entries("plan_review_started")) != 1 {
+			t.Errorf("reviews = %d, want the %d from before and no new round", len(f.reviewer.calls), calls)
+		}
+	})
+	t.Run("approve without a plan id", func(t *testing.T) {
+		f, id := parked(t)
+		f.implementsB(id, `{"decision":"approve"}`)
+	})
+	t.Run("reject", func(t *testing.T) {
+		f, id := parked(t)
+		f.call(http.MethodPost, "/v0/stages/"+f.plan.String()+"/approvals", nil,
+			`{"decision":"reject","comment":"not like this","plan_artifact_id":"`+id+`"}`, http.StatusOK)
+		f.state(run.StageStateFailed)
+		if st := f.stage(f.impl); st.State != run.StageStatePending {
+			t.Errorf("implement stage = %s, want pending", st.State)
+		}
+	})
+	t.Run("revise", func(t *testing.T) {
+		f, old := parked(t)
+		f.revise()
+		// The same bytes: the plan of attempt 3 is another plan, with its own review.
+		id := f.attempt(secondPlan(t))
+		if id == old || f.number != 3 || len(f.entries("plan_review_started")) != 2 {
+			t.Errorf("plan %s (before: %s) in attempt %d with %d rounds, want its own in attempt 3 and 2 rounds",
+				id, old, f.number, len(f.entries("plan_review_started")))
+		}
+		f.call(http.MethodPost, "/v0/stages/"+f.plan.String()+"/approvals", nil, approve(old), http.StatusConflict)
+		f.implementsB(id, approve(id))
+	})
+	t.Run("never started", func(t *testing.T) {
+		f := newPlanRevision(t)
+		f.beforeAttempts()
+		f.put(run.StageStatePending)
+		got := f.call(http.MethodPost, "/v0/runs/"+f.run.String()+"/stages/"+f.plan.String()+"/host-dispatch", nil, "{}", http.StatusOK)
+		if !strings.Contains(got, `"transitioned":true`) || !strings.Contains(got, `"stage_execution":2`) {
+			t.Errorf("host-dispatch = %s, want a start of attempt 2", got)
+		}
+		id := f.attempt(secondPlan(t))
+		if f.number != 2 {
+			t.Errorf("the prompt names attempt %d, want 2", f.number)
+		}
+		f.call(http.MethodPost, "/v0/stages/"+f.plan.String()+"/approvals", nil, approve(id), http.StatusOK)
+		f.state(run.StageStateSucceeded)
+	})
 }
 
 // A plan from before plans carried an attempt: its lost round belongs to the
@@ -1262,7 +1340,7 @@ func TestPlanUpload_FailedBeforeItSettles(t *testing.T) {
 }
 
 // movesBeforeSettle moves the stage between the read and the move of
-// settlePlanStage.
+// settleStage.
 type movesBeforeSettle struct {
 	run.Repository
 	move func()
@@ -1273,13 +1351,13 @@ func (m *movesBeforeSettle) TransitionStageFrom(ctx context.Context, id uuid.UUI
 	return m.Repository.(run.StageCASTransitioner).TransitionStageFrom(ctx, id, from, to, c)
 }
 
-func TestSettlePlanStage_StageMovesInBetween(t *testing.T) {
-	for state, want := range map[run.StageState]error{run.StageStateFailed: errPlanStageFailed, run.StageStateAwaitingApproval: nil} {
+func TestSettleStage_StageMovesInBetween(t *testing.T) {
+	for state, want := range map[run.StageState]error{run.StageStateFailed: errStageFailed, run.StageStateAwaitingApproval: nil} {
 		t.Run(string(state), func(t *testing.T) {
 			f := newPlanRevision(t)
 			f.put(run.StageStateRunning)
 			f.s.cfg.RunRepo = &movesBeforeSettle{f.runs, sync.OnceFunc(func() { f.put(state) })}
-			if _, err := f.s.settlePlanStage(t.Context(), f.plan, run.StageStateAwaitingApproval); !errors.Is(err, want) {
+			if _, err := f.s.settleStage(t.Context(), f.plan, run.StageStateAwaitingApproval); !errors.Is(err, want) {
 				t.Errorf("err = %v, want %v", err, want)
 			}
 			f.state(state)

@@ -9,13 +9,18 @@ import (
 	"testing"
 )
 
-// The number of the attempt goes with the prompt request and the plan upload. A
+// The number of the attempt goes with the prompt request and both uploads. A
 // refusal for the attempt is final: it is sent once and keeps the backend's text.
 func TestStageExecution_SentAndRefusedOnce(t *testing.T) {
 	priv, _ := makePlanKey(t)
 	send := map[string]func(c *Client, execution string) error{
 		"prompt": func(c *Client, execution string) error {
 			_, err := c.FetchPrompt(context.Background(), FetchPromptArgs{StageID: "s", PrivateKey: priv, StageExecution: execution})
+			return err
+		},
+		"trace": func(c *Client, execution string) error {
+			n := map[string]int{"3": 3}[execution]
+			_, err := c.ShipTrace(context.Background(), ShipArgs{RunID: "r", StageID: "s", Variant: "raw", Bundle: []byte("b"), PrivateKey: priv, StageExecution: n})
 			return err
 		},
 		"plan": func(c *Client, execution string) error {

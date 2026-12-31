@@ -15,6 +15,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 )
 
 // stageExecutionHeader carries the attempt a runner works for (run.Stage's
@@ -35,9 +36,13 @@ const (
 	stageExecutionUnknown = "unknown"
 )
 
-// CategoryPlanUploadRefused records a plan upload that was refused because of
-// the attempt it belongs to. See audit.KnownCategories for the payload.
-const CategoryPlanUploadRefused = "plan_upload_refused"
+// CategoryPlanUploadRefused and CategoryTraceUploadRefused record an upload that
+// was refused because of the attempt it belongs to. See audit.KnownCategories for
+// the payload.
+const (
+	CategoryPlanUploadRefused  = "plan_upload_refused"
+	CategoryTraceUploadRefused = "trace_upload_refused"
+)
 
 const (
 	stageAttemptRequiredCode   = "stage_attempt_required"
@@ -63,8 +68,23 @@ func parseStageExecution(v string) (int, bool) {
 // An upload that names no attempt is accepted only while the stage is in its
 // first one, where there is nothing to mistake it for.
 func (s *Server) pinPlanUpload(w http.ResponseWriter, r *http.Request, runID uuid.UUID, stage *run.Stage, body []byte) (*attemptWriter, *http.Request, bool) {
+	return s.pinUpload(w, r, stage, true, uploadRefusal{runID: runID, category: CategoryPlanUploadRefused, body: body})
+}
+
+// pinTraceUpload is pinPlanUpload for a trace. The trace of a stage that is no
+// plan stage may name no attempt, as in pinPromptFetch.
+func (s *Server) pinTraceUpload(w http.ResponseWriter, r *http.Request, runID uuid.UUID, stage *run.Stage, variant tracestore.Variant, body []byte) (*attemptWriter, *http.Request, bool) {
+	return s.pinUpload(w, r, stage, stage.Type == run.StageTypePlan,
+		uploadRefusal{runID: runID, category: CategoryTraceUploadRefused, variant: variant, body: body})
+}
+
+func (s *Server) pinUpload(w http.ResponseWriter, r *http.Request, stage *run.Stage, required bool, refusal uploadRefusal) (*attemptWriter, *http.Request, bool) {
 	current := stage.Attempt()
-	refusal := planUploadRefusal{runID: runID, stageID: stage.ID, current: current, body: body}
+	refusal.stageID, refusal.current = stage.ID, current
+	refuse := func(code, message string) {
+		s.recordRefusedTraceCost(r.Context(), refusal.runID, stage.ID, refusal.variant, refusal.body)
+		s.refuseUpload(w, r, refusal, code, message)
+	}
 	attempt := current
 	if sent := r.Header.Get(stageExecutionHeader); sent != "" {
 		n, ok := parseStageExecution(sent)
@@ -74,12 +94,12 @@ func (s *Server) pinPlanUpload(w http.ResponseWriter, r *http.Request, runID uui
 			return nil, nil, false
 		}
 		attempt, refusal.sent = n, &n
-	} else if current > 1 {
-		s.refusePlanUpload(w, r, refusal, stageAttemptRequiredCode, planUploadRequiredMessage)
+	} else if required && current > 1 {
+		refuse(stageAttemptRequiredCode, planUploadRequiredMessage)
 		return nil, nil, false
 	}
 	if attempt != current {
-		s.refusePlanUpload(w, r, refusal, stageAttemptSupersededCode, planUploadSupersededMessage)
+		refuse(stageAttemptSupersededCode, planUploadSupersededMessage)
 		return nil, nil, false
 	}
 	r = r.WithContext(stagepin.With(r.Context(), stage.ID, attempt))
@@ -94,7 +114,7 @@ type attemptWriter struct {
 	http.ResponseWriter
 	s       *Server
 	r       *http.Request
-	refusal planUploadRefusal
+	refusal uploadRefusal
 
 	wrote   bool
 	discard bool
@@ -111,7 +131,7 @@ func (w *attemptWriter) WriteHeader(status int) {
 	if by := stagepin.Superseded(w.r.Context(), w.refusal.stageID); by != nil {
 		w.discard = true
 		w.refusal.current = by.Actual
-		w.s.refusePlanUpload(w.ResponseWriter, w.r, w.refusal, stageAttemptSupersededCode, planUploadSupersededMessage)
+		w.s.refuseUpload(w.ResponseWriter, w.r, w.refusal, stageAttemptSupersededCode, planUploadSupersededMessage)
 		return
 	}
 	w.ResponseWriter.WriteHeader(status)
@@ -181,17 +201,19 @@ func (s *Server) refuseOvertakenPrompt(w http.ResponseWriter, r *http.Request, s
 	return true
 }
 
-type planUploadRefusal struct {
+type uploadRefusal struct {
 	runID, stageID uuid.UUID
-	sent           *int // nil when the upload named none
+	category       string
+	variant        tracestore.Variant // of a trace
+	sent           *int               // nil when the upload named none
 	current        int
 	body           []byte
 }
 
-// refusePlanUpload answers 409 and leaves a plan_upload_refused entry for the
-// operator. The entry identifies the upload by hash and size and never carries
-// its text. An entry that cannot be written does not undo the refusal.
-func (s *Server) refusePlanUpload(w http.ResponseWriter, r *http.Request, u planUploadRefusal, code, message string) {
+// refuseUpload answers 409 and leaves an entry of u.category for the operator.
+// The entry identifies the upload by hash and size and never carries its text. An
+// entry that cannot be written does not undo the refusal.
+func (s *Server) refuseUpload(w http.ResponseWriter, r *http.Request, u uploadRefusal, code, message string) {
 	fields := map[string]any{
 		"stage_id":        u.stageID.String(),
 		"reason":          code,
@@ -202,13 +224,16 @@ func (s *Server) refusePlanUpload(w http.ResponseWriter, r *http.Request, u plan
 		fields["sent_attempt"], details["sent_attempt"] = *u.sent, *u.sent
 	}
 	fields["content_hash"], fields["size_bytes"] = sha256Hex(u.body), len(u.body)
+	if u.variant != "" {
+		fields["variant"] = string(u.variant)
+	}
 	payload, _ := json.Marshal(fields)
 	systemKind := audit.ActorKind("system")
 	if _, err := s.cfg.AuditRepo.AppendChained(context.WithoutCancel(r.Context()), audit.ChainAppendParams{
 		RunID: u.runID, StageID: &u.stageID, Timestamp: time.Now().UTC(),
-		Category: CategoryPlanUploadRefused, ActorKind: &systemKind, Payload: payload,
+		Category: u.category, ActorKind: &systemKind, Payload: payload,
 	}); err != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "plan upload: append "+CategoryPlanUploadRefused+" entry failed; refusal stands",
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "append "+u.category+" entry failed; refusal stands",
 			slog.String("run_id", u.runID.String()), slog.String("stage_id", u.stageID.String()), slog.String("error", err.Error()))
 	}
 	s.writeError(w, r, http.StatusConflict, code, message, details)
@@ -220,16 +245,28 @@ func planUploadOvertaken(ctx context.Context, stageID uuid.UUID) bool {
 	return stagepin.Superseded(ctx, stageID) != nil
 }
 
-// errPlanStageFailed: the stage of a plan upload failed while the upload was
-// processed.
-var errPlanStageFailed = errors.New("the plan stage has failed")
+// stageReopened is planUploadOvertaken with a fresh read, for a step that writes
+// nothing to the stage itself: an answer, or advancing the run. The step is not
+// under the stage lock, so it can still be overtaken right after the read.
+func (s *Server) stageReopened(ctx context.Context, stageID uuid.UUID) bool {
+	if _, pinned := stagepin.Execution(ctx, stageID); !pinned {
+		return false
+	}
+	if stage, err := s.cfg.RunRepo.GetStage(ctx, stageID); err == nil {
+		_ = stagepin.Check(ctx, stageID, stage.Attempt()) // recorded in the pin
+	}
+	return planUploadOvertaken(ctx, stageID)
+}
 
-// settlePlanStage moves the stage to the state that ends an accepted upload, but
-// never from failed. The state machine has that edge for the recovery of a
-// fix-up (run.RestoreFixupStage), so a plain transition would undo a person's
-// rejection or a reported failure, and without an approval gate start the next
-// stage. The state is read first and compared again under the stage lock.
-func (s *Server) settlePlanStage(ctx context.Context, stageID uuid.UUID, to run.StageState) (*run.Stage, error) {
+// errStageFailed: the stage of an upload failed while the upload was processed.
+var errStageFailed = errors.New("the stage has failed")
+
+// settleStage moves the stage to the state that ends an accepted plan or trace
+// upload, but never from failed. The state machine has that edge for the recovery
+// of a fix-up (run.RestoreFixupStage), so a plain transition would undo a
+// person's rejection or a reported failure, and without an approval gate start the
+// next stage. The state is read first and compared again under the stage lock.
+func (s *Server) settleStage(ctx context.Context, stageID uuid.UUID, to run.StageState) (*run.Stage, error) {
 	for {
 		current, err := s.cfg.RunRepo.GetStage(ctx, stageID)
 		if err != nil {
@@ -239,7 +276,7 @@ func (s *Server) settlePlanStage(ctx context.Context, stageID uuid.UUID, to run.
 			return nil, err
 		}
 		if current.State == run.StageStateFailed {
-			return nil, errPlanStageFailed
+			return nil, errStageFailed
 		}
 		cas, ok := s.cfg.RunRepo.(run.StageCASTransitioner)
 		if !ok {
@@ -256,7 +293,7 @@ func (s *Server) settlePlanStage(ctx context.Context, stageID uuid.UUID, to run.
 
 // refuseUploadToFailedStage answers a plan upload whose stage has failed
 // meanwhile and reports whether it did. A failed read refuses nothing:
-// settlePlanStage decides again at the end of the upload.
+// settleStage decides again at the end of the upload.
 func (s *Server) refuseUploadToFailedStage(w http.ResponseWriter, r *http.Request, stage *run.Stage) bool {
 	current, err := s.cfg.RunRepo.GetStage(r.Context(), stage.ID)
 	if err != nil {
