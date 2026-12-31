@@ -2,13 +2,20 @@ id: scenario:issue-6656/member-help
 statement: The fishhawkd help command exits 0 and advertises member invite, list, bind and revoke.
 verify_hint: Inspect the candidate fishhawkd help exit code and stderr usage lines for all four verbs.
 steps: From the designated checkout at 9eb247a9 export GOPROXY=off GOFLAGS=-buildvcs=false W=$(mktemp -d). Run (cd backend && go build -o "$W/fishhawkd" ./cmd/fishhawkd). Run "$W/fishhawkd" help . Capture each exit status and stderr separately. Exit 0 and advertise member invite, list, bind and revoke.
+steps_carried_from: head 9eb247a95926302cdaa22c6f35d25652ca6976bd recorded_at 2026-12-31T16:38:16Z
 assertions:
-    expected: Exit 0 and advertise member invite, list, bind and revoke.
-    observed_at_record: Exit 0, all four member commands listed on stderr, stdout empty.
+    expected: Exit 0 with member invite, list, bind and revoke on stderr.
+    observed_at_record: |-
+        help exit 0, stderr Usage: fishhawkd [serve|migrate|token|account|installation|member|oauth|decision-index|precedent-tuning|approver-members|reconcile-orphan-children|sweep-stale-runs|repo|ops-probe|version] [flags]
+          member invite          Invite a forge user by verified identity or use --unbound on unsupported forges.
+          member list            List active, revoked and retired grants with IDs and revisions.
+          member bind            Enroll, rename, renew or replace a grant holder.
+          member revoke          Revoke a grant and end matching workspace browser sessions.
+          approver-members         Dry-run approvals.members: evaluate recorded approvers against a spec's members gates; exits 1 if any human would be refused (#4116).
     repro_handle: From the designated checkout at 9eb247a9 export GOPROXY=off GOFLAGS=-buildvcs=false W=$(mktemp -d). Run (cd backend && go build -o "$W/fishhawkd" ./cmd/fishhawkd). Run "$W/fishhawkd" help . Capture each exit status and stderr separately. Exit 0 and advertise member invite, list, bind and revoke.
 origin:
     issue: 6656
     pr: 6737
     run_id: c971751f-260d-49af-ba63-9bb3eabe81e5
-    head_sha: 9eb247a95926302cdaa22c6f35d25652ca6976bd
-    recorded_at: 2026-12-31T16:38:16Z
+    head_sha: 0ee6d2e8b48e7ba3c026ad0988b9014adba5dd2f
+    recorded_at: 2026-12-31T19:18:39Z
