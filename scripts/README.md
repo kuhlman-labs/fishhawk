@@ -1468,14 +1468,16 @@ The freshness check rejects obsolete inputs when each publisher runs.
 
 `scripts/ci-test-leg` is the partition behind CI's `go-test` matrix. CI used
 to run `scripts/test coverage` (every module, serially, on one 4-vCPU runner,
-~15-20 min); it now runs eight legs in parallel and a `go-coverage` job merges
+~15-20 min); it now runs ten legs in parallel and a `go-coverage` job merges
 their profiles and applies the same `--threshold 80 --exclude '/db/'` gate.
 
 | Leg | Tests |
 |---|---|
 | `backend-mcp` | `backend/internal/mcpserver` |
-| `backend-server-a` | `backend/internal/server`, `-run '^Test[A-LNO]'` |
-| `backend-server-b` | `backend/internal/server`, `-skip '^Test[A-LNO]'` |
+| `backend-server-a` | `backend/internal/server`, `-run '^Test[AN-R]'` |
+| `backend-server-b` | `backend/internal/server`, `-run '^Test[BCT-V]'` |
+| `backend-server-c` | `backend/internal/server`, `-run '^Test[D-M]'` |
+| `backend-server-d` | `backend/internal/server`, `-skip` of all these letters: every other test |
 | `backend-storage` | `backend/internal/{postgres,integration/mcp}` |
 | `backend-rest` | every other `backend` package |
 | `runner-main-a` | `runner/cmd/fishhawk-runner`, `-run '^TestRun'` |
@@ -1485,27 +1487,32 @@ their profiles and applies the same `--threshold 80 --exclude '/db/'` gate.
 **Complete by construction.** `backend-rest` and `rest` are COMPUTED from
 `go list` / `go.work` minus the fixed parts, so a new package or a new module
 lands in a leg with no edit. `-run X` / `-skip X` of one regex are exact
-complements, so the two halves of `fishhawk-runner` or `server` never drop or
+complements, so the two halves of `fishhawk-runner` never drop or
 double-run a top-level test, example or fuzz seed (package setup and any
-`TestMain` run in both); their shared blocks are merged by `check-coverage.py`
+`TestMain` run in both). `server` has four parts: three `-run ^Test[letters]`
+without a common letter, and one `-skip` of exactly those letters, which takes
+every other name, also one added later. The blocks that parts share are merged by `check-coverage.py`
 ([#3881](#merging-overlapping-profiles-3881)), so the denominator counts each
 statement once. `^TestRun` was picked from measured per-test times (~52/48).
-`^Test[A-LNO]` splits `server` ~47/53 (486 s and 541 s of package time in CI run
-51805361384, against 857 s unsplit). It was split because the single leg reached
-Go's 20m package timeout ([#5802](https://github.com/kuhlman-labs/fishhawk/issues/5802)).
+`server` was split because the single leg reached Go's 20m package timeout
+([#5802](https://github.com/kuhlman-labs/fishhawk/issues/5802)), and went from two
+legs to four when the slower half took up to 1,087 s
+([#6731](https://github.com/kuhlman-labs/fishhawk/issues/6731)). Per-test times
+measured on 2026-12-31 give each of the four 24 to 26 % of the package.
 
 **A split changes which test runs last.** Tests that leave process-global state
-behind can pass in the whole package and fail in one half. Restore it in
+behind can pass in the whole package and fail in one part. Restore it in
 `t.Cleanup`, as `restoreProviderAfter` does for the `workmgmt` provider registry.
 
 **Proven, not assumed.** `--check-partition` fails closed when a package is
 tested by no leg, a leg names a package that does not exist, a package is
-claimed twice by anything other than a `-run X`/`-skip X` pair of one regex, or
-only one half of such a pair is claimed (#5802); `go-coverage`
+claimed twice by anything other than a `-run X`/`-skip X` pair of one regex or
+a complete split by letters (#6731), a part of such a split is missing (#5802),
+or a leg has arguments other than `-v`, `-run X` and `-skip X` without a `/`; `go-coverage`
 runs it before the gate, and also fails when a leg in `--list` delivered no
 profiles (a leg added to the script but not to the YAML matrix). Each failure
 branch was reddened by mutation when the script landed, and
-`test-ci-workflows.py` keeps the split-pair mutations as a standing test.
+`test-ci-workflows.py` keeps the split mutations as a standing test.
 
 **Same environment as `scripts/test`.** The script sources `scripts/test`
 lib-only (`FISHHAWK_TEST_LIB_ONLY=1`), so every leg gets the `GIT_CONFIG_*`
@@ -1542,8 +1549,8 @@ scripts/ci-test-leg rest /tmp/profiles     # run one leg locally
 scripts/ci-test-leg --patch-coverage origin/main /tmp/profiles/*.out  # CI's patch gate
 ```
 
-Rebalancing is a one-line change to `HEAVY_BACKEND`, `SERVER_SPLIT` or
-`RUNNER_SPLIT`, plus the YAML matrix only when a leg is added or removed.
+Rebalancing is a small change to `HEAVY_BACKEND`, `RUNNER_SPLIT` or the letters in
+`SERVER_A`, `SERVER_B` and `SERVER_C`, plus the YAML matrix only when a leg is added or removed.
 
 ## Gate image: `verify --no-tests` and `--in-gate-image` (E51.17 / [#3966](https://github.com/kuhlman-labs/fishhawk/issues/3966))
 

@@ -138,13 +138,13 @@ class WorkflowContracts(unittest.TestCase):
     def test_test_matrix_matches_partition_authority(self):
         legs = subprocess.check_output([str(ROOT / "scripts/ci-test-leg"), "--list"], text=True).split()
         self.assertEqual(CI["jobs"]["go-test"]["strategy"]["matrix"]["leg"], legs)
-        self.assertIn("backend-server-a", legs)
-        self.assertIn("backend-server-b", legs)
+        for part in "abcd":
+            self.assertIn(f"backend-server-{part}", legs)
         self.assertIn("backend-mcp", legs)
 
-    def test_partition_check_requires_both_halves_of_a_split_package(self):
-        # #5802: a lone -run or -skip half would silently drop the other half's
-        # tests. Mutate a copy of the script in a small fixture workspace.
+    def test_partition_check_requires_every_part_of_a_split_package(self):
+        # #5802, #6731: a missing part would silently drop its tests, and a letter
+        # in two parts would run them twice. Mutate a copy of the script in a small fixture workspace.
         source = (ROOT / "scripts/ci-test-leg").read_text()
 
         def replace(old, new):
@@ -155,10 +155,26 @@ class WorkflowContracts(unittest.TestCase):
         runner = "runner ./cmd/fishhawk-runner is split with args"
         cases = {
             "unchanged": (source, None),
-            "server half a dropped": (replace('LEGS="backend-mcp backend-server-a ', 'LEGS="backend-mcp '), server),
-            "server half b dropped": (replace(" backend-server-b backend-storage", " backend-storage"), server),
-            "server regexes differ": (replace("|-skip $SERVER_SPLIT|", "|-skip ^TestOther|"), server),
-            "server half unfiltered": (replace("|-skip $SERVER_SPLIT|", "||"), server),
+            "server part a dropped": (replace('LEGS="backend-mcp backend-server-a ', 'LEGS="backend-mcp '), server),
+            "server part b dropped": (replace(" backend-server-b backend-server-c ", " backend-server-c "), server),
+            "server rest dropped": (replace(" backend-server-d backend-storage", " backend-storage"), server),
+            "server letter in two parts": (replace("SERVER_B='BCT-V'", "SERVER_B='ABCT-V'"), server),
+            "server letter skipped but not run": (replace("|-skip ^Test[$SERVER_A", "|-skip ^Test[X$SERVER_A"), server),
+            "server letter run but not skipped": (replace("$SERVER_A$SERVER_B$SERVER_C]", "$SERVER_A$SERVER_B]"), server),
+            "server regex of another form": (replace("|-run ^Test[$SERVER_A]|", "|-run ^Test[$SERVER_A]x|"), server),
+            "server semicolon after the rest": (replace("$SERVER_A$SERVER_B$SERVER_C]|", "$SERVER_A$SERVER_B$SERVER_C];|"), server),
+            "server falling range": (replace("SERVER_C='D-M'", "SERVER_C='M-D'"), server),
+            "server lowercase letter": (replace("SERVER_B='BCT-V'", "SERVER_B='BCT-Va'"), server),
+            "server negated class": (replace("SERVER_A='AN-R'", "SERVER_A='^AN-R'"), server),
+            "server rest twice": (replace(" backend-server-d backend-storage", " backend-server-d backend-server-d backend-storage"), server),
+            "server other prefix": (replace("-run ^Test[$SERVER_A]", "-run ^Tes[$SERVER_A]"), server),
+            "another spelling of a filter": (replace('"backend||./internal/mcpserver"', '"backend|-test.run=^TestX|./internal/mcpserver"'),
+                                             "backend ./internal/mcpserver has args [-test.run=^TestX]"),
+            "a second filter behind a tab": (source.replace("$RUNNER_SPLIT|", "$RUNNER_SPLIT\t-skip=^TestX|"),
+                                             "runner ./cmd/fishhawk-runner has args [-run ^TestRun\t-skip=^TestX]"),
+            "runner split on subtests": (source.replace("$RUNNER_SPLIT|", "$RUNNER_SPLIT/x|"),
+                                         "runner ./cmd/fishhawk-runner has args [-run ^TestRun/x]"),
+            "server rest unfiltered": (replace("|-skip ^Test[$SERVER_A$SERVER_B$SERVER_C]|", "||"), server),
             "runner half dropped": (replace(" runner-main-b rest", " rest"), runner),
         }
         packages = {
@@ -187,6 +203,138 @@ class WorkflowContracts(unittest.TestCase):
                     else:
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn(error, result.stderr)
+
+    def test_ci_pass_is_red_without_every_test_leg(self):
+        # #6731: a failed or cancelled leg fails the go-test job; a leg that never
+        # ran leaves no profiles, which fails go-coverage. CI Pass needs both.
+        # It accepts skipped jobs, so what may skip these two is pinned here.
+        jobs = CI["jobs"]
+        rollup = jobs["ci-pass"]
+        self.assertEqual(rollup["if"], "always()")
+        self.assertLessEqual({"detect", "go-test", "go-coverage"}, set(rollup["needs"]))
+        for job in ("go-test", "go-coverage"):
+            self.assertEqual(jobs[job]["if"], "${{ needs.detect.outputs.go == 'true' }}")
+        detect = jobs["detect"]
+        self.assertNotIn("if", detect)
+        # One more dependency could be skipped, and these jobs with it.
+        self.assertNotIn("needs", detect)
+        self.assertEqual(jobs["go-test"]["needs"], "detect")
+        self.assertEqual(jobs["go-coverage"]["needs"], ["detect", "go-test"])
+        self.assertEqual(detect["outputs"]["go"], "${{ steps.filter.outputs.go }}")
+        path_filter, = (s for s in detect["steps"] if s.get("id") == "filter")
+        self.assertNotIn("if", path_filter)
+        for job in ("detect", "go-test", "go-coverage", "ci-pass"):
+            self.assertNotIn("continue-on-error", jobs[job])
+            self.assertNotIn("env", jobs[job])
+            self.assertNotIn("defaults", jobs[job])
+            for step in jobs[job]["steps"]:
+                self.assertNotIn("continue-on-error", step)
+        self.assertEqual(set(jobs["go-test"]["strategy"]["matrix"]), {"leg"})
+        run_leg, = (s for s in jobs["go-test"]["steps"] if "scripts/ci-test-leg" in s.get("run", ""))
+        self.assertEqual(set(run_leg), {"name", "run"})
+        self.assertEqual(run_leg["run"], 'scripts/ci-test-leg "${{ matrix.leg }}" coverage-profiles')
+        proof, = (s for s in jobs["go-coverage"]["steps"] if s.get("run") == "scripts/ci-test-leg --check-partition")
+        self.assertEqual(set(proof), {"name", "run"})
+
+        verify, = rollup["steps"]
+        self.assertEqual(set(verify), {"name", "run"})
+
+        def ci_pass(*results):
+            script = verify["run"]
+            for bad in ("failure", "cancelled"):
+                expr = "${{ contains(needs.*.result, '%s') }}" % bad
+                self.assertEqual(script.count(expr), 1, expr)
+                script = script.replace(expr, str(bad in results).lower())
+            return subprocess.run(["bash", "-e", "-c", script], capture_output=True).returncode
+
+        self.assertEqual(ci_pass("success", "skipped"), 0)
+        self.assertEqual(ci_pass("success", "failure"), 1)
+        self.assertEqual(ci_pass("success", "cancelled"), 1)
+
+        delivered, = (s for s in jobs["go-coverage"]["steps"] if s.get("name") == "Every leg delivered profiles")
+        self.assertEqual(set(delivered), {"name", "run"})
+        legs = subprocess.check_output([str(ROOT / "scripts/ci-test-leg"), "--list"], text=True).split()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "scripts").mkdir()
+            for name in ("ci-test-leg", "test"):
+                shutil.copy(ROOT / "scripts" / name, root / "scripts" / name)
+            (root / "go.work").write_text("go 1.21\n")
+            for leg in legs:
+                (root / "coverage-profiles" / f"go-coverage-{leg}").mkdir(parents=True)
+                (root / "coverage-profiles" / f"go-coverage-{leg}" / f"{leg}-1.out").write_text("mode: atomic\n")
+
+            def check():
+                return subprocess.run(["bash", "-e", "-c", delivered["run"]], cwd=root,
+                                      capture_output=True, text=True)
+
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for leg in legs:
+                with self.subTest(missing=leg):
+                    # A leg that never ran has no artifact, so no directory either.
+                    artifact = root / "coverage-profiles" / f"go-coverage-{leg}"
+                    artifact.rename(root / "away")
+                    result = check()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f"No coverage profiles from leg {leg} ", result.stdout)
+                    (root / "away").rename(artifact)
+
+    def test_a_leg_runs_its_filter_and_fails_with_any_part(self):
+        # Stub go: it logs each `go test` and fails the one naming FAKE_GO_FAIL.
+        # Stub docker: not there.
+        stubs = {
+            "docker": "exit 1",
+            "go": 'if [ "$1" = list ]; then echo "$PWD/x"; exit 0; fi\n'
+                  'for a; do printf "<%s>" "$a"; done >> "$FAKE_GO_LOG"; echo >> "$FAKE_GO_LOG"\n'
+                  'case "$*" in *"$FAKE_GO_FAIL"*) exit 1 ;; esac',
+        }
+        # A gate container sets FISHHAWK_TEST_P; the command below has the defaults.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FISHHAWK_")}
+        shim = "./cmd/fishhawk-mcp-shim"  # the first of backend-rest's two parts
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("scripts", "backend/x", "bin"):
+                (root / name).mkdir(parents=True)
+            for name in ("ci-test-leg", "test"):
+                shutil.copy(ROOT / "scripts" / name, root / "scripts" / name)
+            (root / "go.work").write_text("go 1.21\n")
+            for name, body in stubs.items():
+                (root / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+                (root / "bin" / name).chmod(0o755)
+
+            def run_leg(leg, fail="no such part"):
+                log = root / "go.log"
+                log.write_text("")
+                result = subprocess.run(
+                    ["bash", str(root / "scripts/ci-test-leg"), leg, str(root / "out")],
+                    env={**env, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+                         "TMPDIR": td, "FISHHAWK_TEST_LEASE_DIR": str(root / "leases"),
+                         "FAKE_GO_LOG": str(log), "FAKE_GO_FAIL": fail},
+                    capture_output=True, text=True)
+                return result.returncode, log.read_text().splitlines()
+
+            for part in "abcd":
+                leg = f"backend-server-{part}"
+                with self.subTest(leg):
+                    plan = subprocess.check_output(
+                        [str(ROOT / "scripts/ci-test-leg"), "--plan", leg], text=True).strip()
+                    _, args, package = plan.split("|")
+                    code, calls = run_leg(leg)
+                    self.assertEqual((code, len(calls)), (0, 1))
+                    flag, pattern = args.split(" ")
+                    # The whole command, so that no other flag can narrow the leg.
+                    profile = (root / "out").resolve() / f"{leg}-1.out"
+                    want = ["test", "-race", "-p", "4", "-timeout", "20m", "-covermode=atomic",
+                            f"-coverprofile={profile}", flag, pattern, package]
+                    self.assertEqual(calls[0], "".join(f"<{a}>" for a in want))
+                    self.assertEqual(run_leg(leg, fail=package)[0], 1)
+            with self.subTest("the first of two parts fails"):
+                code, calls = run_leg("backend-rest")
+                self.assertEqual((code, len(calls)), (0, 2))
+                self.assertIn(shim, calls[0])
+                code, calls = run_leg("backend-rest", fail=shim)
+                self.assertEqual((code, len(calls)), (1, 2))
 
     def test_pull_requests_gate_patch_coverage_against_their_base(self):
         # #5827: the coverage job applies scripts/test verify's patch gate.

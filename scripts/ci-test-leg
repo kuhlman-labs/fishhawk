@@ -10,14 +10,15 @@
 # script splits that same work into LEGS that CI runs as a parallel matrix, each
 # writing coverage profiles that a final job merges and gates (check-coverage.py
 # merges blocks recurring across profiles since #3881, which is what makes
-# splitting one package across two legs safe).
+# splitting one package across several legs safe).
 #
 # usage:
 #   scripts/ci-test-leg --list               print the leg names (one per line)
 #   scripts/ci-test-leg --plan <leg>         print the leg's go test parts
 #   scripts/ci-test-leg --check-partition    fail unless every package of every
 #                                            go.work module is tested by exactly
-#                                            one leg (see below)
+#                                            one leg, or by the complete parts
+#                                            of one split (see below)
 #   scripts/ci-test-leg <leg> <profile-dir>  run the leg; one profile per part
 #   scripts/ci-test-leg --patch-coverage <base-sha> <profile>...
 #                                            the CI patch-coverage gate (#5827)
@@ -25,8 +26,11 @@
 #
 # The partition is COMPLETE BY CONSTRUCTION, not by a hand-maintained list:
 #   backend-mcp / backend-storage: slow packages separately
-#   backend-server-a  backend/internal/server, tests matching SERVER_SPLIT
-#   backend-server-b  backend/internal/server, tests NOT matching it (#5802)
+#   backend-server-a, -b, -c
+#                   backend/internal/server, tests whose name goes on after
+#                   `Test` with a letter of SERVER_A, SERVER_B or SERVER_C
+#   backend-server-d
+#                   backend/internal/server, every other test (#5802, #6731)
 #   backend-rest    every OTHER backend package (computed from `go list`)
 #   runner-main-a   runner/cmd/fishhawk-runner, tests matching ^TestRun
 #   runner-main-b   runner/cmd/fishhawk-runner, tests NOT matching ^TestRun
@@ -68,10 +72,15 @@ SERVER_PKG="./internal/server"
 MCP_SHIM="./cmd/fishhawk-mcp-shim"
 # RUNNER_MAIN and RUNNER_SPLIT come from scripts/test, which splits the same
 # package in its full loops. ^TestRun splits its test time ~52/48.
-# SERVER_SPLIT splits internal/server ~47/53 by package time (486s / 541s in CI
-# run 51805361384, 2026-12-25; 857s unsplit). It must stay free of spaces and '|'.
-SERVER_SPLIT='^Test[A-LNO]'
-LEGS="backend-mcp backend-server-a backend-server-b backend-storage backend-rest runner-main-a runner-main-b rest"
+# internal/server runs in four legs, by the first letter after `Test`. Three legs
+# take the letters below, the fourth skips all of them and so takes the rest.
+# By per-test times of 2026-12-31 each has 24 to 26 % (parallel tests cost far
+# less than their own times say). Only capital letters and rising ranges are
+# allowed, and no letter twice: --check-partition fails otherwise.
+SERVER_A='AN-R'
+SERVER_B='BCT-V'
+SERVER_C='D-M'
+LEGS="backend-mcp backend-server-a backend-server-b backend-server-c backend-server-d backend-storage backend-rest runner-main-a runner-main-b rest"
 
 # _module_pkgs <module-dir>: every package of a module, module-relative
 # ("." for the module root, "./x/y" otherwise), one per line. Fails closed on an
@@ -135,10 +144,16 @@ _leg_parts() {
       echo "backend||./internal/mcpserver"
       ;;
     backend-server-a)
-      echo "backend|-run $SERVER_SPLIT|$SERVER_PKG"
+      echo "backend|-run ^Test[$SERVER_A]|$SERVER_PKG"
       ;;
     backend-server-b)
-      echo "backend|-skip $SERVER_SPLIT|$SERVER_PKG"
+      echo "backend|-run ^Test[$SERVER_B]|$SERVER_PKG"
+      ;;
+    backend-server-c)
+      echo "backend|-run ^Test[$SERVER_C]|$SERVER_PKG"
+      ;;
+    backend-server-d)
+      echo "backend|-skip ^Test[$SERVER_A$SERVER_B$SERVER_C]|$SERVER_PKG"
       ;;
     backend-storage)
       echo "backend||./internal/postgres ./internal/integration/mcp"
@@ -169,6 +184,50 @@ _leg_parts() {
       return 1
       ;;
   esac
+}
+
+# _class_letters <class>: the letters of a bracket class such as B-FM, one per
+# line. Fails on anything but capital letters and rising ranges.
+_class_letters() {
+  local all=ABCDEFGHIJKLMNOPQRSTUVWXYZ rest="$1" from to tail
+  [ -n "$rest" ] || return 1
+  while [ -n "$rest" ]; do
+    from="${rest:0:1}"
+    to="$from"
+    rest="${rest:1}"
+    if [ "${rest:0:1}" = "-" ]; then
+      to="${rest:1:1}"
+      rest="${rest:2}"
+    fi
+    case "$all" in *"$from"*) ;; *) return 1 ;; esac
+    tail="$from${all#*"$from"}"
+    case "$tail" in *"${to:-none}"*) ;; *) return 1 ;; esac
+    printf '%s\n' "${tail%%"$to"*}$to" | fold -w 1
+  done
+}
+
+# _letter_split_ok <args>...: true when the args split a package's tests into
+# exact complements by first letter: two or more `-run ^Test[..]` without a
+# common letter, and one `-skip ^Test[..]` of exactly all their letters. Names
+# can differ for these regexes in that one letter alone, so a test, example or
+# fuzz seed that no -run matches is not skipped by the last leg.
+_letter_split_ok() {
+  local a class letters skipped="" run="" runs=0 skips=0
+  for a in "$@"; do
+    case "$a" in
+      "-run ^Test["*"]" | "-skip ^Test["*"]") ;;
+      *) return 1 ;;
+    esac
+    class="${a#*\[}"
+    letters="$(_class_letters "${class%]}")" || return 1
+    case "$a" in
+      -run*) run="$run$letters"$'\n'; runs=$((runs + 1)) ;;
+      *) skipped="$letters"; skips=$((skips + 1)) ;;
+    esac
+  done
+  if [ "$runs" -lt 2 ] || [ "$skips" -ne 1 ]; then return 1; fi
+  if [ -n "$(printf '%s' "$run" | sort | uniq -d)" ]; then return 1; fi
+  [ "$(printf '%s' "$run" | sort)" = "$(printf '%s\n' "$skipped" | sort)" ]
 }
 
 cmd_check_partition() {
@@ -212,10 +271,21 @@ cmd_check_partition() {
     echo "$ghost" | sed 's/^/  /' >&2
     bad=1
   fi
+  # Only these arguments are understood. Another spelling of a filter would not
+  # be seen below, and a '/' filters subtests, where -run X and -skip X are not
+  # complements: -run X still runs the parent test.
+  local form='^(-v|-(run|skip) [^[:space:]/]+)?$'
+  while IFS='|' read -r p args; do
+    if ! [[ "$args" =~ $form ]]; then
+      echo "ci-test-leg: $p has args [$args] — only -v, -run X or -skip X, with no '/' or blank in X, are allowed" >&2
+      bad=1
+    fi
+  done <<< "$claimed"
   # A package claimed twice, or claimed with a -run/-skip filter, must be
-  # claimed by exactly the -run X / -skip X pair of one regex. The filter case
-  # catches a lone half, which would silently drop the other half's tests.
-  local split argsets regex
+  # claimed by exactly the -run X / -skip X pair of one regex, or by a complete
+  # split by letters (_letter_split_ok). The filter case catches a lone part,
+  # which would silently drop the other parts' tests.
+  local split argsets regex a parts_args
   split="$(echo "$claimed" | awk -F'|' '{ n[$1]++ } $2 ~ /(^| )-(run|skip)( |=|$)/ { f[$1] = 1 }
     END { for (p in n) if (n[p] > 1 || (p in f)) print p }' | sort)"
   while IFS= read -r p; do
@@ -223,8 +293,13 @@ cmd_check_partition() {
     argsets="$(echo "$claimed" | awk -F'|' -v p="$p" '$1 == p { print $2 }' | sort | tr '\n' ';')"
     regex="${argsets#-run }"
     regex="${regex%%;*}"
-    if [ -z "$regex" ] || [ "$argsets" != "-run $regex;-skip $regex;" ]; then
-      echo "ci-test-leg: $p is split with args [$argsets] — only the -run X / -skip X pair of one regex may share a package, and both halves are required" >&2
+    if [ -n "$regex" ] && [ "$argsets" = "-run $regex;-skip $regex;" ]; then continue; fi
+    # From $claimed itself: a ';' inside a regex must not vanish here.
+    parts_args=()
+    while IFS= read -r a; do parts_args+=("$a"); done \
+      <<< "$(echo "$claimed" | awk -F'|' -v p="$p" '$1 == p { print $2 }')"
+    if ! _letter_split_ok "${parts_args[@]}"; then
+      echo "ci-test-leg: $p is split with args [$argsets] — only the -run X / -skip X pair of one regex, or several -run ^Test[letters] and one -skip of exactly those letters, may share a package, and every part is required" >&2
       bad=1
     fi
   done <<< "$split"
