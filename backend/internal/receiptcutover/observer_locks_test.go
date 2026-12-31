@@ -78,7 +78,7 @@ func receiptObsWithSource(s *receiptObsSession, q *receiptObsSource) *receiptObs
 func TestObserverLocks(t *testing.T) {
 	db := newFixture(t)
 	want := expectedLocks(t, db)
-	a := newLockTrial(t, db, readClock)
+	a := newLockTrial(t, db, nil)
 	if err := a.acquire(); err != nil {
 		t.Fatal(err)
 	}

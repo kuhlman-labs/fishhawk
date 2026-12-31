@@ -42,13 +42,19 @@ func (c trialCompletion) String() string {
 // A failed budget takes no more samples. Report monotonic offsets from the
 // first instant since Go does not expose an absolute monotonic timestamp.
 type trialClock struct {
-	read       func() clockSample
-	prev, last clockSample
+	read, underlying func() clockSample
+	prev, last       clockSample
 }
 
 func (c *trialClock) start(ctx context.Context, v attempt) *budget {
+	project := newTestReader(c.underlying, nil)
 	return startBudgetWithClock(ctx, v, func() clockSample {
-		now := c.read()
+		// An explicit script can take over even after the initial read.
+		read := c.read
+		if read == nil {
+			read = project
+		}
+		now := read()
 		c.prev, c.last = c.last, now
 		return now
 	})
@@ -125,7 +131,6 @@ func newDriverTrial(t *testing.T, db *fixture) *driverTrial {
 	t.Helper()
 	_, tip := migrationSource(t)
 	a := &driverTrial{claimFixture: newClaimFixture(t, db, tip), driver: newDriver(), dsn: migrationURL(t, db)}
-	a.clock.read = readClock
 	a.driver.start = a.clock.start
 	t.Cleanup(func() {
 		if done := a.completed.Load(); t.Failed() && done != nil {

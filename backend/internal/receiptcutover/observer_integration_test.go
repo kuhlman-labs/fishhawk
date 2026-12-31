@@ -53,7 +53,7 @@ func receiptObsFollow(t *testing.T, db *fixture, a *driverTrial) *receiptObsTria
 	t.Helper()
 	trial, accepted := receiptObsPrepare(t, db, a)
 	a.verified = func(id sessionIdentity, started time.Time) {
-		trial.ready <- receiptObsHandoff{receiptObsBinding{*accepted, id, started}, readClock()}
+		trial.ready <- receiptObsHandoff{receiptObsBinding{*accepted, id, started}, receiptObsLiveClock(started).read().clockSample}
 	}
 	return trial
 }
@@ -76,14 +76,11 @@ func (trial *receiptObsTrial) connect(t *testing.T) error {
 	trial.binding = b
 	in := trial.setup
 	in.record, in.owner, in.started = b.reservation, b.owner, b.started
-	in.clock = receiptObsLiveClock(b.started)
+	in.clock = receiptObsLiveClock(b.started, receiptObsInput{first: &h.first})
 	trial.stamps = []clockSample{in.clock.origin.clockSample}
 	read := in.clock.read
 	in.clock.read = func() receiptObsSample {
 		s := read()
-		if s.sequence == 1 {
-			s.clockSample = h.first
-		}
 		trial.stamps = append(trial.stamps, s.clockSample)
 		return s
 	}

@@ -75,7 +75,7 @@ func (a *stallTrial) connect(t *testing.T, ctx context.Context) (*pgx.Conn, *bud
 	server := window
 	if a.watchdog != nil {
 		server = 6 * window
-		s.budget = startBudget(ctx, attempt{Acquisition: window, Total: 2 * window})
+		s.budget = startTestBudget(ctx, attempt{Acquisition: window, Total: 2 * window})
 		t.Cleanup(s.close)
 	}
 	if err := s.arm(cfg, budgetWindow{remaining: server}); err != nil {

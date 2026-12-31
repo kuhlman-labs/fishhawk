@@ -24,13 +24,27 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
-func receiptObsLiveClock(start time.Time) receiptObsClock {
+type receiptObsInput struct {
+	underlying func() clockSample
+	first      *clockSample // already sampled at handoff
+}
+
+func receiptObsLiveClock(start time.Time, input ...receiptObsInput) receiptObsClock {
+	var in receiptObsInput
+	if len(input) != 0 {
+		in = input[0]
+	}
+	origin := clockSample{start, start.Round(0), true}
+	project := newTestReader(in.underlying, &origin)
 	var sequence uint64
 	return receiptObsClock{
-		origin: receiptObsSample{clockSample{start, start.Round(0), true}, 0, time.Millisecond, true, true},
+		origin: receiptObsSample{origin, 0, time.Millisecond, true, true},
 		read: func() receiptObsSample {
 			sequence++
-			return receiptObsSample{readClock(), sequence, time.Millisecond, true, true}
+			if sequence == 1 && in.first != nil {
+				return receiptObsSample{*in.first, sequence, time.Millisecond, true, true}
+			}
+			return receiptObsSample{project(), sequence, time.Millisecond, true, true}
 		},
 		covered: true, maxGap: timescale.D(4 * time.Second),
 	}
