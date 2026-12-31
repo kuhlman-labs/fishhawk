@@ -4304,13 +4304,23 @@ func TestDoctor_SpecProvisionMigration(t *testing.T) {
 	for _, warning := range rung.Interactive.Warnings {
 		facts = append(facts, strings.Fields(warning)[0])
 	}
-	for _, path := range []string{"README.md", "../../cmd/fishhawk-mcp-shim/README.md"} {
+	for _, section := range []struct{ path, start, end string }{
+		{"README.md", "  - `acceptance_provisioning`", "  **Host-local gating"},
+		{"../../cmd/fishhawk-mcp-shim/README.md", "### Acceptance provisioner registrations", "\n#"},
+	} {
+		path := section.path
 		data, err := os.ReadFile(filepath.Join(pkgSrcDir, path))
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, body, found := strings.Cut(string(data), section.start)
+		if !found {
+			t.Fatalf("%s missing section %q", path, section.start)
+		}
+		body, _, _ = strings.Cut(body, section.end)
+		body = section.start + body
 		for _, fact := range facts {
-			if !bytes.Contains(data, []byte(fact)) {
+			if !strings.Contains(body, fact) {
 				t.Errorf("%s missing %q: update backend/internal/mcpserver/README.md and backend/cmd/fishhawk-mcp-shim/README.md alongside docs/acceptance-preview.md, docs/spec/workflow-v2.md and backend/internal/server/docs/acceptance.md", path, fact)
 			}
 		}

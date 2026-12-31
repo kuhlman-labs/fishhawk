@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -411,7 +412,8 @@ verb you call between drives) is a STATE signal, not a stop condition: re-read
 fishhawk_get_run_status and act on its next_actions before ending the turn
 (#5214).
 
-Acceptance can settle before runner lookup. A target.provision launch needs
+Drive checks for a runner before the loop. Acceptance can still settle
+without one. A gate call or launch requires it. A target.provision launch needs
 the run repository in FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS on fishhawkd,
 FISHHAWK_RUNNER_SPEC_PROVISIONERS=1 in the launcher and an explicit or bound
 matching checkout. On acceptance_needs_target, follow the code and repair in
@@ -498,7 +500,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	// cwd, but that never supplies a checkout for target.provision.
 	d, err := r.resolveDispatchDir(ctx, runUUID, in.WorkingDir)
 	if err != nil {
-		if refusal := r.unboundSpecRefusal(ctx, runUUID, "", "", d, true); refusal != nil {
+		if _, refusal := r.unboundSpecRefusal(ctx, runUUID, "", "", d, true); refusal != nil {
 			out := DriveRunOutput{RunID: runUUID.String(), RunState: d.run.State}
 			out.stopForAcceptanceTarget(runUUID, refusal)
 			return nil, out, nil
@@ -507,10 +509,16 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 	}
 	in.WorkingDir = d.path
 
-	// Resolve once, on the first actual dispatch. A server settlement
-	// needs neither a local runner nor an origin lookup.
+	// Keep the lookup error across passes. Only acceptance settlement can
+	// proceed without a runner, and it may leave another gate to drive.
 	spawn := r.driveSpawn
 	binary := in.RunnerBinary
+	var binaryErr error
+	if spawn == nil {
+		spawn = spawnRunnerStageDetached
+		binary, binaryErr = r.resolveRunnerBinary(in.RunnerBinary)
+	}
+	originWarning := -1
 	var ordinaryRepo string
 	detectedRepo := false
 
@@ -729,6 +737,22 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			})
 		}
 
+		disp := driveDispatchableStage(stages, spawned, acceptancePendingDerived)
+		if disp == nil || disp.Type != "acceptance" {
+			if binaryErr != nil {
+				return nil, out, binaryErr
+			}
+			// Ordinary stdio stops also advertise cwd for resumption. Keep
+			// d.path unchanged so acceptance never inherits that fallback.
+			if in.WorkingDir == "" {
+				in.WorkingDir, err = d.ordinaryPath(r)
+				if err != nil {
+					return nil, out, err
+				}
+				out.ResolvedWorkingDir = in.WorkingDir
+			}
+		}
+
 		// (b) A pending scope amendment is ALWAYS a decision — no delegation
 		// knob covers amendments, and its window times out in minutes.
 		if pending, aerr := r.driveScopeAmendmentPending(ctx, runUUID); aerr != nil {
@@ -770,7 +794,6 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 
 		// (c) Dispatch the first host-dispatchable stage — record BEFORE spawn.
 		lastRoundHold, lastRoundHoldStatus, lastRoundHoldRun, lastRoundHoldStages = "", nil, nil, nil
-		disp := driveDispatchableStage(stages, spawned, acceptancePendingDerived)
 		// The implement review ROUND hold (#5298): a spawnable acceptance waits
 		// for the implement round to settle, whether it is in flight or expected
 		// but not yet recorded. Both codes POLL (stall reset, no gate call), so a
@@ -920,6 +943,9 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				// settlement. Only an explicit or bound path belongs here.
 				in.WorkingDir, out.ResolvedWorkingDir = d.path, d.path
 				selected, result, warn, admitErr := r.admitAcceptance(ctx, runUUID, stageUUID, *disp)
+				if binaryErr != nil && (result == nil || !result.ShortCircuited) {
+					return nil, out, binaryErr
+				}
 				if admitErr != nil {
 					return nil, out, admitErr
 				}
@@ -939,13 +965,14 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			}
 
 			specStage := isSpecProvisionStage(*disp)
-			if !specStage && in.WorkingDir == "" {
+			if disp.Type == "acceptance" && !specStage && in.WorkingDir == "" {
 				in.WorkingDir, err = d.ordinaryPath(r)
 				if err != nil {
 					return nil, out, err
 				}
 			}
 			out.ResolvedWorkingDir = in.WorkingDir
+			launchDir := in.WorkingDir
 			env := r.interactiveRunnerEnv()
 			if disp.Type == "acceptance" {
 				checked, refusal, warning := r.checkAcceptanceDispatch(ctx, admission, acceptanceTargetOpts{
@@ -953,22 +980,18 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 					provisioning: resolveStageProvisioning(*disp, forgeTarget.Repo, env, r.getenv),
 				})
 				if refusal != nil {
+					if specStage && originWarning >= 0 {
+						out.Warnings = slices.Delete(out.Warnings, originWarning, originWarning+1)
+					}
 					out.stopForAcceptanceTarget(runUUID, refusal)
 					return nil, out, nil
 				}
-				in.WorkingDir, out.ResolvedWorkingDir = checked, checked
+				launchDir = checked
 				if warning != "" {
 					out.Warnings = append(out.Warnings, warning)
 				}
 			}
 
-			if spawn == nil {
-				spawn = spawnRunnerStageDetached
-				binary, err = r.resolveRunnerBinary(in.RunnerBinary)
-				if err != nil {
-					return nil, out, err
-				}
-			}
 			// An earlier ordinary dispatch may have auto-detected a different
 			// repo. Spec stages default only from the immutable run target.
 			repo := in.GitHubRepo
@@ -980,6 +1003,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 					var derr error
 					ordinaryRepo, derr = runStageDetectGitHubRepo(in.WorkingDir)
 					if derr != nil {
+						originWarning = len(out.Warnings)
 						out.Warnings = append(out.Warnings,
 							fmt.Sprintf("github_repo not set and origin auto-detect failed (%v); implement dispatch may fail to open a PR.", derr))
 					}
@@ -994,7 +1018,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				RunID:      in.RunID,
 				Workflow:   runRow.WorkflowID,
 				Stage:      disp.Type,
-				WorkingDir: in.WorkingDir,
+				WorkingDir: launchDir,
 				GitHubRepo: repo,
 				BaseBranch: baseBranch,
 			}

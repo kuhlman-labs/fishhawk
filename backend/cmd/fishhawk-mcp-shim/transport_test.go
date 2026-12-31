@@ -1135,6 +1135,7 @@ func TestShim_SpecSupplyLauncherOnly(t *testing.T) {
 					cmd+"=named-canary-"+epoch, teardown+"=down-canary-"+epoch)
 			}
 			c, logs := startShimRun(t, "--child", child, "--env-file", write("first"), "--state-dir", filepath.Join(dir, "state"), "--poll-interval", "1h")
+			var logged int
 			check := func(id int, epoch string) {
 				t.Helper()
 				_, env := c.callEnv(id, "probe")
@@ -1152,10 +1153,16 @@ func TestShim_SpecSupplyLauncherOnly(t *testing.T) {
 				if src, ok := mcpserver.ResolveAcceptanceProvisioner(func(k string) string { return env[k].Value }, "dev_preview"); src != "spec" || !ok {
 					t.Errorf("%s registration resolved to %q,%v, want spec,true", epoch, src, ok)
 				}
-				stderr := logs.String()
+				// Inspect this spawn alone. The first sourcing line must
+				// never satisfy the registration checks for the respawn.
+				all := logs.String()
+				stderr := all[logged:]
+				logged = len(all)
 				c.assertNoDotenvLeak(stderr)
+				_, sourced, _ := strings.Cut(stderr, "fishhawk-mcp-shim: sourced ")
+				sourced, _, _ = strings.Cut(sourced, "\n")
 				if strings.Contains(stderr, shimSpecSupply) || strings.Contains(stderr, legacy) || strings.Contains(stderr, "canary") ||
-					!strings.Contains(stderr, teardown) || strings.Contains(stderr, cmd) == tc.explicit {
+					!strings.Contains(sourced, teardown) || strings.Contains(sourced, cmd) == tc.explicit {
 					t.Errorf("%s stderr must name only sourced settings: %s", epoch, stderr)
 				}
 			}

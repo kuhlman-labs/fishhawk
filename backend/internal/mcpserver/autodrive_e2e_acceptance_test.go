@@ -757,7 +757,7 @@ func TestSpecProvisionSafeSurfaces(t *testing.T) {
 			hdoContainsAll(t, "published repair", detail, "target.provision", repair)
 			bad := []string{"engineering", "orchard", "pear.git", "long-segment", "alice", "password-canary", "control-canary",
 				"forge.invalid", "local-checkout-canary", h.root, "observed-switch-canary", "hook-canary", "argv-canary",
-				"release-error-canary", "127.0.0.1", adE2EAcceptanceHeadSHA, "could not read", "does not match", "unusable"}
+				"127.0.0.1", adE2EAcceptanceHeadSHA, "could not read", "does not match", "unusable"}
 			raw, err := os.ReadFile(filepath.Join(h.loop.cfg.StateDir, hostDispatchStatusFile))
 			if err != nil {
 				t.Fatal(err)
@@ -803,7 +803,7 @@ func TestSpecProvisionSafeSurfaces(t *testing.T) {
 			check("get_run_status.host_dispatch", obs)
 			runToken := h.mint("mcp:run:"+runID.String(), []string{"read:campaigns", "read:runs"})
 			for _, bearer := range []string{h.operatorBearer, runToken} {
-				rawBlock := h.hdSpecCampaignAwaiting(bearer)
+				rawBlock := h.hdSpecCampaignAwaiting(bearer, bad)
 				reader := op
 				if bearer == runToken {
 					reader = h.resolver(runToken)
@@ -838,7 +838,7 @@ func TestSpecProvisionSafeSurfaces(t *testing.T) {
 	}
 }
 
-func (h *adE2EHarness) hdSpecCampaignAwaiting(bearer string) *campaignItemAwaiting {
+func (h *adE2EHarness) hdSpecCampaignAwaiting(bearer string, bad []string) *campaignItemAwaiting {
 	h.t.Helper()
 	req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.ts.URL+"/v0/campaigns/"+h.campaign.ID.String()+"/status", nil)
 	if err != nil {
@@ -850,8 +850,16 @@ func (h *adE2EHarness) hdSpecCampaignAwaiting(bearer string) *campaignItemAwaiti
 		h.t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	// The campaign itself advertises its bound checkout. Permit that one
+	// field, and scan all other bytes, including unknown response fields.
+	binding := `"working_dir":` + strconv.Quote(filepath.Join(h.root, "checkout"))
+	hdoContainsNone(h.t, "raw campaign status", strings.Replace(string(raw), binding, "", 1), bad...)
 	var result CampaignStatus
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || resp.StatusCode != http.StatusOK ||
+	if err := json.Unmarshal(raw, &result); err != nil || resp.StatusCode != http.StatusOK ||
 		len(result.Items) != 1 || result.Items[0].Awaiting == nil {
 		h.t.Fatalf("raw campaign status %d, items=%d err=%v", resp.StatusCode, len(result.Items), err)
 	}

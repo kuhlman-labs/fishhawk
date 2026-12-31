@@ -53,10 +53,10 @@ func (r *runResolver) interactiveRunnerEnv() []string {
 
 // unboundSpecRefusal can only refine a pre-admission omission error.
 // No writes, cwd resolution, hook lookups or probes are allowed here.
-func (r *runResolver) unboundSpecRefusal(ctx context.Context, runID uuid.UUID, stageType, stageID string, d dispatchDir, drive bool) *AcceptanceNeedsTarget {
+func (r *runResolver) unboundSpecRefusal(ctx context.Context, runID uuid.UUID, stageType, stageID string, d dispatchDir, drive bool) (string, *AcceptanceNeedsTarget) {
 	if d.source != "implicit" || d.run == nil || d.run.RunnerKind != driveRunnerKindLocal ||
 		(!r.httpTransport && !d.run.isDecompositionChild()) || runStateIsTerminal(d.run.State) {
-		return nil
+		return "", nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -65,35 +65,35 @@ func (r *runResolver) unboundSpecRefusal(ctx context.Context, runID uuid.UUID, s
 	if drive {
 		view, err := r.fetchRunDriveView(ctx, runID)
 		if err != nil || view.RunnerKind != driveRunnerKindLocal || view.WorkingDir != "" || runStateIsTerminal(view.State) {
-			return nil
+			return "", nil
 		}
 		run = &view.Run
 		stages, err := r.api.ListRunStages(ctx, runID)
 		if err != nil {
-			return nil
+			return "", nil
 		}
 		current := driveDispatchableStage(stages, nil, view.DerivedStatus == derivedAcceptancePending)
 		if current == nil {
-			return nil
+			return "", nil
 		}
 		st = *current
 	} else {
 		if stageType != "acceptance" {
-			return nil
+			return "", nil
 		}
 		var err error
 		st, err = r.resolveStage(ctx, runID, stageType, stageID)
 		if err != nil {
-			return nil
+			return "", nil
 		}
 	}
 	if !isSpecProvisionStage(st) || (st.State != "pending" && st.State != "awaiting_host_dispatch") {
-		return nil
+		return "", nil
 	}
 	_, refusal, _ := r.checkAcceptanceDispatch(ctx, nil, acceptanceTargetOpts{
 		provisioning: resolveStageProvisioning(st, run.Repo, r.interactiveRunnerEnv(), nil),
 	})
-	return refusal
+	return st.ID, refusal
 }
 
 // queuedTargetFacts snapshots just the fields needed at waiter admission.

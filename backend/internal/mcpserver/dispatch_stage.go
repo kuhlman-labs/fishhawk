@@ -303,8 +303,8 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	// refused; a run-read failure fails closed over HTTP.
 	d, err := r.resolveDispatchDir(ctx, runUUID, in.WorkingDir)
 	if err != nil {
-		if refusal := r.unboundSpecRefusal(ctx, runUUID, in.Stage, in.StageID, d, false); refusal != nil {
-			return nil, r.dispatchNeedsTarget(runUUID, in.StageID, nil, refusal), nil
+		if stageID, refusal := r.unboundSpecRefusal(ctx, runUUID, in.Stage, in.StageID, d, false); refusal != nil {
+			return nil, r.dispatchNeedsTarget(runUUID, stageID, nil, refusal), nil
 		}
 		return nil, DispatchStageOutput{}, err
 	}
@@ -482,7 +482,7 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		// are unchanged by the entitlement refresh.
 		runStageIn := RunStageInput{
 			RunID:         in.RunID,
-			StageID:       in.StageID,
+			StageID:       resolvedStageID,
 			Workflow:      in.Workflow,
 			Stage:         in.Stage,
 			WorkingDir:    workingDir,

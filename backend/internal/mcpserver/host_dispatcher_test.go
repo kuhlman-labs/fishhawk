@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2774,6 +2775,8 @@ func TestHostDispatcher_SpecProvision(t *testing.T) {
 		{"connection_legacy", admitFailed},
 		{"noop_off", off}, {"noop_denied", denied}, {"noop_wrong_origin", mismatch}, {"noop_success", ""},
 		{"stale_denied", denied}, {"release_error", denied}, {"long_repo", denied},
+		{"unbound_dispatched", hdRefuseWorkingDirUnbound}, {"absent_dispatched", hdRefuseWorkingDirAbsent},
+		{"unbound_read_error", hdRefuseWorkingDirUnbound}, {"absent_read_error", hdRefuseWorkingDirAbsent},
 		{"redirect", mismatch}, {"earlier_stage", "working_dir_unbound"}, {"no_stage", "working_dir_unbound"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2807,12 +2810,12 @@ func TestHostDispatcher_SpecProvision(t *testing.T) {
 				run.WorkingDir = h.root
 			case "unmarked":
 				run.AutoDispatch, beforeLink = false, true
-			case "unbound", "unbound_off", "unbound_denied", "earlier_stage", "no_stage":
+			case "unbound", "unbound_off", "unbound_denied", "earlier_stage", "no_stage", "unbound_dispatched", "unbound_read_error":
 				run.WorkingDir, beforeLink = "", true
 				if tc.name == "earlier_stage" {
 					run.Stages[1].State = "awaiting_host_dispatch"
 				}
-			case "absent", "file":
+			case "absent", "file", "absent_dispatched", "absent_read_error":
 				run.WorkingDir, beforeLink = filepath.Join(h.root, "missing"), true
 				if tc.name == "file" {
 					if err := os.WriteFile(run.WorkingDir, nil, 0o600); err != nil {
@@ -2863,11 +2866,27 @@ func TestHostDispatcher_SpecProvision(t *testing.T) {
 			row := specProvisionStage(verdict)
 			row.ID, row.RunID, row.Sequence, row.State = st.ID, run.ID, st.Sequence, st.State
 			*st = row
+			if strings.HasSuffix(tc.name, "_dispatched") {
+				st.State = "dispatched"
+			}
+			if strings.HasSuffix(tc.name, "_read_error") {
+				h.d.r.api.http.Transport = crTransport(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/stages") {
+						return nil, errors.New("list stages failed")
+					}
+					return http.DefaultTransport.RoundTrip(req)
+				})
+			}
+			var releaseLog strings.Builder
 			stale := tc.name == "stale_denied" || tc.name == "release_error"
 			if stale {
 				st.State, st.UpdatedAt = "dispatched", time.Now().Add(-time.Hour)
 				if tc.name == "release_error" {
 					h.d.respawns = hdSpecReleaseFailure{newHDCounter()}
+					defer log.SetOutput(log.Writer())
+					defer log.SetFlags(log.Flags())
+					log.SetFlags(0)
+					log.SetOutput(&releaseLog)
 				}
 			}
 			if tc.name == "no_stage" {
@@ -2930,6 +2949,9 @@ func TestHostDispatcher_SpecProvision(t *testing.T) {
 			}
 			waiters := captureSlotWaiterStarts(t)
 			got := h.eval(t, run)
+			if tc.name == "release_error" && releaseLog.String() != "host dispatcher: stale re-spawn reservation was not returned after target.provision refusal\n" {
+				t.Errorf("unexpected release log %q", releaseLog.String())
+			}
 			spawns, acts, markers := h.spawner.n(), h.b.count(isRecordReq), h.b.count(isMarkerReq)
 			state := h.b.stageState(run.ID, id)
 			attempts += h.b.count(func(q hdRequest) bool { return q.Path == "/v0/stages/"+id+"/acceptance-admission" })

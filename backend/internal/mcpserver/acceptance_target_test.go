@@ -703,11 +703,15 @@ func TestSpecProvisionOrder(t *testing.T) {
 		{"entitled", "1", "enabled", "", "", false, "acceptance_target_unverifiable", "target host"},
 		{"host_fixed", "1", "enabled", host, "", false, "acceptance_expected_head_unresolved", "head"},
 		{"head_fixed", "1", "enabled", host, probeExpectedSHA, false, "acceptance_provisioner_checkout_mismatch", "working_dir"},
+		{"off_only", "0", "enabled", host, probeExpectedSHA, true, "spec_provisioner_capability_missing", "compatible runner"},
 		{"denied_only", "1", "not_enabled", host, probeExpectedSHA, true, "acceptance_provisioner_not_enabled", "Enable the run repository"},
 		{"unknown_verdict", "1", "UNKNOWN_CANARY", host, probeExpectedSHA, true, "acceptance_provisioner_not_enabled", "Enable the run repository"},
 		{"success", "1", "enabled", host, probeExpectedSHA, true, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.supply != "1" || tc.verdict != "enabled" {
+				forbidCheckoutGit(t)
+			}
 			st := specProvisionStage(tc.verdict)
 			st.AcceptanceProvisioner = "sandbox"
 			p := resolveStageProvisioning(st, repo, []string{"FISHHAWK_RUNNER_SPEC_PROVISIONERS=" + tc.supply}, func(string) string { return "HOOK_CANARY" })

@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -158,7 +159,7 @@ func TestSpecProvisionDirectorySelection(t *testing.T) {
 				run.State = "failed"
 			}
 			fb.getRunByID[id] = run
-			got := r.unboundSpecRefusal(t.Context(), id, in.Stage, in.StageID, d, drive)
+			_, got := r.unboundSpecRefusal(t.Context(), id, in.Stage, in.StageID, d, drive)
 			if (got == nil) != (wantCode == "") || got != nil && got.Code != wantCode {
 				t.Fatalf("specialized refusal = %+v, want %q", got, wantCode)
 			}
@@ -166,6 +167,29 @@ func TestSpecProvisionDirectorySelection(t *testing.T) {
 				t.Fatal("directory selection committed a POST")
 			}
 		})
+	}
+}
+
+// The allowed root must survive replacement of the checkout by a symlink.
+// A separate TempDir for the redirect target then lies outside that root.
+func queuedSpecCheckout(t *testing.T, r *runResolver, dir string) string {
+	t.Helper()
+	root := t.TempDir()
+	checkout := filepath.Join(root, "checkout")
+	if err := os.Rename(dir, checkout); err != nil {
+		t.Fatal(err)
+	}
+	r.httpTransport, r.allowedRoots = true, []string{root}
+	return checkout
+}
+
+func forbidCheckoutGit(t *testing.T) {
+	t.Helper()
+	old := checkoutGit
+	t.Cleanup(func() { checkoutGit = old })
+	checkoutGit = func(context.Context, string, ...string) (string, error) {
+		t.Error("unexpected checkout Git call")
+		return "", os.ErrPermission
 	}
 }
 
@@ -209,7 +233,7 @@ func failSpecAdmission(r *runResolver, after func()) {
 // Failure or omission on the extra read leaves the old resolver in charge.
 // A verdict for another ID cannot select the spec path for this launch.
 func TestAcceptanceDispatchRefresh(t *testing.T) {
-	for _, name := range []string{"absent", "failed", "another_id", "wrong_kind", "known", "transport", "same_id"} {
+	for _, name := range []string{"absent", "failed", "another_id", "wrong_kind", "known", "transport", "same_id", "lost_pending", "lost_dispatched"} {
 		t.Run(name, func(t *testing.T) {
 			fb, srv, in, _ := seedSpecDispatch(t, "")
 			id, sid := uuid.MustParse(in.RunID), uuid.MustParse(in.StageID)
@@ -231,6 +255,12 @@ func TestAcceptanceDispatchRefresh(t *testing.T) {
 			case "known":
 				selected.AcceptanceProvisionEntitlement = "enabled"
 				expected, reads = "enabled", 0
+			case "lost_pending", "lost_dispatched":
+				selected.AcceptanceProvisionEntitlement = "enabled"
+				fresh.AcceptanceProvisionEntitlement = ""
+				fresh.State = strings.TrimPrefix(name, "lost_")
+				fb.admissionStatus = http.StatusInternalServerError
+				expected = "enabled"
 			case "transport":
 				selected.AcceptanceProvisionEntitlement = "enabled"
 				fb.admissionStatus = http.StatusInternalServerError
@@ -248,7 +278,7 @@ func TestAcceptanceDispatchRefresh(t *testing.T) {
 				return http.DefaultTransport.RoundTrip(req)
 			})
 			got, adm, warning, err := r.admitAcceptance(t.Context(), id, sid, selected)
-			transport := name == "transport"
+			transport := name == "transport" || strings.HasPrefix(name, "lost_")
 			if err != nil || (adm == nil) != transport || (warning != "") != transport || got.AcceptanceProvisionEntitlement != expected ||
 				got.Executor != selected.Executor || got.AcceptanceProvisioner != selected.AcceptanceProvisioner ||
 				fb.stagesCalledByID[id] != reads || fb.admissionCalledByID[sid] != 1 {

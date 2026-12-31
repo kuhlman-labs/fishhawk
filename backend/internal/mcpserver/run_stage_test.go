@@ -5877,6 +5877,37 @@ func TestRunStage_SpecProvision(t *testing.T) {
 	}
 }
 
+// #6648 also covers a verdict seen only by the self-host advisory. It
+// does not select the stage or supply a verdict to dispatch.
+func TestRunStage_SpecProvisionAdvisoryOnly(t *testing.T) {
+	fb, srv, in, _ := seedSpecDispatch(t, "")
+	id := uuid.MustParse(in.RunID)
+	in.WorkingDir, in.GitHubRepo = t.TempDir(), specDispatchRepo
+	st := &fb.stagesByRun[id][1]
+	fb.stagesFlip = func(_ uuid.UUID, n int) {
+		switch n {
+		case 2:
+			st.AcceptanceProvisionEntitlement = "not_enabled"
+		case 3:
+			st.AcceptanceProvisionEntitlement = ""
+		}
+	}
+	r := newResolver(srv, nil)
+	hooks := 0
+	r.getenv = func(key string) string {
+		if key == acceptancePreviewCmdEnv {
+			hooks++
+			return "true"
+		}
+		return ""
+	}
+	argv := captureArgv(t)
+	_, out, err := r.runStage(t.Context(), nil, in)
+	if err != nil || out.NeedsTarget != nil || hooks == 0 || len(*argv) == 0 || fb.stagesCalledByID[id] < 4 {
+		t.Fatalf("advisory-only verdict: err=%v refusal=%+v hooks=%d argv=%v reads=%d", err, out.NeedsTarget, hooks, *argv, fb.stagesCalledByID[id])
+	}
+}
+
 func TestRunStage_SpecProvisionAdmissionReread(t *testing.T) {
 	const park = "awaiting_host_dispatch"
 	for _, tc := range []struct {
@@ -5899,6 +5930,8 @@ func TestRunStage_SpecProvisionAdmissionReread(t *testing.T) {
 		{"409", park, 409, "reject"}, {"422", park, 422, "reject"},
 		{"legacy_park", park, 500, "halt"},
 		{"lost_verdict_park", park, 500, "halt"},
+		{"lost_verdict_pending", "pending", 500, "denied"},
+		{"lost_verdict_dispatched", "dispatched", 500, "denied"},
 		{"connection_running", "running", 0, "halt"},
 		{"connection_terminal", "succeeded", 0, "halt"},
 		{"reread_denied", park, 0, "denied"},
@@ -5913,6 +5946,9 @@ func TestRunStage_SpecProvisionAdmissionReread(t *testing.T) {
 			st := &fb.stagesByRun[runID][1]
 			if tc.name == "legacy_park" || tc.name == "reread_denied" {
 				st.AcceptanceProvisionEntitlement = ""
+			}
+			if tc.name == "lost_verdict_pending" || tc.name == "lost_verdict_dispatched" {
+				st.AcceptanceProvisionEntitlement = "not_enabled"
 			}
 			if tc.want == "denied" {
 				t.Setenv(specProvisionersEnv, "1")
@@ -5935,7 +5971,7 @@ func TestRunStage_SpecProvisionAdmissionReread(t *testing.T) {
 					fb.stagesByRun[runID] = fb.stagesByRun[runID][:1]
 				case "failed_read":
 					fb.stagesStatus = http.StatusInternalServerError
-				case "lost_verdict_park":
+				case "lost_verdict_park", "lost_verdict_pending", "lost_verdict_dispatched":
 					st.AcceptanceProvisionEntitlement = ""
 				case "late_denial", "reread_denied":
 					st.AcceptanceProvisionEntitlement = "not_enabled"
@@ -6056,7 +6092,8 @@ func TestRunStage_SpecProvisionQueuedPrepare(t *testing.T) {
 			t.Cleanup(wrapped.Close)
 			sc, r := newQueuedMarkerResolver(t, wrapped)
 			if tc.name == "http_escape" {
-				r.httpTransport, r.allowedRoots = true, []string{dir}
+				dir = queuedSpecCheckout(t, r, dir)
+				in.WorkingDir = dir
 			}
 			rec, blocking := queuedRunStageSeams(t)
 			waiters := captureSlotWaiterStarts(t)
@@ -6075,6 +6112,9 @@ func TestRunStage_SpecProvisionQueuedPrepare(t *testing.T) {
 			case "origin":
 				realGit(t, dir, "remote", "set-url", "origin", "https://secret@forge.invalid/Other/CHECKOUT_CANARY.git")
 			case "redirect", "http_escape":
+				if tc.name == "http_escape" {
+					forbidCheckoutGit(t)
+				}
 				other := specProvisionCheckout(t, specDispatchRepo)
 				if err := os.Rename(dir, dir+"-saved"); err != nil {
 					t.Fatal(err)

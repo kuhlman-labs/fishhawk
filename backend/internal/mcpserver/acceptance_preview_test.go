@@ -998,6 +998,18 @@ func TestSpecProvisionMissingVerdictCompatibility(t *testing.T) {
 	}
 }
 
+func TestLegacyDispatchDirectory(t *testing.T) {
+	p := resolveStageProvisioning(Stage{Type: "acceptance"}, "Acme/App", nil, mapEnv(map[string]string{acceptancePreviewCmdEnv: "true"}))
+	opts := acceptanceTargetOpts{workingDir: "original/alias", provisioning: p, autoPreview: true}
+	for _, head := range []string{probeExpectedSHA, ""} {
+		adm := &AcceptanceAdmissionResult{NeedsTarget: true, TargetHosts: []string{"preview.invalid"}, ExpectedHeadSHA: head}
+		dir, refusal, _ := (&runResolver{}).checkAcceptanceDispatch(t.Context(), adm, opts)
+		if dir != opts.workingDir || (refusal != nil) != (head == "") {
+			t.Errorf("legacy head=%q dir=%q refusal=%+v", head, dir, refusal)
+		}
+	}
+}
+
 func TestSpecProvisionRemedy(t *testing.T) {
 	advice := specProvisionRemedy("", "")
 	assertSpecProvisionSetup(t, advice, "the run repository")

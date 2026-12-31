@@ -532,7 +532,7 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 	// over HTTP.
 	d, err := r.resolveDispatchDir(ctx, runUUID, in.WorkingDir)
 	if err != nil {
-		if refusal := r.unboundSpecRefusal(ctx, runUUID, in.Stage, resolvedStageID, d, false); refusal != nil {
+		if _, refusal := r.unboundSpecRefusal(ctx, runUUID, in.Stage, resolvedStageID, d, false); refusal != nil {
 			return nil, r.runStageNeedsTarget(runUUID, stageUUID, guardWarnings, refusal), nil
 		}
 		return nil, RunStageOutput{}, err

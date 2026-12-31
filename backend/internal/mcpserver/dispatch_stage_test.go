@@ -3719,7 +3719,7 @@ func (tc detachedSpecScenario) check(t *testing.T, dirs detachedSpecDirs, drive,
 		out, e := c.drive(t.Context(), r, noBinary)
 		err, warnings = e, out.Warnings
 		if e == nil && wantErr == "" {
-			checkDriveSpecResult(t, out, tc.code, settle, dir, in.WorkingDir == "")
+			checkDriveSpecResult(t, out, tc.code, settle, link, in.WorkingDir == "")
 		}
 	} else {
 		out, e := c.dispatch(t.Context(), r, auto)
@@ -3729,6 +3729,9 @@ func (tc detachedSpecScenario) check(t *testing.T, dirs detachedSpecDirs, drive,
 		}
 		if settle && (out.StageWaitStatus == nil || out.StageWaitStatus.Status != "succeeded" || out.NeedsTarget != nil) {
 			t.Errorf("settlement=%+v", out)
+		}
+		if tc.name == "http_auto_id" && (out.StageID != sid.String() || out.StageWaitStatus == nil || out.StageWaitStatus.Status != "pending") {
+			t.Errorf("unbound refusal stage_id=%q wait=%+v, want %s pending", out.StageID, out.StageWaitStatus, sid)
 		}
 		if launch && (out.ResolvedWorkingDir != dir || out.LogPath == "" || out.StageID != in.StageID) {
 			t.Errorf("dispatch handle=%+v", out)
@@ -3756,8 +3759,8 @@ func (tc detachedSpecScenario) check(t *testing.T, dirs detachedSpecDirs, drive,
 	if (noPost || settle || tc.code != "acceptance_provisioner_checkout_mismatch" && tc.code != "" || in.WorkingDir == "" && tc.name != "inherited") && git != 0 {
 		t.Errorf("unexpected git probes=%d", git)
 	}
-	if settle && lookup != 0 {
-		t.Errorf("runner lookup before settlement: %d", lookup)
+	if settle && ((!drive && lookup != 0) || (drive && lookup != 2)) {
+		t.Errorf("runner lookup during settlement: drive=%t calls=%d", drive, lookup)
 	}
 	joined := strings.Join(warnings, " ")
 	if strings.Contains(joined, "CANARY") || settle && (strings.Contains(joined, "working_dir") || strings.Contains(joined, "target.provision")) {
@@ -3859,7 +3862,8 @@ func detachedSpecQueuedChecks(t *testing.T, drive bool) {
 			t.Cleanup(wrapped.Close)
 			sc, r := newQueuedMarkerResolver(t, wrapped)
 			if tc.name == "http_escape" {
-				r.httpTransport, r.allowedRoots = true, []string{dir}
+				dir = queuedSpecCheckout(t, r, dir)
+				in.WorkingDir = dir
 			}
 			rec := c.rec
 			waiters := captureSlotWaiterStarts(t)
@@ -3888,6 +3892,9 @@ func detachedSpecQueuedChecks(t *testing.T, drive bool) {
 			case "origin":
 				realGit(t, dir, "remote", "set-url", "origin", "https://secret@forge.invalid/Other/CHECKOUT_CANARY.git")
 			case "redirect", "http_escape":
+				if tc.name == "http_escape" {
+					forbidCheckoutGit(t)
+				}
 				other := specProvisionCheckout(t, specDispatchRepo)
 				if err := os.Rename(dir, dir+"-saved"); err != nil {
 					t.Fatal(err)

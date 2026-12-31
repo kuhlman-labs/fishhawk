@@ -130,10 +130,11 @@ must be bound (`working_dir_unbound` for an empty one), absolute and inside an
 allowed root (`path_outside_allowed_roots`), and a directory on this host
 (`working_dir_absent`), all before the campaign-link read. On an unbound,
 absent or non-directory path the dispatcher can still identify the current
-stage read-only. An eligible `target.provision` stage reports the first
-missing consent or checkout mismatch with its stage ID. Other stages retain
-the directory error. Outside-root paths still fail confinement. So an unmarked run
-reads `not_eligible` whatever its `working_dir`. A verify-only
+stage read-only. Only a `pending` or `awaiting_host_dispatch` acceptance
+stage declaring `target.provision` reports the first missing consent or
+checkout mismatch with its stage ID. A dispatched stage or failed stage
+read retains the directory error. Outside-root paths still fail confinement.
+An unmarked run reads `not_eligible` whatever its `working_dir`. A verify-only
 re-open is eligible only through that same mark: an unmarked run is never
 spawned, whatever re-opened it. A campaign item run carries the mark when
 its starter stamps it (ADR-104 Q3): the campaign driver always does, and
@@ -1115,7 +1116,8 @@ Three thin tools wrap the E29 onboarding engine so a connecting Claude Code agen
   - `acceptance_provisioning` is the eighth sibling of `report`. It gives
     setup guidance for `replacement_field: target.provision`. Its
     `entitlement_variable` is `FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`,
-    and `runner_variable` is `FISHHAWK_RUNNER_SPEC_PROVISIONERS`.
+    and `runner_variable` is `FISHHAWK_RUNNER_SPEC_PROVISIONERS`. Only
+    `FISHHAWK_RUNNER_SPEC_PROVISIONERS=1` enables launcher supply.
     `entitlement_entry` preserves the resolved `owner/name` case. A nested
     project gets `entitlement_entry_reason: owner_name_required` instead.
     These fields do not assert an effective grant. Only the server can do so.
@@ -2014,8 +2016,11 @@ an out-of-scope skip. All three verify zero criteria. The stage succeeds
 without a runner. The blocking and detached tools return the settlement,
 and drive records the step and continues polling.
 
-Interactive acceptance checks admission before runner lookup. Ordinary
-stdio can settle even without a checkout or either provisioning consent.
+The two stage tools check acceptance admission before runner lookup.
+Drive looks up the runner once before the loop and keeps any error.
+It can still settle acceptance, but returns the error if admission does
+not settle or a later pass needs a gate or launch. Ordinary stdio can
+settle even without a checkout or either provisioning consent.
 An omitted HTTP directory without a binding, an unbound local child and
 an unbound or absent dispatcher directory still refuse before admission.
 Where possible a read-only check identifies the current local spec stage
@@ -2047,8 +2052,9 @@ the canonical path returned by `checkAcceptanceDispatch`.
 
 **First-attempt limitation ([#6648](https://github.com/kuhlman-labs/fishhawk/issues/6648)).**
 A failed server projection can look like a genuinely undeclared stage.
-If every relevant read omits the verdict, the refresh fails or only the
-sibling guard saw it, legacy advice, a probe or a launch can still occur.
+If every relevant read omits the verdict, the refresh fails,
+or only an earlier guard or advisory read saw it, legacy advice, a probe
+or a launch can still occur.
 The signed prompt enforces capability and entitlement. The runner checks
 the checkout again and never falls back from a known declaration, but
 cannot infer whether a matching expanded cwd was originally supplied.
@@ -2074,7 +2080,10 @@ bounded to 80 bytes before quoting) and never prints the observed origin.
 
 The launcher resolves symlinks on the explicit or inherited directory.
 HTTP and the dispatcher check confinement again. Both offline Git probes
-and the runner's `--working-dir` use that resolved path. The launcher
+and the runner's `--working-dir` use that resolved path. Drive retains
+the explicit or bound spelling in its output and suggested calls, including
+queued resumes. Ordinary stdio stops can report cwd even before dispatch.
+That fallback never supplies a `target.provision` checkout. The launcher
 defaults an omitted repository from the run and uses the same environment
 slice it checked. MCP never fetches hook
 argv, executes a hook, injects a switch or probes an unprovisioned host.
@@ -2089,14 +2098,16 @@ may still be an alias. Omission never suggests cwd. A nonempty first
 admission requested a target and supplied those facts. Blocking execution
 reports `outcome: needs_target`. Drive stops with `acceptance_needs_target`
 and names the code and repair in its step and suggested acceptance
-dispatch. It prepends `run_preview` only for the two consent refusals.
+dispatch. It omits any earlier origin detection warning on these refusals
+and prepends `run_preview` only for the two consent refusals.
 An initial refusal precedes launch effects, including logs and waiters.
 
 For these codes the dispatcher builds refusal detail after cleanup from
 the code, fixed repair and bounded run repository
 within 300 bytes. The same safe detail feeds local status, logs, run status,
 heartbeats and campaign reads. It excludes checkout data, local errors,
-hook values, switch values, hosts and SHAs.
+hook values, switch values, hosts and SHAs. If returning a stale re-spawn
+reservation also fails, a separate fixed local log line records that failure.
 
 **Rollout.** Upgrade fishhawkd first, then MCP and all eligible runners.
 Configure the repository entitlement and each compatible launcher before

@@ -10,8 +10,9 @@ import (
 )
 
 // checkSpecProvisionCheckout detects a misbound dispatch checkout (ADR-160
-// D2). Git configuration and contents remain mutable, so the runner checks
-// again. Return the very path used by both offline probes for --working-dir.
+// D2). Confinement limits the directory we point Git at. Git can still
+// read files elsewhere. This check authenticates nothing and the runner
+// checks again. Return the path used by both probes for --working-dir.
 func (r *runResolver) checkSpecProvisionCheckout(ctx context.Context, opts acceptanceTargetOpts) (checkedDir, diagnosis string) {
 	if !opts.dirProvided {
 		return "", "target.provision requires an explicit or run-bound working_dir"

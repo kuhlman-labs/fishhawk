@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -6841,6 +6842,87 @@ func (c *detachedSpecCase) drive(ctx context.Context, r *runResolver, noBinary b
 	return out, err
 }
 
+func TestDriveRun_MissingRunner(t *testing.T) {
+	for _, stage := range []Stage{stg(drivePlanID, "plan", "awaiting_approval", 0), stg(driveImplID, "implement", "awaiting_host_dispatch", 1)} {
+		t.Run(stage.Type, func(t *testing.T) {
+			f := newDriveFake("running", []Stage{stage})
+			f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome {
+				f.setState("plan", "succeeded")
+				f.runState = "succeeded"
+				return AutoDriveOutcome{Acted: true, Action: "approve"}
+			})
+			r, srv := newDriveResolver(t, f, &spawnRecorder{})
+			defer srv.Close()
+			r.driveSpawn = nil
+			r.driveMaxWallclock = timescale.D(2 * time.Second)
+			argv := captureArgv(t)
+			oldExe, oldLook := runStageExecutable, runStageLookPath
+			defer func() { runStageExecutable, runStageLookPath = oldExe, oldLook }()
+			runStageExecutable = func() (string, error) { return "", os.ErrNotExist }
+			runStageLookPath = func(string) (string, error) { return "", os.ErrNotExist }
+			_, _, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if err == nil || !strings.Contains(err.Error(), "fishhawk-runner not on PATH") || f.gateCalls != 0 ||
+				len(f.recordedActs) != 0 || f.hostDispatchCalledN != 0 || len(*argv) != 0 || f.stages[0].State != stage.State {
+				t.Fatalf("err=%v gates=%d acts=%d markers=%d argv=%v state=%s", err, f.gateCalls, len(f.recordedActs), f.hostDispatchCalledN, *argv, f.stages[0].State)
+			}
+		})
+	}
+}
+
+func TestDriveRun_UnboundStdioDecision(t *testing.T) {
+	f := newDriveFake("running", []Stage{stg(drivePlanID, "plan", "awaiting_approval", 0)})
+	f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome {
+		return AutoDriveOutcome{DecisionRequired: true, DecisionState: "plan_awaiting_approval"}
+	})
+	r, srv := newDriveResolver(t, f, &spawnRecorder{})
+	defer srv.Close()
+	dir := t.TempDir()
+	r.getwd = func() (string, error) { return dir, nil }
+	_, out, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: f.runID.String()})
+	if err != nil || out.ResolvedWorkingDir != dir || out.NextActions == nil || len(out.NextActions.Actions) == 0 ||
+		out.NextActions.Actions[0].Params["working_dir"] != dir || f.hostDispatchCalledN != 0 {
+		t.Fatalf("stdio decision lost cwd %q: %+v err=%v", dir, out, err)
+	}
+}
+
+func TestDriveRun_SpecProvisionQueuedResume(t *testing.T) {
+	t.Setenv(specProvisionersEnv, "1")
+	dir := specProvisionCheckout(t, specDispatchRepo)
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	c := newDetachedSpecCase(t)
+	id := uuid.MustParse(c.in.RunID)
+	run := c.fb.getRunByID[id]
+	run.WorkingDir, run.DefaultBranch = link, "main"
+	c.fb.getRunByID[id] = run
+	_, r := newQueuedMarkerResolver(t, c.srv)
+	waiters := captureSlotWaiterStarts(t)
+	out, err := c.drive(t.Context(), r, false)
+	if err != nil || out.StoppedReason != stoppedAwaitingConcurrencySlot || len(*waiters) != 1 ||
+		out.NextActions == nil || len(out.NextActions.Actions) != 2 {
+		t.Fatalf("queue: %+v err=%v", out, err)
+	}
+	prepared, err := (*waiters)[0].prepare(nil)
+	if err != nil || !argvHasPair(prepared.argv, "--working-dir", dir) {
+		t.Fatalf("queued runner lost checked path %q: %v err=%v", dir, prepared.argv, err)
+	}
+	resume := out.NextActions.Actions[1]
+	if out.ResolvedWorkingDir != link || resume.Action != "fishhawk_drive_run" || resume.Params["working_dir"] != link {
+		t.Errorf("lost binding %q: dir=%q resume=%+v", link, out.ResolvedWorkingDir, resume)
+	}
+	c.fb.mu.Lock()
+	c.fb.stagesByRun[id][1].State = "succeeded"
+	c.fb.mu.Unlock()
+	_, replay, err := r.driveRun(t.Context(), nil, DriveRunInput{RunID: resume.Params["run_id"], WorkingDir: resume.Params["working_dir"]})
+	if err != nil || replay.StoppedReason != stoppedMerged || replay.ResolvedWorkingDir != link {
+		t.Fatalf("replay: %+v err=%v", replay, err)
+	}
+}
+
 func TestDriveRun_SpecProvision(t *testing.T) {
 	detachedSpecChecks(t, true)
 }
@@ -6925,7 +7007,7 @@ func TestDriveRun_SpecProvisionAfterOrdinary(t *testing.T) {
 	t.Chdir(dir)
 	old := runStageGitRemoteOriginURL
 	t.Cleanup(func() { runStageGitRemoteOriginURL = old })
-	for _, name := range []string{"implicit", "explicit", "settled"} {
+	for _, name := range []string{"implicit", "explicit", "settled", "origin_refusal", "origin_settled"} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(specProvisionersEnv, "1")
 			c := newDetachedSpecCase(t)
@@ -6936,14 +7018,21 @@ func TestDriveRun_SpecProvisionAfterOrdinary(t *testing.T) {
 			if name == "explicit" {
 				in.WorkingDir = dir
 			}
-			if name == "settled" {
+			if name == "settled" || name == "origin_settled" {
 				c.fb.admissionShortCircuit = true
 			}
 			r := newResolver(c.srv, nil)
 			r.driveMaxWallclock = timescale.D(3 * time.Second)
 			r.drivePollInterval = time.Millisecond
 			detect := 0
-			runStageGitRemoteOriginURL = func(string) (string, error) { detect++; return "https://github.com/Other/Auto.git", nil }
+			badOrigin := strings.HasPrefix(name, "origin_")
+			runStageGitRemoteOriginURL = func(string) (string, error) {
+				detect++
+				if badOrigin {
+					return "https://origin-canary.invalid/owner-canary/repo-canary.git", nil
+				}
+				return "https://github.com/Other/Auto.git", nil
+			}
 			r.driveSpawn = func(binary string, argv, env []string, runID, stageID string, report detachedFailureReporter, probe detachedStageStateProbe) (string, error) {
 				c.fb.mu.Lock()
 				defer c.fb.mu.Unlock()
@@ -6954,11 +7043,20 @@ func TestDriveRun_SpecProvisionAfterOrdinary(t *testing.T) {
 			}
 			_, out, err := r.driveRun(t.Context(), nil, in)
 			calls := c.rec.snapshot()
-			if err != nil || len(calls) < 1 || detect != 1 || !argvHasPair(calls[0].argv, "--github-repo", "Other/Auto") || !argvHasPair(calls[0].argv, "--working-dir", dir) ||
+			if err != nil || len(calls) < 1 || detect != 1 || (!badOrigin && !argvHasPair(calls[0].argv, "--github-repo", "Other/Auto")) || !argvHasPair(calls[0].argv, "--working-dir", dir) ||
 				c.fb.admissionCalledByID[uuid.MustParse(c.in.StageID)] != 1 {
 				t.Fatalf("ordinary launch count=%d detects=%d drive=%+v err=%v", len(calls), detect, out, err)
 			}
 			switch name {
+			case "origin_refusal":
+				if out.StoppedReason != stoppedAcceptanceNeedsTarget || len(calls) != 1 {
+					t.Fatalf("expected spec refusal: %+v", out)
+				}
+				hdoContainsNone(t, "drive result", string(mustMarshal(t, out)), "origin-canary", "owner-canary", "repo-canary", "origin auto-detect")
+			case "origin_settled":
+				if out.StoppedReason != stoppedMerged || !strings.Contains(strings.Join(out.Warnings, " "), "origin auto-detect failed") {
+					t.Errorf("ordinary warning lost on settlement: %+v", out)
+				}
 			case "implicit":
 				if len(calls) != 1 || len(out.StepsTaken) != 2 || out.StoppedReason != "acceptance_needs_target" || out.ResolvedWorkingDir != "" || strings.Contains(string(mustMarshal(t, out)), dir) ||
 					!strings.Contains(out.StepsTaken[1].Note, "acceptance_provisioner_checkout_mismatch") {

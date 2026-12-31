@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -775,9 +776,9 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	stages, serr := h.r.api.ListRunStages(ctx, runID)
 	disp := driveDispatchableStage(stages, nil, view.DerivedStatus == derivedAcceptancePending)
 	if o.Refusal != "" {
-		// Keep the directory refusal unless the current row proves a spec
-		// declaration. No usable directory means this check always refuses.
-		if disp == nil || !isSpecProvisionStage(*disp) {
+		// Only a fresh spec dispatch can refine the directory refusal.
+		// A failed list leaves no selected row.
+		if disp == nil || !hostDispatchSpawnable(*disp) || !isSpecProvisionStage(*disp) {
 			return o
 		}
 		o.StageID, o.StageType = disp.ID, disp.Type
@@ -1009,12 +1010,16 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	// exit before the spawn returns it (releaseRespawn), so only an attempted
 	// spawn consumes the epoch.
 	respawnHeld := false
-	releaseRespawn := func(detail string) string {
+	releaseRespawn := func(code, detail string) string {
 		if !respawnHeld {
 			return detail
 		}
 		respawnHeld = false
 		if err := h.respawns.Release(disp.ID, epoch); err != nil {
+			if isSpecProvisionRefusal(code) {
+				log.Print("host dispatcher: stale re-spawn reservation was not returned after target.provision refusal")
+				return detail
+			}
 			detail += "; returning the stale re-spawn reservation also failed, so this marker epoch stays consumed: " + err.Error()
 		}
 		return detail
@@ -1025,7 +1030,7 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	fail := func(code, detail string) hostDispatchOutcome {
 		release()
 		o.Held = !o.StopMarkers
-		detail = releaseRespawn(detail)
+		detail = releaseRespawn(code, detail)
 		if isSpecProvisionRefusal(code) {
 			// Cleanup errors also contain local data. Rebuild last.
 			detail = hdSpecProvisionDetail(code, repo)
@@ -1102,7 +1107,7 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 			o.CapacityEvaluated = true
 			o.CapacityWarning = q.CapacityWarning
 			o.QueueEpisode = true
-			return h.refuse(o, hdRefuseSlotQueued, releaseRespawn(hderr.Error()))
+			return h.refuse(o, hdRefuseSlotQueued, releaseRespawn(hdRefuseSlotQueued, hderr.Error()))
 		}
 		if asHostMemoryPressure(hderr) {
 			o.StopMarkers = true
