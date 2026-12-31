@@ -63,13 +63,13 @@ func TestEnsureCommit_RefusesNonObjectID(t *testing.T) {
 // TestEnsureCommit_PresentLocallyMakesNoFetch: a commit already present
 // returns nil and runs no `git fetch`. git itself skips connecting to the
 // remote when every wanted oid is already local, so a failing remote cannot
-// observe the fetch; GIT_TRACE (inherited by every gitops child) records each
+// observe the fetch; a fixture wrapper enabling GIT_TRACE records each
 // git command run, and the assertion reads that trace.
 func TestEnsureCommit_PresentLocallyMakesNoFetch(t *testing.T) {
 	local, _, tip := ensureCommitFixture(t)
 	mustGit(t, local, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "no-such-remote.git"))
 	trace := filepath.Join(t.TempDir(), "git-trace")
-	t.Setenv("GIT_TRACE", trace)
+	traceGit(t, "GIT_TRACE", trace)
 	if err := EnsureCommit(context.Background(), local, "origin", tip, ""); err != nil {
 		t.Fatalf("EnsureCommit(present) = %v, want nil with no fetch", err)
 	}

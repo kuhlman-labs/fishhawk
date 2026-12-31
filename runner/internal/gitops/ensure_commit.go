@@ -38,7 +38,7 @@ func EnsureCommit(ctx context.Context, repoDir, remote, sha, pushToken string) e
 		return nil
 	}
 	authEnv := AuthEnvForRemote(ctx, repoDir, remote, pushToken)
-	if _, err := p.runOutEnv(ctx, repoDir, authEnv, "-c", "protocol.version=2", "fetch", "--quiet",
+	if _, err := p.withPolicy(Transport).runOutEnv(ctx, repoDir, authEnv, "-c", "protocol.version=2", "fetch", "--quiet",
 		"--no-tags", "--no-write-fetch-head", remote, sha); err != nil {
 		return fmt.Errorf("gitops: ensure commit %s: fetch from %s: %w", sha, remote, err)
 	}
