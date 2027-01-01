@@ -182,23 +182,16 @@ func TestCredentialRole_FreshInstallation(t *testing.T) {
 }
 
 func TestCredentialRole_TokenEndpoint(t *testing.T) {
-	code := func(t *testing.T, f credentialHTTP) string {
-		t.Helper()
-		c := redirectQuery(t, f.consent(t, f.login(t, "a"), "approve")).Get("code")
-		if c == "" {
-			t.Fatal("no code")
-		}
-		return c
-	}
 	changes := map[string]string{
 		"demoted": `UPDATE account_members SET role='member' WHERE member_ref='alice'`,
 		"revoked": `UPDATE account_members SET revoked_at=now() WHERE member_ref='alice'`,
-		"bound":   `UPDATE account_members SET forge_host='forge.example', forge_user_id=71 WHERE member_ref='alice'`,
+		"bound": `UPDATE account_members SET forge_host='forge.example', forge_user_id=71,
+			grant_revision=grant_revision+1 WHERE member_ref='alice'`,
 	}
 	for name, change := range changes {
 		t.Run("exchange/"+name, func(t *testing.T) {
 			f := newCredentialHTTP(t)
-			c := code(t, f)
+			c := f.code(t)
 			f.exec(t, change)
 			refused(t, f.token(t, codeExchangeForm(c)), http.StatusBadRequest, "invalid_grant")
 			if n := f.credentials(t); n != 1 {
@@ -208,8 +201,8 @@ func TestCredentialRole_TokenEndpoint(t *testing.T) {
 				t.Errorf("the refusal consumed %d codes", n)
 			}
 			// Once it is redeemed, a replay ends its tokens whatever the role.
-			f.exec(t, `UPDATE account_members SET role='admin', revoked_at=NULL WHERE member_ref='alice'`)
-			f.exec(t, `UPDATE oauth_authorization_codes SET issued_at=now()`)
+			f.exec(t, `UPDATE account_members SET role='admin', revoked_at=NULL, forge_host=NULL, forge_user_id=NULL,
+				grant_revision=1 WHERE member_ref='alice'`)
 			decodeToken(t, f.token(t, codeExchangeForm(c)))
 			f.exec(t, change)
 			f.srv.cfg.AccountRoles = fakeAccountRoles{err: errors.New("database down")}
@@ -218,7 +211,7 @@ func TestCredentialRole_TokenEndpoint(t *testing.T) {
 		})
 		t.Run("refresh/"+name, func(t *testing.T) {
 			f := newCredentialHTTP(t)
-			first := decodeToken(t, f.token(t, codeExchangeForm(code(t, f))))
+			first := decodeToken(t, f.token(t, codeExchangeForm(f.code(t))))
 			second := decodeToken(t, f.token(t, refreshForm(first.RefreshToken)))
 			before := f.credentials(t)
 			f.exec(t, change)
@@ -239,7 +232,7 @@ func TestCredentialRole_TokenEndpoint(t *testing.T) {
 	}
 	t.Run("unreadable role consumes nothing", func(t *testing.T) {
 		f := newCredentialHTTP(t)
-		c, roles := code(t, f), f.srv.cfg.AccountRoles
+		c, roles := f.code(t), f.srv.cfg.AccountRoles
 		for _, broken := range []AccountRoles{fakeAccountRoles{err: errors.New("database down")}, nil} {
 			f.srv.cfg.AccountRoles = broken
 			refused(t, f.token(t, codeExchangeForm(c)), http.StatusServiceUnavailable, "temporarily_unavailable")
@@ -254,8 +247,8 @@ func TestCredentialRole_TokenEndpoint(t *testing.T) {
 	// The store itself can't be read, so its verify callback never runs.
 	t.Run("unreadable store", func(t *testing.T) {
 		f := newCredentialHTTP(t)
-		c := code(t, f)
-		grant := decodeToken(t, f.token(t, codeExchangeForm(code(t, f))))
+		c := f.code(t)
+		grant := decodeToken(t, f.token(t, codeExchangeForm(f.code(t))))
 		for table, form := range map[string]url.Values{
 			"oauth_authorization_codes": codeExchangeForm(c), "oauth_refresh_tokens": refreshForm(grant.RefreshToken),
 		} {

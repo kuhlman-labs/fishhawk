@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthstore"
 )
@@ -109,11 +111,8 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request, 
 	verifier := r.PostForm.Get("code_verifier")
 	resource := r.PostForm.Get("resource")
 
-	consent, lookupErr := s.cfg.OAuthStore.LookupAuthorizationCode(r.Context(), code)
-	consentErr := s.consentStillAdmin(r, consent, lookupErr)
-
 	now := s.nowFunc()
-	grant, err := s.cfg.OAuthStore.RedeemAuthorizationCode(r.Context(), code, func(c *oauthstore.AuthorizationCode) error {
+	grant, err := s.cfg.OAuthStore.RedeemAuthorizationCode(r.Context(), code, func(tx pgx.Tx, c *oauthstore.AuthorizationCode) error {
 		if c.ClientID != clientID {
 			return &oauthas.Error{Code: oauthas.ErrCodeInvalidGrant, Description: "authorization code was not issued to this client"}
 		}
@@ -126,13 +125,13 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request, 
 		if resource != "" && !oauthas.ResourceMatches(c.Resource, resource) {
 			return &oauthas.Error{Code: oauthas.ErrCodeInvalidGrant, Description: "requested resource does not match the authorization code's audience"}
 		}
-		return consentErr
+		return s.requireConsentRole(r, tx, c)
 	}, oauthstore.RedemptionRequest{
 		AccessTokenExpiry:  now.Add(s.oauthAS.accessTokenTTL),
 		RefreshTokenExpiry: now.Add(s.oauthAS.refreshTokenTTL),
 	})
-	if consentOutage(consentErr, err) {
-		s.writeConsentUnverifiable(w, r)
+	if tokenOutage(err) {
+		s.writeTokenOutage(w, r, err)
 		return
 	}
 	if err != nil {
@@ -157,7 +156,7 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request, 
 		// malformed) AND every verify error collapse to ONE opaque
 		// invalid_grant so the response does not oracle a credential's state.
 		s.writeOAuthError(w, r, http.StatusBadRequest, oauthas.ErrCodeInvalidGrant,
-			"the authorization code is invalid, expired, or already used")
+			"the authorization code is invalid, expired, already used, or its approval no longer holds; connect the client again")
 		return
 	}
 	s.writeTokenResponse(w, r, grant)
@@ -171,29 +170,26 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request, clientID s
 	refreshToken := r.PostForm.Get("refresh_token")
 	resource := r.PostForm.Get("resource")
 
-	consent, lookupErr := s.cfg.OAuthStore.LookupConsentForRefreshToken(r.Context(), refreshToken)
-	consentErr := s.consentStillAdmin(r, consent, lookupErr)
-
 	now := s.nowFunc()
-	grant, err := s.cfg.OAuthStore.RotateRefreshToken(r.Context(), refreshToken, func(t *oauthstore.RefreshToken) error {
+	grant, err := s.cfg.OAuthStore.RotateRefreshToken(r.Context(), refreshToken, func(tx pgx.Tx, t *oauthstore.RefreshToken, c *oauthstore.AuthorizationCode) error {
 		if t.ClientID != clientID {
 			return &oauthas.Error{Code: oauthas.ErrCodeInvalidGrant, Description: "refresh token was not issued to this client"}
 		}
 		if resource != "" && !oauthas.ResourceMatches(t.Audience, resource) {
 			return &oauthas.Error{Code: oauthas.ErrCodeInvalidGrant, Description: "requested resource does not match the refresh token's audience"}
 		}
-		return consentErr
+		return s.requireConsentRole(r, tx, c)
 	}, oauthstore.RotationRequest{
 		AccessTokenExpiry:  now.Add(s.oauthAS.accessTokenTTL),
 		RefreshTokenExpiry: now.Add(s.oauthAS.refreshTokenTTL),
 	})
-	if consentOutage(consentErr, err) {
-		s.writeConsentUnverifiable(w, r)
+	if tokenOutage(err) {
+		s.writeTokenOutage(w, r, err)
 		return
 	}
 	if err != nil {
 		s.writeOAuthError(w, r, http.StatusBadRequest, oauthas.ErrCodeInvalidGrant,
-			"the refresh token is invalid, expired, revoked, or already used")
+			"the refresh token is invalid, expired, revoked, already used, or its approval no longer holds; connect the client again")
 		return
 	}
 	s.writeTokenResponse(w, r, grant)

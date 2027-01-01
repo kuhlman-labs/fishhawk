@@ -40,6 +40,8 @@ type OauthAuthorizationCode struct {
 	IssuedAt            pgtype.Timestamptz `json:"issued_at"`
 	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
 	ConsumedAt          pgtype.Timestamptz `json:"consumed_at"`
+	GrantID             *uuid.UUID         `json:"grant_id"`
+	GrantRevision       *int64             `json:"grant_revision"`
 }
 
 type OauthClient struct {

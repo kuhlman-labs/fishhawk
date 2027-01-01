@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
@@ -392,7 +393,14 @@ func (f fakeAccountRoles) LoginMayCreateToken(context.Context, string, identity.
 	return f.role == account.RoleAdmin, f.err
 }
 
-func (f fakeAccountRoles) AdminSince(context.Context, string, string, string, time.Time) (bool, error) {
+func (f fakeAccountRoles) ApproveAsAdmin(_ context.Context, _, _, _ string, fn func(pgx.Tx, account.GrantRevision) error) (bool, error) {
+	if f.err != nil || f.role != account.RoleAdmin {
+		return false, f.err
+	}
+	return true, fn(nil, account.GrantRevision{ID: uuid.New(), Revision: 1})
+}
+
+func (f fakeAccountRoles) StillAdmin(context.Context, pgx.Tx, string, string, string, account.GrantRevision) (bool, error) {
 	return f.role == account.RoleAdmin, f.err
 }
 

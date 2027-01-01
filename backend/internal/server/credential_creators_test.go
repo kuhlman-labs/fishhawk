@@ -23,10 +23,10 @@ import (
 var credentialCreators = map[string]string{
 	"internal/server.Server.handleCreateToken":            "browser session: admin (requireCredentialRole); bearer: its own scopes",
 	"internal/server.Server.handleTokenLoginMint":         "forge permission on the operator repository, and only active admin entries (requireLoginRole)",
-	"internal/server.Server.handleOAuthConsent":           "browser session: admin (requireCredentialRole)",
+	"internal/server.Server.handleOAuthConsent":           "browser session: admin, read in the writing transaction (ApproveAsAdmin)",
 	"internal/server.Server.handleOAuthToken":             "through the two below",
-	"internal/server.Server.tokenAuthorizationCode":       "the consenting user is still admin (consentStillAdmin)",
-	"internal/server.Server.tokenRefresh":                 "the consenting user is still admin (consentStillAdmin)",
+	"internal/server.Server.tokenAuthorizationCode":       "the approving entry is unchanged and still admin (requireConsentRole)",
+	"internal/server.Server.tokenRefresh":                 "the approving entry is unchanged and still admin (requireConsentRole)",
 	"internal/server.Server.handleAttachFirstOfficerSeat": "the sitting captain; without one a browser session needs admin (requireSeatRole)",
 	"internal/server.Server.handleAttachWatchSeat":        "the sitting captain with their own bearer; browser sessions are refused",
 	"internal/server.Server.handleIssueMCPToken":          "adminWrite on the run, and the run's signing key",

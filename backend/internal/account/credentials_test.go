@@ -1,11 +1,16 @@
 package account
 
 import (
+	"context"
 	"errors"
+	"os"
+	"regexp"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
@@ -144,50 +149,190 @@ func TestLoginMayCreateToken(t *testing.T) {
 	})
 }
 
-func TestAdminSince(t *testing.T) {
+func TestStillAdmin(t *testing.T) {
 	pool := pgtest.NewPool(t)
 	store := NewStore(accountdb.New(pool))
 	accounts := seedCredentialGrants(t, pool,
 		credentialGrant{login: "alice", role: "admin", host: "github.com", number: 42},
 		credentialGrant{login: "bob", role: "member"},
 		credentialGrant{login: "carol", role: "admin", revoked: true},
+		credentialGrant{login: "erin", role: "admin", origin: "auto_join"},
+		credentialGrant{account: "lowered", login: "frank", role: "admin", origin: "auto_join"},
 		credentialGrant{account: "two", login: "dave", role: "admin"})
 	one, two := accounts["one"].String(), accounts["two"].String()
-	var changed time.Time
-	if err := pool.QueryRow(t.Context(), `SELECT updated_at FROM account_members WHERE member_ref='alice'`).Scan(&changed); err != nil {
-		t.Fatal(err)
+	entry := func(login string) GrantRevision {
+		t.Helper()
+		g := GrantRevision{Revision: 1}
+		if err := pool.QueryRow(t.Context(), `SELECT id FROM account_members WHERE member_ref=$1`, login).Scan(&g.ID); err != nil {
+			t.Fatal(err)
+		}
+		return g
 	}
-	later := time.Now().Add(time.Hour)
+	check := func(account, provider, subject string, g GrantRevision) (ok bool, err error) {
+		tx, err := pool.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(t.Context())
+		return store.StillAdmin(t.Context(), tx, account, provider, subject, g)
+	}
+	alice := entry("alice")
 	for _, tc := range []struct {
 		name, account, provider, subject string
-		issued                           time.Time
+		grant                            GrantRevision
 		want                             bool
 	}{
-		{"admin", one, "github", "github:alice", later, true},
-		{"consent at the moment of the change", one, "github", "github:alice", changed, true},
-		{"grant changed after the consent", one, "github", "github:alice", changed.Add(-time.Microsecond), false},
-		{"member", one, "github", "github:bob", later, false},
-		{"revoked", one, "github", "github:carol", later, false},
-		{"admin in another workspace", one, "github", "github:dave", later, false},
-		{"admin there", two, "github", "github:dave", later, true},
-		{"no workspace", "", "github", "github:alice", later, false},
-		{"other provider", one, "gitlab", "github:alice", later, false},
-		{"unknown", one, "github", "github:erin", later, false},
+		{"admin", one, "github", "github:alice", alice, true},
+		{"earlier revision", one, "github", "github:alice", GrantRevision{alice.ID, 0}, false},
+		{"later revision", one, "github", "github:alice", GrantRevision{alice.ID, 2}, false},
+		{"no entry", one, "github", "github:alice", GrantRevision{}, false},
+		{"another entry", one, "github", "github:alice", entry("erin"), false},
+		{"entry that is gone", one, "github", "github:alice", GrantRevision{uuid.New(), 1}, false},
+		{"member", one, "github", "github:bob", entry("bob"), false},
+		{"revoked", one, "github", "github:carol", entry("carol"), false},
+		{"automatic admin", one, "github", "github:erin", entry("erin"), true},
+		{"automatic admin, policy lowered", accounts["lowered"].String(), "github", "github:frank", entry("frank"), false},
+		{"entry of another workspace", one, "github", "github:dave", entry("dave"), false},
+		{"admin there", two, "github", "github:dave", entry("dave"), true},
+		{"no workspace", "", "github", "github:alice", alice, false},
+		{"other provider", one, "gitlab", "gitlab:alice", alice, false},
+		{"unqualified subject", one, "github", "alice", alice, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, err := store.AdminSince(t.Context(), tc.account, tc.provider, tc.subject, tc.issued); err != nil || got != tc.want {
+			if got, err := check(tc.account, tc.provider, tc.subject, tc.grant); err != nil || got != tc.want {
 				t.Fatalf("got %v, %v, want %v", got, err, tc.want)
 			}
 		})
 	}
-	if _, err := store.AdminSince(t.Context(), "not-a-uuid", "github", "github:alice", later); err == nil {
+	if _, err := check("not-a-uuid", "github", "github:alice", alice); err == nil {
 		t.Error("a malformed workspace was accepted")
 	}
-	if got, err := (*Store)(nil).AdminSince(t.Context(), one, "github", "github:alice", later); got || err == nil {
-		t.Errorf("no store: got %v, %v, want an error", got, err)
+	if got, err := check(uuid.NewString(), "github", "github:alice", alice); got || err == nil {
+		t.Errorf("unknown workspace: got %v, %v, want an error", got, err)
 	}
-	pool.Close()
-	if got, err := store.AdminSince(t.Context(), one, "github", "github:alice", later); got || err == nil || errors.Is(err, t.Context().Err()) {
-		t.Errorf("unreadable: got %v, %v, want an error", got, err)
+
+	// Until the writing transaction ends, neither the entry nor the policy
+	// changes, also not through a writer that skips the workspace lock.
+	t.Run("holds", func(t *testing.T) {
+		tx, err := pool.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(t.Context())
+		if ok, err := store.StillAdmin(t.Context(), tx, one, "github", "github:erin", entry("erin")); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		for name, sql := range map[string]string{
+			"entry":  `UPDATE account_members SET role='member', grant_revision=grant_revision+1 WHERE member_ref='erin'`,
+			"policy": `UPDATE accounts SET auto_join_role='member' WHERE account_key='one'`,
+			"lock":   `SELECT FROM accounts WHERE account_key='one' FOR NO KEY UPDATE`,
+		} {
+			_, err := pool.Exec(t.Context(), `SET lock_timeout='100ms'; `+sql+`; RESET lock_timeout`)
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Code != "55P03" {
+				t.Errorf("%s: %v, want a lock timeout", name, err)
+			}
+		}
+		// Other exchanges in the workspace go on.
+		if ok, err := check(one, "github", "github:alice", alice); !ok || err != nil {
+			t.Errorf("parallel check: %v, %v", ok, err)
+		}
+	})
+}
+
+func TestApproveAsAdmin(t *testing.T) {
+	failed := errors.New("write failed")
+	for _, tc := range []struct {
+		name, change string // change runs before the session exists
+		fault        error
+		want         bool
+	}{
+		{name: "admin", want: true},
+		{name: "member", change: "UPDATE account_members SET role='member'"},
+		{name: "revoked", change: "UPDATE account_members SET revoked_at=now()"},
+		{name: "no cookie"},
+		{name: "write fails", fault: failed},
+		{name: "unreadable"},
+		{name: "no store"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGrantQueryFixture(t)
+			store := NewStore(accountdb.New(f.pool))
+			grant := f.grant("alice")
+			f.exec("UPDATE account_members SET grant_revision=7")
+			if tc.change != "" {
+				f.exec(tc.change)
+			}
+			session := f.session(f.account, f.user, &grant)
+			ctx := t.Context()
+			if tc.name != "no cookie" {
+				ctx = WithCookieEvidence(ctx, func(context.Context) CookieEvidence {
+					return CookieEvidence{SessionID: session, UserID: f.user, AccountID: f.account}
+				})
+			}
+			wantErr := tc.fault != nil
+			switch tc.name {
+			case "unreadable":
+				f.exec("ALTER TABLE account_members RENAME TO unreadable")
+				wantErr = true
+			case "no store":
+				store, wantErr = nil, true
+			}
+			ran := false
+			got, err := store.ApproveAsAdmin(ctx, f.account.String(), "github", "github:alice", func(tx pgx.Tx, g GrantRevision) error {
+				ran = true
+				if want := (GrantRevision{grant, 7}); g != want {
+					t.Errorf("entry = %v, want %v", g, want)
+				}
+				if _, err := tx.Exec(ctx, "UPDATE users SET name='written'"); err != nil {
+					t.Error(err)
+				}
+				// No grant change can start before the write has ended.
+				_, err := f.pool.Exec(ctx, "SET lock_timeout='100ms'; SELECT FROM accounts WHERE account_key='acme' FOR NO KEY UPDATE; RESET lock_timeout")
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != "55P03" {
+					t.Errorf("workspace lock: %v, want a lock timeout", err)
+				}
+				return tc.fault
+			})
+			if got != tc.want || (err != nil) != wantErr || (tc.fault != nil && !errors.Is(err, tc.fault)) {
+				t.Errorf("got %v, %v, want %v, error %v", got, err, tc.want, wantErr)
+			}
+			if ran != (tc.want || tc.fault != nil) {
+				t.Errorf("write ran: %v", ran)
+			}
+			var name string
+			grantOK(t, f.pool.QueryRow(t.Context(), "SELECT name FROM users").Scan(&name))
+			if (name == "written") != tc.want {
+				t.Errorf("written: %q", name)
+			}
+		})
+	}
+}
+
+// A consent stays bound to a revision only if every writer raises it. The Go
+// copy is what runs, and parts of it are kept by hand.
+func TestEntryWritersRaiseRevision(t *testing.T) {
+	raises := regexp.MustCompile(`grant_revision = (account_members\.)?grant_revision \+ 1`)
+	for _, file := range []string{"queries.sql", "db/queries.sql.go"} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updates := 0
+		for _, q := range strings.Split(string(raw), "-- name: ")[1:] {
+			q, _, _ = strings.Cut(q, "`\n")
+			if strings.Contains(q, "UPDATE account_members") ||
+				strings.Contains(q, "INSERT INTO account_members") && strings.Contains(q, "DO UPDATE") {
+				updates++
+				if !raises.MatchString(q) {
+					name, _, _ := strings.Cut(q, " ")
+					t.Errorf("%s: %s changes an entry without raising its revision", file, name)
+				}
+			}
+		}
+		if updates != 4 {
+			t.Errorf("%s: found %d queries that change an entry, want 4", file, updates)
+		}
 	}
 }

@@ -189,13 +189,13 @@ failed check, so it is explicitly foreclosed by the interface shape:
 - `LookupAuthorizationCode` is a **read-only** load. It never touches
   `consumed_at`, so #2391 can validate `client_id`, `redirect_uri`, PKCE and
   resource and render a typed `oauthas` error **without burning the grant**.
-- `LookupConsentForRefreshToken` is the read-only counterpart for a refresh: it
-  returns the authorization code the token descends from, also for a consumed
-  or revoked token. The server uses it to check the consenting user's role.
 - `RedeemAuthorizationCode(ctx, plaintext, verify, redeem)` is the transactional
   seam, with an ordering **contract**: one transaction → `SELECT … FOR UPDATE` →
   refuse consumed (`ErrCodeConsumed`) → refuse expired (`ErrExpired`) → call
-  `verify` → conditional consume + mint **only** when `verify` returns nil. A
+  `verify` → conditional consume + mint **only** when `verify` returns nil.
+  `verify` gets the transaction, so what it reads and locks holds until the
+  tokens are written. The server checks the approving workspace entry there
+  (`grant_id` and `grant_revision` of the code, migration 0146). A
   consumed or expired code never reaches `verify`. A verify error is returned
   **unchanged** and rolls the transaction back.
 
@@ -209,8 +209,8 @@ tokens, and the legitimate client's later redemption still succeeds.
   stolen token and receiving a valid successor under the *victim's* authority.
   Only RFC 6749 §6's "was this refresh token issued to the authenticated
   client?" check does that, and an opaque plaintext API with no read seam gives
-  #2391 nowhere to make it. `verify` receives the presented row (`PlainText`
-  empty) after classification and before anything is minted or consumed; its
+  #2391 nowhere to make it. `verify` receives the transaction, the presented
+  row and the authorization code it descends from (`PlainText` empty) after classification and before anything is minted or consumed; its
   error is returned **unchanged** and rolls back.
   `TestRotateRefreshToken_VerifyRejectionRollsBack` asserts the rejected rotation
   leaves `consumed_at`/`replaced_by_id` NULL, mints zero rows, and does not

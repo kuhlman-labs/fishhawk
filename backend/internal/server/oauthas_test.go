@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
@@ -144,7 +145,7 @@ func (f *fakeOAuthStore) DeleteClient(_ context.Context, clientID string) error 
 	return nil
 }
 
-func (f *fakeOAuthStore) CreateAuthorizationCode(_ context.Context, in oauthstore.NewAuthorizationCode) (*oauthstore.AuthorizationCode, error) {
+func (f *fakeOAuthStore) CreateAuthorizationCode(_ context.Context, _ pgx.Tx, in oauthstore.NewAuthorizationCode) (*oauthstore.AuthorizationCode, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	pt, err := oauthstore.GeneratePlaintext(oauthstore.CodePrefix)
@@ -164,6 +165,8 @@ func (f *fakeOAuthStore) CreateAuthorizationCode(_ context.Context, in oauthstor
 		AccountID:           in.AccountID,
 		IssuedAt:            f.now(),
 		ExpiresAt:           in.ExpiresAt,
+		GrantID:             in.GrantID,
+		GrantRevision:       in.GrantRevision,
 	}
 	f.codes[pt] = code
 	out := *code
@@ -181,7 +184,7 @@ func (f *fakeOAuthStore) LookupAuthorizationCode(_ context.Context, plaintext st
 	return nil, oauthstore.ErrNotFound
 }
 
-func (f *fakeOAuthStore) RedeemAuthorizationCode(_ context.Context, plaintext string, verify func(*oauthstore.AuthorizationCode) error, redeem oauthstore.RedemptionRequest) (*oauthstore.IssuedGrant, error) {
+func (f *fakeOAuthStore) RedeemAuthorizationCode(_ context.Context, plaintext string, verify func(pgx.Tx, *oauthstore.AuthorizationCode) error, redeem oauthstore.RedemptionRequest) (*oauthstore.IssuedGrant, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	code, ok := f.codes[plaintext]
@@ -195,7 +198,7 @@ func (f *fakeOAuthStore) RedeemAuthorizationCode(_ context.Context, plaintext st
 		return nil, oauthstore.ErrExpired
 	}
 	if verify != nil {
-		if err := verify(codeCopy(code)); err != nil {
+		if err := verify(nil, codeCopy(code)); err != nil {
 			return nil, err // unchanged, no consume
 		}
 	}
@@ -263,22 +266,16 @@ func (f *fakeOAuthStore) AuthenticateAccessToken(_ context.Context, plaintext st
 	return &cp, nil
 }
 
-func (f *fakeOAuthStore) LookupConsentForRefreshToken(_ context.Context, plaintext string) (*oauthstore.AuthorizationCode, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if t, ok := f.refresh[plaintext]; ok {
-		for _, c := range f.codes {
-			if c.ID == t.AuthorizationCodeID {
-				cp := *c
-				cp.PlainText = ""
-				return &cp, nil
-			}
+func (f *fakeOAuthStore) codeByIDLocked(id uuid.UUID) *oauthstore.AuthorizationCode {
+	for _, c := range f.codes {
+		if c.ID == id {
+			return codeCopy(c)
 		}
 	}
-	return nil, oauthstore.ErrNotFound
+	return nil
 }
 
-func (f *fakeOAuthStore) RotateRefreshToken(_ context.Context, plaintext string, verify func(*oauthstore.RefreshToken) error, rotate oauthstore.RotationRequest) (*oauthstore.IssuedGrant, error) {
+func (f *fakeOAuthStore) RotateRefreshToken(_ context.Context, plaintext string, verify func(pgx.Tx, *oauthstore.RefreshToken, *oauthstore.AuthorizationCode) error, rotate oauthstore.RotationRequest) (*oauthstore.IssuedGrant, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t, ok := f.refresh[plaintext]
@@ -297,7 +294,7 @@ func (f *fakeOAuthStore) RotateRefreshToken(_ context.Context, plaintext string,
 		return nil, oauthstore.ErrExpired
 	}
 	if verify != nil {
-		if err := verify(refreshCopy(t)); err != nil {
+		if err := verify(nil, refreshCopy(t), f.codeByIDLocked(t.AuthorizationCodeID)); err != nil {
 			return nil, err // unchanged, no consume
 		}
 	}
