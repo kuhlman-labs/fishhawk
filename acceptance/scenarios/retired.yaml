@@ -64,3 +64,8 @@ retired:
       run_id: de51fbc8-5fca-4291-973d-0b26907d8df1
       pr: 6701
       retired_at: "2026-12-30T09:22:18Z"
+    - id: scenario:issue-6036/clearance-core-lands-dark
+      reason: '#6188 connects the clearance check to plan submissions and scope requests, so the scenario that shows it as not connected no longer applies. Holds are still set by hand only.'
+      run_id: 491ec030-0a7e-482b-b18d-8c412ebaca2d
+      pr: 6830
+      retired_at: "2026-12-29T01:51:09Z"
