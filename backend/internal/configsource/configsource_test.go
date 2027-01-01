@@ -239,7 +239,7 @@ func TestValidVariableAndField(t *testing.T) {
 // name the same field and variable. The entry is a runner entry for implement
 // only, so a plan-stage upload synthesizes nothing for it.
 func TestDefaultRegistry_ScopedPrepassEntry(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "wire", "scoped_prepass_demand.json"))
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "scoped_prepass_demand.json"))
 	if err != nil {
 		t.Fatalf("read shared scoped_prepass demand fixture: %v", err)
 	}
@@ -272,6 +272,54 @@ func TestDefaultRegistry_ScopedPrepassEntry(t *testing.T) {
 	for _, kind := range []run.StageType{run.StageTypePlan, run.StageTypeReview, run.StageTypeAcceptance, run.StageTypeDeploy} {
 		if has(kind) {
 			t.Errorf("RunnerEntriesFor(%s) includes %s, want implement only", kind, want.Field)
+		}
+	}
+}
+
+var pkgSrcDir = mustGetwd()
+
+func mustGetwd() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		panic(err)
+	}
+	return dir
+}
+
+func TestDefaultRegistry_AcceptanceReplay(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "acceptance_replay_validation.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Fields []Entry `json:"fields"`
+	}
+	if err := json.Unmarshal(b, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	acceptance := fixture.Fields
+	for i := range acceptance {
+		acceptance[i].Process = ProcessRunner
+		acceptance[i].StageKinds = []run.StageType{run.StageTypeAcceptance}
+	}
+	implement := []Entry{{
+		Variable: "FISHHAWK_GATE_SCOPED_PREPASS", Field: "stages[].executor.verify.scoped_prepass",
+		Process: ProcessRunner, StageKinds: []run.StageType{run.StageTypeImplement},
+	}}
+	reg := Default()
+	if len(acceptance) != 2 || len(reg.Entries()) != 3 {
+		t.Errorf("want two replay fields and three shipped entries, got %v and %v. Update configsource/README.md, mcpserver/README.md and docs/ARCHITECTURE.md §10 when changing the inventory", acceptance, reg.Entries())
+	}
+	for _, kind := range []run.StageType{run.StageTypeAcceptance, run.StageTypeImplement, run.StageTypePlan, run.StageTypeReview, run.StageTypeDeploy} {
+		var want []Entry
+		switch kind {
+		case run.StageTypeAcceptance:
+			want = acceptance
+		case run.StageTypeImplement:
+			want = implement
+		}
+		if got := reg.RunnerEntriesFor(kind); !reflect.DeepEqual(got, want) {
+			t.Errorf("RunnerEntriesFor(%s) = %+v, want %+v", kind, got, want)
 		}
 	}
 }

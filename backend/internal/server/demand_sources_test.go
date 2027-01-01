@@ -3,22 +3,29 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/bundle"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/configsource"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/policy"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 )
 
 // Demand-source record (ADR-161 D6 / #5996), server half.
@@ -524,4 +531,243 @@ func TestRecordDemandSources_ShippedScopedPrepassEntry(t *testing.T) {
 			t.Fatalf("plan stage recorded %d rows for the implement-only shipped field, want 0", len(rows))
 		}
 	})
+}
+
+// Keep the runner's literal wire arrays independent of the backend DTO.
+func replaySourceReports(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "acceptance_replay_validation.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Prompts []struct {
+			Name    string          `json:"name"`
+			Sources json.RawMessage `json:"demand_sources"`
+		} `json:"prompts"`
+	}
+	if err := json.Unmarshal(b, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	reports := make(map[string]json.RawMessage)
+	for _, p := range fixture.Prompts {
+		reports[p.Name] = p.Sources
+	}
+	return reports
+}
+
+// shipRequest models a legacy sender. Current senders also name the execution.
+func shipReplayTrace(t *testing.T, s *Server, stage *run.Stage, attempt int, variant string, priv ed25519.PrivateKey, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	url := fmt.Sprintf("/v0/runs/%s/trace?stage_id=%s&variant=%s", stage.RunID, stage.ID, variant)
+	req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	req.Header.Set("X-Fishhawk-Stage-Execution", strconv.Itoa(attempt))
+	req.Header.Set("X-Fishhawk-Signature", hex.EncodeToString(ed25519.Sign(priv, signing.ComputeMessage(body))))
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	return w
+}
+
+const replayUnreported = `[{"field":"stages[].replay.max_scenarios","source":"unreported"},{"field":"stages[].replay.time_cap","source":"unreported"}]`
+
+func checkReplaySourceRow(t *testing.T, au *auditFake, stage *run.Stage, body []byte, want json.RawMessage) {
+	t.Helper()
+	p := dsOnlyRow(t, au)
+	row := dsRows(au)[0]
+	if row.RunID != stage.RunID || row.StageID == nil || *row.StageID != stage.ID || p.StageID != stage.ID.String() ||
+		p.StageType != "acceptance" || p.ContentHash != sha256Hex(body) {
+		t.Fatalf("wrong source row identity for %s/%s: %+v", stage.RunID, stage.ID, p)
+	}
+	// Compare the complete sources, including any extra keys
+	// a typed decode could silently discard.
+	var got struct {
+		Sources []map[string]any `json:"sources"`
+	}
+	var expected []map[string]any
+	if err := json.Unmarshal(want, &expected); err != nil || len(expected) != 2 {
+		t.Fatalf("expected two fixture sources: %s (%v)", want, err)
+	}
+	if err := json.Unmarshal(row.Payload, &got); err != nil || !reflect.DeepEqual(got.Sources, expected) || bytes.Contains(row.Payload, []byte("canary-time")) {
+		t.Fatalf("saved sources = %v, want %v (decode %v)", got.Sources, expected, err)
+	}
+}
+
+func TestRecordDemandSources_AcceptanceReplay(t *testing.T) {
+	reports := replaySourceReports(t)
+	for _, name := range []string{"count", "time", "defaults", "host", "both", "zero", "empty_override", "partial", "no_report"} {
+		t.Run(name, func(t *testing.T) {
+			s, sf, au, repo, runID, stageID := dsSetup(t, run.StageTypeAcceptance, nil)
+			stage, err := repo.GetStage(t.Context(), stageID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			priv, _ := sf.issue(t, runID)
+			report, want := reports[name], reports[name]
+			switch name {
+			case "partial":
+				// Reported time comes first. Drop even a sender-supplied value.
+				report = json.RawMessage(`[{"field":"stages[].replay.time_cap","source":"host_fallback","variable":"FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS","value":"canary-time"}]`)
+				want = json.RawMessage(`[{"field":"stages[].replay.time_cap","source":"host_fallback","variable":"FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"},{"field":"stages[].replay.max_scenarios","source":"unreported"}]`)
+			case "no_report":
+				want = json.RawMessage(replayUnreported)
+			}
+			var evidence string
+			if name != "no_report" {
+				evidence = dsEvidence(t, report)
+			}
+			body := gateIsolationBundle(t, nil, evidence)
+			// Redacted first so raw-hash deduplication cannot hide a write.
+			for _, variant := range []string{"redacted", "raw", "raw"} {
+				var w *httptest.ResponseRecorder
+				if name == "no_report" {
+					w = shipRequest(t, s, runID, stageID, variant, priv, body, "")
+				} else {
+					w = shipReplayTrace(t, s, stage, stage.Attempt(), variant, priv, body)
+				}
+				if w.Code != http.StatusAccepted {
+					t.Fatalf("%s status = %d: %s", variant, w.Code, w.Body)
+				}
+				if variant == "redacted" {
+					if n := len(dsRows(au)); n != 0 {
+						t.Fatalf("redacted upload recorded %d source rows", n)
+					}
+					continue
+				}
+				checkReplaySourceRow(t, au, stage, body, want)
+			}
+			t.Logf("saved sources %+v", dsOnlyRow(t, au).Sources)
+		})
+	}
+
+	t.Run("superseded", func(t *testing.T) {
+		s, sf, au, repo, runID, stageID := dsSetup(t, run.StageTypeAcceptance, nil)
+		stage, err := repo.GetStage(t.Context(), stageID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage.Execution, stage.State = 2, run.StageStateDispatched
+		priv, _ := sf.issue(t, runID)
+		body := gateIsolationBundle(t, nil, dsEvidence(t, reports["both"]))
+		w := shipReplayTrace(t, s, stage, 1, "raw", priv, body)
+		requireErrorCode(t, w, http.StatusConflict, "stage_attempt_superseded")
+		if n := len(dsRows(au)); n != 0 {
+			t.Fatalf("superseded upload recorded %d source rows", n)
+		}
+	})
+
+	for _, kind := range []run.StageType{run.StageTypePlan, run.StageTypeImplement, run.StageTypeReview, run.StageTypeDeploy} {
+		t.Run(string(kind), func(t *testing.T) {
+			s, sf, au, _, runID, stageID := dsSetup(t, kind, nil)
+			priv, _ := sf.issue(t, runID)
+			if w := shipRequest(t, s, runID, stageID, "raw", priv, gateIsolationBundle(t, nil, ""), ""); w.Code != http.StatusAccepted {
+				t.Fatalf("status = %d: %s", w.Code, w.Body)
+			}
+			if kind == run.StageTypeImplement {
+				want := []demandSourceEntry{{Field: "stages[].executor.verify.scoped_prepass", Source: "unreported"}}
+				if got := dsOnlyRow(t, au).Sources; !reflect.DeepEqual(got, want) {
+					t.Fatalf("implement sources = %+v, want %+v", got, want)
+				}
+			} else if n := len(dsRows(au)); n != 0 {
+				t.Fatalf("%s recorded %d source rows, want 0", kind, n)
+			}
+		})
+	}
+}
+
+// Keep a reviewer-enabled implement stage in the cached workflow in both
+// arms. An accidental dispatch on acceptance must have a reviewer to call.
+func TestShipTrace_AcceptanceReplaySourcesOnly(t *testing.T) {
+	const workflow = `version: "2"
+workflows:
+  feature_change:
+    stages:
+      - id: plan
+        type: plan
+        executor: {agent: claude-code}
+        produces: [{artifact: plan, schema: standard_v1}]
+      - id: implement
+        type: implement
+        executor: {agent: claude-code}
+        reviewers: {agents: [{provider: anthropic}], human: 0}
+      - id: taste
+        type: acceptance
+        executor: {agent: claude-code}
+        produces: [{artifact: pull_request}]
+        constraints: {max_files_changed: 1}
+`
+	const path = "backend/internal/foo/foo.go"
+	files := []map[string]string{{"path": path, "status": "M"}}
+	report := replaySourceReports(t)["both"]
+	ge := &gateEvidenceSpec{rawPayload: json.RawMessage(`{"scope_facts":{"declared_files":1,"staged_files":1},"demand_sources":` + string(report) + `}`)}
+	ship := func(s *Server, sf *signingFake, stage *run.Stage, body []byte) {
+		t.Helper()
+		priv, _ := sf.issue(t, stage.RunID)
+		w := shipReplayTrace(t, s, stage, stage.Attempt(), "raw", priv, body)
+		s.waitBackgroundReviews()
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("%s status = %d: %s", stage.Type, w.Code, w.Body)
+		}
+	}
+	var baseline policy.EvaluationPayload
+	for _, evidence := range []*gateEvidenceSpec{nil, ge} {
+		body := makeTestBundleWithGateEvidence(t, files, evidence)
+		s, sf, repo, au := newPolicyTraceServer(t, files)
+		repo.stage.Type, repo.stage.RequiresApproval = run.StageTypeAcceptance, false
+		repo.stage.Sequence = 2
+		repo.runRow.WorkflowSpec = []byte(workflow)
+		reviewer := approvingFake()
+		s.cfg.PlanReviewers = singleReviewerSet{reviewer}
+		ship(s, sf, repo.stage, body)
+
+		withSources := evidence != nil
+		rows := policyPayloads(t, au)
+		if len(rows) != 1 || !rows[0].Passed || rows[0].SkipReason != "" || rows[0].StageType != "acceptance" ||
+			rows[0].Applied.MaxFilesChanged != 1 || len(rows[0].Diff) != 1 || rows[0].Diff[0].Path != path || len(rows[0].Violations) != 0 {
+			t.Fatalf("sources=%t: want a real one-file policy pass, got %+v", withSources, rows)
+		}
+		if repo.stage.State != run.StageStateSucceeded || repo.stage.FailureCategory != nil {
+			t.Fatalf("sources=%t: acceptance outcome = %s, failure %v", withSources, repo.stage.State, repo.stage.FailureCategory)
+		}
+		if len(reviewerCalls(reviewer)) != 0 || countAuditCategory(au, "implement_review_started") != 0 {
+			t.Fatalf("sources=%t: acceptance dispatched implement review", withSources)
+		}
+		ev, err := bundle.ExtractGateEvidence(body)
+		if withSources {
+			if err != nil || ev.ScopeFacts == nil || len(ev.DemandSources) != 2 {
+				t.Fatalf("missing scope facts or replay sources: %+v (%v)", ev, err)
+			}
+			checkReplaySourceRow(t, au, repo.stage, body, report)
+			if !reflect.DeepEqual(rows[0], baseline) {
+				t.Fatalf("replay sources changed policy from %+v to %+v", baseline, rows[0])
+			}
+		} else {
+			if !errors.Is(err, bundle.ErrNoGateEvidence) {
+				t.Fatalf("want no gate evidence, got %v", err)
+			}
+			checkReplaySourceRow(t, au, repo.stage, body, json.RawMessage(replayUnreported))
+			baseline = rows[0]
+		}
+		if len(ev.VerifyRuns) != 0 || ev.VerifySummary != nil || ev.DiffCoverage != nil ||
+			rows[0].Applied.Verification != nil || rows[0].Applied.DiffCoverageSignal != nil {
+			t.Fatalf("sources=%t: unexpected verification or coverage credit: %+v", withSources, rows[0].Applied)
+		}
+
+		// Positive control for dispatch and ADR-059. Scope facts render
+		// even though this event carries no verify result.
+		implReviewer := approvingFake()
+		impl, keys, auditLog, _, _, stage := newImplementReviewServer(t, implReviewer, []byte(workflow))
+		ship(impl, keys, stage, body)
+		calls := reviewerCalls(implReviewer)
+		if len(calls) != 1 || countAuditCategory(auditLog, "implement_review_started") != 1 {
+			t.Fatalf("sources=%t: want one implement review, got %d calls", withSources, len(calls))
+		}
+		prompt := calls[0]
+		if strings.Contains(prompt, "### Gate evidence") != withSources ||
+			strings.Contains(prompt, "- declared scope.files: 1") != withSources ||
+			strings.Contains(prompt, "No machine-verified gate evidence accompanies this diff.") == withSources ||
+			strings.Contains(prompt, "Correctness on the paths the diff touches (enabled") == withSources ||
+			strings.Contains(prompt, "Verify summary: outcome=") || strings.Contains(prompt, "Verify runs (committed-tree gate):") {
+			t.Errorf("sources=%t: unexpected ADR-059 implement review render", withSources)
+		}
+	}
 }

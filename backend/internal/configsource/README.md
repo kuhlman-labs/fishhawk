@@ -33,6 +33,8 @@ an invalid entry never reaches fishhawkd start.
 
 | Variable | Field | Process | Stage kinds | Issue |
 |---|---|---|---|---|
+| `FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS` | `stages[].replay.max_scenarios` | `runner` | `acceptance` | [#6001](https://github.com/kuhlman-labs/fishhawk/issues/6001) |
+| `FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS` | `stages[].replay.time_cap` | `runner` | `acceptance` | [#6001](https://github.com/kuhlman-labs/fishhawk/issues/6001) |
 | `FISHHAWK_GATE_SCOPED_PREPASS` | `stages[].executor.verify.scoped_prepass` | `runner` | `implement` | [#6000](https://github.com/kuhlman-labs/fishhawk/issues/6000) |
 
 `FISHHAWK_GATE_SCOPED_PREPASS` is the first shipped entry. The runner's
@@ -42,17 +44,24 @@ same field and variable, and both sides are pinned to the shared fixture
 here). The runner resolves the field only on a verify-gated implement stage.
 A gate-less implement stage (no verify command) therefore reports no source,
 and the backend records `unreported` for it. That `unreported` is EXPECTED
-for a gate-less stage and does not mean an older runner
+for a gate-less implement stage and does not mean an older runner
 (`TestRecordDemandSources_ShippedScopedPrepassEntry` in `backend/internal/server`).
+
+Acceptance resolves both replay caps even without a verify gate. A raw
+trace records both sources in one `demand_sources_recorded` row. Only
+missing fields are synthesized as `unreported`, including both fields for
+an older sender without evidence. Recording sources gives no verification
+or coverage credit. `TestDefaultRegistry_AcceptanceReplay` checks the
+mappings against `testdata/wire/acceptance_replay_validation.json`.
 
 ## Adding an entry (D6 migrations #5998-#6003)
 
-Each D6 migration adds exactly ONE entry to the shipped table (`shipped` in
-`configsource.go`), in the PR that moves its variable's consumer onto the
-spec field. A runner migration also adds a `runner/internal/demandsource`
-call site whose `Demand{Field, Variable}` names the same field and variable:
-the runner module cannot import this package, so that match is not
-compile-checked. A mismatch is visible in the migration's own end-to-end test:
+Add one entry per deprecated variable to `shipped` in `configsource.go`
+in the PR that moves its consumer onto the spec field. A runner migration
+also adds a `runner/internal/demandsource` call site whose
+`Demand{Field, Variable}` names the same field and variable.
+The runner module cannot import this package, so the compiler cannot
+check that match. A mismatch is visible in the migration's own end-to-end test:
 the backend records the runner's reported field and synthesizes `unreported`
 for the registry's field.
 

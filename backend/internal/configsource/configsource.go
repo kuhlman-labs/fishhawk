@@ -1,8 +1,7 @@
 // Package configsource is the single registry of deprecated configuration
 // variables and the workflow-spec fields that replace them (ADR-161 D6
-// steps 1-2, #5996). Each D6 migration (#5998-#6003) adds exactly ONE entry
-// to the shipped table; the first shipped entry is
-// FISHHAWK_GATE_SCOPED_PREPASS (#6000).
+// steps 1-2, #5996). The shipped table has one entry per variable
+// for scoped verify pre-pass (#6000) and acceptance replay caps (#6001).
 //
 // Three readers share it: the fishhawk_doctor deprecated_config rung
 // (backend/internal/mcpserver), fishhawkd's once-per-variable
@@ -233,12 +232,23 @@ func (r *Registry) RunnerEntriesFor(kind run.StageType) []Entry {
 	return out
 }
 
-// shipped is the D6 migration table. Each D6 migration issue (#5998-#6003)
-// adds exactly ONE entry here, in the same PR that moves its variable's
-// consumer onto the spec field, and its own tests then see the entry through
-// Default(). TestDefaultRegistry_Validates fails an invalid entry at test
-// time, not at fishhawkd start.
+// shipped is the D6 migration table. Add one entry per variable in the PR
+// that moves its consumer onto the spec field. TestDefaultRegistry_Validates
+// checks every entry before release.
 var shipped = []Entry{
+	// #6001: acceptance resolves both caps even without a verify gate.
+	{
+		Variable:   "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS",
+		Field:      "stages[].replay.max_scenarios",
+		Process:    ProcessRunner,
+		StageKinds: []run.StageType{run.StageTypeAcceptance},
+	},
+	{
+		Variable:   "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS",
+		Field:      "stages[].replay.time_cap",
+		Process:    ProcessRunner,
+		StageKinds: []run.StageType{run.StageTypeAcceptance},
+	},
 	// #6000: the runner's scoped verify pre-pass mode (#5693). The runner's
 	// demandsource call site (runner/cmd/fishhawk-runner/verifyscope.go
 	// scopedPrepassDemand) names the same field and variable; the shared

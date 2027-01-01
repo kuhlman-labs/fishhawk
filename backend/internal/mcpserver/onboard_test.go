@@ -3851,14 +3851,20 @@ func TestDeprecatedConfigRungFrom_PostureAndEnvSeam(t *testing.T) {
 	}
 }
 
+func clearDoctorDeprecatedEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS", "")
+	t.Setenv("FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS", "")
+	t.Setenv("FISHHAWK_GATE_SCOPED_PREPASS", "")
+}
+
 // TestDoctor_DeprecatedConfigRungThroughHandler drives the real handler
 // through NewServer: in the operator's stdio posture the output carries a
 // deprecated_config key with status none when no shipped registry variable is
-// set (FISHHAWK_GATE_SCOPED_PREPASS, the first shipped entry, is pinned empty
-// so the host's environment cannot leak in), beside report and not inside it;
+// set, beside report and not inside it;
 // for a run-bound bearer and off the stdio posture it reports not_applicable.
 func TestDoctor_DeprecatedConfigRungThroughHandler(t *testing.T) {
-	t.Setenv("FISHHAWK_GATE_SCOPED_PREPASS", "")
+	clearDoctorDeprecatedEnv(t)
 	for _, tc := range []struct {
 		name       string
 		cfg        func(url string) Config
@@ -3908,6 +3914,7 @@ func TestDoctor_DeprecatedConfigRungThroughHandler(t *testing.T) {
 // its replacement_field and read_by runner, and the value appears nowhere in
 // the marshalled rung.
 func TestDoctor_DeprecatedConfigRung_ShippedScopedPrepass(t *testing.T) {
+	clearDoctorDeprecatedEnv(t)
 	t.Setenv("FISHHAWK_GATE_SCOPED_PREPASS", "always")
 	_, srv := newDoctorFakeBackend(t)
 	withFakeClaude(t, nil, `{"loggedIn":true}`, nil)
@@ -3934,6 +3941,60 @@ func TestDoctor_DeprecatedConfigRung_ShippedScopedPrepass(t *testing.T) {
 	}
 	if strings.Contains(string(rawRung), "always") {
 		t.Errorf("deprecated_config carries the variable's value:\n%s", rawRung)
+	}
+}
+
+func TestDoctor_DeprecatedConfigRung_AcceptanceReplay(t *testing.T) {
+	count := deprecatedConfigVariable{"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS", "stages[].replay.max_scenarios", "runner"}
+	limit := deprecatedConfigVariable{"FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS", "stages[].replay.time_cap", "runner"}
+	prepass := deprecatedConfigVariable{"FISHHAWK_GATE_SCOPED_PREPASS", "stages[].executor.verify.scoped_prepass", "runner"}
+	both := []deprecatedConfigVariable{count, limit}
+	all := []deprecatedConfigVariable{count, limit, prepass}
+	for _, tc := range []struct {
+		name           string
+		set            []deprecatedConfigVariable
+		status, reason string
+	}{
+		{"neither", nil, deprecatedConfigNone, ""},
+		{"count", []deprecatedConfigVariable{count}, deprecatedConfigSet, ""},
+		{"time", []deprecatedConfigVariable{limit}, deprecatedConfigSet, ""},
+		{"both", both, deprecatedConfigSet, ""},
+		{"with_prepass", all, deprecatedConfigSet, ""},
+		{"run_bound", both, deprecatedConfigNotApplicable, hostRungRunBoundToken},
+		{"http", both, deprecatedConfigNotApplicable, hostRungNotLocalStdio},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearDoctorDeprecatedEnv(t)
+			clearDoctorProvisionEnv(t)
+			t.Setenv(hostDispatchStateDirEnv, t.TempDir())
+			for _, entry := range tc.set {
+				t.Setenv(entry.Variable, "canary-"+entry.Variable)
+			}
+			_, srv := newDoctorFakeBackend(t)
+			withFakeClaude(t, nil, `{"loggedIn":true}`, nil)
+			cfg := Config{BackendURL: srv.URL, APIToken: "fhk_x", CredentialSource: credentialSourceEnv, LocalHostRungs: true}
+			want := tc.set
+			switch tc.reason {
+			case hostRungRunBoundToken:
+				cfg.APIToken = "fhm_RUN_BOUND_6001"
+				want = nil
+			case hostRungNotLocalStdio:
+				cfg.LocalHostRungs, cfg.HTTPTransport, cfg.CredentialSource = false, true, credentialSourceRouteBearer
+				want = nil
+			}
+			out, raw := doctorViaNewServer(t, cfg, "Acme/Widgets")
+			if strings.Contains(raw, "canary-FISHHAWK_") {
+				t.Fatal("doctor exposed a deprecated variable's value")
+			}
+			d := out.DeprecatedConfig
+			if d == nil || d.Status != tc.status || d.Reason != tc.reason || !reflect.DeepEqual(d.Variables, want) {
+				t.Fatalf("deprecated_config = %+v, want %s %q with %+v", d, tc.status, tc.reason, want)
+			}
+			t.Logf("deprecated_config %s %q entries %+v", d.Status, d.Reason, d.Variables)
+			if a := out.AcceptanceProvisioning; tc.reason == "" && (a == nil || a.Interactive == nil || len(a.Interactive.Warnings) != 0) {
+				t.Error("replay variables should leave the interactive provisioner warning list empty")
+			}
+		})
 	}
 }
 
@@ -3993,6 +4054,7 @@ func clearDoctorProvisionEnv(t *testing.T) {
 }
 
 func TestDoctor_SpecProvisionEnvironment(t *testing.T) {
+	clearDoctorDeprecatedEnv(t)
 	clearDoctorProvisionEnv(t)
 	const (
 		p      = "FISHHAWK_ACCEPTANCE_PREVIEW_"
