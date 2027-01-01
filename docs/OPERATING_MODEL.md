@@ -45,7 +45,7 @@ The alpha operator handoff requires twelve takeovers under ADR-163 D2. Run and s
 **Who may attach.** Attaching is a captain act, and REST only (no MCP verb or CLI command wraps it on this base).
 
 - The caller needs `write:approvals` and a human identity. An agent caller of any kind is refused before the anchor is even read.
-- While a captain is sitting for the anchor's repository, only that subject may attach; with the captain seat vacant or unreadable, any human holding `write:approvals` may, and the basis is recorded on the attach row.
+- While a captain is sitting for the anchor's repository, only that subject may attach; with the captain seat vacant or unreadable, any human token holding `write:approvals` may, and a browser session only with the workspace's `admin` role; the basis is recorded on the attach row.
 - One seat per anchor. Concurrent attaches converge to the oldest token; a loser is refused.
 
 **Routes** (contract: `docs/api/v0.md` § "First-officer seats"; server behavior: `backend/internal/server/README.md` § "First-officer seat"):
@@ -64,6 +64,7 @@ The alpha operator handoff requires twelve takeovers under ADR-163 D2. Run and s
 |---|---|---|---|
 | `first_officer_attach_requires_human` | 403 | caller is an agent identity | re-issue the call under the captain's human token |
 | `first_officer_attach_not_captain` | 403 | a captain is sitting and the caller is someone else | have the sitting captain attach |
+| `insufficient_role` | 403 | no captain is sitting and the browser session isn't an admin of the workspace | a workspace admin or the sitting captain attaches |
 | `first_officer_anchor_terminal` | 409 | the campaign or run already ended | attach to a live anchor instead |
 | `first_officer_seat_exists` | 409 | an active seat token exists, or a concurrent attach lost | read the existing seat with GET; retire it first to replace it |
 | `first_officer_seat_not_attached` | 404 | retire found no active token for the anchor | nothing to retire; confirm the anchor id with GET |

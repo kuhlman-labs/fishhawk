@@ -453,6 +453,13 @@ No live forge lookup runs here. A missing, orphaned or stale link gives no
 admin privileges, even with a 0142 observation. NULL and unknown roles also confer only member access.
 Database and tenant errors propagate as 503.
 
+`credentials.go` answers the same question for credentials that are created
+without a live session. `AdminSince` takes the time of an OAuth consent
+instead of a session. `LoginMayCreateToken` covers the accountless device-login
+token: every entry of the person, in all workspaces, must be an active admin
+entry. In doubt it refuses. The matching and HTTP rules are in
+[the server's auth topic](../server/docs/auth.md#who-may-create-a-credential-credential_rolego).
+
 See the [operator guide](../../../docs/deploy/self-hosted.md#managing-workspace-grants)
 and the transaction, lifecycle and role cases in `grants_test.go`,
 `members_test.go` and `roles_test.go`.

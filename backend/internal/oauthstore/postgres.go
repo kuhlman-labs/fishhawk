@@ -161,6 +161,21 @@ func (r *postgresRepo) LookupAuthorizationCode(ctx context.Context, plaintext st
 	return rowToCode(row), nil
 }
 
+func (r *postgresRepo) LookupConsentForRefreshToken(ctx context.Context, plaintext string) (*AuthorizationCode, error) {
+	hash, err := HashPlaintext(RefreshTokenPrefix, plaintext)
+	if err != nil {
+		return nil, err
+	}
+	row, err := oauthstoredb.New(r.pool).GetAuthorizationCodeForRefreshToken(ctx, hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("oauthstore: lookup consent for refresh token: %w", err)
+	}
+	return rowToCode(row), nil
+}
+
 func (r *postgresRepo) RedeemAuthorizationCode(ctx context.Context, plaintext string, verify func(*AuthorizationCode) error, redeem RedemptionRequest) (*IssuedGrant, error) {
 	hash, err := HashPlaintext(CodePrefix, plaintext)
 	if err != nil {

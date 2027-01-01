@@ -258,7 +258,9 @@ fishhawkd member invite --db "$FISHHAWKD_DATABASE_URL" \
 fishhawkd member list --db "$FISHHAWKD_DATABASE_URL"
 ```
 
-Confirm `role=member origin=invited status=active forge_host=github.com forge_user_id=42`
+**For the first user of a new server, use `--role admin`.** Only an admin can
+[create credentials](#who-can-create-credentials). Confirm the role you chose, for
+example `role=member origin=invited status=active forge_host=github.com forge_user_id=42`
 before sign-in. A missing account requires `account create`. Only on a
 recognized unsupported authority replace both proof flags with `--unbound`.
 Review the transfer risk before doing so.
@@ -370,6 +372,51 @@ plus `removed the login-only entry` if the current grant was unbound.
 Ended sessions stay ended, so repeat the admin invitation if appropriate
 and sign in again.
 
+## Who can create credentials
+
+A token carries permissions of its own and stays valid until it is revoked or
+expires. So only an admin creates one from the browser.
+
+| Way | Needs |
+|---|---|
+| Create an API token in the browser session | the `admin` role in that workspace |
+| Connect an MCP client in the browser | the `admin` role in that workspace |
+| Attach a first-officer seat in the browser | to be the sitting captain, or the `admin` role if there is none |
+| `fishhawk token login` | the minimum permission on the operator repository, and every entry you have on this server is an active `admin` entry |
+| `fishhawkd token issue` on the server | database access |
+
+- **Before upgrading to a version with these rules,** make sure that the
+  workspace has an admin. Auto-join gives `member` by default. MCP clients that
+  non-admins connected stop at their next refresh.
+- **A new server without an admin.** On the host, follow
+  [Bootstrapping without the auto-join profile](#bootstrapping-without-the-auto-join-profile)
+  with `--role admin` instead of `--role member`, then sign in. `fishhawkd token issue` works without any entry.
+- **After any change to an entry** (role, binding, renewal, revocation) that
+  person signs in again and connects their browser-connected MCP clients
+  again. Access tokens already issued end after 15 minutes by default.
+- **Limit write access to the operator repository.** `fishhawk token login`
+  checks workspace entries only for people who have one. Give the minimum
+  permission only to people who may operate every workspace, or raise
+  `FISHHAWKD_OPERATOR_MIN_PERMISSION` (default `write`) to `admin`.
+- **If `fishhawk token login` is refused,** look at that person's entries with
+  `fishhawkd member list`. Besides a revoked, retired or member entry, these
+  cases refuse:
+  - The entry isn't bound, and the same login has an older, retired entry that
+    was. A login name can change hands, an account number can't. Bind the entry
+    to the verified number.
+  - An entry is bound to another forge host. Follow
+    [After changing the forge host or port](#after-changing-the-forge-host-or-port).
+    Numbers on two forges can coincide. If the entry belongs to somebody else,
+    use `fishhawkd token issue`. That command can't create an `adr:ratify`
+    credential. For one, the person first needs an active admin entry, bound on
+    the current host, in the workspace with the old entry.
+  - The login in an unbound entry is spelled differently from the one at the
+    forge, for example in letter case. Bind the entry to the verified number
+    and rename it with `--new-member-ref` to the exact login.
+  - The forge doesn't confirm account numbers, and some entry for that provider
+    is bound to one. Use `fishhawkd token issue` there.
+- Changing a role doesn't revoke existing API tokens. See step 4 below.
+
 ## Removing access
 
 **First remove the person's permission on the operator repository to prevent fresh login tokens.**
@@ -418,7 +465,7 @@ Review login reuse and identify all current and former subjects before acting.
    (24-hour idle and seven-day absolute limits). Requests made with that browser session have member-level access.
 
 4. **Inventory and revoke API tokens separately.** Membership changes neither
-   API nor OAuth tokens. For all reviewed current and previous subjects check
+   API tokens nor OAuth access tokens already issued. OAuth refresh stops. For all reviewed current and previous subjects check
    account-bound, accountless and separate dedicated tokens. A reused subject
    can include another person's credentials. Use a separate valid owner
    credential for each subject. Set `BASE` to the backend origin and
