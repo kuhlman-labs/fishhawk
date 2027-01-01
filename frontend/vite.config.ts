@@ -3,13 +3,14 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import path from 'node:path';
 import { fontLicenses } from './font-licenses.ts';
+import { outsideInputs } from './outside-inputs.ts';
 import { resolveFsDeny } from './vite-fs-deny.ts';
 
 // Backend talks on :8080 by default (see backend/cmd/fishhawkd serve).
 // Proxying /v0 here means the dev server can carry the session cookie
 // without CORS gymnastics — same-origin from the browser's perspective.
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss(), fontLicenses()],
+  plugins: [react(), tailwindcss(), fontLicenses(), outsideInputs()],
   build: {
     // Always emit fonts as files. Vite would inline the smallest one as a data
     // URL, which a `font-src 'self'` policy blocks.
@@ -43,7 +44,7 @@ export default defineConfig(async () => ({
     // Use https://localhost/ for tests so cookie semantics match prod.
     environmentOptions: { jsdom: { url: 'https://localhost/' } },
     globals: true,
-    setupFiles: ['./src/test-setup.ts'],
+    setupFiles: ['./outside-inputs.setup.ts', './src/test-setup.ts'],
     css: true,
   },
 }));

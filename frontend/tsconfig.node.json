@@ -24,6 +24,8 @@
     "vitest.config.ts",
     "eslint.config.js",
     "vite-fs-deny.ts",
-    "font-licenses.ts"
+    "font-licenses.ts",
+    "outside-inputs.ts",
+    "outside-inputs.setup.ts"
   ]
 }
