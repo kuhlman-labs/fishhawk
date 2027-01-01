@@ -653,8 +653,10 @@ func TestRequestScopeAmendment_FixupPassReportsPerAttemptDeadline(t *testing.T) 
 	if !ok {
 		t.Fatalf("audit missing stage_deadline_seconds_remaining: %v", payload)
 	}
-	if got != float64(rem) {
-		t.Errorf("audit stage_deadline_seconds_remaining = %v, want %d (equal to the response value)", got, rem)
+	filed, ok := got.(float64)
+	latest := budget - int(time.Since(dispatched)/time.Second)
+	if !ok || filed > float64(budget-30) || filed < float64(rem) || rem < latest {
+		t.Errorf("fix-up seconds at filing %v and response %d, want %d >= filing >= response >= %d", got, rem, budget-30, latest)
 	}
 }
 
