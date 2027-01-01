@@ -850,14 +850,20 @@ deadline): `backend/internal/mergequeue/README.md`.
   settle (a queued auto-merge on an unpinned dispatch; the pull_request
   webhook after a synchronous head-pinned GitHub merge, #4676); if it never
   settles the entry holds the line until slice 3's bounded hold. In a
-  dismiss-stale repository requiring an approving review (this one) every
-  advance dismisses the approval, so a behind PR's fold answers dismissed:
-  the entry WAITS at the head for the approval window, then yields
-  `forge_approval_dismissed` and the line continues; a re-approval at the
-  anchored head clears it (ADR-112 states the cost: up to one window per
-  such entry with nothing merging). A lock fn cut by its 90s deadline is
-  re-observed by the next pump; a merge that landed settles merged and is
-  never applied twice.
+  dismiss-stale repository requiring an approving review (this one) GitHub
+  dismisses the approval when the PR's diff changes. A clean advance normally
+  leaves the diff alone, and the approval then counts on the new head. If an
+  advance does dismiss it and the entry reaches the approval fold without a
+  yield, the fold answers dismissed: the entry WAITS at the head for the
+  approval window, then yields `forge_approval_dismissed` and the line
+  continues (ADR-112 states the cost: up to one window per such entry with
+  nothing merging). Checks are judged first, so an entry can also yield for a
+  failed or pending check; a re-probe can then change the reason to
+  `forge_approval_dismissed` without that wait. A re-approval at the anchored
+  head clears the yield if every other gate passes. An operator publication
+  whose head the queue advanced still needs a new merge request for that head.
+  A lock fn cut by its 90s deadline is re-observed by the next pump; a merge
+  that landed settles merged and is never applied twice.
 - **Tests.** `merge_queue_merge_test.go` (the decision), `merge_queue_pump_test.go`
   (epoch CAS, continuation, readvance cap), `merge_queue_e2e_test.go` (the H1
   race, inline vs merge-on-pass in three orders), `autodrive_merge_queue_test.go`
@@ -1184,8 +1190,10 @@ surfaces) landed with #4632: § "ADR-112 R3 yield and R5 visibility".
     so a bypass-capable App's PUT could land past a pending required check
     while the read still says clean. The readiness reads narrow that window
     but cannot close it for a bypass actor.
-  - A late approval (for example dismiss-stale after a queue advance) clears
-    the yield on the next re-probe (no re-invoke needed).
+  - A late approval (for example after a queue advance that dismissed the
+    earlier one) clears the yield on the next re-probe if every other gate
+    passes (no re-invoke needed). An operator publication whose head the queue
+    advanced still needs a new merge request for that head.
 - **The not-ready wait (#4676, Z5/Z6).** `fishhawk_merge_run` returns at once
   on a non-resumable `not_merge_ready` and re-POSTs a resumable one every
   30s (`mergeNotReadyPollInterval`) within its `timeout_seconds` budget;
@@ -1407,10 +1415,10 @@ contract (columns, CAS keys, order): `backend/internal/mergequeue/README.md`
   `merge_queue_yielded` (site `merge_run`); 202 `queued` names the yield and
   the next step. A same-base LIVE entry is never marked; any other
   ineligibility keeps the 409 with no verdict, intent or queue row written;
-  the inline path still refuses and writes nothing. A yielded entry's intent blocks the inline
-  `merge_run` (ADR-109) until a qualifying approval clears the yield, the run
-  is cancelled, or the operator withdraws the intent (§ "Withdraw intent
-  (ADR-112 R3, #4685)").
+  the inline path still refuses and writes nothing. An active entry with intent
+  blocks the inline `merge_run` (ADR-109), also after its yield clears, until
+  the entry settles, the run is cancelled, or the operator withdraws the
+  intent while it is yielded (§ "Withdraw intent (ADR-112 R3, #4685)").
 - **Re-probe (`merge_queue_yield_reprobe.go`).** `StartMergeQueueYieldReprobe`
   ticks at `MergeCandidateQueuePumpInterval` beside the pump. Per base it
   re-probes AT MOST ONE due row under the exponential backoff (points at
