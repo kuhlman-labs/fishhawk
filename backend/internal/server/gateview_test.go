@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/bundle"
@@ -6407,4 +6409,539 @@ func testFixupReadAdvice(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Keep the wire distinctions that decoding into a Go slice would erase.
+func readReviewHistory(t *testing.T, s *Server, id uuid.UUID, query string) (map[string]any, map[string]any) {
+	t.Helper()
+	w := getGateView(t, s, id, query)
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "injected") {
+		t.Fatalf("gate view %d: %s", w.Code, w.Body)
+	}
+	body := inboxObject(t, w.Body.Bytes())
+	return body, watchDocsAt(t, body, "review_history")
+}
+
+func checkReviewJSON(t *testing.T, got any, want string) {
+	t.Helper()
+	var expected any
+	if err := json.Unmarshal([]byte(want), &expected); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, expected) {
+		raw, _ := json.Marshal(got)
+		t.Errorf("got %s, want %s", raw, want)
+	}
+}
+
+func seedReviewOverlap(au *auditFake, id, stage uuid.UUID) {
+	seedHeadEntry(au, id, &stage, "implement_review_started", 20, map[string]any{
+		"round_origin": "consolidated", "reviewed_head": map[string]any{
+			"status": "recorded", "kind": "compare_head", "origin": "consolidated", "sha": "compare", "base_sha": "base",
+			"diff_mode": "full", "patch_rendered": false, "changed_file_count": 2, "omitted_files": []string{"z.go", "a.go"},
+		},
+	})
+	seedHeadEntry(au, id, &stage, "implement_review_started", 10, map[string]any{
+		"round_origin": "trace", "head_sha": "dedup", "reviewed_head": map[string]any{
+			"status": "recorded", "kind": "wip_tree", "origin": "trace", "sha": "wip", "tree_sha": "tree", "change_id": "change",
+			"diff_mode": "full", "patch_rendered": true, "truncated": true, "inventory_best_effort": true, "changed_file_count": 4,
+			"files": []string{"first", "second"}, "partial_files": []string{"partial.go"}, "omitted_files": []string{"omitted.go"},
+		},
+	})
+}
+
+func TestGateViewReviewHistoryRounds(t *testing.T) {
+	s, repo, au, _ := gateViewServer(t)
+	id, stage, other := seedGateRun(t, repo), attnID(2), attnID(3)
+	body, h := readReviewHistory(t, s, id, "")
+	checkReviewJSON(t, body["suppressed_relitigations"], "[]")
+	checkReviewJSON(t, h, `{"rounds_status":"ok","verdicts_status":"ok","commits_status":"ok","children_status":"ok",
+	"unavailable_sources":[],"rounds":[],"unmatched_verdicts":[],"post_review_commits":[],"has_children":false}`)
+	seedReviewOverlap(au, id, stage)
+	seedHeadEntry(au, id, &other, "plan_review_started", 5, map[string]any{})
+	seedHeadEntry(au, id, &other, "implement_review_started", 15, map[string]any{"head_sha": "dedup"})
+	seedHeadEntry(au, id, &stage, "implement_review_started", 40, map[string]any{"redispatch_of": 30})
+	seedHeadEntry(au, id, &stage, "implement_review_started", 30, map[string]any{"rerun_of": 10, "reviewed_head": map[string]any{
+		"status": "head_unknown", "unknown_reason": "no_verify_head", "diff_mode": "full", "changed_file_count": 3,
+		"partial_files": []string{"z", "a"}, "omitted_files": []string{"b"},
+	}})
+	for _, filter := range []string{"stage_kind=plan", "stage_kind=implement"} {
+		_, h = readReviewHistory(t, s, id, filter)
+		checkReviewJSON(t, h["rounds"], fmt.Sprintf(`[
+			{"sequence":10,"stage_id":%[1]q,"round_origin":"trace","fixup_only":false,"verdicts":[],
+			"reviewed_head":{"status":"recorded","kind":"wip_tree","origin":"trace","sha":"wip","tree_sha":"tree","change_id":"change",
+			"diff_mode":"full","patch_rendered":true,"truncated":true,"inventory_best_effort":true,"changed_file_count":4,
+			"full_file_count":2,"partial_files":["partial.go"],"omitted_files":["omitted.go"]}},
+			{"sequence":15,"stage_id":%[2]q,"fixup_only":false,"verdicts":[],
+			"reviewed_head":{"status":"head_unknown","unknown_reason":"not_recorded"}},
+			{"sequence":20,"stage_id":%[1]q,"round_origin":"consolidated","fixup_only":false,"verdicts":[],
+			"reviewed_head":{"status":"recorded","kind":"compare_head","origin":"consolidated","sha":"compare","base_sha":"base",
+			"diff_mode":"full","patch_rendered":false,"truncated":false,"inventory_best_effort":false,"changed_file_count":2,
+			"full_file_count":0,"partial_files":[],"omitted_files":["z.go","a.go"]}},
+			{"sequence":30,"stage_id":%[1]q,"rerun_of":10,"fixup_only":false,"verdicts":[],
+			"reviewed_head":{"status":"head_unknown","unknown_reason":"no_verify_head","diff_mode":"full","patch_rendered":false,
+			"truncated":false,"inventory_best_effort":false,"changed_file_count":3,"full_file_count":0,"partial_files":["z","a"],"omitted_files":["b"]}},
+			{"sequence":40,"stage_id":%[1]q,"redispatch_of":30,"fixup_only":false,"verdicts":[],
+			"reviewed_head":{"status":"head_unknown","unknown_reason":"not_recorded"}}
+		]`, stage.String(), other.String()))
+	}
+	w := callGateView(s, id, "", Identity{Subject: "mcp:run:" + id.String()})
+	if _, present := inboxObject(t, w.Body.Bytes())["review_history"]; w.Code != 200 || present {
+		t.Fatalf("run-bound read: %d %s", w.Code, w.Body)
+	}
+}
+
+func seedReviewVerdicts(au *auditFake, id, stage uuid.UUID) {
+	seedHeadEntry(au, id, &stage, "implement_reviewed", 29, map[string]any{
+		"review_round_sequence": 10, "reviewer_kind": "agent", "reviewer_model": "second", "persona": "security",
+		"authority": "advisory", "verdict": "reject", "head_sha": "wip", "free_form": "private prose",
+		"concerns": []any{map[string]string{"note": "private prose"}},
+	})
+	seedHeadEntry(au, id, &stage, "implement_reviewed", 26, map[string]any{"review_round_sequence": 20, "reviewer_model": "first", "verdict": "approve"})
+	seedHeadEntry(au, id, &stage, "implement_reviewed", 25, map[string]any{"review_round_sequence": 10, "reviewer_model": "first", "verdict": "approve"})
+	seedHeadEntry(au, id, &stage, "implement_reviewed", 31, map[string]any{"origin": "supplemental", "head_sha": "extra", "verdict": "approve"})
+}
+
+func TestGateViewReviewHistoryVerdicts(t *testing.T) {
+	s, repo, au, _ := gateViewServer(t)
+	id, stage, other := seedGateRun(t, repo), attnID(2), attnID(3)
+	seedReviewOverlap(au, id, stage)
+	seedReviewVerdicts(au, id, stage)
+	seedHeadEntry(au, id, nil, "implement_review_started", 21, map[string]any{})
+	seedHeadEntry(au, id, &stage, "implement_review_started", 22, map[string]any{})
+	seedHeadEntry(au, id, &other, "implement_reviewed", 35, map[string]any{"review_round_sequence": 10})
+	seedHeadEntry(au, id, nil, "implement_reviewed", 34, map[string]any{"review_round_sequence": 20})
+	seedHeadEntry(au, id, &stage, "implement_reviewed", 33, map[string]any{"review_round_sequence": 21})
+	seedHeadEntry(au, id, &stage, "implement_reviewed", 32, map[string]any{"review_round_sequence": 99})
+	for i, cat := range []string{"plan_reviewed", "implement_review_failed", "implement_review_skipped"} {
+		seedHeadEntry(au, id, &stage, cat, 40+int64(i), map[string]any{"review_round_sequence": 22, "verdict": "approve"})
+	}
+	_, h := readReviewHistory(t, s, id, "")
+	rounds := h["rounds"].([]any)
+	if len(rounds) != 4 {
+		t.Fatalf("rounds = %v", rounds)
+	}
+	for i, want := range []string{
+		fmt.Sprintf(`[{"sequence":25,"stage_id":%[1]q,"review_round_sequence":10,"reviewer_model":"first","verdict":"approve"},
+		{"sequence":29,"stage_id":%[1]q,"review_round_sequence":10,"reviewer_kind":"agent","reviewer_model":"second","persona":"security","authority":"advisory","verdict":"reject","head_sha":"wip"}]`, stage.String()),
+		fmt.Sprintf(`[{"sequence":26,"stage_id":%[1]q,"review_round_sequence":20,"reviewer_model":"first","verdict":"approve"}]`, stage.String()),
+		"[]", "[]",
+	} {
+		checkReviewJSON(t, rounds[i].(map[string]any)["verdicts"], want)
+	}
+	checkReviewJSON(t, h["unmatched_verdicts"], fmt.Sprintf(`[
+		{"sequence":31,"stage_id":%[1]q,"origin":"supplemental","head_sha":"extra","verdict":"approve","reason":"missing_round_sequence"},
+		{"sequence":32,"stage_id":%[1]q,"review_round_sequence":99,"reason":"round_not_found"},
+		{"sequence":33,"stage_id":%[1]q,"review_round_sequence":21,"reason":"missing_stage"},
+		{"sequence":34,"review_round_sequence":20,"reason":"missing_stage"},
+		{"sequence":35,"stage_id":%[2]q,"review_round_sequence":10,"reason":"stage_mismatch"}
+	]`, stage.String(), other.String()))
+}
+
+func TestGateViewReviewHistoryFixupOnly(t *testing.T) {
+	for _, tc := range []struct {
+		outer, nested, mode string
+		want                bool
+	}{
+		{"fixup_push", "", "full", true}, {"", "fixup_push", "full", true}, {"trace", "trace", "delta", true},
+		{"trace", "trace", "full", false}, {"consolidated", "", "full", false}, {"conflict_resolution", "", "full", false},
+	} {
+		t.Run(tc.outer+"_"+tc.nested+"_"+tc.mode, func(t *testing.T) {
+			s, repo, au, _ := gateViewServer(t)
+			id := seedGateRun(t, repo)
+			seedHeadEntry(au, id, nil, "implement_review_started", 10, map[string]any{"round_origin": tc.outer,
+				"reviewed_head": map[string]any{"status": "recorded", "origin": tc.nested, "diff_mode": tc.mode}})
+			_, h := readReviewHistory(t, s, id, "")
+			r := h["rounds"].([]any)[0].(map[string]any)
+			if r["fixup_only"] != tc.want || watchDocsAt(t, r, "reviewed_head")["diff_mode"] != tc.mode {
+				t.Errorf("want fixup_only=%t mode=%s, got %v", tc.want, tc.mode, r)
+			}
+		})
+	}
+}
+
+func TestGateViewReviewHistoryWire(t *testing.T) {
+	s, repo, au, _ := gateViewServer(t)
+	id, stage := attnID(1), attnID(2)
+	repo.runs[id] = &run.Run{ID: id, Repo: "acme/app", WorkflowID: "feature_change", State: run.StateRunning, CreatedAt: attnT0, UpdatedAt: attnT0}
+	seedReviewOverlap(au, id, stage)
+	seedReviewVerdicts(au, id, stage)
+	seedHeadEntry(au, id, &stage, "pull_request_opened", 23, map[string]any{"head_sha": "published"})
+	seedHeadEntry(au, id, &stage, "operator_commit_vouched", 24, map[string]any{"vouched_sha": "published"})
+	seedHeadEntry(au, id, &stage, "fixup_pushed", 27, map[string]any{"head_sha": "fix"})
+	seedHeadEntry(au, id, &stage, "review_head_mismatch", 28, map[string]any{
+		"stage_id": stage.String(), "review_round_sequence": 20, "reviewed_head_sha": "compare", "pushed_head_sha": "published",
+		"reviewed_tree_sha": "reviewed-tree", "pushed_tree_sha": "pushed-tree",
+	})
+	seedHeadEntry(au, id, &stage, "concern_relitigation_suppressed", 32, map[string]any{
+		"settled_ref": "concern-abc", "settled_state": "waived", "severity": "medium", "category": "style",
+		"note": "Already settled", "reviewer_model": "first", "origin_review_sequence": 25,
+	})
+	w := getGateView(t, s, id, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var body bytes.Buffer
+	if err := json.Indent(&body, bytes.TrimSpace(w.Body.Bytes()), "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	body.WriteByte('\n')
+	path := filepath.Join(pkgSrcDir, "../../../testdata/wire/gate_view.json")
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body.Bytes(), want) {
+		t.Errorf("gate view differs from %s:\n%s", path, &body)
+	}
+}
+
+func TestGateViewReviewHistoryChildren(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		child, fail bool
+	}{
+		{"decomposed", true, false}, {"retry", false, false}, {"unreadable", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, repo, au, _ := gateViewServer(t)
+			id, child := seedGateRun(t, repo), seedGateRun(t, repo)
+			repo.runs[child].ParentRunID = &id
+			if tc.child {
+				repo.runs[child].DecomposedFrom = &id
+			}
+			probe := &childProbeRepo{Repository: repo}
+			if tc.fail {
+				probe.err = errors.New("injected children error")
+			}
+			s.cfg.RunRepo = probe
+			seedReviewOverlap(au, child, attnID(2))
+			seedReviewVerdicts(au, child, attnID(2))
+			seedHeadEntry(au, child, nil, "child_pushed", 45, map[string]any{"head_sha": "child"})
+			_, h := readReviewHistory(t, s, id, "")
+			if len(probe.probes) != 1 || *probe.probes[0].DecomposedFrom != id || probe.probes[0].Limit != 1 {
+				t.Fatalf("child probes = %+v", probe.probes)
+			}
+			for _, key := range []string{"rounds", "unmatched_verdicts", "post_review_commits"} {
+				checkReviewJSON(t, h[key], "[]")
+			}
+			if tc.fail {
+				if _, present := h["has_children"]; present || h["children_status"] != "unavailable" {
+					t.Errorf("failed child read: %v", h)
+				}
+				checkReviewJSON(t, h["unavailable_sources"], `["decomposed_children"]`)
+			} else if h["children_status"] != "ok" || h["has_children"] != tc.child {
+				t.Errorf("children: %v", h)
+			}
+		})
+	}
+}
+
+func TestGateViewReviewHistoryUnavailable(t *testing.T) {
+	const starts, verdicts = "implement_review_started", "implement_reviewed"
+	sources := []struct{ category, field string }{
+		{starts, "head_sha"}, {verdicts, "head_sha"}, {"pull_request_opened", "head_sha"}, {"child_pushed", "head_sha"},
+		{"fixup_pushed", "head_sha"}, {"acceptance_scenarios_pushed", "head_sha"}, {"conflict_resolution_pushed", "head_sha"},
+		{"operator_commit_vouched", "vouched_sha"}, {"branch_rebased", "new_head_sha"}, {"merge_queue_advanced", "merge_commit_sha"}, {"branch_reset", "reset_to_sha"},
+	}
+	for _, src := range sources {
+		for name, bad := range map[string]string{"read": "", "syntax": "{", "null": "null", "array": "[]", "scalar": "5", "field": `{"` + src.field + `":17}`} {
+			t.Run(src.category+"/"+name, func(t *testing.T) {
+				s, repo, au, cr := gateViewServer(t)
+				id, stage := seedGateRun(t, repo), attnID(2)
+				seedGateConcern(t, cr, id, stage, "implement", "model", 2, "high", "correctness", "still open", "")
+				seedHeadEntry(au, id, &stage, starts, 1, map[string]any{})
+				seedHeadEntry(au, id, &stage, verdicts, 2, map[string]any{"review_round_sequence": 1, "verdict": "approve"})
+				for i, source := range sources[2:] {
+					seedHeadEntry(au, id, nil, source.category, int64(3+i), map[string]any{source.field: "ok"})
+				}
+				if name == "read" {
+					s.cfg.AuditRepo = &oneCategoryErrAudit{auditFake: au, failCategory: src.category}
+				} else {
+					au.seeded = append(au.seeded, &audit.Entry{RunID: &id, StageID: &stage, Sequence: 20, Category: src.category, Payload: json.RawMessage(bad)})
+				}
+				body, h := readReviewHistory(t, s, id, "")
+				checkReviewJSON(t, h["unavailable_sources"], `["`+src.category+`"]`)
+				if len(body["open"].([]any)) != 1 || h["children_status"] != "ok" || h["has_children"] != false {
+					t.Fatalf("healthy sections lost: %v", body)
+				}
+				var gaps []string
+				if name == "read" {
+					switch src.category {
+					case verdicts:
+						gaps = []string{verdicts}
+					case "fixup_pushed":
+						gaps = []string{"fixup_pushed", "merge_candidate_verdict"}
+					case starts, "branch_reset", "merge_queue_advanced":
+						// Read only by review_history on this fixture.
+					default:
+						gaps = []string{"merge_candidate_verdict"}
+					}
+				}
+				if _, present := body["history_gaps"]; present != (gaps != nil) || body["history_incomplete"] != (gaps != nil) {
+					t.Errorf("changed legacy gaps: %v", body)
+				}
+				if gaps != nil {
+					want, _ := json.Marshal(gaps)
+					checkReviewJSON(t, body["history_gaps"], string(want))
+				}
+				for _, section := range []struct {
+					status, list string
+					ok           bool
+				}{
+					{"rounds_status", "rounds", src.category != starts},
+					{"verdicts_status", "unmatched_verdicts", src.category != verdicts},
+					{"commits_status", "post_review_commits", src.category == verdicts},
+				} {
+					v, present := h[section.list]
+					if section.ok {
+						if h[section.status] != "ok" || v == nil {
+							t.Errorf("lost %s: %v", section.list, h)
+						}
+					} else if h[section.status] != "unavailable" || present {
+						t.Errorf("failed read must withhold %s: %v", section.list, h)
+					}
+				}
+				if src.category == starts {
+					checkReviewJSON(t, h["unmatched_verdicts"], fmt.Sprintf(`[{"sequence":2,"stage_id":%q,"review_round_sequence":1,"verdict":"approve","reason":"rounds_unavailable"}]`, stage.String()))
+					return
+				}
+				r := h["rounds"].([]any)[0].(map[string]any)
+				if src.category == verdicts {
+					if _, present := r["verdicts"]; present || len(h["post_review_commits"].([]any)) == 0 {
+						t.Errorf("verdict read failed: %v", h)
+					}
+				} else {
+					checkReviewJSON(t, h["unmatched_verdicts"], "[]")
+					checkReviewJSON(t, r["verdicts"], fmt.Sprintf(`[{"sequence":2,"stage_id":%q,"review_round_sequence":1,"verdict":"approve"}]`, stage.String()))
+				}
+			})
+		}
+	}
+	t.Run("damaged reviewed head", func(t *testing.T) {
+		s, repo, au, _ := gateViewServer(t)
+		id := seedGateRun(t, repo)
+		seedHeadEntry(au, id, nil, "implement_review_started", 1, map[string]any{"reviewed_head": map[string]any{"status": "broken"}})
+		_, h := readReviewHistory(t, s, id, "")
+		checkReviewJSON(t, h["unavailable_sources"], `["implement_review_started"]`)
+	})
+	t.Run("multiple", func(t *testing.T) {
+		s, repo, au, _ := gateViewServer(t)
+		id := seedGateRun(t, repo)
+		au.listByCategoryErrCategory = "child_pushed"
+		for i, cat := range []string{"branch_rebased", "merge_queue_advanced", "branch_rebased"} {
+			seedHeadEntry(au, id, nil, cat, int64(i+1), map[string]any{"new_head_sha": "good", "merge_commit_sha": nil})
+		}
+		_, h := readReviewHistory(t, s, id, "")
+		checkReviewJSON(t, h["unavailable_sources"], `["child_pushed","branch_rebased","merge_queue_advanced"]`)
+		if _, present := h["post_review_commits"]; present || h["commits_status"] != "unavailable" {
+			t.Errorf("partial list: %v", h)
+		}
+	})
+	t.Run("no audit", func(t *testing.T) {
+		s, repo, _, _ := gateViewServer(t)
+		id := seedGateRun(t, repo)
+		s.cfg.AuditRepo = nil
+		body, h := readReviewHistory(t, s, id, "")
+		checkReviewJSON(t, body["suppressed_relitigations"], "[]")
+		checkReviewJSON(t, h, `{"rounds_status":"unavailable","verdicts_status":"unavailable","commits_status":"unavailable",
+		"children_status":"ok","has_children":false,"unavailable_sources":["implement_review_started","implement_reviewed","pull_request_opened",
+		"child_pushed","fixup_pushed","acceptance_scenarios_pushed","conflict_resolution_pushed","operator_commit_vouched","branch_rebased","merge_queue_advanced","branch_reset"]}`)
+	})
+}
+
+func TestGateViewReviewHistoryCommits(t *testing.T) {
+	s, repo, au, _ := gateViewServer(t)
+	id, stage := seedGateRun(t, repo), attnID(2)
+	add := func(seq int64, category, field, sha string) {
+		seedHeadEntry(au, id, &stage, category, seq, map[string]any{field: sha})
+	}
+	start := func(seq int64, p map[string]any) {
+		seedHeadEntry(au, id, &stage, "implement_review_started", seq, p)
+	}
+	const vouch, merge, queue = "operator_commit_vouched", "branch_rebased", "merge_queue_advanced"
+	start(10, map[string]any{})
+	add(3, "fixup_pushed", "head_sha", "older")
+	add(4, merge, "merge_commit_sha", "before")
+	add(5, merge, "merge_commit_sha", "split1")
+	add(6, merge, "merge_commit_sha", "split2")
+	add(7, vouch, "vouched_sha", "split2")
+	add(8, "pull_request_opened", "head_sha", "early")
+	add(18, queue, "new_head_sha", "triple")
+	add(17, vouch, "vouched_sha", "triple")
+	add(16, merge, "merge_commit_sha", "triple")
+	add(15, "fixup_pushed", "head_sha", "only")
+	add(14, vouch, "vouched_sha", "mixed")
+	add(13, "fixup_pushed", "head_sha", "mixed")
+	add(12, "pull_request_opened", "head_sha", "mixed")
+	add(11, vouch, "vouched_sha", "early")
+	add(19, vouch, "vouched_sha", "triple")
+	add(20, "branch_reset", "reset_to_sha", "triple")
+	add(21, "branch_reset", "reset_to_sha", "triple")
+	add(22, vouch, "vouched_sha", "before")
+	add(23, vouch, "vouched_sha", "split1")
+	add(24, queue, "new_head_sha", "split1")
+	add(25, queue, "new_head_sha", "split2")
+	add(26, "conflict_resolution_pushed", "head_sha", "resolved")
+	add(27, "acceptance_scenarios_pushed", "head_sha", "scenarios")
+	add(28, "child_pushed", "head_sha", "child")
+	add(29, vouch, "vouched_sha", "older")
+	seedHeadEntry(au, id, &stage, merge, 30, map[string]any{"merge_commit_sha": "base", "new_head_sha": "tip"})
+	seedHeadEntry(au, id, &stage, queue, 31, map[string]any{"merge_commit_sha": "base", "new_head_sha": "mixed"})
+	add(32, "fixup_pushed", "head_sha", "base")
+	add(33, queue, "merge_commit_sha", "queue-only")
+	add(34, merge, "new_head_sha", "head-only")
+	seedHeadEntry(au, id, &stage, merge, 35, map[string]any{"already_up_to_date": true, "new_head_sha": "skip"})
+	seedHeadEntry(au, id, nil, "pull_request_opened", 36, map[string]any{"consolidated": true})
+	add(37, "child_pushed", "head_sha", "")
+	seedHeadEntry(au, uuid.New(), &stage, "fixup_pushed", 38, map[string]any{"head_sha": "foreign"})
+	seedHeadEntry(au, id, &stage, "implement_reviewed", 39, map[string]any{"review_round_sequence": 10, "verdict": "approve"})
+	start(40, map[string]any{"rerun_of": 10})
+	start(41, map[string]any{"redispatch_of": 40})
+	_, h := readReviewHistory(t, s, id, "")
+	if len(h["rounds"].([]any)) != 3 {
+		t.Fatalf("lost repeats: %v", h)
+	}
+	checkReviewJSON(t, h["post_review_commits"], `[
+		{"sha":"early","kind":"pr_opened","initial_publication":false,"records":[{"category":"operator_commit_vouched","sequence":11}]},
+		{"sha":"mixed","kind":"fixup","initial_publication":false,"records":[{"category":"pull_request_opened","sequence":12},{"category":"fixup_pushed","sequence":13},{"category":"operator_commit_vouched","sequence":14},{"category":"merge_queue_advanced","sequence":31}]},
+		{"sha":"only","kind":"fixup","initial_publication":false,"records":[{"category":"fixup_pushed","sequence":15}]},
+		{"sha":"triple","kind":"base_merge","initial_publication":false,"records":[{"category":"branch_rebased","sequence":16},{"category":"operator_commit_vouched","sequence":17},{"category":"merge_queue_advanced","sequence":18},{"category":"operator_commit_vouched","sequence":19}]},
+		{"sha":"triple","kind":"other","initial_publication":false,"records":[{"category":"branch_reset","sequence":20}]},
+		{"sha":"triple","kind":"other","initial_publication":false,"records":[{"category":"branch_reset","sequence":21}]},
+		{"sha":"before","kind":"base_merge","initial_publication":false,"records":[{"category":"operator_commit_vouched","sequence":22}]},
+		{"sha":"split1","kind":"base_merge","initial_publication":false,"records":[{"category":"operator_commit_vouched","sequence":23},{"category":"merge_queue_advanced","sequence":24}]},
+		{"sha":"split2","kind":"base_merge","initial_publication":false,"records":[{"category":"merge_queue_advanced","sequence":25}]},
+		{"sha":"resolved","kind":"other","initial_publication":false,"records":[{"category":"conflict_resolution_pushed","sequence":26}]},
+		{"sha":"scenarios","kind":"other","initial_publication":false,"records":[{"category":"acceptance_scenarios_pushed","sequence":27}]},
+		{"sha":"child","kind":"other","initial_publication":false,"records":[{"category":"child_pushed","sequence":28}]},
+		{"sha":"older","kind":"fixup","initial_publication":false,"records":[{"category":"operator_commit_vouched","sequence":29}]},
+		{"sha":"base","kind":"base_merge","initial_publication":false,"records":[{"category":"branch_rebased","sequence":30},{"category":"merge_queue_advanced","sequence":31},{"category":"fixup_pushed","sequence":32}]},
+		{"sha":"tip","kind":"other","initial_publication":false,"records":[{"category":"branch_rebased","sequence":30}]},
+		{"sha":"queue-only","kind":"base_merge","initial_publication":false,"records":[{"category":"merge_queue_advanced","sequence":33}]},
+		{"sha":"head-only","kind":"base_merge","initial_publication":false,"records":[{"category":"branch_rebased","sequence":34}]}
+	]`)
+	other := attnID(3)
+	seedHeadEntry(au, id, &other, "implement_review_started", 42, map[string]any{})
+	_, h = readReviewHistory(t, s, id, "")
+	checkReviewJSON(t, h["post_review_commits"], "[]")
+	for _, first := range []string{"pull_request_opened", "child_pushed"} {
+		id = seedGateRun(t, repo)
+		seedHeadEntry(au, id, nil, "pull_request_opened", 1, map[string]any{"consolidated": true})
+		add(4, "pull_request_opened", "head_sha", "later")
+		add(3, first, "head_sha", "first")
+		add(2, vouch, "vouched_sha", "first")
+		kind := "other"
+		if first == "pull_request_opened" {
+			kind = "pr_opened"
+		}
+		for _, filter := range []string{"stage_kind=plan", "stage_kind=implement"} {
+			_, h = readReviewHistory(t, s, id, filter)
+			checkReviewJSON(t, h["rounds"], "[]")
+			checkReviewJSON(t, h["post_review_commits"], fmt.Sprintf(`[
+				{"sha":"first","kind":%q,"initial_publication":true,"records":[{"category":"operator_commit_vouched","sequence":2},{"category":%q,"sequence":3}]},
+				{"sha":"later","kind":"pr_opened","initial_publication":false,"records":[{"category":"pull_request_opened","sequence":4}]}
+			]`, kind, first))
+		}
+	}
+}
+
+func TestGateViewReviewHistoryDocumentation(t *testing.T) {
+	const sites = "update docs/api/v0.openapi.yaml, docs/api/v0.md, backend/internal/server/docs/review.md and site/src/content/docs/reference/api.md, then regenerate the API row"
+	read := func(path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../..", path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(read("docs/api/v0.openapi.yaml"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	op := watchDocsAt(t, doc, "paths", "/v0/runs/{run_id}/gate-view", "get")
+	if ref := watchDocsAt(t, op, "responses", "200", "content", "application/json", "schema")["$ref"]; ref != "#/components/schemas/GateView" {
+		t.Fatalf("gate view response %v, %s", ref, sites)
+	}
+	check := func(name, prose string, terms ...string) {
+		t.Helper()
+		flat := strings.Join(strings.Fields(prose), " ")
+		for _, term := range terms {
+			if !strings.Contains(flat, term) {
+				t.Errorf("%s missing %q, %s", name, term, sites)
+			}
+		}
+	}
+	check("summary", op["summary"].(string), "review rounds", "file coverage", "recorded commits", "fix-ups", "merge readiness")
+	check("operation", op["description"].(string), "review_history", "run-bound", "MCP", "#6823")
+	schemas := watchDocsAt(t, doc, "components", "schemas")
+	status := watchDocsStrings(t, watchDocsAt(t, schemas, "GateViewReviewStatus")["enum"], "status")
+	kind := watchDocsAt(t, schemas, "GateViewReviewCommit", "properties", "kind")
+	kinds := watchDocsStrings(t, kind["enum"], "kind")
+	if !slices.Equal(status, []string{"ok", "unavailable"}) || !slices.Equal(kinds, []string{"base_merge", "fixup", "other", "pr_opened"}) {
+		t.Errorf("statuses %v, kinds %v, %s", status, kinds, sites)
+	}
+	check("kind", kind["description"].(string), "branch_reset", "other", "conflict_resolution_pushed", "resolved content", "merge_commit_sha", "new_head_sha")
+	scope := []string{"repeat", "cutoff", "zero", "all recorded commits", "recorded round", "open concerns", "findings on children", "without a commit", "consolidated pull request", "split change", "unrecorded changes", "child-run history", "live branch tip", "equivalence", "earlier gaps"}
+	commits := watchDocsAt(t, schemas, "GateViewReviewHistory", "properties", "post_review_commits")
+	check("post_review_commits", commits["description"].(string), scope...)
+	for _, section := range []struct{ path, start, end string }{
+		{"docs/api/v0.md", "## Recorded review history", "## Unsettled implement fix-ups"},
+		{"backend/internal/server/docs/review.md", "## Gate decision view", "### Unsettled implement fix-ups"},
+		{"site/src/content/docs/reference/api.md", "On `GET /v0/runs/{run_id}/gate-view`", "<!-- BEGIN GENERATED api"},
+	} {
+		_, rest, _ := strings.Cut(string(read(section.path)), section.start)
+		prose, _, _ := strings.Cut(rest, section.end)
+		check(section.path, prose, "review_history", "reviewed_head", "full_file_count", "partial_files", "omitted_files", "unmatched_verdicts", "has_children", "post_review_commits", "rounds_status", "unavailable_sources", "MCP", "#6823")
+		check(section.path, prose, scope...)
+	}
+
+	const resource = "https://fishhawk.invalid/gate-view.json"
+	compiler := jsonschema.NewCompiler()
+	compiler.AssertFormat()
+	if err := compiler.AddResource(resource, map[string]any{"components": doc["components"]}); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := compiler.Compile(resource + "#/components/schemas/GateView")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := inboxObject(t, read("testdata/wire/gate_view.json"))
+	validate := func(name string, valid bool) {
+		t.Helper()
+		if err := schema.Validate(body); (err == nil) != valid {
+			t.Errorf("%s: want valid=%v, got %v, %s", name, valid, err, sites)
+		}
+	}
+	validate("shared example", true)
+	h := watchDocsAt(t, body, "review_history")
+	r := h["rounds"].([]any)[0].(map[string]any)
+	head := watchDocsAt(t, r, "reviewed_head")
+	c := h["post_review_commits"].([]any)[0].(map[string]any)
+	reject := func(obj map[string]any, key string, bad any) {
+		t.Helper()
+		prev := obj[key]
+		obj[key] = bad
+		validate(key, false)
+		obj[key] = prev
+	}
+	reject(body, "suppressed_relitigations", nil)
+	for _, key := range []string{"unavailable_sources", "rounds", "unmatched_verdicts", "post_review_commits"} {
+		reject(h, key, nil)
+	}
+	reject(r, "verdicts", nil)
+	reject(head, "partial_files", nil)
+	reject(head, "omitted_files", nil)
+	reject(c, "records", nil)
+	reject(c, "records", []any{})
+	reject(c, "kind", "unknown")
+	body["suppressed_relitigations"] = []any{}
+	h["rounds"], h["unmatched_verdicts"], h["post_review_commits"] = []any{}, []any{}, []any{}
+	validate("empty", true)
+	body["review_history"] = map[string]any{"rounds_status": "unavailable", "verdicts_status": "unavailable", "commits_status": "unavailable", "children_status": "unavailable",
+		"unavailable_sources": []any{"implement_review_started", "implement_reviewed", "decomposed_children"}}
+	validate("unavailable", true)
+	delete(body, "review_history")
+	validate("legacy", true)
 }

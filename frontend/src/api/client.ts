@@ -83,6 +83,10 @@ export class ApiClientError extends Error {
   }
 }
 
+type GateViewInput = Omit<GateView, 'suppressed_relitigations'> & {
+  suppressed_relitigations?: GateView['suppressed_relitigations'] | null;
+};
+
 /*
  * Repo dashboard path builder (E40.3 / #1714): owner and name are encoded
  * SEPARATELY so a `/` inside either can never be read as a path separator,
@@ -400,11 +404,17 @@ export const api = {
    * reviewer verdicts against it. A `503 gate_view_unconfigured` surfaces
    * as an ApiClientError like every other non-2xx.
    */
-  getRunGateView(runId: string, params?: { stageKind?: GateViewStageKind }): Promise<GateView> {
+  async getRunGateView(
+    runId: string,
+    params?: { stageKind?: GateViewStageKind },
+  ): Promise<GateView> {
     const q = new URLSearchParams();
     if (params?.stageKind) q.set('stage_kind', params.stageKind);
     const qs = q.toString();
-    return request(`/v0/runs/${encodeURIComponent(runId)}/gate-view${qs ? `?${qs}` : ''}`);
+    const view = await request<GateViewInput>(
+      `/v0/runs/${encodeURIComponent(runId)}/gate-view${qs ? `?${qs}` : ''}`,
+    );
+    return { ...view, suppressed_relitigations: view.suppressed_relitigations ?? [] };
   },
 
   /**

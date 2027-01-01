@@ -68,7 +68,7 @@ This README is an INDEX (split 2026-10-29). Each section below lives, verbatim, 
 - Permission-drift check (`permission_drift.go`, E80.4 / #3761, ADR-084 D5 / rule 5)
 - Runner-observed counterfactuals (`counterfactual_observed.go`, E85.3 / #4143)
 - Demand-source record and gate-view block (`demand_sources.go`, ADR-161 D6 / #5996): see the gate decision view's "Demand-sources block"
-- Gate decision view (`gateview.go`, E48.13 / #1960)
+- Gate decision view (`gateview.go`, `gateview_review_history.go`, E48.13 / #1960)
 - Run concern listing (`run_concerns.go`, #4101)
 - Plan-gate surface sweep (#763)
 - Plan-approval pre-Submit gate: add_scope_files fan-in (#2103)

@@ -4333,8 +4333,8 @@ components:
         gate and why". Unlike `RunConcerns`, the note text is NOT elided.
         History is reconstructed from audit payloads because
         `concern.state_reason` is overwritten on every transition; there is
-        no stored per-round history. Degradation is visible, never silent:
-        when the audit reads are unavailable the concerns are returned intact
+        no stored per-concern round history. When audit reads for these
+        joins are unavailable the concerns are returned intact
         with `history_incomplete=true` and `history_gaps` naming each
         unreadable category.
         `fixup_warning` can flag incomplete identity or membership even if
@@ -4405,6 +4405,8 @@ components:
             a `slice_reviews` `history_gaps` entry when a coverage read fails.
         live_validation:
           $ref: '#/components/schemas/LiveValidation'
+        review_history:
+          $ref: '#/components/schemas/GateViewReviewHistory'
         review_diff_truncated:
           $ref: '#/components/schemas/GateViewReviewDiffTruncated'
         diff_secrets_suppressed:
@@ -6373,6 +6375,168 @@ components:
           description: |
             `approved by X; captain is Y` — present only when a captain is
             seated AND `non_captain_approvers` is non-empty.
+
+    GateViewReviewStatus:
+      type: string
+      enum: [ok, unavailable]
+      description: A successful read includes its list even when empty. An unavailable read omits the affected list or value.
+
+    GateViewReviewHistory:
+      type: object
+      description: |
+        Read-only evidence for this run, independent of the concern filter,
+        merge readiness, and the run-wide truncation and mismatch notes.
+        Each section has its own status. A missing repository, failed read,
+        non-object payload or wrong commit field type makes the source
+        unavailable. A bad record withholds the whole affected section.
+        Separate reads can straddle an audit append. Only failures of the
+        existing joins contribute to their top-level history gaps.
+      required: [rounds_status, verdicts_status, commits_status, children_status, unavailable_sources]
+      properties:
+        rounds_status: { $ref: '#/components/schemas/GateViewReviewStatus' }
+        verdicts_status: { $ref: '#/components/schemas/GateViewReviewStatus' }
+        commits_status: { $ref: '#/components/schemas/GateViewReviewStatus' }
+        children_status: { $ref: '#/components/schemas/GateViewReviewStatus' }
+        unavailable_sources:
+          type: array
+          uniqueItems: true
+          items: { type: string }
+          description: Each unreadable audit category or decomposed_children once, in stable order. Empty on success.
+        has_children:
+          type: boolean
+          description: Present when children_status is ok. True if a run names this one in decomposed_from, regardless of reviewer configuration.
+        rounds:
+          type: array
+          items: { $ref: '#/components/schemas/GateViewReviewRound' }
+          description: |
+            Every implement_review_started in audit order, including repeats
+            and rounds without verdicts. If starts are unavailable, both
+            rounds_status and commits_status are unavailable.
+        unmatched_verdicts:
+          type: array
+          items: { $ref: '#/components/schemas/GateViewReviewVerdict' }
+          description: |
+            Unlinked verdicts in audit order, each with a reason. When starts
+            are unavailable all readable verdicts appear here with reason
+            rounds_unavailable. When verdicts_status is unavailable this list
+            and every round's verdicts are omitted.
+        post_review_commits:
+          type: array
+          items: { $ref: '#/components/schemas/GateViewReviewCommit' }
+          description: |
+            Group this run's records strictly after the last original implement
+            start by SHA, ordered by first included record. A repeat (rerun or
+            redispatch) leaves the cutoff unchanged. With rounds_status ok and
+            empty rounds the cutoff is zero. The list then includes all recorded
+            commits of this run and none was reviewed in a recorded round.
+            Empty rounds say nothing about open concerns or findings on children.
+            Omit no-op rebases and records without a commit (missing or empty
+            SHA), including the consolidated pull request of a split change.
+            The list excludes unrecorded changes and child-run history. It
+            cannot establish the live branch tip, version equivalence or
+            whether earlier gaps closed.
+
+    GateViewReviewRound:
+      type: object
+      required: [sequence, reviewed_head, fixup_only]
+      properties:
+        sequence: { type: integer, format: int64, description: Audit sequence of the start. }
+        stage_id: { $ref: '#/components/schemas/UUID' }
+        round_origin: { type: string }
+        rerun_of: { type: integer, format: int64 }
+        redispatch_of: { type: integer, format: int64 }
+        reviewed_head: { $ref: '#/components/schemas/GateViewReviewedHead' }
+        fixup_only:
+          type: boolean
+          description: True for fixup_push in either origin or a delta diff. False does not imply complete coverage.
+        verdicts:
+          type: array
+          items: { $ref: '#/components/schemas/GateViewReviewVerdict' }
+          description: Linked verdicts in audit order, including late arrivals. Empty if none was recorded.
+
+    GateViewReviewedHead:
+      type: object
+      required: [status]
+      description: |
+        The recorded version may be a WIP tree distinct from a pushed commit.
+        The outer deduplication key never supplies the SHA. Recorded inventories
+        include zero counts, flags and both ordered path lists even on
+        head_unknown. Legacy starts without reviewed_head return head_unknown
+        with unknown_reason not_recorded and no inventory.
+      properties:
+        status: { type: string, enum: [recorded, head_unknown] }
+        unknown_reason: { type: string }
+        kind: { type: string }
+        origin: { type: string }
+        sha: { type: string }
+        tree_sha: { type: string }
+        change_id: { type: string }
+        base_sha: { type: string }
+        diff_mode: { type: string, description: Mode as recorded even for a fix-up. }
+        patch_rendered: { type: boolean }
+        truncated: { type: boolean }
+        inventory_best_effort: { type: boolean, description: The recorded inventory itself may be incomplete. }
+        changed_file_count: { type: integer, minimum: 0 }
+        full_file_count: { type: integer, minimum: 0, description: Number of paths shown in full in the recorded diff. }
+        partial_files: { type: array, items: { type: string }, description: All recorded paths shown in part. }
+        omitted_files: { type: array, items: { type: string }, description: All recorded paths left out of the patch. }
+
+    GateViewReviewVerdict:
+      type: object
+      required: [sequence]
+      description: |
+        Metadata from one implement_reviewed record. A positive
+        review_round_sequence must name a start with the same recorded
+        stage_id on both entries. No fallback by SHA or timing. Plan,
+        failed and skipped reviews are excluded.
+      properties:
+        sequence: { type: integer, format: int64 }
+        stage_id: { $ref: '#/components/schemas/UUID' }
+        review_round_sequence: { type: integer, format: int64 }
+        reviewer_kind: { type: string }
+        reviewer_model: { type: string }
+        persona: { type: string }
+        authority: { type: string }
+        verdict: { type: string }
+        origin: { type: string }
+        head_sha: { type: string, description: The verdict's own recorded head even for a supplemental review without a round. }
+        reason:
+          type: string
+          enum: [missing_round_sequence, round_not_found, missing_stage, stage_mismatch, rounds_unavailable]
+          description: Only on unmatched verdicts.
+
+    GateViewReviewCommit:
+      type: object
+      required: [sha, kind, initial_publication, records]
+      properties:
+        sha: { type: string, minLength: 1 }
+        kind:
+          type: string
+          enum: [base_merge, fixup, pr_opened, other]
+          description: |
+            Use the highest priority kind for the SHA across the whole run,
+            including records before the cutoff. In order, branch_rebased
+            and merge_queue_advanced give base_merge, fixup_pushed gives
+            fixup, pull_request_opened gives pr_opened, and the rest give
+            other. A merge uses merge_commit_sha or falls back to new_head_sha.
+            A differing new_head_sha also cites the record and takes its kind
+            from other records, defaulting to other. Each branch_reset stands
+            alone as other regardless of its target's kind. A
+            conflict_resolution_pushed record contributes other because the
+            commit contains resolved content beyond the base.
+        initial_publication:
+          type: boolean
+          description: True only on the group containing the run's first commit-bearing pull_request_opened or child_pushed. All false if it precedes the cutoff.
+        records:
+          type: array
+          minItems: 1
+          description: Included audit records in sequence order, retaining every vouch without attributing authorship.
+          items:
+            type: object
+            required: [category, sequence]
+            properties:
+              category: { type: string }
+              sequence: { type: integer, format: int64 }
 
     GateViewReviewDiffTruncated:
       type: object
@@ -24933,7 +25097,7 @@ paths:
   /v0/runs/{run_id}/gate-view:
     get:
       operationId: getRunGateView
-      summary: Read the review gate, run-wide fix-ups and merge readiness
+      summary: Read review rounds, file coverage, recorded commits, run-wide fix-ups and merge readiness
       description: |
         Read `fixup_warning` and `fixup_routes` before acting. A stage filter
         narrows concern rows only. The same observation appears inside
@@ -24947,8 +25111,12 @@ paths:
         ledger, and the run's suppressed relitigations. Replaces the
         `getRun` + `listRunAudit` stitching an operator otherwise runs at a
         review or fix-up gate. Unlike the run-status concerns block the note
-        text is NOT elided, and the MCP tool passes the payload through with
-        none of its compaction levers applied. Read-only.
+        text is preserved in full, including by the MCP tool. Read-only.
+
+        The optional `review_history` covers implement rounds across stages
+        under either filter. The server omits it for run-bound callers.
+        The MCP tool does not yet forward `review_history` (#6823).
+        Check the section statuses before interpreting an empty list.
 
         In review text, the id of a run the caller can't read, or one that
         can't be checked within the response's 32 lookups, reads
