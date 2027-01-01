@@ -507,10 +507,10 @@ func TestCreateToken_RunBoundRefused(t *testing.T) {
 // would issue (201 and a row).
 func TestCreateToken_CookieSessionCeiling(t *testing.T) {
 	const subject = "github:alice"
-	cookie := Identity{Subject: subject, SessionID: "sess-1"}
+	cookie := Identity{Subject: subject, SessionID: "sess-1", AccountID: authzAcctA}
 	mintFixture := func(defaults []string) (*Server, *fakeTokenRepo) {
 		repo := newFakeTokenRepo()
-		return New(Config{Addr: "127.0.0.1:0", APITokenRepo: repo, OperatorDefaultScopes: defaults}), repo
+		return New(Config{Addr: "127.0.0.1:0", APITokenRepo: repo, OperatorDefaultScopes: defaults, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}}), repo
 	}
 
 	t.Run("within-default", func(t *testing.T) {
@@ -939,6 +939,7 @@ func loginConfig(repo apitoken.Repository, idp identity.IdentityProvider) Config
 	return Config{
 		Addr:                  "127.0.0.1:0",
 		APITokenRepo:          repo,
+		AccountRoles:          fakeAccountRoles{role: account.RoleAdmin},
 		IdentityProvider:      idp,
 		OAuthClientID:         "Iv1.testclient",
 		OperatorRepo:          "kuhlman-labs/fishhawk",
@@ -1268,6 +1269,7 @@ func TestIdentity_IsAnonymous(t *testing.T) {
 func dualForgeConfig(mut func(*Config)) Config {
 	cfg := Config{
 		Addr:             "127.0.0.1:0",
+		AccountRoles:     fakeAccountRoles{role: account.RoleAdmin},
 		OAuthClientID:    "Iv1.abc123",
 		IdentityProvider: &fakeIdentityProvider{subject: "github:octocat", perm: identity.PermissionAdmin},
 		IdentityProviders: map[string]identity.IdentityProvider{
@@ -1391,6 +1393,7 @@ func TestTokenLoginMint_GitLabOnly_OmittedProviderDefaultsToSole(t *testing.T) {
 	s := New(Config{
 		Addr:                    "127.0.0.1:0",
 		APITokenRepo:            newFakeTokenRepo(),
+		AccountRoles:            fakeAccountRoles{role: account.RoleAdmin},
 		IdentityProviders:       map[string]identity.IdentityProvider{identity.ProviderGitLab: idp},
 		IdentityDeviceClientIDs: map[string]string{identity.ProviderGitLab: "gl-device-id"},
 		OperatorRepo:            "group/project",
