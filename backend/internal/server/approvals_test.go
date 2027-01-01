@@ -454,7 +454,8 @@ type approvalAuditFake struct {
 	// listAllErr makes ListAll fail, driving resolveCalibrationHint's error
 	// path (#2862) so the crossing emit's best-effort fleet-ratio leg is
 	// testable without a real audit store.
-	listAllErr error
+	listAllErr   error
+	listAllCalls int
 	// appendErrCategory, when set, makes AppendChained fail for THAT category
 	// only (#2862), so a test can drive the crossing emit's append-failure
 	// branch without also breaking the approval flow's own appends.
@@ -518,6 +519,7 @@ func (a *approvalAuditFake) ListGlobalByAccount(context.Context, *uuid.UUID) ([]
 func (a *approvalAuditFake) ListAll(context.Context, audit.ListAllParams) ([]*audit.Entry, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.listAllCalls++
 	if a.listAllErr != nil {
 		return nil, a.listAllErr
 	}
@@ -3436,6 +3438,12 @@ workflows:
 // over the spec floor but under the resolved budget — must be approved
 // with no override and no budget audit entries.
 func TestSubmitApproval_BudgetCheck_P95WidensBudget_Approves(t *testing.T) {
+	t.Run("first use", func(t *testing.T) { checkP95Approval(t, false) })
+	t.Run("expired with refresh error", func(t *testing.T) { checkP95Approval(t, true) })
+}
+
+func checkP95Approval(t *testing.T, expired bool) {
+	t.Helper()
 	art := newFakeArtifactRepo()
 	s, rr, au, _ := newBudgetCheckServer(t, art)
 
@@ -3447,9 +3455,28 @@ func TestSubmitApproval_BudgetCheck_P95WidensBudget_Approves(t *testing.T) {
 	r.WorkflowSpec = specBudgetDistinctTimeouts
 	au.seedAll(runtimeObservedImplementEntry(r.ID, 26))
 
+	if expired {
+		now := time.Now()
+		s.nowFunc = func() time.Time { return now }
+		if got, ok := s.implementCalibrationP95(t.Context(), r.WorkflowID); !ok || got != 26 {
+			t.Fatalf("prime = %v, %v", got, ok)
+		}
+		now = now.Add(implementP95CacheTTL + time.Second)
+		au.listAllErr = errors.New("refresh unavailable")
+	}
+
 	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (35 ≤ resolved 39m budget):\n%s", w.Code, w.Body.String())
+	}
+	au.mu.Lock()
+	scans := au.listAllCalls
+	au.mu.Unlock()
+	if expired && scans < 2 {
+		t.Fatalf("expired approval skipped failed refresh, scans=%d", scans)
+	}
+	if got := cachedP95(s, r.WorkflowID); !got.ok || got.value != 26 {
+		t.Fatalf("approval did not keep complete p95: %+v", got)
 	}
 	if stage.State != run.StageStateSucceeded {
 		t.Errorf("stage.State = %q, want succeeded", stage.State)
@@ -13536,4 +13563,11 @@ func TestSubmitApproval_BudgetCheck_SplitProposalOverBudget_OverrideOnly(t *test
 	if got, _ := app.ListForStage(context.Background(), stage.ID); len(got) != 1 {
 		t.Errorf("approval rows = %d, want 1", len(got))
 	}
+}
+
+func (r *orchestratorRepo) WorkflowIDsForRuns(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return workflowIDsIn(r.runs, ids), nil
 }

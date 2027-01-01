@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2540,5 +2541,40 @@ func TestRunChildren_SurfacesCapacityWarning(t *testing.T) {
 				t.Errorf("warning-free answer added a capacity_warning line: %q", ca.Warnings)
 			}
 		})
+	}
+}
+
+func TestRunChildren_ResolveStageTimeout(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	r := newResolver(srv, nil)
+	parent, slow, good := uuid.New(), uuid.New(), uuid.New()
+	seedChildRun(fb, slow, "pending")
+	seedChildRun(fb, good, "pending")
+	slowStage, goodStage := uuid.MustParse(stageIDOf(fb, slow)), uuid.MustParse(stageIDOf(fb, good))
+	seedPlanDecomposed(fb, parent, []string{slow.String(), good.String()}, 0)
+	spawn := withFakeDetachedSpawn(t)
+	var lists atomic.Int32
+	r.api.http.Transport = crTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/v0/runs/"+slow.String()+"/stages" {
+			lists.Add(1)
+			return nil, context.DeadlineExceeded
+		}
+		return srv.Client().Transport.RoundTrip(req)
+	})
+	_, out, err := r.runChildren(t.Context(), nil, runChildrenIn(parent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	warning := warningContaining(out.Warnings, slow.String())
+	if !strings.Contains(warning, "stage lookup timed out") || !strings.Contains(warning, lookupRemedy) {
+		t.Errorf("missing child lookup warning: %v", out.Warnings)
+	}
+	if ids := spawn.runIDs(); out.DispatchedCount != 1 || len(ids) != 1 || ids[0] != good.String() || childByID(out)[slow.String()].Dispatched {
+		t.Errorf("spawned %v, want only %v, result %+v", ids, good, out)
+	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if lists.Load() != 1 || fb.hostDispatchCalledByID[slowStage] != 0 || fb.hostDispatchCalledByID[goodStage] != 1 {
+		t.Errorf("failed lookups=%d markers=%v", lists.Load(), fb.hostDispatchCalledByID)
 	}
 }
