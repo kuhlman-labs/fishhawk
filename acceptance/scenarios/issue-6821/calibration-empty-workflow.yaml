@@ -1,0 +1,14 @@
+id: scenario:issue-6821/calibration-empty-workflow
+statement: GET /v0/calibration?workflow_id=feature_change returns HTTP 200 with stage_type implement, samples 0 and actual_p95_minutes 0 when that workflow has no observations.
+verify_hint: On the same fresh implement-running preview read GET /v0/calibration?workflow_id=feature_change before and after the stage reads. Check the status and the three response fields.
+steps: 'At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario": "implement-running"} there. Use runs.target-run or the sole run and set P=/v0/runs/{run_id}. Take stages.implement from runs.target-run. GET /v0/calibration?workflow_id=feature_change, then twice alternate GET P/stages and GET /v0/stages/{stages.implement} with a five-second timeout per request, then repeat calibration. Match list items[].id and detail id to the seeded implement ID. Check that both calibration GETs return 200, stage_type implement, samples 0 and actual_p95_minutes 0.'
+assertions:
+    expected: both calibration GETs return 200, stage_type implement, samples 0 and actual_p95_minutes 0.
+    observed_at_record: Before and after, HTTP 200 in 1 ms with stage_type implement, samples 0 and actual_p95_minutes 0.
+    repro_handle: 'At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario": "implement-running"} there. Use runs.target-run or the sole run and set P=/v0/runs/{run_id}. Take stages.implement from runs.target-run. GET /v0/calibration?workflow_id=feature_change, then twice alternate GET P/stages and GET /v0/stages/{stages.implement} with a five-second timeout per request, then repeat calibration. Match list items[].id and detail id to the seeded implement ID.'
+origin:
+    issue: 6821
+    pr: 6825
+    run_id: e1a8952b-590a-4446-9241-44a756c2d116
+    head_sha: 56b9701b1907faf9e5ccf75d4fbf0cfe7695bd05
+    recorded_at: 2027-01-01T18:25:35Z

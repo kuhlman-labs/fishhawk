@@ -648,6 +648,36 @@ func (q *Queries) ListReviewStagesAwaitingApproval(ctx context.Context) ([]Stage
 	return items, nil
 }
 
+const listRunWorkflowIDs = `-- name: ListRunWorkflowIDs :many
+SELECT id, workflow_id FROM runs
+WHERE id = ANY($1::uuid[])
+`
+
+type ListRunWorkflowIDsRow struct {
+	ID         uuid.UUID `json:"id"`
+	WorkflowID string    `json:"workflow_id"`
+}
+
+func (q *Queries) ListRunWorkflowIDs(ctx context.Context, runIds []uuid.UUID) ([]ListRunWorkflowIDsRow, error) {
+	rows, err := q.db.Query(ctx, listRunWorkflowIDs, runIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListRunWorkflowIDsRow
+	for rows.Next() {
+		var i ListRunWorkflowIDsRow
+		if err := rows.Scan(&i.ID, &i.WorkflowID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRuns = `-- name: ListRuns :many
 SELECT id, repo, workflow_id, workflow_sha, trigger_source, trigger_ref, state, created_at, updated_at, installation_id, idempotency_key, parent_run_id, pull_request_url, required_checks_snapshot, workflow_spec, retry_attempt, max_retries_snapshot, runner_kind, issue_context, decomposed_from, cost_usd_total, resolved_model, drive, slice_index, runner_kind_resolved, upstream_run_id, account_id, working_dir, predicted_runtime_minutes, installation_ref, requires_charter, document_base_commit, auto_dispatch, repository_id FROM runs
  WHERE ($1::text = '' OR repo = $1)
