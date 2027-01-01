@@ -414,6 +414,55 @@ func TestWaiveConcern_Delegated_SoloLowMet(t *testing.T) {
 	}
 }
 
+func TestWaiveConcern_Delegated_RequirementArbitration(t *testing.T) {
+	for _, category := range []string{"requirement", "style"} {
+		t.Run(category, func(t *testing.T) {
+			s, repo, au, cr := delegatedWaiveServer(t)
+			runID := uuid.New()
+			seedShadowRun(repo, runID, autoDriveSpecYAML)
+			// Both categories meet solo_low, so only the page can prevent the waiver.
+			row := seedConcernRowWithKind(t, cr, runID, uuid.New(), "low", category, "clarify wording")
+			w := postWaive(t, s, row.ID.String(), waiveConcernRequest{Reason: "accepted", Delegated: true})
+			if category == "style" {
+				if w.Code != http.StatusOK || row.State != concern.StateWaived {
+					t.Fatalf("status = %d, state = %s, want 200 and waived:\n%s", w.Code, row.State, w.Body.String())
+				}
+				return
+			}
+			assertDelegationPageRefusal(t, w, "waive", "solo_low", "requirement_arbitration")
+			if row.State != concern.StateRaised || countAudit(au, CategoryConcernWaived) != 0 {
+				t.Fatal("refused waiver changed the concern or recorded a waiver")
+			}
+		})
+	}
+}
+
+func TestWaiveConcern_Delegated_PageReadError(t *testing.T) {
+	s, repo, au, cr := delegatedWaiveServer(t)
+	runID := uuid.New()
+	seedShadowRun(repo, runID, autoDriveSpecYAML)
+	row := seedLowConcernRow(t, cr, runID, uuid.New())
+	// Evaluate must read the lone low concern successfully before the page check fails.
+	failing := &failNthConcernRepo{fakeConcernRepo: cr, n: 2}
+	s.cfg.ConcernRepo = failing
+	w := postWaive(t, s, row.ID.String(), waiveConcernRequest{Reason: "accepted", Delegated: true})
+	if calls := failing.calls.Load(); calls != 2 {
+		t.Fatalf("ListOpenByRun calls = %d, want successful evaluation then failed page read", calls)
+	}
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500:\n%s", w.Code, w.Body.String())
+	}
+	if body := decodeErrorEnvelope(t, w); body.Code != "internal_error" || !strings.Contains(body.Message, "delegation page check") {
+		t.Fatalf("error = %+v, want internal_error from the page check", body)
+	}
+	if strings.Contains(w.Body.String(), "concern store down") {
+		t.Fatalf("response discloses the cause:\n%s", w.Body.String())
+	}
+	if row.State != concern.StateRaised || countAudit(au, CategoryConcernWaived) != 0 {
+		t.Fatal("failed page read changed the concern or recorded a waiver")
+	}
+}
+
 // TestWaiveConcern_Delegated_MediumUnmet: solo_low requires the single
 // open concern to be LOW severity — a delegated waive of a medium
 // concern is refused with the named predicate, appending no intent

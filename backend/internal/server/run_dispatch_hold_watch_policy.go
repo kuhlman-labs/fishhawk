@@ -584,9 +584,12 @@ func (s *Server) clearGateOutcome(ctx context.Context, id Identity, runRow *run.
 			}
 		}
 		if approvalsExcludeAuthor(gate.Approvals) {
-			// Mirrors the gate's own author separation of duties, including its
-			// fail-open on an unresolved author.
-			if author, ok := s.resolveChangeAuthor(ctx, runRow.ID); ok && author == subject {
+			// No author on record skips this leg. A failed read is transient.
+			author, ok, err := s.resolveChangeAuthor(ctx, runRow.ID)
+			if err != nil && transientLeg == "" {
+				transientLeg = "not:author_unavailable"
+			}
+			if ok && author == subject {
 				return clearLegNotMet, "not:author"
 			}
 		}
