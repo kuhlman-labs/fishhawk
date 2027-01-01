@@ -100,7 +100,9 @@ func (s *Server) watchClearanceDeliver(parent context.Context, w watchClearanceW
 // containment gives evidence set semantics (order and duplicates ignored).
 // A run-only notice cannot attest to hidden targets, so it breaks continuity
 // for that trigger. Bound the interval on BOTH sides: the later answer's
-// sender may win the lock. Only the boolean leaves Postgres.
+// sender may win the lock. The final a.same is explicit for readability:
+// bounds already exclude every non-match except the current row, whose
+// equality the first EXISTS requires. Only the boolean leaves Postgres.
 //
 // The notice templates are the actual send documents. Substitute only the
 // audit reference and compare the complete root envelope, including the

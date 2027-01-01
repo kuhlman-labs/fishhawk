@@ -34,13 +34,13 @@ func TestWatchClearanceNotice(t *testing.T) {
 		{"hold_state", "unknown", "hold_state_unknown", unknown, "hold_state_unknown"},
 		{"no_grant", "hold_recommended", "no_grant", recommend, "no_grant"},
 		{"overflow", "hold_recommended", "target_overflow", recommend, "target_overflow"},
-		{"reciprocal", "hold_recommended", "reciprocal_hold_present", recommend, "reciprocal_hold_present"},
+		{"reciprocal", "hold_recommended", "reciprocal_hold_present", recommend + " The other run already waits for this one. A hold here would make both wait.", "reciprocal_hold_present"},
 		{"granted", "hold_recommended", "automatic_holds_unavailable", recommend, "automatic_holds_unavailable"},
 		{"new_overlap", "hold_recommended", "satisfied_hold_new_overlap", recommend, "satisfied_hold_new_overlap"},
 		{"already_held", "hold_withheld", "already_held", "hold_withheld An existing hold already covers this run.", "already_held"},
 		{"untenanted_peer_only", "hold_withheld", "untenanted_peer_only", "hold_withheld Captain attention required. A real overlap exists with work that cannot be named here.", "untenanted_peer_only"},
 		{"seat_unverifiable", "hold_withheld", "seat_unverifiable", "hold_withheld Captain attention required. The watch seat could not be verified. The captain can set the hold by hand.", "seat_unverifiable"},
-		{"hotfix", "hold_withheld", "hotfix_lineage", "hold_withheld A watch cannot hold this run because it belongs to a hotfix lineage.", "hotfix_lineage"},
+		{"hotfix", "hold_withheld", "hotfix_lineage", "hold_withheld Captain attention required. Live work overlaps. A watch cannot hold a hotfix lineage. The captain can set the hold by hand.", "hotfix_lineage"},
 		{"foreign_outcome", "secret/path.go", "no_code_overlap", unknown, "scope_unresolved"},
 		{"act_outcome", "hold_set", "no_grant", unknown, "scope_unresolved"},
 		{"clear_wrong_reason", "clearance", "no_grant", unknown, "scope_unresolved"},
@@ -91,12 +91,12 @@ func TestWatchClearanceNotice(t *testing.T) {
 					evidence := []any{map[string]any{"kind": "run", "ref": runID}}
 					if variant.name == "run_only" {
 						detail += missing
-						if tc.summary == recommend {
+						if tc.summary == recommend || tc.name == "reciprocal" {
 							detail += " Review the run and verify the overlap." + manual
 						}
 					} else {
 						evidence = append(evidence, map[string]any{"kind": "audit_entry", "ref": "9007199254740993"})
-						if tc.summary == recommend {
+						if tc.summary == recommend || tc.name == "reciprocal" {
 							detail += " Review the run and the cited answer." + manual
 						}
 					}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
@@ -319,7 +320,31 @@ func (p *clearancePostPG) noticePG(t *testing.T, seq int64, outcome, reason stri
 	return sent
 }
 
+type clearanceLostAck struct {
+	watchseat.Repository
+	calls int
+}
+
+func (s *clearanceLostAck) WithLiveSeat(ctx context.Context, account, id string, fn func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+	s.calls++
+	if err := s.Repository.WithLiveSeat(ctx, account, id, fn); err != nil {
+		return err
+	}
+	return errors.New("commit acknowledgement lost")
+}
+
 func TestWatchClearanceRoutesPG(t *testing.T) {
+	t.Run("answer committed without acknowledgement", func(t *testing.T) {
+		p := clearanceNewRoutesPG(t, crewAccountA, true).prepare(t, "plan_submitted", "p/a.go")
+		seats := &clearanceLostAck{Repository: p.srv.cfg.WatchSeatRepo}
+		p.srv.cfg.WatchSeatRepo = seats
+		p.stored(t, p.post())
+		p.answer(t, "", "clearance", "no_code_overlap")
+		if seats.calls != 1 {
+			t.Fatalf("retried ambiguous transaction: %d calls", seats.calls)
+		}
+		p.noticePG(t, 0, "unknown", "commit_failed")
+	})
 	t.Run("equal pending requests", func(t *testing.T) {
 		p := clearanceNewRoutesPG(t, crewAccountA, true).prepare(t, "scope_amendment_pending", "")
 		first := p.stored(t, p.post())
@@ -655,8 +680,11 @@ type clearanceScanPG struct {
 }
 
 func (r clearanceScanPG) ListRuns(ctx context.Context, q run.ListRunsFilter) ([]*run.Run, error) {
-	if _, ok := ctx.Deadline(); ok && q.State == string(run.StatePending) {
-		r.first(ctx)
+	if end, ok := ctx.Deadline(); ok && q.State == string(run.StatePending) {
+		ctx.Value(clearanceTimingKey{}).(*clearanceTimedPG).readEnd = end
+		if r.first != nil {
+			r.first(ctx)
+		}
 	}
 	return r.Repository.ListRuns(ctx, q)
 }
@@ -683,23 +711,37 @@ func (p *clearancePostPG) sweep(t *testing.T, incomplete bool, listed int) TestS
 	return sweep
 }
 
+// The six uploads share a repository. Match each scan deadline to its request.
+type clearanceTimingKey struct{}
+
 type clearanceTimedPG struct {
-	response *httptest.ResponseRecorder
-	start    time.Time
-	elapsed  time.Duration
+	response       *httptest.ResponseRecorder
+	start, readEnd time.Time
+	elapsed        time.Duration
 }
 
 func (p *clearancePostPG) timed() clearanceTimedPG {
-	start := time.Now()
-	w := p.post()
-	return clearanceTimedPG{w, start, time.Since(start)}
+	result := clearanceTimedPG{response: httptest.NewRecorder()}
+	req := p.req.WithContext(context.WithValue(p.req.Context(), clearanceTimingKey{}, &result))
+	handler := p.srv.Handler()
+	result.start = time.Now()
+	handler.ServeHTTP(result.response, req)
+	result.elapsed = time.Since(result.start)
+	return result
 }
 
 func (p *clearancePostPG) checkTime(t *testing.T, result clearanceTimedPG, minimum time.Duration, outcome, reason string) {
 	t.Helper()
 	t.Logf("%s %s took %s", p.trigger, p.id, result.elapsed)
-	// The watchdog scales with host load. The handler clock is checked separately against the fixed 20.6s scan cutoff.
-	if result.elapsed < minimum || result.elapsed > timescale.D(25*time.Second) {
+	// Pin both production bounds. Only scheduling between ServeHTTP and
+	// handler entry gets a tolerance. Unseated requests have no scan.
+	if outcome != "" {
+		delta := result.readEnd.Sub(result.start) - 20600*time.Millisecond
+		if delta < 0 || delta > min(timescale.D(time.Second), 1250*time.Millisecond) {
+			t.Fatalf("%s scan cutoff drift %v", p.trigger, delta)
+		}
+	}
+	if result.elapsed < minimum || result.elapsed > 25*time.Second {
 		t.Fatalf("route took %v, minimum %v, target 25s", result.elapsed, minimum)
 	}
 	amendment := p.stored(t, result.response)
@@ -732,23 +774,14 @@ func clearanceExpiredRoutesPG(t *testing.T) {
 	results := make([]clearanceTimedPG, len(posts))
 	for i, p := range posts {
 		wg.Go(func() {
-			var end time.Time
 			p.scan(func(ctx context.Context) {
-				end, _ = ctx.Deadline()
 				select {
 				case <-ctx.Done():
 				case <-time.After(timescale.D(24 * time.Second)):
 					t.Error("peer scan did not expire")
 				}
 			})
-			result := p.timed()
-			// The production read cutoff is 23s minus 2.4s. Only the
-			// scheduling tolerance between ServeHTTP and handler entry scales.
-			delta := end.Sub(result.start) - 20600*time.Millisecond
-			if delta < 0 || delta > min(timescale.D(time.Second), 1250*time.Millisecond) {
-				t.Errorf("%s scan cutoff drift %v", p.trigger, delta)
-			}
-			results[i] = result
+			results[i] = p.timed()
 		})
 	}
 	wg.Wait()
@@ -909,6 +942,7 @@ func TestWatchClearanceRouteBudgetPG(t *testing.T) {
                     END $$;
                     CREATE TRIGGER delay_clearance BEFORE INSERT ON audit_entries
                     FOR EACH ROW EXECUTE FUNCTION delay_insert('`+category+`','`+strconv.FormatFloat(delay.Seconds(), 'f', 3, 64)+`')`)
+				p.scan(nil)
 				p.checkTime(t, p.timed(), delay, "clearance", "no_code_overlap")
 			})
 		}

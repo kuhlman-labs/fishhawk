@@ -1321,10 +1321,12 @@ overlap with the `hold_dispatch` grant follows in #6632.
 - `plan_submitted` binds the validated post-coercion body used for the new
   plan artifact to its original run and plan stage. It combines top-level
   scope, sub-plans and coupled siblings without reselecting a plan or applying
-  approval overlays. Replays and sibling artifacts skip this check.
+  approval overlays. Replays, sibling artifacts and overtaken uploads skip
+  the check. An automatic retry by the upload itself still qualifies.
 - `scope_amendment_pending` takes one cross-stage amendment snapshot for
   the subject, including pending and approved entries. The triggering id and
-  stage must match. Denied and lapsed entries contribute nothing. Peers,
+  stage must match. If that request is denied or lapsed, skip the check
+  and keep the 201. Other denied and lapsed entries contribute nothing. Peers,
   children and watch status still take only approved amendments. A stored
   deletion counts as a touch. Empty or absolute paths, paths containing `..`
   and operations outside `modify`, `create` and `delete` invalidate evidence.
@@ -1344,15 +1346,19 @@ stale and excluded targets, and report at most ten `live_targets` plus
 | `clearance` | No actionable code overlap. Documentation alone needs no hold. |
 | `clearance_stale` | Only stale targets remain after exclusions. |
 | `hold_recommended` | Check `target_overflow`, `no_grant`, admission and pairwise reciprocity (`reciprocal_hold_present`) in order. Even an admissible set yields `automatic_holds_unavailable`. |
-| `hold_withheld` | `untenanted_peer_only` and `seat_unverifiable` require the captain. A watch cannot hold a hotfix lineage. An effective hold can yield `already_held`. |
+| `hold_withheld` | `untenanted_peer_only`, `seat_unverifiable` and `hotfix_lineage` require the captain. The captain can set a hold by hand. A watch cannot hold a hotfix lineage. An effective hold can yield `already_held`. |
 
-Under `WithLiveSeat`, lock the subject and ancestors in UUID order, verify
-membership and links again, and read effective holds on that transaction.
+If `WithLiveSeat` cannot confirm the seat, skip both answer and notice.
+A missing answer means not checked, never clear. Once confirmed, lock
+the subject and ancestors in UUID order, verify membership and links
+again, and read effective holds on that transaction.
 An active own or ancestor hold overrides clear, stale and recommendable
 results. Hotfixes bypass only watch-set holds. An own `until_merged` episode
 permits `hold_recommended/satisfied_hold_new_overlap` only with positive merge
 evidence for every old target, a new live target and no binding ancestor.
 Closure or cancellation alone proves nothing. The old episode stays intact.
+`reciprocal_hold_present` takes precedence over `satisfied_hold_new_overlap`.
+The other run already waits for this one. A hold here would make both wait.
 
 **Time limits.** Both routes target 25 seconds. The finish deadline is the
 later of handler entry + 23 seconds and check entry + 4.5 seconds. Slow

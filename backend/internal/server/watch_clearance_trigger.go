@@ -40,10 +40,14 @@ func (s *Server) watchClearanceTrigger(parent context.Context, start time.Time, 
 	w := watchClearanceWindowFor(start, time.Now())
 	var pairs watchClearancePairs
 	var lineage watchClearanceLineage
-	ran := false
+	ran, closed := false, false
 	check := s.watchClearanceRead(parent, w, runID, func(ctx context.Context, subject *run.Run, seat watchseat.Seat) watchClearanceDecision {
-		ran = true
 		paths, evidence := resolve(ctx, subject)
+		if paths == nil && evidence == "" {
+			closed = true
+			return watchClearanceDecision{}
+		}
+		ran = true
 		if evidence != "" || watchClearanceExpired(ctx) {
 			return watchClearanceAdvisory(watchClearanceDecision{Outcome: watchClearanceOutcomeUnknown, Evidence: []string{evidence}})
 		}
@@ -58,7 +62,7 @@ func (s *Server) watchClearanceTrigger(parent context.Context, start time.Time, 
 		}
 		return d
 	})
-	if check == nil {
+	if closed || check == nil {
 		return ran
 	}
 	answer, sequence := s.watchClearanceRecord(parent, w, check, lineage, pairs, stageID, trigger, amendmentID)

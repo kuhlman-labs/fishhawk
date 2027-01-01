@@ -407,6 +407,9 @@ func TestWatchClearanceDecide_AdmissionRefusals(t *testing.T) {
 			} else {
 				wantDecision(t, d, watchClearanceActionNone, c.outcome, c.reason)
 			}
+			if c.outcome == watchClearanceOutcomeHoldWithheld && !watchClearanceSameIDs(d.Targets, peer.ID) {
+				t.Fatalf("%s lost live target %s: %v", c.reason, peer.ID, d.Targets)
+			}
 			if d.Setter != nil {
 				t.Fatalf("setter stamped on a refused admission: %+v", d.Setter)
 			}

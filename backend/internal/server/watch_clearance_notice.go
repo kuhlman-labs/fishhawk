@@ -106,13 +106,15 @@ func watchClearanceNoticeTriage(outcome, reason string) (string, string, string)
 		case watchClearanceReasonSeatUnverifiable:
 			return outcome, reason, attention + " The watch seat could not be verified. The captain can set the hold by hand."
 		case watchClearanceReasonHotfixLineage:
-			return outcome, reason, "A watch cannot hold this run because it belongs to a hotfix lineage."
+			return outcome, reason, attention + " Live work overlaps. A watch cannot hold a hotfix lineage. The captain can set the hold by hand."
 		case watchClearanceReasonAlreadyHeld:
 			return outcome, reason, "An existing hold already covers this run."
 		}
 	case watchClearanceOutcomeHoldRecommended:
 		switch reason {
-		case watchClearanceReasonNoGrant, watchClearanceReasonTargetOverflow, watchClearanceReasonReciprocalHold,
+		case watchClearanceReasonReciprocalHold:
+			return outcome, reason, attention + " The other run already waits for this one. A hold here would make both wait."
+		case watchClearanceReasonNoGrant, watchClearanceReasonTargetOverflow,
 			watchClearanceReasonAutomaticHoldsUnavailable, watchClearanceReasonSatisfiedHoldNewOverlap:
 			return outcome, reason, attention
 		}

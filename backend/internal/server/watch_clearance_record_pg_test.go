@@ -254,7 +254,8 @@ func TestWatchClearanceRecordPG(t *testing.T) {
 			}
 			return errors.New("force rollback")
 		}
-		f.expect(f.run(), "clearance", "no_code_overlap", false)
+		// The caller cannot distinguish this rollback from a lost commit acknowledgement.
+		f.expect(f.run(), "unknown", "commit_failed", false)
 		if inserted != 1 {
 			t.Fatalf("rows before rollback %d", inserted)
 		}

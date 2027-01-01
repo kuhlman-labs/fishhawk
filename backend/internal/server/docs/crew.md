@@ -607,6 +607,9 @@ the subject with other campaigns’ live work under the current seat.
 Review, stage decisions and human notifications go first. A recommendation
 may arrive after the next stage has started. A hold then stops only later
 stages. Neither approval nor dispatch waits for a clearance decision.
+An overtaken upload, a triggering amendment already denied or lapsed, or
+failure to confirm the seat before recording produces no answer or notice.
+A missing answer means not checked, never clear.
 
 The watch sends a repository-anchored `notice` to `captain` with
 `response_required: false`. This is advice under ADR-081. The summary begins
@@ -619,8 +622,8 @@ sequence when available. Neither peer ids nor paths appear in the notice.
 | `clearance` | No action needed. Documentation-only overlap needs no hold. |
 | `clearance_stale` | The overlapping targets are stale. |
 | `unknown` | Captain attention required. Inspect the missing, truncated or timed-out evidence. |
-| `hold_recommended` | Captain attention required. Recheck the run, cited answer, live targets and refusal rules. |
-| `hold_withheld` | Captain attention required for `untenanted_peer_only` (real overlap with unnamed work) or `seat_unverifiable` (the captain can set a hold by hand). A watch cannot hold a `hotfix_lineage` run. `already_held` reports an existing hold. |
+| `hold_recommended` | Captain attention required. Recheck the run, cited answer, live targets and refusal rules. For `reciprocal_hold_present`, the other run already waits for this one. A hold here would make both wait. |
+| `hold_withheld` | Captain attention required for `untenanted_peer_only` (real overlap with unnamed work) and for live overlap with `seat_unverifiable` or `hotfix_lineage`. The captain can set a hold by hand. A watch cannot hold a hotfix lineage. `already_held` reports an existing hold. |
 
 The captain or an authorized watch can set a hold manually with
 `fishhawk_hold_dispatch`, `action: set`, a reason and appropriate
@@ -649,8 +652,9 @@ fails. An ambiguous append waits for the next equal event to check the chain.
 
 The transaction lock wait gets half the remaining notice time. Admission
 and proof together get two thirds. A guard failure before append rolls back
-before one ordinary send. A failed
-answer write still sends the run alone as evidence, without an audit reference.
+before one ordinary send. After seat confirmation a failed answer write
+still sends the run alone as evidence, without an audit reference. If commit
+is uncertain, send `unknown` without retrying the append.
 Both fallbacks append “This notice went out without a check for a repeat.”
 Such notices may be duplicates. A matching marked notice with a reference can
 prove delivery. A run-only notice cannot. Notice failure leaves any committed

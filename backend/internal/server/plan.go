@@ -905,6 +905,24 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A retry can reopen its own stage. Otherwise compare the attempt without
+	// marking the pin superseded: this advisory read must not turn a 201 into
+	// a 409. A reopen right after the read is still possible.
+	checkClearance := func() {
+		ctx := r.Context()
+		if planUploadOvertaken(ctx, stageID) {
+			return
+		}
+		if !gatingRejected {
+			pinned, _ := stagepin.Execution(ctx, stageID)
+			current, err := s.cfg.RunRepo.GetStage(ctx, stageID)
+			if err != nil || current.Attempt() != pinned {
+				return
+			}
+		}
+		s.watchClearancePlan(ctx, start, runID, &submittedStage, created, body)
+	}
+
 	// Plan review: invoke configured review agents after the artifact
 	// is stored and audited, before advancing the stage. The gate
 	// results computed above ride along so the review prompt carries
@@ -918,7 +936,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		// A gating round shutdown stopped decides nothing: no advance, no
 		// plan-ready comment and no fabricated verdict.
 		if planOutcome.interrupted {
-			s.watchClearancePlan(r.Context(), start, runID, &submittedStage, created, body)
+			checkClearance()
 			s.writeReviewRoundInterrupted(w, r, runID, stageID, "plan")
 			return
 		}
@@ -948,9 +966,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		s.notifyPlanReadyIfReady(r, runID, stage)
 	}
 
-	// A stored plan gets an answer even on rejection or retry. No review,
-	// stage transition or plan-ready notification waits for this check.
-	s.watchClearancePlan(r.Context(), start, runID, &submittedStage, created, body)
+	checkClearance()
 	s.writeJSON(w, r, http.StatusCreated, planResponse{
 		ID:            created.ID,
 		StageID:       created.StageID,

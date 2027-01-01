@@ -696,7 +696,7 @@ Evaluates the uploaded plan's `scope.files` against the run's implement-stage pa
 
 ## Plan-gate test sweep (#942)
 
-`handleShipPlan` calls `watchClearanceTestSweep` in `test_sweep.go` after `runSurfaceSweep` and before review. Direct `runTestSweep` callers retain the original timing.
+`handleShipPlan` calls `watchClearanceTestSweep` in `test_sweep.go` after `runSurfaceSweep` and before review. Direct `runTestSweep` callers retain the original timing only without a current seat.
 
 Generalizes the surface sweep's static registry to the class #942 names: a plan changing behavior whose tests live in an EXISTING `*_test.go` not listed in `scope.files`, which the runner then scope_drift-excludes (silently dropping the test edit, #885) or reconciles late (#862/#876).
 
@@ -749,9 +749,11 @@ MCP surface: `fishhawk_get_plan` adds `test_sweep` (`TestSweep{findings[], scann
 
 **Clearance order (#6188).** The later `plan_submitted` check independently
 confirms the seat. Reviews, gate decisions, stage advancement and the
-plan-ready notice run first where applicable. Stored rejections and retries
-still qualify. On interrupted review the check precedes the unchanged
-409/503 without advancing or paging. A recommendation can arrive after the
+plan-ready notice run first where applicable. A stored but unaccepted plan
+qualifies only on server-side gating rejection, automatic retry or interrupted
+review (before the unchanged 409/503). An overtaken upload, a 409
+`stage_terminal` or a 500 after storage skips the check. A missing answer
+means not checked, never clear. A recommendation can arrive after the
 next stage starts. A manual hold then stops only later stages. The captain
 or a watch granted `hold_dispatch` can use `fishhawk_hold_dispatch`.
 ADR-151 D4’s automatic `until_merged` hold for confirmed overlap with the
@@ -1421,7 +1423,8 @@ Gives `backend/internal/plan/validate.go::Warnings(p *Plan) []string` (unit-test
 A scope amendment filed near the agent wall clock is **undecidable by construction**: the implement agent's ~15-minute wait-poll window can outlive the stage's remaining agent runtime, so the stage is SIGKILLed while the agent is still polling and a correctly-approved amendment is lost with the whole pass. `handleRequestScopeAmendment` derives the executing implement stage's **remaining agent wall clock** — the spec-resolved `agent_timeout_seconds` (`resolveAgentTimeout`, the same budget the runner enforces) minus the **current attempt's** elapsed time, measured from the per-attempt `dispatched_at` (migration 0072 re-stamps it on every transition into `dispatched`, so a re-dispatched fix-up pass or retry reports its own remainder, #5226) and falling back to the cumulative `started_at` only on a legacy row with no dispatch clock — via the pure `amendmentDeadlineRemaining`, and reports each derivable snapshot on the request response or `scope_amendment_requested` audit as `stage_deadline_seconds_remaining` + `amendment_poll_window_seconds` (`AmendmentPollWindowSeconds`, 900), so an operator can **see** whether a race against the deadline is already lost. The row is always **created** and `pending` — a late decision plus `fishhawk_retry_stage` still folds the paths, and the runner's `detectUndecidedScopeAmendments` still names them on the failure path.
 
 - **Two observation times (#6188).** The requested audit keeps filing-time
-  seconds. Page the operator first, then check `scope_amendment_pending`.
+  seconds. Page the operator first, then check `scope_amendment_pending`
+  unless the triggering request has been denied or has lapsed.
   Only if the check ran, recompute the response against the same budget,
   dispatch, start and retry count with a fresh UTC time. Without a live seat
   the response keeps the filing snapshot. Each observation independently

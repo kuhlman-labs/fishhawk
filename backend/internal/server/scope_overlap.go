@@ -502,8 +502,9 @@ func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (ma
 // the slice's move filter (pathIsLost in clearanceSliceFiles) compares every
 // slice entry with every lost path: slice entries x lost paths comparisons.
 //
-// evidence is "" on success, else one watchClearanceEvidence* value and a nil
-// set:
+// A denied or lapsed trigger returns no set and no evidence: skip the event.
+// Otherwise evidence is "" on success, or one watchClearanceEvidence* value
+// with a nil set:
 //   - plan_absent: no plan on the run or its ParentRunID walk;
 //   - scope_unresolved: a nil ArtifactRepo, RunRepo, AuditRepo or
 //     ScopeAmendmentRepo, a depth-capped walk, an approval entry whose plan
@@ -547,6 +548,10 @@ func (s *Server) clearanceEffectiveScope(ctx context.Context, runRow *run.Run, t
 	gained, lost := clearanceSliceMoves(eff.sliceMove, sliceKey)
 	fanOutParent := runRow.DecomposedFrom == nil && p.Decomposition != nil && len(p.Decomposition.SubPlans) > 0
 	amended, err := s.clearanceRunAmendments(ctx, runRow.ID, trigger)
+	if errors.Is(err, errClearanceTriggerClosed) {
+		// No event remains to check. Missing or unreadable scope still has evidence.
+		return nil, ""
+	}
 	if err != nil {
 		return nil, clearanceScopeEvidence(err)
 	}
@@ -745,6 +750,8 @@ func (s *Server) clearanceRunAmendments(ctx context.Context, runID uuid.UUID, tr
 	return out, nil
 }
 
+var errClearanceTriggerClosed = errors.New("clearance amendment denied or lapsed")
+
 // clearanceAmendmentEntries copies contributing entries before any operation
 // normalization. The trigger supplies identity only. Even its paths and status
 // come from the snapshot, which may already show approval.
@@ -757,6 +764,9 @@ func clearanceAmendmentEntries(runID uuid.UUID, items []*scopeamendment.Amendmen
 		}
 		switch a.Status {
 		case scopeamendment.StatusDenied, scopeamendment.StatusLapsed:
+			if trigger != nil && a.ID == trigger.ID {
+				return nil, errClearanceTriggerClosed
+			}
 			continue
 		case scopeamendment.StatusPending:
 			if trigger == nil {

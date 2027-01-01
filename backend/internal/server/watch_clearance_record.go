@@ -148,7 +148,9 @@ func watchClearanceHoldFold(ctx context.Context, l watchClearanceLineage, get wa
 	if !inherited && len(satisfied) > 0 && d.Outcome == watchClearanceOutcomeHoldRecommended {
 		for _, id := range d.Targets {
 			if !slices.Contains(satisfied, id) {
-				d.Reason = watchClearanceReasonSatisfiedHoldNewOverlap
+				if d.Reason != watchClearanceReasonReciprocalHold {
+					d.Reason = watchClearanceReasonSatisfiedHoldNewOverlap
+				}
 				return d
 			}
 		}

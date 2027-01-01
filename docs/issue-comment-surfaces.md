@@ -2338,7 +2338,10 @@ Notes:
   run-bound flag with #4599. Read them through `GET /v0/runs/{id}/audit`.
 - The **INTERNAL** `watch_clearance_answered` row (#6036, #6188) records
   `plan_submitted` or `scope_amendment_pending` on the subject run after
-  ordinary stage and page work. Neither it nor the captain's repository
+  ordinary stage and page work. An overtaken upload, a denied or lapsed
+  triggering amendment or failure to confirm the seat before recording
+  produces neither answer nor notice. A missing answer means not checked,
+  never clear. Neither the answer nor the captain's repository
   notice (`crew_message_sent` on the global chain) creates an issue comment
   or an `activityCategories` entry. The watch seat and authorized operators
   can read the answer. It is withheld from run-bound readers (interim
@@ -2350,8 +2353,11 @@ Notes:
   No paths or act fields appear. Two runs without accounts can name each
   other. For a run with an account, a code peer without one counts anonymously.
   Outcomes are `clearance`, `clearance_stale`, `unknown`, `hold_recommended`
-  and `hold_withheld`. See `server/docs/crew.md` for captain triage and
-  marked repeats. Holds are manual. ADR-151 D4’s automatic `until_merged`
+  and `hold_withheld`. Live targets remain visible on `seat_unverifiable`
+  and `hotfix_lineage`. Both need the captain. A reciprocal hold takes
+  precedence over a satisfied hold with new overlap. See
+  `server/docs/crew.md` for captain triage and marked repeats.
+  Holds are manual. ADR-151 D4’s automatic `until_merged`
   hold for confirmed overlap with the `hold_dispatch` grant follows in #6632.
 - The `until_merged` operator page —
   `run_dispatch_hold_until_merged_unsatisfiable` (#4762) — is a

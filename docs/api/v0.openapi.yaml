@@ -40101,8 +40101,11 @@ paths:
         against other campaigns' live work. It uses the stored submission,
         including sub-plans. Replays, sibling artifacts and refusals before
         storage skip the check. Reviews, stage advancement and plan-ready
-        notification go first where applicable. A stored plan can still be
-        checked on rejection, retry or before an interrupted review's 409/503.
+        notification go first where applicable. A stored but unaccepted plan
+        qualifies only on server-side gating rejection, automatic retry or
+        interrupted review (409/503). An overtaken upload, a 409 `stage_terminal`
+        or a 500 after storage skips the check. A missing answer means
+        not checked, never clear.
         A recommendation can arrive after the next stage starts. A manual
         hold then stops only later stages. ADR-151 D4’s automatic `until_merged`
         hold for confirmed overlap with the `hold_dispatch` grant follows in #6632.
@@ -41672,10 +41675,12 @@ paths:
         **Advisory watch clearance (#6188).** After the filing audit and
         operator page, a current watch seat enables a synchronous
         `scope_amendment_pending` check. The subject includes pending and
-        approved amendments from one snapshot. Peers include only approved
-        amendments. The server attempts a path-free `watch_clearance_answered`
+        approved amendments from one snapshot. If the triggering request has
+        been denied or has lapsed, the server skips the answer and notice.
+        Peers include only approved amendments. The server attempts a path-free `watch_clearance_answered`
         run audit entry and a captain notice. Both are hidden from run-bound
-        readers. The request stays pending (201). Dispatch is unchanged.
+        readers. The filing response stays 201. A missing answer means
+        not checked, never clear. Dispatch is unchanged.
         Holds are manual. ADR-151 D4’s automatic `until_merged` hold for
         confirmed overlap with the `hold_dispatch` grant follows in #6632.
 

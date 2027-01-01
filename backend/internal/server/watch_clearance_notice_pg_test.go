@@ -240,7 +240,7 @@ func TestWatchClearanceDeliveryPG(t *testing.T) {
 func clearanceDeliveryIntervals(t *testing.T) {
 	// The same actor may speak for many runs. An answer on another run
 	// or in another account must neither supply proof nor interrupt ours.
-	for _, scope := range []string{"other run", "foreign account", "other category", "different answer actor", "missing current answer"} {
+	for _, scope := range []string{"other run", "foreign account", "other category", "different answer actor", "different answer kind", "missing current answer"} {
 		t.Run(scope, func(t *testing.T) {
 			f := clearanceNewDeliveryPG(t, crewAccountA)
 			f.send(f.a)
@@ -254,6 +254,7 @@ func clearanceDeliveryIntervals(t *testing.T) {
 			b := f.a
 			b.Overflow++
 			id, account, category, actor := b.RunID, crewAccountA, CategoryWatchClearanceAnswered, f.seat.Subject()
+			kind := "agent"
 			wantAnswers, wantNotices := 3, 1
 			switch scope {
 			case "other run":
@@ -262,6 +263,8 @@ func clearanceDeliveryIntervals(t *testing.T) {
 				account = crewAccountB
 			case "other category":
 				category, wantAnswers = "unrelated", 2
+			case "different answer kind":
+				kind, b, wantNotices = "user", f.a, 2
 			case "different answer actor":
 				actor, b, wantNotices = "watch/acme/other", f.a, 2
 			}
@@ -270,7 +273,7 @@ func clearanceDeliveryIntervals(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err = f.pool.Exec(t.Context(), `INSERT INTO audit_entries(id,run_id,account_id,category,actor_kind,actor_subject,payload,entry_hash)
-				VALUES(gen_random_uuid(),$1,$2,$3,'agent',$4,$5,'fixture')`, id, account, category, actor, raw); err != nil {
+				VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,'fixture')`, id, account, category, kind, actor, raw); err != nil {
 				t.Fatal(err)
 			}
 			f.send(f.a)

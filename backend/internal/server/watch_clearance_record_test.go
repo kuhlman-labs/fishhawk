@@ -155,6 +155,7 @@ func watchClearanceTestMergeProof(t *testing.T) {
 		name, outcome, reason string
 	}{
 		{"new target", "hold_recommended", "satisfied_hold_new_overlap"},
+		{"reciprocal", "hold_recommended", "reciprocal_hold_present"},
 		{"old and new", "hold_recommended", "satisfied_hold_new_overlap"},
 		{"both merged", "hold_recommended", "satisfied_hold_new_overlap"},
 		{"cancelled with merge", "hold_recommended", "satisfied_hold_new_overlap"},
@@ -196,6 +197,9 @@ func watchClearanceTestMergeProof(t *testing.T) {
 				f.old.State = run.StateSucceeded
 			case "closed":
 				f.seedAuditRow(f.old.ID, CategoryPRClosedWithoutMerge)
+			case "reciprocal":
+				f.decision.Reason = "reciprocal_hold_present"
+				f.seedAuditRow(f.old.ID, CategoryPRMerged)
 			case "old and new":
 				f.decision.Targets = []uuid.UUID{f.old.ID, f.live.ID}
 				f.seedAuditRow(f.old.ID, CategoryPostMergeObserved)

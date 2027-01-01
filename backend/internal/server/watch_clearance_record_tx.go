@@ -18,9 +18,9 @@ import (
 )
 
 // watchClearanceRecord consumes a confirmed check from watchClearanceRead.
-// A nil answer means the seat lost authority. A non-nil answer with sequence
-// zero still goes to the captain, without a reference. Never retry an append
-// whose commit is uncertain.
+// A nil answer means authority could not be confirmed. An answer with
+// sequence zero still goes to the captain without a reference. Never retry
+// an append whose commit is uncertain.
 func (s *Server) watchClearanceRecord(parent context.Context, w watchClearanceWindow, check *watchClearanceCheck,
 	l watchClearanceLineage, pairs watchClearancePairs, stageID uuid.UUID, trigger, amendmentID string,
 ) (*watchClearanceAnsweredPayload, int64) {
@@ -34,6 +34,7 @@ func (s *Server) watchClearanceRecord(parent context.Context, w watchClearanceWi
 	var verified *watchClearanceAnsweredPayload
 	var entry *audit.Entry
 	var timer *time.Timer
+	confirmed := false
 	lockEnd := watchClearanceLockEnd(time.Now(), w.rowEnd)
 	err := s.cfg.WatchSeatRepo.WithLiveSeat(ctx, seat.AccountID, seat.ID, func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) error {
 		// WithLiveSeat commits on its input context AFTER this callback.
@@ -43,6 +44,8 @@ func (s *Server) watchClearanceRecord(parent context.Context, w watchClearanceWi
 			live.Repository != seat.Repository || live.CaptainSubject != seat.CaptainSubject || live.CaptainSequence != seat.CaptainSequence {
 			return watchseat.ErrSeatRetired
 		}
+
+		confirmed = true
 
 		if len(l.ids) > 0 && (l.ids[0] != id || l.accountID != live.AccountID || l.repo != live.Repository) {
 			l = watchClearanceLineage{}
@@ -84,6 +87,7 @@ func (s *Server) watchClearanceRecord(parent context.Context, w watchClearanceWi
 			return err
 		}
 		actor, kind := live.Subject(), audit.ActorAgent
+		// CurrentAttemptOnly would take a stage lock after the run locks.
 		p := audit.ChainAppendParams{RunID: id, StageID: &stageID, Timestamp: s.nowFunc().UTC(),
 			Category: CategoryWatchClearanceAnswered, ActorKind: &kind, ActorSubject: &actor, Payload: body}
 		switch {
@@ -97,7 +101,17 @@ func (s *Server) watchClearanceRecord(parent context.Context, w watchClearanceWi
 		return err
 	})
 	if timer != nil {
+		// Cleanup only. The deferred cancel also runs on return, so a late
+		// timer would just cancel the same context again.
 		timer.Stop()
+	}
+	if !confirmed {
+		class := "seat_unconfirmed"
+		if watchClearanceExpired(ctx) || errors.Is(err, context.DeadlineExceeded) {
+			class = watchClearanceEvidenceCheckTimeout
+		}
+		s.cfg.Logger.WarnContext(parent, "watch clearance seat", "run_id", id, "stage_id", stageID, "failure", class)
+		return nil, 0
 	}
 	switch {
 	case errors.Is(err, watchseat.ErrSeatRetired), errors.Is(err, watchseat.ErrNotFound), errors.Is(err, errWatchClearanceTxReadOutOfSet):
@@ -106,6 +120,10 @@ func (s *Server) watchClearanceRecord(parent context.Context, w watchClearanceWi
 		return verified, entry.Sequence
 	case watchClearanceExpired(ctx), errors.Is(err, context.DeadlineExceeded):
 		return answer(watchClearanceRecordUnknown(check.decision, watchClearanceEvidenceCheckTimeout)), 0
+	case entry != nil:
+		// The insert succeeded but the commit was not acknowledged. The
+		// row may already exist, so neither cite it nor append again.
+		return answer(watchClearanceRecordUnknown(check.decision, watchClearanceEvidenceCommitFailed)), 0
 	case verified != nil:
 		return verified, 0
 	case check.decision.Outcome == watchClearanceOutcomeUnknown:

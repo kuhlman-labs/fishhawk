@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
@@ -231,6 +232,9 @@ func (f *watchClearanceRouteFixture) answer(t *testing.T, stageID uuid.UUID, ame
 				t.Fatalf("unexpected act %s", row.Category)
 			}
 			continue
+		}
+		if row.CurrentAttemptOnly {
+			t.Fatal("clearance cannot lock a stage after run rows: update run/testdata/stage_order_rows.txt if the lock order changes")
 		}
 		if sequence != 0 || row.RunID != f.subject.ID || row.StageID == nil || *row.StageID != stageID ||
 			row.ActorKind == nil || *row.ActorKind != audit.ActorAgent || row.ActorSubject == nil || *row.ActorSubject != f.seat.Subject() {
@@ -501,6 +505,24 @@ func (r *clearanceRouteRuns) ListRuns(ctx context.Context, filter run.ListRunsFi
 }
 
 func clearanceRouteFailures(t *testing.T) {
+	for _, status := range []scopeamendment.Status{scopeamendment.StatusDenied, scopeamendment.StatusLapsed} {
+		t.Run("trigger "+string(status), func(t *testing.T) {
+			f := newWatchClearanceRoute(t, "", true)
+			f.implement(t)
+			f.onPage(func() {
+				// Replace the stored row without changing the original POST result.
+				id := f.sa.order[0]
+				row := *f.sa.rows[id]
+				row.Status = status
+				f.sa.rows[id] = &row
+			})
+			w := f.request(t.Context(), http.MethodPost, "/scope-amendments", validAmendmentBody)
+			if w.Code != http.StatusCreated || len(f.au.appended) != 1 || f.au.appended[0].Category != CategoryScopeAmendmentRequested ||
+				len(f.au.globalAppended) != 0 || f.rr.listRunsCalls != 0 {
+				t.Fatalf("closed request: status %d, rows %d, notices %d, scans %d", w.Code, len(f.au.appended), len(f.au.globalAppended), f.rr.listRunsCalls)
+			}
+		})
+	}
 	t.Run("denied request", func(t *testing.T) {
 		f := newWatchClearanceRoute(t, "", false)
 		f.implement(t)
@@ -574,7 +596,35 @@ func clearanceRouteFailures(t *testing.T) {
 	}
 }
 
+type clearanceUnconfirmedSeat struct {
+	watchseat.Repository
+	expire bool
+}
+
+func (s clearanceUnconfirmedSeat) WithLiveSeat(ctx context.Context, _, _ string, _ func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+	if s.expire {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return errors.New("private admission failure")
+}
+
 func clearanceRouteSeats(t *testing.T) {
+	for _, class := range []string{"seat_unconfirmed", "check_timeout"} {
+		t.Run(class, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newWatchClearanceRoute(t, "", true)
+				f.s.cfg.WatchSeatRepo = clearanceUnconfirmedSeat{f.seats, class == "check_timeout"}
+				r := f.post(t, f.implement(t))
+				log := f.log.String()
+				if len(f.au.appended) != 1 || len(f.au.globalAppended) != 0 ||
+					!strings.Contains(log, class) || !strings.Contains(log, r.RunID.String()) ||
+					!strings.Contains(log, r.StageID.String()) || strings.Contains(log, "private admission") {
+					t.Fatalf("unconfirmed seat: %d rows, %d notices, log %s", len(f.au.appended), len(f.au.globalAppended), log)
+				}
+			})
+		})
+	}
 	for _, name := range []string{"unwired seats", "unwired captain", "no seat", "retired", "captain change", "reassigned",
 		"lost during scan", "lost at record"} {
 		t.Run(name, func(t *testing.T) {

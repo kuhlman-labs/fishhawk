@@ -37,6 +37,10 @@ live work under the current watch identity. Read `watch_clearance_answered`
 on the run and check `cross_campaign_overlap` in watch status. The status
 read uses approved amendments only. The pending trigger also includes this
 run’s pending requests. Neither read needs `verification_jobs`.
+Overtaken uploads, triggering requests already denied or lapsed and failure
+to confirm the seat at recording time produce no answer or notice. An
+automatic retry by the upload itself still qualifies. A missing answer
+means not checked, never clear.
 
 The captain receives a repository notice with run evidence and, if stored,
 the answer sequence. A marked repeat may be a duplicate. Without a reference,
@@ -48,9 +52,11 @@ for an account-bound subject.
 - `clearance` needs no action. `clearance_stale` reports stale targets.
 - `unknown` and `hold_recommended` require captain attention. Check evidence
   and live targets before acting. An incomplete or missing read cannot clear work.
-- For `hold_withheld`, flag `untenanted_peer_only` and `seat_unverifiable`
-  for the captain. The former means real overlap with unnamed work. The latter
-  allows the captain to intervene by hand. A watch cannot hold a hotfix lineage.
+  For `reciprocal_hold_present`, the other run already waits for this one.
+  A hold here would make both wait.
+- For `hold_withheld`, flag `untenanted_peer_only` (overlap with unnamed work),
+  `seat_unverifiable` and `hotfix_lineage` for the captain. The captain can
+  set a hold by hand. A watch cannot hold a hotfix lineage.
   Leave existing holds in place.
 
 The check runs after ordinary stage decisions and notifications. The next

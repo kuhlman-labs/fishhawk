@@ -7576,21 +7576,79 @@ func (f *watchClearanceRouteFixture) clearanceResponse(t *testing.T, w *httptest
 // received, to distinguish the original event from either later view.
 type clearanceReplacedPlan struct {
 	pageClassRecorder
-	replace func(*run.Stage)
+	replace func(context.Context, *run.Stage)
 }
 
-func (n *clearanceReplacedPlan) NotifyPlanReady(_ context.Context, _ uuid.UUID, stage *run.Stage, _ *plan.Plan) error {
-	n.replace(stage)
+func (n *clearanceReplacedPlan) NotifyPlanReady(ctx context.Context, _ uuid.UUID, stage *run.Stage, _ *plan.Plan) error {
+	n.replace(ctx, stage)
 	return nil
 }
 
 func TestWatchClearanceRoutes_Plan(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		targets      int
+	}{
+		{"ten targets", "automatic_holds_unavailable", 10},
+		{"eleven targets", "target_overflow", 11},
+		{"reciprocal hold", "reciprocal_hold_present", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchClearanceRoute(t, "", true)
+			stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
+			stage.RequiresApproval = true
+			for range tc.targets {
+				peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("p/shared.go"))
+				if tc.targets == 1 {
+					f.seedUntilMergedHold(t, peer.ID, 1, f.subject.ID)
+				}
+			}
+			post := f.clearanceUpload(t, stage, scopePlanBody(t, mkScope("p/shared.go").Files))
+			f.clearanceResponse(t, post(), stage.ID)
+			// answer also rejects any appended hold or delay.
+			a := f.answer(t, stage.ID, "", "hold_recommended", tc.reason)
+			if len(a.LiveTargets) != min(10, tc.targets) || a.Overflow != max(0, tc.targets-10) || len(a.CodeOverlaps) != tc.targets {
+				t.Fatalf("wrong plan targets %+v", a)
+			}
+		})
+	}
+	t.Run("refused write", func(t *testing.T) {
+		f := newWatchClearanceRoute(t, "", true)
+		stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
+		stage.RequiresApproval = true
+		f.s.issueNotifier = &clearanceReplacedPlan{replace: func(ctx context.Context, settled *run.Stage) {
+			// Simulate a refused write without changing the fake's subsequent read.
+			_ = stagepin.Check(ctx, settled.ID, 2)
+		}}
+		w := f.clearanceUpload(t, stage, validPlanBytes(t))()
+		if w.Code != http.StatusConflict || countAuditCategory(f.au, CategoryWatchClearanceAnswered)+len(f.au.globalAppended) != 0 {
+			t.Fatalf("overtaken upload: status %d, notices %d", w.Code, len(f.au.globalAppended))
+		}
+	})
+	for _, name := range []string{"reopened after last write", "missing after last write"} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchClearanceRoute(t, "", true)
+			stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
+			stage.RequiresApproval = true
+			f.s.issueNotifier = &clearanceReplacedPlan{replace: func(_ context.Context, settled *run.Stage) {
+				if name == "missing after last write" {
+					delete(f.rr.stagesByID, settled.ID)
+					return
+				}
+				settled.State, settled.Execution = run.StageStatePending, 2
+			}}
+			f.clearanceResponse(t, f.clearanceUpload(t, stage, validPlanBytes(t))(), stage.ID)
+			if countAuditCategory(f.au, CategoryWatchClearanceAnswered)+len(f.au.globalAppended) != 0 {
+				t.Fatal("expected no answer or notice after the stage changed")
+			}
+		})
+	}
 	t.Run("replacement after storage", func(t *testing.T) {
 		f := newWatchClearanceRoute(t, "", false)
 		stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
 		stage.RequiresApproval = true
 		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("p/submitted.go"))
-		f.s.issueNotifier = &clearanceReplacedPlan{replace: func(settled *run.Stage) {
+		f.s.issueNotifier = &clearanceReplacedPlan{replace: func(_ context.Context, settled *run.Stage) {
 			seedBudgetPlanArtifact(t, f.art, settled.ID, overlapPlan("p/later.go"))
 			settled.Type = run.StageTypeImplement
 		}}
@@ -7712,6 +7770,15 @@ type clearancePlanRuns struct {
 	scan func(context.Context)
 }
 
+// Model the production attempt bump missing from the in-memory retry.
+func (r *clearancePlanRuns) RetryStage(ctx context.Context, id uuid.UUID, to run.StageState) (*run.Stage, error) {
+	stage, err := r.clearanceRouteRuns.RetryStage(ctx, id, to)
+	if err == nil {
+		stage.Execution = stage.Attempt() + 1
+	}
+	return stage, err
+}
+
 func (r *clearancePlanRuns) ListRuns(ctx context.Context, filter run.ListRunsFilter) ([]*run.Run, error) {
 	if _, bounded := ctx.Deadline(); bounded && r.scan != nil {
 		scan := r.scan
@@ -7793,8 +7860,8 @@ func TestWatchClearancePlanOrder(t *testing.T) {
 					if next != nil && next.State != run.StageStateDispatched {
 						t.Fatalf("next stage %s, want dispatched before scan", next.State)
 					}
-					if name == "stored retry" && countAuditCategory(f.au, categoryPlanGeneratedSurfaceRetry) != 1 {
-						t.Fatal("retry not recorded before scan")
+					if name == "stored retry" && (stage.Attempt() != 2 || countAuditCategory(f.au, categoryPlanGeneratedSurfaceRetry) != 1) {
+						t.Fatalf("retry not recorded before scan, attempt %d", stage.Attempt())
 					}
 					if name == "interrupted" && countAuditCategory(f.au, "plan_review_started") != 1 {
 						t.Fatal("missing interrupted round")
