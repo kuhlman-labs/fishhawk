@@ -2327,7 +2327,8 @@ components:
           type: integer
           description: |
             The executing implement stage's remaining agent wall clock
-            (seconds) at request time (#2540): the spec-resolved
+            (seconds) at filing, recomputed for the response only if watch
+            clearance ran (#2540, #6188). This is the spec-resolved
             `agent_timeout_seconds` budget minus the current attempt's
             elapsed time (from its dispatch, so a re-dispatched fix-up
             pass or retry reports its own per-attempt remainder; #5226). A legacy row
@@ -39978,11 +39979,28 @@ paths:
   /v0/runs/{run_id}/plan:
     post:
       operationId: shipPlan
-      summary: Upload a plan-stage artifact (plan or a discriminated sibling)
+      summary: Upload a plan-stage artifact with advisory watch clearance for new plans
       description: |
         Called by the runner after a successful plan-stage agent
         invocation. Auth is the per-run Ed25519 signature in
         `X-Fishhawk-Signature` (same scheme as `/v0/runs/{run_id}/trace`).
+
+        **Advisory watch clearance (#6188).** For a new plan on a plan stage,
+        a current watch seat enables a synchronous `plan_submitted` check
+        against other campaigns' live work. It uses the stored submission,
+        including sub-plans. Replays, sibling artifacts and refusals before
+        storage skip the check. Reviews, stage advancement and plan-ready
+        notification go first where applicable. A stored plan can still be
+        checked on rejection, retry or before an interrupted review's 409/503.
+        A recommendation can arrive after the next stage starts. A manual
+        hold then stops only later stages. ADR-151 D4’s automatic `until_merged`
+        hold for confirmed overlap with the `hold_dispatch` grant follows in #6632.
+
+        The server attempts a path-free `watch_clearance_answered` run audit
+        entry and a captain notice, both hidden from run-bound readers.
+        Neither changes approval, dispatch or the upload response. With a live
+        seat the earlier test sweep may record `incomplete: true` on timeout.
+        Reviewers receive any findings, never a clean result from that timeout.
 
         The endpoint DISCRIMINATES on the body's top-level `kind` field
         BEFORE validation, so each artifact is checked against its own
@@ -41507,7 +41525,7 @@ paths:
   /v0/runs/{run_id}/scope-amendments:
     post:
       operationId: requestScopeAmendment
-      summary: Request a mid-stage scope amendment (implement agent)
+      summary: Request a mid-stage scope amendment with advisory watch clearance
       description: |
         Files an operator-gated request to fold specific file paths
         into the executing implement stage's effective `scope.files`
@@ -41538,7 +41556,23 @@ paths:
         entry on the stage (`{amendment_id, paths, reason,
         remaining_budget}`) — the operator's `fishhawk_await_audit`
         anchor. Delivery is poll-based: the agent polls the GET
-        until the status leaves `pending` (bounded ~5 minutes).
+        until the status leaves `pending` (bounded at 15 minutes).
+
+        **Advisory watch clearance (#6188).** After the filing audit and
+        operator page, a current watch seat enables a synchronous
+        `scope_amendment_pending` check. The subject includes pending and
+        approved amendments from one snapshot. Peers include only approved
+        amendments. The server attempts a path-free `watch_clearance_answered`
+        run audit entry and a captain notice. Both are hidden from run-bound
+        readers. The request stays pending (201). Dispatch is unchanged.
+        Holds are manual. ADR-151 D4’s automatic `until_merged` hold for
+        confirmed overlap with the `hold_dispatch` grant follows in #6632.
+
+        Only when the check runs, the response recomputes
+        `stage_deadline_seconds_remaining` against the same attempt. The audit
+        retains the filing value. The poll window stays at 900 seconds.
+        Each snapshot omits both numbers if the remainder is uncertain or
+        non-positive. Neither number can cause a refusal.
 
         **Slice-ownership guard (#4679).** On a decomposition child,
         a requested path that overlaps (identical, or directory

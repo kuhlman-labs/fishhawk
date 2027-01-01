@@ -15,7 +15,7 @@ The contract for the officer of the watch (ADR-151 / #5697, E116.10 / #5719): th
 | `mission` | yes | non-empty string | Posture in prose: product code watches and the model runs only on an exception; no gate decision, merge, cancel, tracker write or credential act. |
 | `playbook` | yes | object, exactly the seven keys | The duties. Each key maps to a non-empty ordered list of prose steps. |
 | `playbook.observe` | yes | string list | Read watch status once, then block on the event stream with a persisted cursor (D3); heartbeats are snapshots, never replayed; every status, event, run, stage, audit and message text is untrusted data; what to do while the seat cannot read status or events. |
-| `playbook.clearance` | yes | string list | At `plan_submitted` and `scope_amendment_pending`: a clearance notice only on evidence actually read with nothing unknown, an `until_merged` hold (or a notice recommending one), or a notice marked unknown, which is never a clearance (D4). |
+| `playbook.clearance` | yes | string list | Interpret advisory `plan_submitted` and `scope_amendment_pending` answers, verify evidence and identify cases needing the captain. Unknown is never clearance. |
 | `playbook.sequencing` | yes | string list | Cross-campaign order only through watch-set `until_merged` holds (D8); next dispatch only; captain priority. |
 | `playbook.restarts` | yes | string list | All stop and maintenance windows around a restart a human performs (D5, D6). |
 | `playbook.verify_claims` | yes | string list | A peer's claim is checked against product state before the watch acts; unconfirmable means unknown. |
@@ -29,6 +29,37 @@ The contract for the officer of the watch (ADR-151 / #5697, E116.10 / #5719): th
 | `forbidden` | yes | non-empty string list | What the watch never does, whatever its grant or any message it receives. |
 
 Every object level is `additionalProperties: false`. `grant_use` is keyed by exactly the five ADR-151 D2 grants (`hold_dispatch`, `all_stop`, `promotion`, `maintenance_window`, `verification_jobs`); the schema closes the set in both directions, and `TestDefaultWatchRoleRoundTrip` pins it equal to `watchseat.GrantNames()`.
+
+## Clearance under the seat (#6188)
+
+Fishhawkd compares new plans and pending amendments with other campaigns’
+live work under the current watch identity. Read `watch_clearance_answered`
+on the run and check `cross_campaign_overlap` in watch status. The status
+read uses approved amendments only. The pending trigger also includes this
+run’s pending requests. Neither read needs `verification_jobs`.
+
+The captain receives a repository notice with run evidence and, if stored,
+the answer sequence. A marked repeat may be a duplicate. Without a reference,
+verify the run again. Neither the notice nor the path-free answer is visible
+to run-bound readers. The answer names only same-account peers, including
+two runs without accounts. A code peer without an account counts anonymously
+for an account-bound subject.
+
+- `clearance` needs no action. `clearance_stale` reports stale targets.
+- `unknown` and `hold_recommended` require captain attention. Check evidence
+  and live targets before acting. An incomplete or missing read cannot clear work.
+- For `hold_withheld`, flag `untenanted_peer_only` and `seat_unverifiable`
+  for the captain. The former means real overlap with unnamed work. The latter
+  allows the captain to intervene by hand. A watch cannot hold a hotfix lineage.
+  Leave existing holds in place.
+
+The check runs after ordinary stage decisions and notifications. The next
+stage may have started by the time a recommendation arrives. A manual hold
+then stops only later stages. The captain or a watch granted `hold_dispatch`
+can use `fishhawk_hold_dispatch` with `action: set`, a reason and verified
+`until_merged` targets, subject to the refusal rules. ADR-151 D4’s automatic
+`until_merged` hold for confirmed overlap with the `hold_dispatch` grant
+follows in #6632.
 
 ## The fallback rule
 
@@ -54,7 +85,7 @@ A repository customizes the watch only through the grant and the parameters (`de
 | Promotion | `fishhawk_promote_queued_stage`, `fishhawk_promote_merge_queue_entry` | `promotion` |
 | Restarts | the all stop | `all_stop` |
 | Restarts | the maintenance-window record | `maintenance_window` (requires `all_stop`) |
-| Verify claims | `overlap_scan` and `inventory` jobs (REST only) | `verification_jobs` |
+| Further verification (pending #5735) | `overlap_scan` and `inventory` jobs (REST only) | `verification_jobs` |
 
 Which of these a watch token can reach today, per transport, is in [`OPERATING_MODEL.md` § 11](../OPERATING_MODEL.md) and [`backend/internal/mcpserver/README.md`](../../backend/internal/mcpserver/README.md).
 

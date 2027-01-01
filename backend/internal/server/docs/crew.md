@@ -600,6 +600,62 @@ The ADR-151 D1/D2 officer-of-the-watch seat. The subject grammar, grants, scope 
 - **Rollback of the dispatch-hold enablement (E116.5).** No migration to undo. Watch tokens minted after E116.5 carry `write:runs`, which a reverted profile refuses as over-scoped (401 `watch_seat_overscoped`): the captain retires and re-attaches each seat, or revokes `watch/%` tokens as above. Hold, renewal, notice, refusal and delay rows stay on the chains as history; `docs/dispatch.md` states how a reverted binary reads them.
 - **Rollback of the crew-message lane (E116.4).** Revert the code but KEEP the additive `crew_messages_repository_anchor` migration file and its `crew_messages.repository` column: the column is `NOT NULL DEFAULT ''`, which the older store code never names and is unharmed by. Never run that migration down after deploying an older binary. Chain entries recorded with a repository anchor, or a `watch`/`operator` role, stay on the chain; a reverted server's `Parse` rejects them, so the crew rebuild skips each with a WARN and a GET of such a row fails until it is rebuilt away. Watch tokens minted after E116.4 carry `write:messages`, which the reverted profile refuses as over-scoped (401 `watch_seat_overscoped`): the captain retires and re-attaches each seat, or revokes `watch/%` tokens as above.
 
+### Watch clearance notices (#6188, ADR-151 D2/D4/D7)
+
+On `plan_submitted` and `scope_amendment_pending`, fishhawkd compares
+the subject with other campaigns’ live work under the current seat.
+Review, stage decisions and human notifications go first. A recommendation
+may arrive after the next stage has started. A hold then stops only later
+stages. Neither approval nor dispatch waits for a clearance decision.
+
+The watch sends a repository-anchored `notice` to `captain` with
+`response_required: false`. This is advice under ADR-081. The summary begins
+with the outcome. Detail identifies the trigger, reason and seat generation.
+Evidence cites the subject run and the committed `watch_clearance_answered`
+sequence when available. Neither peer ids nor paths appear in the notice.
+
+| Outcome | Triage |
+|---|---|
+| `clearance` | No action needed. Documentation-only overlap needs no hold. |
+| `clearance_stale` | The overlapping targets are stale. |
+| `unknown` | Captain attention required. Inspect the missing, truncated or timed-out evidence. |
+| `hold_recommended` | Captain attention required. Recheck the run, cited answer, live targets and refusal rules. |
+| `hold_withheld` | Captain attention required for `untenanted_peer_only` (real overlap with unnamed work) or `seat_unverifiable` (the captain can set a hold by hand). A watch cannot hold a `hotfix_lineage` run. `already_held` reports an existing hold. |
+
+The captain or an authorized watch can set a hold manually with
+`fishhawk_hold_dispatch`, `action: set`, a reason and appropriate
+`until_merged` targets. The watch needs `hold_dispatch`. ADR-151 D4’s
+automatic `until_merged` hold for confirmed overlap with the `hold_dispatch`
+grant follows in #6632.
+
+**Read boundaries.** The seat and authorized readers see the path-free answer
+on the run audit. Only exact-account peers can be named, including when both
+accounts are absent. A code peer without an account contributes only a count
+for an account-bound subject. The notice belongs to the subject's exact
+partition. An account-bound reader cannot fetch a notice without an account
+(#6635). Crew lists show metadata. Read the rendered notice at
+`GET /v0/crew-messages/{sequence}`. Authorized global audit readers can see
+the summary in `crew_message_sent`. The watch uses the repository crew routes.
+Neither the run-less notice nor the answer is exposed to run-bound readers,
+even with `read:audit`, or to anonymous readers or readers lacking that scope.
+
+**Repeat handling.** `SendGuarded` serializes by run and trigger. Suppression
+requires a committed, matching root notice that references an answer within
+the uninterrupted interval of equal answers. Generation, evidence, counts,
+targets and overflow matter. Stage and amendment ids alone do not. A different
+answer breaks continuity even if unsent. Other triggers do not. A mailbox
+index entry alone proves nothing. A committed send counts even if projection
+fails. An ambiguous append waits for the next equal event to check the chain.
+
+The transaction lock wait gets half the remaining notice time. Admission
+and proof together get two thirds. A guard failure before append rolls back
+before one ordinary send. A failed
+answer write still sends the run alone as evidence, without an audit reference.
+Both fallbacks append “This notice went out without a check for a repeat.”
+Such notices may be duplicates. A matching marked notice with a reference can
+prove delivery. A run-only notice cannot. Notice failure leaves any committed
+answer intact. There is no delivery worker. See `dispatch.md` for deadlines.
+
 ## Handover brief (`handover_brief.go`, E76.4 / [#3767](https://github.com/kuhlman-labs/fishhawk/issues/3767))
 
 `GET /v0/handover-brief?repo=&section=&from_sequence=&to_sequence=` over `backend/internal/handoverbrief` (composition, window, hash and Bound are that package's contract — `backend/internal/handoverbrief/README.md`); this is the HANDLER contract, copied posture-for-posture from `handleGetDigest`.

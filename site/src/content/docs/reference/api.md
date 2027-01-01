@@ -560,7 +560,7 @@ The v0 REST API exposes **214 operations** across the paths below, generated fro
 | `GET` | `/v0/artifacts/{artifact_id}` | Get an artifact |
 | `POST` | `/v0/runs/{run_id}/signing-key` | Issue a per-run Ed25519 signing key |
 | `POST` | `/v0/runs/{run_id}/trace` | Upload a signed trace bundle |
-| `POST` | `/v0/runs/{run_id}/plan` | Upload a plan-stage artifact (plan or a discriminated sibling) |
+| `POST` | `/v0/runs/{run_id}/plan` | Upload a plan-stage artifact with advisory watch clearance for new plans |
 | `POST` | `/v0/runs/{run_id}/pull-request` | Report a pull request, child push or other stage outcome |
 | `POST` | `/v0/runs/{run_id}/deployment` | Record a deployment artifact for a deploy stage |
 | `POST` | `/v0/runs/{run_id}/acceptance` | Record an acceptance-evidence artifact for an acceptance stage |
@@ -569,7 +569,7 @@ The v0 REST API exposes **214 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/installation-token` | Mint a GitHub App installation token for the run's repo |
 | `POST` | `/v0/runs/{run_id}/mcp-token` | Issue an MCP token after checking run ownership and signature |
 | `POST` | `/v0/runs/{run_id}/plan-defects` | Report an approved plan defect from the current implement attempt |
-| `POST` | `/v0/runs/{run_id}/scope-amendments` | Request a mid-stage scope amendment (implement agent) |
+| `POST` | `/v0/runs/{run_id}/scope-amendments` | Request a mid-stage scope amendment with advisory watch clearance |
 | `GET` | `/v0/runs/{run_id}/scope-amendments` | List a run's scope amendments |
 | `POST` | `/v0/runs/{run_id}/scope-amendments/{amendment_id}/decision` | Approve or deny a scope amendment (operator) |
 | `POST` | `/v0/runs/{run_id}/scope-completeness/decision` | Exempt, amend or fail a parked scope-completeness shortfall (operator) |
