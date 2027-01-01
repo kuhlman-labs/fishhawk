@@ -45,3 +45,27 @@ type Installation struct {
 	// authorization gate treats NULL and empty alike as UNBOUND and refuses.
 	ProjectPath *string `json:"project_path"`
 }
+
+// MemberGrant includes historical rows, unlike the current-only AccountMember.
+type MemberGrant struct {
+	ID               uuid.UUID          `json:"id"`
+	AccountID        uuid.UUID          `json:"account_id"`
+	Provider         string             `json:"provider"`
+	MemberRef        *string            `json:"member_ref"`
+	Role             *string            `json:"role"`
+	Origin           string             `json:"origin"`
+	ForgeHost        *string            `json:"forge_host"`
+	ForgeUserID      *int64             `json:"forge_user_id"`
+	RevokedAt        pgtype.Timestamptz `json:"revoked_at"`
+	RetiredMemberRef *string            `json:"retired_member_ref"`
+	GrantRevision    int64              `json:"grant_revision"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type GrantInventoryRow struct {
+	MemberGrant
+	AccountKey   string  `json:"account_key"`
+	Granularity  string  `json:"granularity"`
+	AutoJoinRole *string `json:"auto_join_role"`
+}

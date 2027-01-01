@@ -234,7 +234,7 @@ func TestCutoverStartup(t *testing.T) {
 		} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
 				_, c := sessionClaim(t, db)
-				b := startBudget(t.Context(), c.attempt)
+				b := startTestBudget(t.Context(), c.attempt)
 				defer b.stop()
 				elapsed := base/2 + 500*time.Microsecond
 				atElapsed(b, elapsed)
@@ -312,7 +312,7 @@ func TestCutoverStartup(t *testing.T) {
 		t.Run(name+"/conflict", func(t *testing.T) {
 			_, c := sessionClaim(t, db)
 			p := sessionProbe{startup: func(m map[string]string) { m[name] = "0" }}
-			p.refuse(t, db, migrationURL(t, db), c, startBudget(t.Context(), c.attempt), "cutover wait settings mismatch", 1, 1, 1)
+			p.refuse(t, db, migrationURL(t, db), c, startTestBudget(t.Context(), c.attempt), "cutover wait settings mismatch", 1, 1, 1)
 		})
 	}
 	for key, val := range map[string]string{"search_path": "public, pg_catalog", "row_security": "on", "default_transaction_isolation": "serializable"} {
@@ -323,14 +323,14 @@ func TestCutoverStartup(t *testing.T) {
 			if key == "default_transaction_isolation" {
 				want = "cutover requires read committed"
 			}
-			p.refuse(t, db, migrationURL(t, db), c, startBudget(t.Context(), c.attempt), want, 1, 1, 1)
+			p.refuse(t, db, migrationURL(t, db), c, startTestBudget(t.Context(), c.attempt), want, 1, 1, 1)
 		})
 	}
 	for _, bad := range []string{"", "-1", "500us", "010", "1.5ms", "25d", "2147483648"} {
 		t.Run("cap/"+bad, func(t *testing.T) {
 			_, c := sessionClaim(t, db)
 			var p sessionProbe
-			p.refuse(t, db, migrationURL(t, db, "lock_timeout", bad), c, startBudget(t.Context(), c.attempt), errConfig.Error(), 0, 0, 0)
+			p.refuse(t, db, migrationURL(t, db, "lock_timeout", bad), c, startTestBudget(t.Context(), c.attempt), errConfig.Error(), 0, 0, 0)
 		})
 	}
 }
@@ -375,7 +375,7 @@ func TestCutoverIdentity(t *testing.T) {
 				f.owner.afterVerify = func() { f.owner.reader = other.reader }
 			}
 			var p sessionProbe
-			b := startBudget(t.Context(), c.attempt)
+			b := startTestBudget(t.Context(), c.attempt)
 			if name != "after-drain" {
 				p.refuse(t, target, migrationURL(t, target), c, b, "unverified database service", 1, 1, 1)
 				return
@@ -448,7 +448,7 @@ func TestCutoverIdentity(t *testing.T) {
 			before := snapshot(t, db)
 			verified := 0
 			f.owner.afterVerify = func() { verified++ }
-			b := startBudget(t.Context(), c.attempt)
+			b := startTestBudget(t.Context(), c.attempt)
 			lower := value[time.Time](t, db.reader, "SELECT clock_timestamp()")
 			began := time.Now()
 			s, err := (sessionFactory{}).open(migrationURL(t, db), c, b)
@@ -604,7 +604,7 @@ func checkFallback(t *testing.T, db *fixture, tls bool) {
 				t.Errorf("lookups=%d second destination hits=%d", lookups.Load(), hits.Load())
 			}
 		})
-		p.refuse(t, db, dsn, c, startBudget(t.Context(), c.attempt), want.Error(), 1, 1, 0)
+		p.refuse(t, db, dsn, c, startTestBudget(t.Context(), c.attempt), want.Error(), 1, 1, 0)
 	}
 }
 
@@ -684,7 +684,7 @@ func TestCutoverOneConnection(t *testing.T) {
 					return dial(ctx, dst.Network(), dst.String())
 				}
 			}}
-			p.refuse(t, db, tc.dsn, c, startBudget(t.Context(), c.attempt), tc.want.Error(), 0, 0, 0)
+			p.refuse(t, db, tc.dsn, c, startTestBudget(t.Context(), c.attempt), tc.want.Error(), 0, 0, 0)
 		})
 	}
 	for _, tc := range []struct {
@@ -720,7 +720,7 @@ func TestCutoverOneConnection(t *testing.T) {
 				return raw, err
 			}
 		}, afterConnect: func() { socket.Close() }}
-		p.refuse(t, db, dsn, c, startBudget(t.Context(), c.attempt), "cutover session query failed", 1, 1, 1)
+		p.refuse(t, db, dsn, c, startTestBudget(t.Context(), c.attempt), "cutover session query failed", 1, 1, 1)
 	})
 	t.Run("dial-error", func(t *testing.T) {
 		_, c := sessionClaim(t, db)
@@ -734,7 +734,7 @@ func TestCutoverOneConnection(t *testing.T) {
 				return nil, errors.Join(err, errors.New("private transport detail"))
 			}
 		}}
-		p.refuse(t, db, dsn, c, startBudget(t.Context(), c.attempt), errConnect.Error(), 1, 0, 0)
+		p.refuse(t, db, dsn, c, startTestBudget(t.Context(), c.attempt), errConnect.Error(), 1, 0, 0)
 	})
 	t.Run("watchdog", func(t *testing.T) {
 		_, c := sessionClaim(t, db)
@@ -742,7 +742,7 @@ func TestCutoverOneConnection(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var p sessionProbe
-		s, err := p.factory().open(dsn, c, startBudget(ctx, c.attempt))
+		s, err := p.factory().open(dsn, c, startTestBudget(ctx, c.attempt))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -772,13 +772,13 @@ func TestCutoverOneConnection(t *testing.T) {
 				return conn, err
 			}
 		}}
-		p.refuse(t, db, dsn, c, startBudget(ctx, c.attempt), context.Canceled.Error(), 1, 1, 0)
+		p.refuse(t, db, dsn, c, startTestBudget(ctx, c.attempt), context.Canceled.Error(), 1, 1, 0)
 	})
 	t.Run("broken-stream", func(t *testing.T) {
 		_, c := sessionClaim(t, db)
 		before := snapshot(t, db)
 		var p sessionProbe
-		s, err := p.factory().open(dsn, c, startBudget(t.Context(), c.attempt))
+		s, err := p.factory().open(dsn, c, startTestBudget(t.Context(), c.attempt))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -829,7 +829,7 @@ func checkSessionBudget(t *testing.T, db *fixture) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, c := sessionClaim(t, db)
-			b := startBudget(t.Context(), c.attempt)
+			b := startTestBudget(t.Context(), c.attempt)
 			expire := func() { atElapsed(b, c.Acquisition) }
 			var p sessionProbe
 			verified := 0
@@ -875,7 +875,7 @@ func checkSessionBudget(t *testing.T, db *fixture) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, c := sessionClaim(t, db)
 			before := snapshot(t, db)
-			b := startBudget(t.Context(), c.attempt)
+			b := startTestBudget(t.Context(), c.attempt)
 			atElapsed(b, 0)
 			var p sessionProbe
 			s, err := p.factory().open(migrationURL(t, db), c, b)
@@ -907,7 +907,7 @@ func checkSessionBudget(t *testing.T, db *fixture) {
 		t.Run(name, func(t *testing.T) {
 			f, c := sessionClaim(t, db)
 			before := snapshot(t, db)
-			b := startBudget(t.Context(), c.attempt)
+			b := startTestBudget(t.Context(), c.attempt)
 			atElapsed(b, 0)
 			var p sessionProbe
 			s, err := p.factory().open(migrationURL(t, db), c, b)

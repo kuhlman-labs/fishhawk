@@ -284,6 +284,10 @@ its approval included, the marker refuses them with 409
 `dispatch_not_admissible`, `details.reason` `plan_not_succeeded` and the plan
 stage's id and state. Finish the plan stage and its approval first.
 
+An unfinished `implement` stage holds the stages after it in the same way, with
+`details.reason` `implement_not_finished` and that stage's id and state. The held
+stage keeps its state and is dispatched as usual once the implement stage has finished.
+
 The same marker can also hold new dispatches while the host is short of
 memory, which the table does not spell out either. The hold is off by
 default and interim (the planned adaptive concurrency controller replaces

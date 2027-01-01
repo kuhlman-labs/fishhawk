@@ -7,6 +7,11 @@ cd "$ROOT"
 changed="$(mktemp "${TMPDIR:-/tmp}/fishhawk-verify-paths.XXXXXX")"
 trap 'rm -f "$changed"' EXIT
 frontend=0
+# Files outside frontend/ that its checks read. ci.yml's ts filter has the same list.
+outside=()
+while IFS= read -r glob || [ -n "$glob" ]; do
+  case "$glob" in ''|'#'*) ;; *) outside+=("$glob") ;; esac
+done <"$ROOT/frontend/outside-inputs.txt"
 base="${FISHHAWK_DIFF_BASE:-origin/main}"
 if merge_base="$(git merge-base "$base" HEAD 2>/dev/null)" &&
    git diff --no-ext-diff --no-textconv --no-renames --name-only -z "$merge_base" -- >"$changed" &&
@@ -15,6 +20,12 @@ if merge_base="$(git merge-base "$base" HEAD 2>/dev/null)" &&
     case "$path" in
       frontend/*|scripts/verify-change|scripts/check-frontend|deploy/gate-image/*|.github/workflows/ci.yml)
         frontend=1 ;;
+      *)
+        # A * must not cross a slash, as in ci.yml: compare the depth as well.
+        for glob in "${outside[@]}"; do
+          # shellcheck disable=SC2053 # the right side is a pattern on purpose
+          if [[ $path == $glob && ${path//[!\/]/} == "${glob//[!\/]/}" ]]; then frontend=1; fi
+        done ;;
     esac
   done <"$changed"
 else

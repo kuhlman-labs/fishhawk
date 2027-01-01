@@ -13,25 +13,46 @@ The operator write path for the ADR-057 tenancy `accounts` / `installations` / `
 rows. `account` / `installation` gate GitLab run creation; `member` admits the first human on a
 self-hosted install (the first-user bootstrap). Like `token`, they talk to Postgres directly (`--db` /
 `FISHHAWKD_DATABASE_URL`), side-stepping the running server, and back the domain surfaces in
-`backend/internal/account/{registry,members}.go`. Before these existed the only path was hand-written
+`backend/internal/account/{registry,member_lifecycle}.go`. Before these existed the only path was hand-written
 SQL (`docs/deploy/gitlab.md`, `docs/deploy/self-hosted.md`).
 
 | Command | Flags | Effect |
 |---|---|---|
-| `account create` | `--db`, `--provider` (**required**, `github`\|`gitlab`), `--account-key` (**required**), `--display-name`, `--granularity` | Upsert one `accounts` row (idempotent on `provider,account_key`). `--granularity` defaults per provider — `organization` for github, `group` for gitlab — and must be one of `enterprise\|organization\|group\|user`. `user` is the personal-namespace tier: `account_key` is the owner's forge login and the login gate admits it with no forge membership read (E44.35 / #2925). Re-running without `--display-name` clears the stored name; `home_region` (owned by the region pin) is never touched — see the account README's omitted-field convention. |
+| `account create` | `--db`, `--provider` (**required**, `github`\|`gitlab`), `--account-key` (**required**), `--display-name`, `--granularity` | Upsert one `accounts` row (idempotent on `provider,account_key`). `--granularity` defaults per provider — `organization` for github, `group` for gitlab — and must be one of `enterprise\|organization\|group\|user`. `user` is the personal-namespace tier: `account_key` is the owner's exact login. Personal auto-join needs an enabled policy and valid endpoint configuration, but no successful list read (E44.35 / #2925). Re-running without `--display-name` clears the stored name; `home_region` (owned by the region pin) is never touched — see the account README's omitted-field convention. |
 | `account list` | `--db`, `--provider` (filter) | Render the registered accounts. |
 | `installation register` | `--db`, `--provider` (**required**), `--account-key` (**required**), `--installation-ref` (**required**), `--project-path` (**required for `--provider gitlab`**), `--forge-base-url`, `--oauth-base-url` | Upsert one `installations` row under the named account (idempotent on `provider,installation_ref`). **FAILS CLOSED** naming the `account create` remedy when the account does not exist — it never materializes it. |
 | `installation list` | `--db`, `--provider` (filter) | Render each installation with its owning `account_key` and `PROJECT_PATH` (the impact-inventory read the auth-change checklist asks for). |
-| `member invite` | `--db`, `--provider` (**required**), `--account-key` (**required**), `--member-ref` (**required**), `--role` | Upsert one `account_members` row with `origin='invited'` under the named account (idempotent on `account_id,provider,member_ref`). The login gate admits an invited grant **DB-only**, forge-independently. `--member-ref` is the forge **login** (not a numeric id/email); `--role` defaults to `member` and must be `admin\|member`. **FAILS CLOSED** naming the `account create` remedy when the account does not exist. |
-| `member list` | `--db`, `--provider` (filter), `--account-key` (filter) | Render each grant with its `origin` and owning `account_key`, so an invited grant is distinguishable from a login-minted `auto_join` one. |
+| `member invite` | Login, optional selection, proof or `--unbound`, optional `--role admin\|member` | Without a selection, create a new grant or fail if occupied. A selected active grant can change role or convert from `auto_join` to `invited` with unchanged binding. Converting enterprise auto-join with proof also enrolls the holder. Specify `--role` for an existing admin. Otherwise the default is `member`. No `--origin`. Create the account first. |
+| `member list` | Optional `--provider` and/or `--account-key`, or exact login and selection | Show ID, revision, key, provider, current or retired login, role, origin, state and binding or unbound warning. Exact lookup can inspect history by its former login. |
+| `member bind` | Login, selection, proof, at most one of `--new-member-ref LOGIN`, `--renew`, `--replace` | Enroll by default, rename the same holder, renew a revoked current row, or replace a revoked bound holder with a fresh invited member on a different host or ID. With proof for the same workspace, retired login, host and ID, return the retired UUID as an invited member. Only this return may remove a revoked login-only entry. Unsupported authorities accept `--unbound` for replacement or unbound renewal. Enterprise auto-join also accepts unbound renewal. |
+| `member revoke` | Login, selection, optional proof or `--acknowledge-login-only` | Use stored proof, enroll a verified holder during removal, or explicitly acknowledge the limits of a login-only revocation. Repeat with a fresh selection to end remaining matching sessions. |
 
-**`member invite` pins `origin='invited'`** (no `--origin` flag): an operator verb that minted an
-`auto_join` grant would fabricate a forge-derived provenance the login gate later re-verifies and
-silently revokes. Re-inviting an existing `auto_join` member **upgrades** it to `invited`. The role
-allow-list is the only guard against a typo'd `--role` silently becoming member-tier — `account_members.role`
-has no DB `CHECK`.
+The database operator owns these one-shot flags (ADR-161 D1). All four
+commands accept `--db` or `FISHHAWKD_DATABASE_URL`. Use each long flag once,
+without padding or positional arguments. See `fishhawkd member bind --help`
+for the shared syntax.
 
-**`--provider` is required with no default** on all three write commands: a GitLab namespace silently
+- Login means `--provider github|gitlab --account-key KEY --member-ref LOGIN`.
+  Use the exact forge login. Selection adds `--grant-id UUID --revision N`
+  from the same `member list` row. Refresh after each change. An exact lookup
+  with a stale revision or no matching row exits 1. Incomplete selectors exit 2.
+- Proof means `--forge-host HOST[:PORT] --forge-user-id ID`. Verify login,
+  authority and positive decimal ID independently with a forge administrator
+  and the person. Mirror effective web OAuth endpoints, including `serve`
+  overrides, in the environment. The command makes no forge request.
+  Unsupported configurations permit explicit unbound invitations and replacements. Login
+  reuse can transfer unbound access. Unbound grants cannot qualify for ratification.
+- A committed change prints the resulting row and `ended_sessions`, including
+  zero. Enrollment ends conflicting linked sessions. Revoke and replacement
+  end all links to the selected grant and matching legacy sessions in this
+  workspace. Other grants' sessions stay untouched. On removal, first remove
+  the person's permission on the operator repository to prevent fresh login
+  tokens. Then inventory and revoke API and OAuth tokens separately, including
+  dedicated credentials, for each reviewed current and former subject.
+  Follow the [ordered cleanup commands](../../../docs/deploy/self-hosted.md#removing-access)
+  printed on success. Membership commands change neither token family.
+
+**`--provider` is required with no default** on tenancy writes. A GitLab namespace silently
 created as a `github` account would satisfy every local constraint and then be invisible to the
 GitLab authorization gate — the exact symptom this closes.
 
@@ -460,6 +481,11 @@ existing account scoping, read paths are narrowed for a **non-admin cookie-sessi
 repos that caller holds at least `read` on at the forge, mirrored per identity by
 `backend/internal/repoacl` with a freshness TTL.
 
+Both the admin bypass and admin writes require a positive role decision for
+the exact grant linked at sign-in. A browser session issued before the workspace-grant migration
+has no grant link. Requests made with that browser session have member-level access. Captains and admins must sign in again immediately and verify an
+[all-stop read](../../../docs/deploy/self-hosted.md#rolling-out-workspace-grants).
+
 | Env var | Flag | Effect | Unset means |
 |---|---|---|---|
 | `FISHHAWKD_REPO_ACL_TTL` | `--repo-acl-ttl` | how long a mirrored forge permission is served before it is re-resolved | `repoacl.DefaultTTL` (15m) |
@@ -699,7 +725,9 @@ split off the EMU login (`<username>_<shortcode>`) and matched against
 no extra forge call. On github.com / GHES posture no enterprise key is derived
 at all — a public login cannot contain an underscore, so an ungated derivation
 would be a spoofing surface. Seed such an account keyed by the enterprise SHORT
-CODE. Startup logs `emu_enterprise_auto_join` and `membership_providers`.
+CODE. Enterprise automatic grants always stay unbound and use the login.
+Ordinary enterprise invitations follow the configured authority rules.
+Startup logs `emu_enterprise_auto_join` and `membership_providers`.
 
 ## Per-repo work-management conventions loader + break-glass override (E45.16 / #2022)
 

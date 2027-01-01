@@ -1114,19 +1114,22 @@ effective key (§ "Ordering and `order_key`") sorts before the caller's.
   concurrent marker calls need at most N connections only while each one is
   inside `Admit`, and none of them waits on a connection held by another.
 - **Full lock order:** admission mutex (process-local) → group advisory
-  locks, one per group of the set in canonical (byte) key order → stage row
-  (`FOR UPDATE`) → slot rows → run row. `Admit` itself never locks a run row:
+  locks, one per group of the set in canonical (byte) key order → the run's
+  stage order lock (`run.LockStageOrder`) → stage row (`FOR UPDATE`) → slot
+  rows → run row. `Admit` itself never locks a run row:
   it READS the run's state with a plain `SELECT` on the admit path (#4035),
   which adds no lock edge.
   The existing stage-then-run paths (`transitionStage`,
   `ResumeAwaitingInputAndAppend`) start below the group locks. The only other
-  path that takes a group lock is `Promote`, which takes the same order:
+  path that takes a group lock is `Promote`, which takes the same order
+  without the stage order lock, because it moves no stage:
   group locks (BLOCKING, the same canonical order) → stage row → slot rows →
   run row (its `Record` callback's audit append locks the run row). `Admit`
-  only try-locks, so it never waits on a promote. Two promotes of
+  only try-locks the groups, so it never waits there on a promote. Two promotes of
   overlapping sets both wait, but each acquires the shared groups in the
   same global order, so neither can hold a group the other already waits on
   while waiting on one the other holds. No cycle is introduced.
+  Pinned by `TestAdmit_TransitionOfTheSameStage`.
 - **A promote holds one connection while it waits.** The wait is for
   in-flight admission transactions (milliseconds each, one group at a time)
   and is bounded by the request context.

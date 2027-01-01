@@ -279,7 +279,8 @@ func TestMergeTrain_DepthOneNeverTouchesTrainState(t *testing.T) {
 // runner_failed and an unclassified not_executed re-trigger the SAME
 // candidate at the same C(k) once.
 func TestMergeTrain_NotExecutedRetriggersOnceAtSameCandidate(t *testing.T) {
-	for _, reason := range []string{mergeCandidateRunnerFailedReasonPrefix + " the runner crashed", "mystery_reason: never seen"} {
+	for _, reason := range []string{mergeCandidateRunnerFailedReasonPrefix + " the runner crashed", "mystery_reason: never seen",
+		mergeCandidateReasonLaterStageAtWork + ": written by a runner"} {
 		t.Run(strings.SplitN(reason, ":", 2)[0], func(t *testing.T) {
 			f := newMTFixture(t, 2, mtSpec)
 			f.cycle()

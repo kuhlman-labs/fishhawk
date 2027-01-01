@@ -435,7 +435,7 @@ same tick its predecessor integrates.
     rejects in `reason` / `decision_reason` with `[redacted run]` (the
     recovery reasons embed the parent id); watch status
     `pending_amendments` and the campaign pending-amendments read (and so
-    campaign status) project `reason` the same way (D108 R3). That text
+    campaign status) project the reason the same way (D108 R3). That text
     projection is BOUNDED: more than 8 distinct foreign uuids in one text
     redact them all unread, a response spends at most 32 memo-miss reads on
     text (ONE viewer per response: watch status shares its viewer across the
@@ -448,6 +448,29 @@ same tick its predecessor integrates.
     host-dispatch hold guard, watch status, campaign status), so a visible
     root reads the same everywhere; `campaign:<campaign id>` is verbatim and
     never looked up (D108 R1).
+  - Review points (the gate view, `GET /v0/runs/{run_id}/concerns`, the run's
+    `concerns` block and the attention queue), the attention queue's scope
+    request reasons and parked questions, and the gate view's crew messages and
+    consults go through `projectRunIDs`. It decides per id: only the id of an
+    existing run the viewer rejects reads `[redacted run]`, and the ids of
+    stages, review points and anything else that names no run stay. An
+    unreadable id, or one past the 32 memo-miss reads of the response, is
+    replaced too; the first one past the limit is logged. Settled points and
+    items that the response leaves out cost no lookup, nor does a field that it
+    doesn't show. The part of a shown text that is cut off does. The lookups go
+    in the order in which a person needs the texts: in the gate view the open
+    points, their history, the waive proposals, the settled points, the
+    precedents, the crew messages and the consults; in the queue the commands of
+    the requests shown, the reviewers' text, the rest of the requests and the
+    other texts. The rule: what a person, an agent or a reviewer
+    writes for people goes through the filter, also a reviewer's `severity`,
+    `category`, `settled_ref` and `resolution`. The queue's captain
+    requests and the literals of unmet assertions, the gate view's and the run's
+    precedent excerpts, and the run's `all_stop` and delegation reasons go
+    through it too, and so do a precedent's outcome and its copy in the summary,
+    because a merge verdict is free text.
+    `TestRunIDsInReviewText_EveryField` counts the unfiltered text fields of
+    these four reads, so a new one needs a decision there.
   - Audit read-time projection (`run_lineage_audit_redact.go`): the non-chain
     `GET /v0/runs/{run_id}/audit` and every `GET /v0/audit` page (the MCP
     `recent_audit` read) rewrite response copies, never stored rows.
@@ -1583,9 +1606,24 @@ Advance. See `TestFixupStage_FirstFanIn` and
 - **Unrecorded trigger.** A failed append (or payload marshal) retires the minted operator concern and refuses with `fixupTriggerNotRecorded`: HTTP 500 `internal_error` whose message says the fix-up was refused, nothing was re-opened and no pass was spent; in-process callers see a non-sentinel error (AutoDrive propagates it, merge-candidate reports `routed=false` with the cause).
 - **Re-open failure after the trigger.** `settleUnopenedFixupTrigger` (on a cancellation-detached context) retires the minted concern and appends a `stage_fixup_recovered` void row: `delivered_nothing: true`, `source_failure_category: "C"`, `source_failure_reason` naming the failed re-open, and `restored_state` = the implement stage's ACTUAL state read back from the repository (no transition is made, so the row claims no restoration; only when that read fails does it record the preview's pre-trigger state, saying so in the reason and a WARN). The existing refund (`fixupRefundedPasses`), MCP review-floor void and gate-view `recovered` outcome readers honour it, so the settled trigger refunds its slot. Repeated settlements are still bounded by the absolute ceiling (`defaultFixupCeiling + maxCeilingRefundCredits`). The caller gets the re-open error verbatim, so every sentinel mapping is unchanged. No audit category was added.
 - **Retired operator concerns.** A minted-but-unrouted operator concern moves `raised → superseded` with a self-contained `state_reason` naming the refusal, so it does not wedge the open-concern gate. The row stays in the concern ledger and its history and can still be routed by id (`superseded` is routable). A failed retirement WARN-logs and the fix-up still refuses (fail-closed).
-- **Residuals.** (a) A process crash, or a failed settle append, between the append and the re-open leaves an unsettled trigger: one budget slot spent and the MCP review floor at that trigger until a later fix-up or review round; no agent pass runs. Reconciliation is deferred to [#5042](https://github.com/kuhlman-labs/fishhawk/issues/5042). (b) Pre-existing: on push_and_open_pr, `run.FixupStage` re-parks the review first, so a failure of the LATER implement re-open leaves the review `pending` with the implement stage at its gate; the settle row records the implement state truthfully and carries no `restored_review_*` keys. The change does not claim atomic multi-stage restoration; deferred to [#5043](https://github.com/kuhlman-labs/fishhawk/issues/5043). (c) Readers that floor on the newest trigger without the void rule see a settled trigger as they already see a #3395 delivered-nothing recovery. (d) The fence is single-process; a racing loser is settled via `run.FixupStage`'s re-admission. (e) Acceptance triage passes `MaxPasses` with no refund widening, so a settled trigger consumes that path's budget (unchanged policy).
+- **Residuals.** (a) A process crash, or a failed settle append, between the append and the re-open leaves an unsettled trigger: one budget slot spent and the MCP review floor at that trigger until a later fix-up or review round; no agent pass runs. Reconciliation is deferred to [#5042](https://github.com/kuhlman-labs/fishhawk/issues/5042). (b) `run.FixupStage` moves implement, review and acceptance in one Postgres transaction, so a failed re-open leaves all of them as they were. Only a repository without that capability (in-memory fakes) still re-parks the review first ([#5043](https://github.com/kuhlman-labs/fishhawk/issues/5043)). (c) Readers that floor on the newest trigger without the void rule see a settled trigger as they already see a #3395 delivered-nothing recovery. (d) The fence is single-process; a racing loser is settled via `run.FixupStage`'s re-admission. (e) Acceptance triage passes `MaxPasses` with no refund widening, so a settled trigger consumes that path's budget (unchanged policy).
 - **Sibling writers (audited, unchanged).** `startConflictResolutionPass` (`conflictresolution_trigger.go`) and `beginMergeCandidateVerifyPass` (`merge_candidate_verify.go`) already append before `run.FixupStage` and refuse on a failed append; the pending-replacement arm and `beginSupersededFixupPass` refuse and move no stage. Pinned by the conflict refusal table's `trigger append fails` case and `TestStartMergeCandidateVerifyPass_FailedAppendLeavesStageUntouched`. The `run.InfraParkHistory` `StagePushed` carve-out stays for chains written before this change.
 - Tests (`fixup_test.go`): `TestFixupStage_TriggerAppendFails_StageNeverReopened` (three shapes), `_RetiresMintedOperatorConcern`, `_RetireFailure_StillRefuses`, `TestFixupStage_ReopenFailsAfterTrigger_VoidsTriggerAndRefunds`, `_ReopenFails_SettleReadFails_RecordsPreTriggerState`, `_ReopenFails_SettleReadReturnsNoRow_RecordsPreTriggerState`, `_ReopenFailsAfterReviewRepark_RecordsActualState`, `_ReopenRefusedAfterTrigger_KeepsSentinel`, `_ReopenFails_SettleAppendFails_StillRefuses`, `_ReopenFails_SettleSurvivesCancelledRequest`, `_TriggerAppendedBeforeReopen`, `_TriggerPayloadMatchesPostTransitionDecision`, `_RepeatedSettlements_RespectsAbsoluteCeiling`, `TestFixupStageAs_HoldsAdmissionFenceAcrossTriggerAndReopen`; callers `TestAutoDriveRunGate_RouteFixupTriggerAppendFailurePropagates`, `TestRouteMergeCandidateFailure_TriggerAppendFails_NotRouted`; run-level `TestPreviewFixupStage_MatchesFixupStageAndMovesNothing`.
+
+## Who reopens an implement stage while a later stage is at work (ADR-115 D1)
+
+The repository refuses it (`run.LaterStageAtWorkError`). For a person that is an answer with the remedy: wait, or `fishhawk_reap_stage` when the runner of that stage is gone. For the server's own writers it means wait and try again. None of them fails a stage or a run.
+
+| Writer | What it does |
+|---|---|
+| Merge queue (`beginMergeCandidateVerifyPass`) | a transient refusal: the entry stays `held` in its place and the next pump tries again; a trigger that was already written is settled `not_executed` with the reason `later_stage_at_work` and the server-set field `not_started`, which uses up neither the retry of a train candidate nor the one re-dispatch of a crashed pass |
+| Conflict-resolution pass | refused before the trigger; when the race is lost after it, the trigger is settled with `not_started: true` and the slot is given back |
+| Automatic fix-up (`autoFixup`) | observe-only, nothing recorded; when the race is lost after the trigger, the pass is refunded (#4815; known limit in `run/README.md` § Stage order). The next drive pass decides again |
+| Automatic retry | waits also for an unfinished implement stage before the one it would retry into its child runs: not acted, the note says it waits; the next drive pass tries again |
+| Acceptance triage (immediate and deferred), delegated fix-up after a failed merge candidate | hands over to a person, as with every other refusal of the fix-up; the text names the stage at work, the remedy and `fishhawk_fixup_stage` |
+| Dispatch watchdog, stale-run sweep, child completion | reopen no implement stage |
+
+`fishhawk_fixup_stage`, `fishhawk_retry_stage`, `fishhawk_revive_run` and the re-drive of a child answer with their usual "not applicable" code and the sentence above. Tests: `stage_order_test.go`.
 
 ## Fix-up re-review backstop (#1932)
 

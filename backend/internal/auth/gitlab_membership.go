@@ -9,17 +9,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 )
 
-// GitLab group membership for the login gate (E44.8 / #1832).
-//
-// SEAM-FIRST: this lister ships AHEAD of a GitLab browser sign-in flow.
-// No GitLab OAuth callback exists yet, so in production the resolver
-// never sees provider="gitlab" and this client is unreachable; what
-// lands here is the membership seam behind the same ForgeMembershipLister
-// interface the GitHub path uses, so the sign-in flow (a separate,
-// operator-filed follow-up) plugs in without touching admission logic.
+const gitLabGroupsPath = "/api/v4/groups"
 
 // gitLabGroupsPerPage is the page size for the group listing. Each page
 // is followed until exhausted (see gitLabMaxGroupPages) — a matching
@@ -49,16 +41,16 @@ type GitLabMembershipLister struct {
 
 // NewGitLabMembershipLister builds the lister for a GitLab instance
 // base URL (SaaS or self-managed). An empty base URL returns nil so an
-// unconfigured deployment registers NO GitLab lister and the resolver
-// keeps denying provider="gitlab".
-func NewGitLabMembershipLister(baseURL string) *GitLabMembershipLister {
+// unconfigured deployment does not register a group lister. Tests may
+// route requests through the same transport option as the OAuth client.
+func NewGitLabMembershipLister(baseURL string, options ...OAuthOption) *GitLabMembershipLister {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
 		return nil
 	}
 	return &GitLabMembershipLister{
 		baseURL: baseURL,
-		http:    &http.Client{Timeout: 30 * time.Second},
+		http:    newOAuthClient(options),
 	}
 }
 
@@ -70,21 +62,28 @@ func NewGitLabMembershipLister(baseURL string) *GitLabMembershipLister {
 // undecodable body, pagination cap exceeded) returns an error so the
 // caller fails CLOSED rather than admitting on a partial listing.
 func (l *GitLabMembershipLister) ListUserOrgKeys(ctx context.Context, accessToken string) ([]string, error) {
+	keys, _, err := l.listGroups(ctx, accessToken)
+	return keys, err
+}
+
+func (l GitLabMembershipLister) listGroups(ctx context.Context, accessToken string) ([]string, bool, error) {
 	if accessToken == "" {
-		return nil, errors.New("auth: empty access token")
+		return nil, false, errors.New("auth: empty access token")
 	}
 	keys := make([]string, 0, gitLabGroupsPerPage)
+	direct := true
 	for page := 1; ; page++ {
 		if page > gitLabMaxGroupPages {
-			return nil, fmt.Errorf("auth: gitlab group listing exceeded %d pages", gitLabMaxGroupPages)
+			return nil, false, fmt.Errorf("auth: gitlab group listing exceeded %d pages", gitLabMaxGroupPages)
 		}
-		pageKeys, more, err := l.listGroupPage(ctx, accessToken, page)
+		pageKeys, more, pageDirect, err := l.observeGroupPage(ctx, accessToken, page)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		direct = direct && pageDirect
 		keys = append(keys, pageKeys...)
 		if !more {
-			return keys, nil
+			return keys, direct, nil
 		}
 	}
 }
@@ -94,7 +93,7 @@ func (l *GitLabMembershipLister) ListUserOrgKeys(ctx context.Context, accessToke
 // server sends one, falling back to a full page of results (GitLab
 // omits Link headers on some deployments/proxies).
 func (l *GitLabMembershipLister) listGroupPage(ctx context.Context, accessToken string, page int) ([]string, bool, error) {
-	endpoint := l.baseURL + "/api/v4/groups?min_access_level=10&per_page=" +
+	endpoint := l.baseURL + gitLabGroupsPath + "?min_access_level=10&per_page=" +
 		strconv.Itoa(gitLabGroupsPerPage) + "&page=" + strconv.Itoa(page)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

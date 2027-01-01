@@ -56,6 +56,12 @@ A stage sequenced after a `plan` stage starts only once that plan stage has `suc
 
 The three read the stage list and then start the stage in a separate transaction. Nothing can go wrong in between, because `succeeded` is final for a plan stage: the repository refuses to reopen it under the row lock (`run.ErrPlanStageSettled`), so a revision that meets an approval answers 409 `revise_not_applicable`. Runs without a plan stage (decomposed children, `routine_change`, releases) are not affected.
 
+## Implement hold
+
+Within one run, stages keep their dependency order (ADR-115 D1). A stage sequenced after an `implement` stage starts only while no such stage before it is unfinished, waiting for its approval included (`run.UnfinishedImplementAhead`). A failed implement stage is not covered here: the walk and the marker refuse behind it on their own. The check sits later than the plan hold: in `Advance` after the steps that open a decomposed parent's PR and start its first review round, which run while implement is at work and start no stage; in `TryShortCircuitAcceptance` and in the host-dispatch marker after the fan-in hold, whose remedy is the more exact one.
+
+An implement stage can be reopened after it `succeeded`, so these reads can be out of date when the start comes. The repository decides ([run](../run/README.md), "Stage order"), and its refusal (`run.ImplementNotFinishedError`) is a hold as well: `Advance` answers `OutcomeNoOp`, the short circuit does nothing, the marker answers the same 409. Nothing is parked by hand: the end of the implement stage advances the run, and a parked stage is picked up by the host dispatcher as usual. Tests: `TestAdvance_Implement*`, `TestTryShortCircuitAcceptance_ImplementHold`.
+
 Pinned by `plan_hold_test.go` here and `server/plan_hold_pg_test.go`.
 
 ## Auto-merge stages (#255 / ADR-017)

@@ -9,7 +9,8 @@ workflow. Inspect the checkout before assuming a feature is absent or complete.
 - Follow the issue → branch → PR workflow. Resolve blocking ADRs first; use a
   Fishhawk workflow run for repository changes. Operator-authored instruction,
   skill and CI changes cannot be delegated to an implement stage whose paths
-  forbid them. Preserve the human approval gate on the human-led route.
+  forbid them. Preserve the human approval gate on the human-led route; only an
+  administrator merge that the user permitted skips it (`human-led-pr`).
 - Branch from `origin/main`; use an issue/description branch name. Preserve other
   work. Sign off commits with `git commit -s` (DCO). Use the same imperative
   Conventional Commits subject for the initial commit and PR title. PR bodies
@@ -26,6 +27,9 @@ workflow. Inspect the checkout before assuming a feature is absent or complete.
 - Never clear the Go build cache beside a live build. Use guarded
   `scripts/dev gocache --trim`; set `GOFLAGS=-trimpath` in operator scratch
   worktrees so they share build-cache entries.
+- Write the simplest change that works. Comments say why, not what. State each
+  rule once and link to it. Add no machinery that a plain list or an existing
+  helper covers. Details: [simplicity](docs/agents/contributing.md#keep-it-simple).
 
 ## Build, test, lint
 

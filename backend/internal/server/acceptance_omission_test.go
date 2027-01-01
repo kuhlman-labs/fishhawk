@@ -445,6 +445,16 @@ func TestApprovePlan_DrivableCriterion_RetainsAcceptanceStage(t *testing.T) {
 		t.Errorf("omission-marker ListForRunByCategory reads = %d, want 0 (the hook must return before any audit read on a non-none plan)", n)
 	}
 
+	stages, err := h.rr.ListStagesForRun(t.Context(), h.run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No short circuit is decided before the implement stage has finished.
+	for _, to := range []run.StageState{run.StageStateRunning, run.StageStateSucceeded} {
+		if _, err := h.rr.TransitionStage(t.Context(), implementStage(stages).ID, to, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	sc, liveValidationRequired, err := h.s.cfg.Orchestrator.TryShortCircuitAcceptance(context.Background(), h.run.ID, row.ID)
 	if err != nil {
 		t.Fatalf("TryShortCircuitAcceptance: %v", err)

@@ -547,9 +547,11 @@ return non-zero.
 ### One test loop, not two (`cmd_test_with_patch_coverage`)
 
 Verify runs the same per-module `go test -race -p <p> -timeout
-"$TEST_TIMEOUT" ./...` invocations it always did. `<p>` is `"$TEST_P"` for
-every module in the sequential loop and for the wide module with the module
-lanes on; the narrow lane runs at `-p 1` (§ "Module lanes (#5819)" below). A
+"$TEST_TIMEOUT" ./...` invocations it always did (the runner and backend modules
+in three parts, § "The runner package in two halves" and the section after it).
+`<p>` is `"$TEST_P"` for every module in the sequential loop and for the wide
+module with the module lanes on (backend's parts share it, #5802); the narrow
+lane runs at `-p 1` (§ "Module lanes (#5819)" below). A
 module owning changed packages additionally gets `-covermode=atomic
 -coverprofile=… -coverpkg=<its changed packages>`.
 
@@ -608,7 +610,8 @@ one driver, `_module_loop`, which runs the go.work modules in two lanes:
 
 - **Wide lane.** The module named `backend` (else the first module in go.work
   order) runs in the foreground at `-p "$TEST_P"`, live, as before (tee'd to
-  its nonce log in nonce mode).
+  its nonce log in nonce mode). From `TEST_P` 3 on, backend's `internal/server`
+  halves are replayed at its end (#5802).
 - **Narrow lane.** One background subshell runs every other module, one at a
   time in go.work order, at `-p 1`. Its output goes to files in a
   `mktemp -d "${TMPDIR:-/tmp}/fishhawk-lane-$$.XXXXXX"` dir (in nonce mode, to
@@ -627,8 +630,8 @@ every gate on a host turning overlapped at once needs a watched burn-in first.
 
 Each module keeps its exact `go test` argv; only `-p` differs. When the lanes
 are off, the sequential loop's argv is byte-identical to the old loop's. The
-runner module is the exception in both loops (§ "The runner package in two
-halves (#6573)" below).
+runner and backend modules are the exceptions in both loops (§ "The runner package
+in two halves (#6573)" and § "The server package in two halves (#5802)" below).
 `cmd_test_scoped` and `cmd_coverage` stay sequential. One stderr note names
 the split:
 
@@ -658,8 +661,9 @@ that `scripts/ci-test-leg` uses for the same package:
   parser counts a package once. A part that fails without a `FAIL` package line
   (killed, or an error of go itself) prints `scripts/test: split <part>: failed
   without a package result`. The absorb attest then classes the module `other`,
-  and it does the same unless all three parts left their exit line, so a flake in
-  another part cannot hide a lost one.
+  and it does the same unless all three parts left their exit line with status 0
+  or 1, so a flake in another part cannot hide a lost one. Status 74 means that a
+  part's output could not be written.
 - A SIGKILL of the whole group loses the buffered output of parts 2 and 3 and
   leaves the `fishhawk-go-split.*` temp dir.
 - Every flag applies per part, `-timeout` included: the limit per process stays
@@ -669,10 +673,38 @@ that `scripts/ci-test-leg` uses for the same package:
   module's one profile, whose repeated blocks `check-coverage.py` merges
   ([#3881](#merging-overlapping-profiles-3881)). A part without a profile fails
   the module and leaves none.
-- `cmd_test_scoped` and `cmd_coverage` still run the package as one process.
+- `cmd_test_scoped` and `cmd_coverage` still run each package as one process, the
+  server package included.
 
 `scripts/test-verify-scope` S1–S12 cover it: the calls through `verify`, then the
 script with the real `go` on a small module.
+
+**The server package in two halves (#5802).** As one process,
+`backend/internal/server` took 950 s on a quiet host and 1,022 s beside two gates
+on 2026-12-31, of a limit of 1,200 s. Both full loops run the backend module
+through `scripts/go-test-split --halves-in-turn`. The halves are `-run` and `-skip`
+of `SERVER_HALF`, which is made of the letters of the CI legs a and b
+([CI test legs](#ci-test-legs-3882)). It differs from the runner split:
+
+- The two halves run one after the other at `-p 1`, beside every other backend
+  package at `-p TEST_P - 1`. So the module never has more than `TEST_P` test
+  binaries, as with one `go test ./...`. The peak below does not change. A
+  killed `go test` can leave its test binary behind, so the part that would follow
+  it in turn is not started, at any `TEST_P`.
+- The memory pressure does not matter, because the scheme adds no test binary (at
+  most a second `go` command). It is the same at every pressure level, and in a
+  gate container.
+- Below `TEST_P` 3 all three parts run one after another at `-p TEST_P`. With
+  one slot left the other packages alone would take longer than that. By the
+  package medians below, the lower bound at `TEST_P` 2 rises from 20.6 to about
+  25.5 min (computed, not measured); at `TEST_P` 4 it stays about 10.5 min.
+- Side by side, the other packages print live. The halves are replayed when all
+  three parts have ended, so a SIGKILL of the script loses their output so far. If the buffered
+  output is gone at the end, the run fails and is not classed as a flake.
+
+The exit lines, the joined profile, the per-part timeout and the failure classes are
+those of the runner split. If `backend/internal/server` does not exist, the module
+runs as one `go test ./...`. Rows S13–S18 cover it.
 
 **Why two lanes, not one `go test` (Option A, rejected).** One invocation
 across every module's patterns takes one `-coverpkg` and one `-coverprofile`.
@@ -703,14 +735,14 @@ invalidates that comparison.
 - **Gain range.** A gain needs TEST_P >= 2, so on a CPU-bounded gate
   `FISHHAWK_GATE_CPUS` >= 4. Below that the loop is sequential by design
   (`module lanes off (FISHHAWK_TEST_P=1)`). Under a cap the gain comes from
-  filling backend's idle `-p` slots during its tail, not from extra CPU.
+  the time in which backend leaves `-p` slots idle, not from extra CPU.
 - **Narrow-lane critical path.** The narrow lane runs cli, credstore,
   directory, pricing, redaction, runner and verifier serially at `-p 1`:
   about runner's 481 s sum of package medians plus under 60 s for the other
   six, about 9 min. Its builds serialize too, because `-p` also bounds build
   commands (`go help build`); cheap with a warm cache, unmeasured with a cold
-  one. Backend's 2,471 s of package medians gives lower bounds of about 10.3
-  min at `-p 4` and 20.6 min at `-p 2`, plus server's ~590 s tail. Under a cap
+  one. Backend's 2,471 s of package medians, 590 s of them server's, gives lower
+  bounds of about 10.5 min at `-p 4` and 25.5 min at `-p 2` (#5802). Under a cap
   the narrow lane finishes well before backend. Uncapped the margin is thin,
   and a cold-build narrow lane can become the critical path. The loop still
   beats the sequential one while the narrow lane at `-p 1` finishes before
@@ -779,12 +811,14 @@ runner-pinned:
 
 ```
 scripts/test (parent bash; EXIT trap)
-├── wide:   ( cd backend && [/usr/bin/time → bash →] go test -p TEST_P ) → compile and test binaries
+├── wide:   ( cd backend && [/usr/bin/time → bash →] go-test-split ) → go test, one half at a time, -p 1
+│                                                                  → go test, the rest, -p TEST_P - 1
 └── narrow lane subshell (LANE_PID; trap - EXIT)
     └── one module at a time: ( cd <abs module> && [/usr/bin/time → bash →] go test -p 1 ) → binaries
 ```
 
-The lane writes each module's pid to `<lane dir>/current.pid` and waits on it
+This is the shape from `TEST_P` 3 on; below it, backend's parts run in turn at
+`-p TEST_P` (#5802). The lane writes each module's pid to `<lane dir>/current.pid` and waits on it
 in a tested context. The measurer (below) is the only interposed program, and
 go's direct parent is still bash, which records go's own status.
 
@@ -960,7 +994,7 @@ reads the same file.
 | | `fail` | `_verify_patch_coverage` exited non-zero: below the threshold, or a fail-closed integrity branch (snapshot digest mismatch, profiles deleted) |
 | | `pass` | `_verify_patch_coverage` exited 0 with no non-floor `SKIP:` |
 | `failed_modules` | `<mod>:build` | the module's log carries go's `[build failed]` or `[setup failed]` marker |
-| | `<mod>:other` | no `FAIL<TAB>` package line at all: a module-level error (go.mod, toolchain) where no package ran; or a part of `scripts/go-test-split` that failed without one or left no exit line (#6573) |
+| | `<mod>:other` | no `FAIL<TAB>` package line at all: a module-level error (go.mod, toolchain) where no package ran; or a part of `scripts/go-test-split` that failed without one, or left no exit line with status 0 or 1 (#6573) |
 | | `<mod>:tests` | otherwise |
 | | `<mod>:unclassified` | no log (the nonce-mode log dir could not be created), or a failed NARROW-lane module with the module lanes on (#5819): its log is never classified, so flake absorption is OFF for the narrow modules (§ "Module lanes (#5819)") |
 | | `undecodable` | any failed module name the encoding cannot carry |
@@ -1281,7 +1315,8 @@ fail-closed paths are unchanged (`NO_MODULES_MSG` on an unavailable or
 empty module list, the scoped loop's ran-nothing refusal, the #2124
 snapshot emit/digest ordering ahead of the loop), as is every
 `-timeout "$TEST_TIMEOUT"` argument and every `-p "$TEST_P"` except the
-narrow lane's `-p 1` (§ "Module lanes (#5819)"). With the lanes on, the
+narrow lane's `-p 1` (§ "Module lanes (#5819)") and the backend module's parts
+(#5802). With the lanes on, the
 narrow modules finish in the background and are collected after the wide
 module, but M, the summary and its go.work order are unchanged. Pinned by
 `scripts/test-patch-coverage` (m1)-(m5) (the real `cmd_test` and
@@ -1549,8 +1584,10 @@ scripts/ci-test-leg rest /tmp/profiles     # run one leg locally
 scripts/ci-test-leg --patch-coverage origin/main /tmp/profiles/*.out  # CI's patch gate
 ```
 
-Rebalancing is a small change to `HEAVY_BACKEND`, `RUNNER_SPLIT` or the letters in
-`SERVER_A`, `SERVER_B` and `SERVER_C`, plus the YAML matrix only when a leg is added or removed.
+Rebalancing is a small change to `HEAVY_BACKEND` here, or in `scripts/test` to
+`RUNNER_SPLIT` or the letters in `SERVER_A`, `SERVER_B` and `SERVER_C`. The letters
+also occur in the mutation cases of `test-ci-workflows.py` and in the table above.
+Update them together, plus the YAML matrix only when a leg is added or removed.
 
 ## Gate image: `verify --no-tests` and `--in-gate-image` (E51.17 / [#3966](https://github.com/kuhlman-labs/fishhawk/issues/3966))
 
@@ -1918,7 +1955,7 @@ was displaced out from under it, is never removed.
 
 `scripts/test-verify-scope` (bash, hermetic: temp-dir git fixtures with stubbed
 `go`, `golangci-lint`, `sleep` and `docker` on PATH; no network, no real Docker,
-and no Go toolchain except in S3–S12, which skip without one) is wired into `_verify_gate_harnesses`, so a regression fails
+and no Go toolchain except in S3–S12 and S14–S18, which skip without one) is wired into `_verify_gate_harnesses`, so a regression fails
 `scripts/test verify` in-loop rather than only when a human runs the harness.
 
 - **a1–a12** cover the scoped form: one `go test` in the owning module and NONE
@@ -6735,7 +6772,9 @@ public registry metadata cache. Publication-time checks remain enabled. Keep
 single-document pnpm lockfile so GitHub dependency alerts remain available.
 
 
-The repository's feature, hotfix and routine implement stages execute `scripts/verify-change`, which runs `scripts/check-frontend` when the merge-base-to-worktree diff or untracked paths touch `frontend/`, the wrapper/check script, the gate image, or frontend CI. Deletions and both rename sides count; NUL-delimited paths preserve whitespace/newlines. An unavailable base or failed path inventory widens to frontend checking. The base defaults to `origin/main`; `FISHHAWK_DIFF_BASE` is the existing development-only override. Scoped Go verification never narrows the frontend leg.
+The repository's feature, hotfix and routine implement stages execute `scripts/verify-change`, which runs `scripts/check-frontend` when the merge-base-to-worktree diff or untracked paths touch `frontend/`, the wrapper/check script, the gate image, frontend CI, or a file in `frontend/outside-inputs.txt`. Deletions and both rename sides count; NUL-delimited paths preserve whitespace/newlines. An unavailable base or failed path inventory widens to frontend checking. The base defaults to `origin/main`; `FISHHAWK_DIFF_BASE` is the existing development-only override. Scoped Go verification never narrows the frontend leg.
+
+`frontend/outside-inputs.txt` lists the files outside `frontend/` that its checks read. The `ts` filter in `.github/workflows/ci.yml` repeats the list, and `scripts/test-ci-workflows.py` fails when the two differ. A frontend test that reads an unlisted file of this repository with the usual `node:fs` functions gets an error, and so does an import that Vite loads (`frontend/outside-inputs.ts`). The guard doesn't see everything: the header of the list names its limits and what must be added by hand (#6774).
 
 The wrapper then invokes `scripts/test verify`, forwarding arguments and the runner's scoped-package/lock environment. Frontend failures stop before that invocation. A verify lock refusal remains exit 73; no retry/poll is added. Missing frontend tools or an unavailable container offline store return 75 (infrastructure, not a code verdict). `scripts/test verify` alone remains the Go/schema/harness gate; `--in-gate-image` retains its existing Docker-free-leg behavior.
 

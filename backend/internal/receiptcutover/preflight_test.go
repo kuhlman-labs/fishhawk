@@ -29,7 +29,7 @@ func preflightTrial(t *testing.T, db *fixture, f *claimFixture) *lockTrial {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return openLockTrial(t, db, c, readClock)
+	return openLockTrial(t, db, c, nil)
 }
 
 func lockedPreflight(t *testing.T, db *fixture, f *claimFixture) *lockTrial {
@@ -128,7 +128,7 @@ func TestCutoverPreflight(t *testing.T) {
 		db := newFixture(t)
 		execSQL(t, db.writer, "DROP TABLE public.schema_migrations")
 		before := snapshot(t, db)
-		a := newLockTrial(t, db, readClock)
+		a := newLockTrial(t, db, nil)
 		const lock = "LOCK TABLE ONLY public.schema_migrations IN SHARE MODE"
 		if err := a.acquire(); err == nil || err.Error() != "cutover lock failed: "+lock ||
 			lastQuery(a.queries) != lock || a.s.budget.acquisitionEvidence().Complete {

@@ -33,6 +33,13 @@ def workflow(name):
 
 
 CI = workflow("ci.yml")
+
+
+def matches(path, glob):
+    """A path glob as far as frontend/outside-inputs.txt uses it: * doesn't cross a slash."""
+    return re.fullmatch("[^/]*".join(map(re.escape, glob.split("*"))), path) is not None
+
+
 SPEC = importlib.util.spec_from_file_location("deploy_guard", ROOT / "scripts/check-deploy-environment.py")
 GUARD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUARD)
@@ -135,6 +142,30 @@ class WorkflowContracts(unittest.TestCase):
         # but must not rebuild both toolchain images.
         self.assertFalse(any(fnmatch.fnmatchcase("backend/go.mod", glob) for glob in filters["gate-image"]))
 
+    def test_files_the_frontend_checks_read_start_them(self):
+        filter_step = next(s for s in CI["jobs"]["detect"]["steps"] if s.get("id") == "filter")
+        ts = yaml.load(filter_step["with"]["filters"], Loader=yaml.BaseLoader)["ts"]
+        own = ["frontend/**", ".github/workflows/ci.yml"]
+        listed = [line for line in (ROOT / "frontend/outside-inputs.txt").read_text().splitlines()
+                  if line and not line.startswith("#")]
+        self.assertEqual(sorted(ts), sorted(own + listed),
+                         "ci.yml's ts filter must list the files of frontend/outside-inputs.txt")
+        for path, wanted in {
+            ".editorconfig": True,
+            ".gitignore": True,
+            "backend/internal/audit/categories.go": True,
+            "backend/internal/captainrequest/testdata/render/action.txt.golden": True,
+            "docs/spec/plan-standard-v1.schema.json": True,
+            "testdata/wire/attention_list.json": True,
+            "backend/internal/audit/audit.go": False,
+            "backend/internal/captainrequest/testdata/render/action.md.golden": False,
+            "docs/spec/workflow-v2.schema.json": False,
+            "testdata/policy/agent-instruction-paths.json": False,
+            "testdata/wire/nested/attention_list.json": False,
+        }.items():
+            with self.subTest(path=path):
+                self.assertEqual(any(matches(path, glob) for glob in ts), wanted)
+
     def test_test_matrix_matches_partition_authority(self):
         legs = subprocess.check_output([str(ROOT / "scripts/ci-test-leg"), "--list"], text=True).split()
         self.assertEqual(CI["jobs"]["go-test"]["strategy"]["matrix"]["leg"], legs)
@@ -145,7 +176,9 @@ class WorkflowContracts(unittest.TestCase):
     def test_partition_check_requires_every_part_of_a_split_package(self):
         # #5802, #6731: a missing part would silently drop its tests, and a letter
         # in two parts would run them twice. Mutate a copy of the script in a small fixture workspace.
-        source = (ROOT / "scripts/ci-test-leg").read_text()
+        # The letters are in scripts/test (#5802), so both files are one text here.
+        border = "\n# --- scripts/test ---\n"
+        source = border.join((ROOT / "scripts" / name).read_text() for name in ("ci-test-leg", "test"))
 
         def replace(old, new):
             self.assertEqual(source.count(old), 1, old)
@@ -185,7 +218,6 @@ class WorkflowContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "scripts").mkdir()
-            shutil.copy(ROOT / "scripts/test", root / "scripts/test")
             (root / "go.work").write_text("go 1.21\n\nuse (\n\t./backend\n\t./runner\n)\n")
             for module, dirs in packages.items():
                 for name in dirs:
@@ -195,7 +227,9 @@ class WorkflowContracts(unittest.TestCase):
             script = root / "scripts/ci-test-leg"
             for name, (text, error) in cases.items():
                 with self.subTest(name):
-                    script.write_text(text)
+                    leg_text, test_text = text.split(border)
+                    script.write_text(leg_text)
+                    (root / "scripts/test").write_text(test_text)
                     result = subprocess.run(["bash", str(script), "--check-partition"],
                                             capture_output=True, text=True)
                     if error is None:

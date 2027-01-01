@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 const (
 	verifyOutputDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	verifyOutputLimit    = 8 << 20
+	verifyOutputDirLimit = 256 << 20
 	verifyOutputCut      = "\n... [verify output truncated] ...\n"
 )
 
@@ -137,22 +139,24 @@ func boundVerifyOutput(s string) string {
 	return s[:room/2] + verifyOutputCut + s[len(s)-(room-room/2):]
 }
 
-func (s verifyOutputStore) save(base, redacted string) (path string, writeErr, cleanupErr error) {
+func (s verifyOutputStore) save(base, redacted string) (path string, pruned verifyOutputPruned, writeErr, cleanupErr error) {
 	uid := os.Geteuid()
 	dir, err := openVerifyOutputDir(base, uid)
 	if err != nil {
-		return "", err, nil
+		return "", pruned, err, nil
 	}
 	defer func() { _ = dir.Close() }()
 	fd := int(dir.Fd())
 	name := s.name()
 	// Exclude this name even if exclusive creation collides with an old peer.
 	defer func() {
-		cleanupErr = errors.Join(cleanupErr, s.sweep(dir, name, uid, s.now().Add(-7*24*time.Hour)))
+		var sweepErr error
+		pruned, sweepErr = s.sweep(dir, name, uid, s.now(), writeErr == nil)
+		cleanupErr = errors.Join(cleanupErr, sweepErr)
 	}()
 	file, err := unix.Openat(fd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		return "", err, nil
+		return "", pruned, err, nil
 	}
 	data := []byte(boundVerifyOutput(redacted))
 	n, err := s.write(file, data)
@@ -160,28 +164,84 @@ func (s verifyOutputStore) save(base, redacted string) (path string, writeErr, c
 		err = io.ErrShortWrite
 	}
 	if err = errors.Join(err, s.close(file)); err != nil {
-		return "", err, s.unlink(fd, name, 0)
+		return "", pruned, err, s.unlink(fd, name, 0)
 	}
-	return filepath.Join(dir.Name(), name), nil, nil
+	return filepath.Join(dir.Name(), name), pruned, nil, nil
 }
 
-func (s verifyOutputStore) sweep(dir *os.File, current string, uid int, cutoff time.Time) error {
+func (s verifyOutputStore) sweep(dir *os.File, current string, uid int, now time.Time, saved bool) (verifyOutputPruned, error) {
+	ageCutoff := now.Add(-7 * 24 * time.Hour)
+	sizeCutoff := now.Add(-time.Hour)
+	type peer struct {
+		name     string
+		modified time.Time
+		size     int64
+	}
+	var pruned verifyOutputPruned
+	var total int64
+	var peers []peer
 	names, err := s.names(dir)
 	fd := int(dir.Fd())
-	// Keep only one diagnostic even in a directory full of stale entries.
-	for _, name := range names {
-		if name == current || !verifyOutputNameRE.MatchString(name) {
-			continue
-		}
-		var st unix.Stat_t
-		e := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
-		if e == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && int(st.Uid) == uid &&
-			time.Unix(st.Mtim.Unix()).Before(cutoff) {
-			e = s.unlink(fd, name, 0)
-		}
+	// Concurrent sweeps may remove an entry between listing, stat and unlink.
+	// Keep only the first real error and continue with the remaining names.
+	record := func(e error) {
 		if err == nil && e != unix.ENOENT {
 			err = e
 		}
 	}
-	return err
+	for _, name := range names {
+		if !verifyOutputNameRE.MatchString(name) {
+			continue
+		}
+		var st unix.Stat_t
+		if e := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); e != nil {
+			record(e)
+			continue
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != uid {
+			continue
+		}
+		total += st.Size
+		if name == current {
+			continue
+		}
+		modified := time.Unix(st.Mtim.Unix())
+		if modified.Before(ageCutoff) {
+			if e := s.unlink(fd, name, 0); e == nil || e == unix.ENOENT {
+				total -= st.Size
+			} else {
+				record(e)
+			}
+			continue // A failed age removal stays charged but is never retried.
+		}
+		// A recent peer may still be open for writing under its final name.
+		if saved && !modified.After(sizeCutoff) {
+			peers = append(peers, peer{name, modified, st.Size})
+		}
+	}
+	if total <= verifyOutputDirLimit {
+		return pruned, err
+	}
+	slices.SortFunc(peers, func(a, b peer) int {
+		if order := a.modified.Compare(b.modified); order != 0 {
+			return order
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	for _, p := range peers {
+		if total <= verifyOutputDirLimit {
+			break
+		}
+		e := s.unlink(fd, p.name, 0)
+		if e != nil && e != unix.ENOENT {
+			record(e)
+			continue
+		}
+		total -= p.size
+		if e == nil {
+			pruned.files++
+			pruned.bytes += p.size
+		}
+	}
+	return pruned, err
 }

@@ -1,0 +1,16 @@
+id: scenario:issue-6723/saved-path-survives-upload
+statement: For a failed check with an escape-heavy tail and ten long failing names, the HTTP POST to /v0/runs/{run_id}/pull-request fits in 32768 bytes, retains the saved path on line one and a truncation notice on line two, and reports the same failed head.
+verify_hint: Use the repository-local TestMergeCandidateVerify_OutputBudget driver in the read-only candidate. Compare stderr merge_candidate_verify_output_saved.path and head_sha with the captured HTTP request’s decoded merge_candidate_failures, head_sha and merge_candidate_result in verbose CLI output. Require one accepted POST and check its encoded length.
+steps: |-
+    From the designated read-only candidate root export GOPROXY=off GOFLAGS=-buildvcs=false and D=$(mktemp -d). Run (cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputBudget$' ./cmd/fishhawk-runner)
+    Count names in failure_signal. Compare output_saved.path, expected and reported SHA and reports count with the driver capture for POST /v0/runs/run-1/pull-request including size, failures and verdict. Check that one accepted POST fits 32768 bytes, preserves the saved path and second-line notice and reports the original failed head.
+assertions:
+    expected: one accepted POST fits 32768 bytes, preserves the saved path and second-line notice and reports the original failed head.
+    observed_at_record: Ten long escape-heavy names. One HTTP 200 report, 32767 bytes. First line matched output_saved.path ending verify-v1-2f4431b7cf31da4dc3b807f8d9e7da03.log, second line [failures truncated]. Started, saved and reported SHA f56d63c27569b549abd3d85b6d2e3670b5e17ccf matched. Captured verdict failed/verify_failed.
+    repro_handle: (cd runner && go test -count=1 -v -run '^TestMergeCandidateVerify_OutputBudget$' ./cmd/fishhawk-runner)
+origin:
+    issue: 6723
+    pr: 6751
+    run_id: 60849f21-9c98-4eef-b29f-a7c834bcc51e
+    head_sha: a469258087fca5d7f7b578815e3b136296d405c6
+    recorded_at: 2026-12-31T17:26:24Z

@@ -12,7 +12,7 @@
 // identity (serverName + handshakeVersion) has since moved off a frozen
 // manual base onto the stamped build version (#4117).
 //
-// The package's exported surface is intentionally large — 232 identifiers.
+// The package's exported surface is intentionally large.
 // Only Config, NewServer, and Instructions are the intended entry points
 // (#2390 needs only Config and NewServer). The rest are the tool I/O
 // structs: in `package main` their exportedness was cosmetic, but the MCP
@@ -83,15 +83,11 @@ type config struct {
 	credentialSource   string
 	storedLoginPresent func() (bool, error)
 	localHostRungs     bool
+	schemaCacheForTest *mcp.SchemaCache
 }
 
-// Config is the exported construction input for NewServer. Its two fields
-// are the entire startup contract fishhawkd needs to build the tool
-// registry: the backend base URL every tool calls, and the bearer token
-// the apiClient authenticates with. Kept separate from the unexported
-// config rather than renaming it, so the fourteen moved test files that
-// build config{...} literals with the unexported field names stay
-// byte-identical apart from their package clause.
+// Config supplies the backend, caller credentials and transport settings
+// for a single NewServer build. See README.md § Entry points.
 type Config struct {
 	BackendURL string
 	APIToken   string
@@ -154,6 +150,11 @@ type Config struct {
 	// agent token) also reports not_applicable and gets no overlay, so an agent
 	// never learns whether an operator login exists or reads the host's files.
 	LocalHostRungs bool
+
+	// SchemaCacheForTest lets tests reuse resolved schemas across fresh servers.
+	// The deployed mcpServerConfig and mcpRouteServerConfig leave it nil to
+	// avoid retaining an unbounded SDK cache for the life of the process.
+	SchemaCacheForTest *mcp.SchemaCache
 }
 
 // internal bridges the exported Config into the package-private config the
@@ -170,6 +171,7 @@ func (c Config) internal() config {
 		credentialSource:   c.CredentialSource,
 		storedLoginPresent: c.StoredLoginPresent,
 		localHostRungs:     c.LocalHostRungs,
+		schemaCacheForTest: c.SchemaCacheForTest,
 	}
 }
 
@@ -194,16 +196,23 @@ func handshakeVersion(ver, sha string) string {
 	return ver + "+" + sha
 }
 
+func (c config) serverOptions() *mcp.ServerOptions {
+	return &mcp.ServerOptions{
+		Instructions: onboardingInstructions,
+		SchemaCache:  c.schemaCacheForTest,
+	}
+}
+
 // buildServer constructs the MCP server shell without any tools.
 // Splitting the constructor out of NewServer + registerTools keeps the
 // test surface small — buildServer is the empty server every test
 // can start from, registerTools is the part each tool's test
 // exercises.
-func buildServer(_ config) *mcp.Server {
+func buildServer(c config) *mcp.Server {
 	return mcp.NewServer(&mcp.Implementation{
 		Name:    serverName,
 		Version: handshakeVersion(version.Version, version.GitSHA),
-	}, &mcp.ServerOptions{Instructions: onboardingInstructions})
+	}, c.serverOptions())
 }
 
 // NewServer builds a fully-registered Fishhawk MCP server: the empty

@@ -20,11 +20,14 @@ import (
 	"errors"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -72,6 +75,11 @@ type runLineageViewer struct {
 	// textLoads counts the memo-miss loads free text has spent
 	// (lineageTextMaxLoads bounds them per response).
 	textLoads int
+	// limitLogged keeps the lookup-limit warning to one per response.
+	limitLogged bool
+	// hiddenText keeps projectRunIDs' answer per id, so that a failing
+	// visibility check runs once per response and the text reads the same.
+	hiddenText map[uuid.UUID]bool
 }
 
 // lineageVerdict is resolveLineage's answer for one lineage id.
@@ -112,6 +120,8 @@ func (s *Server) newRunLineageViewer(ctx context.Context) *runLineageViewer {
 		pred:  s.requestRunViewerErr(ctx, s.logLineageViewerFault),
 		probe: probe,
 		memo:  make(map[uuid.UUID]lineageLoad),
+
+		hiddenText: make(map[uuid.UUID]bool),
 	}
 }
 
@@ -195,6 +205,12 @@ func (v *runLineageViewer) resolveLineageText(id uuid.UUID) lineageVerdict {
 	_, hit := v.memo[id]
 	if !hit {
 		if v.textLoads >= lineageTextMaxLoads {
+			if !v.limitLogged && v.s.cfg.Logger != nil {
+				v.limitLogged = true
+				v.s.cfg.Logger.LogAttrs(v.ctx, slog.LevelWarn,
+					"run lineage: the text lookup limit was reached; the remaining ids read redacted",
+					slog.Int("limit", lineageTextMaxLoads))
+			}
 			v.mu.Unlock()
 			return lineageUnverifiable
 		}
@@ -287,6 +303,231 @@ func (v *runLineageViewer) projectTextChanged(text string, self uuid.UUID) (stri
 		return redactedRunToken
 	})
 	return out, changed
+}
+
+// projectRunIDs is projectText for text in which people need the other ids: a
+// review point or an agent's question names stages and other review points. An
+// id is replaced only when a run with it exists and the viewer rejects it, or
+// when that can't be decided (a read error, or lineageTextMaxLoads spent). An
+// id with no run is kept. That rests on two things: the product never deletes a
+// run (one with audit entries can't be, audit_entries.run_id is ON DELETE
+// RESTRICT), and GetRun sees the runs of every account. The second needs a
+// database role that bypasses the row-level security of runs: under any other
+// role a hidden run would read as missing here, and its id would stay. Only the
+// usual form of an id, with hyphens, is recognized, also where it overlaps
+// another one. A nil viewer returns the text as it is.
+func (v *runLineageViewer) projectRunIDs(text string, self uuid.UUID) string {
+	if v == nil || !runIDPattern.MatchString(text) {
+		return text
+	}
+	var out strings.Builder
+	shown := 0 // text[:shown] is in out, or hidden
+	for at := 0; ; {
+		m := runIDPattern.FindStringIndex(text[at:])
+		if m == nil {
+			out.WriteString(text[shown:])
+			return out.String()
+		}
+		start, end := at+m[0], at+m[1]
+		// The last digits of one id can be the first of the next.
+		at = start + 1
+		if id, err := uuid.Parse(text[start:end]); err != nil || id == self || !v.hidesInText(id) {
+			continue
+		}
+		if start >= shown {
+			out.WriteString(text[shown:start])
+			out.WriteString(redactedRunToken)
+		}
+		shown = end
+	}
+}
+
+// hidesInText reports whether projectRunIDs replaces id, with one answer for the
+// whole response.
+func (v *runLineageViewer) hidesInText(id uuid.UUID) bool {
+	v.mu.Lock()
+	hides, known := v.hiddenText[id]
+	v.mu.Unlock()
+	if known {
+		return hides
+	}
+	verdict := v.resolveLineageText(id)
+	hides = verdict != lineageVisible && verdict != lineageDeleted
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.hiddenText[id] = hides
+	return hides
+}
+
+// projectConcerns returns copies of rows with their free text through
+// projectRunIDs, for a read that shortens the text before showing it. What that
+// read leaves out costs no lookup: the settled rows with openOnly, and the
+// tradeoff cost without tradeoff.
+func (v *runLineageViewer) projectConcerns(self uuid.UUID, rows []*concern.Concern, openOnly, tradeoff bool) []*concern.Concern {
+	out := make([]*concern.Concern, len(rows))
+	for i, c := range rows {
+		if openOnly && !c.State.IsOpen() {
+			out[i] = c
+			continue
+		}
+		p := *c
+		for _, t := range []*string{&p.Severity, &p.Category, &p.Note} {
+			*t = v.projectRunIDs(*t, self)
+		}
+		if tradeoff {
+			p.TradeoffCost = v.projectRunIDs(p.TradeoffCost, self)
+		}
+		out[i] = &p
+	}
+	return out
+}
+
+// projectWaiveProposal projects a proposal's agent-written text in place, and
+// the severity and category of its review point.
+func (v *runLineageViewer) projectWaiveProposal(p *waiveProposalView, self uuid.UUID) {
+	if p == nil {
+		return
+	}
+	for _, t := range []*string{&p.Severity, &p.Category, &p.Reason, &p.Evidence, &p.TradeoffCost} {
+		*t = v.projectRunIDs(*t, self)
+	}
+}
+
+// projectGateView projects resp's review points in place: every string that a
+// reviewer, an agent or an operator writes, also the short ones such as the
+// category, whose values nothing restricts. The open points come first, and
+// each one's own text before the history and the proposals of any.
+func (v *runLineageViewer) projectGateView(resp *gateViewResponse) {
+	do := func(texts ...*string) {
+		for _, t := range texts {
+			*t = v.projectRunIDs(*t, resp.RunID)
+		}
+	}
+	for i := range resp.Open {
+		c := &resp.Open[i]
+		do(&c.Severity, &c.SeverityClampedFrom, &c.Category, &c.Note, &c.NewEvidence, &c.SettledRef, &c.StateReason, &c.TradeoffCost)
+	}
+	for i := range resp.Open {
+		c := &resp.Open[i]
+		for j := range c.Fixups {
+			do(&c.Fixups[j].Reason)
+		}
+		for j := range c.Resolutions {
+			do(&c.Resolutions[j].Resolution, &c.Resolutions[j].Note)
+		}
+		for j := range c.Disputes {
+			do(&c.Disputes[j].VetoReason, &c.Disputes[j].Resolution, &c.Disputes[j].Note)
+		}
+	}
+	for i := range resp.Open {
+		v.projectWaiveProposal(resp.Open[i].WaiveProposal, resp.RunID)
+	}
+	for i := range resp.Settled {
+		c := &resp.Settled[i]
+		do(&c.Severity, &c.SeverityClampedFrom, &c.Category, &c.Note, &c.NewEvidence, &c.SettledRef, &c.StateReason, &c.TradeoffCost)
+	}
+	for i := range resp.SuppressedRelitigations {
+		c := &resp.SuppressedRelitigations[i]
+		do(&c.SettledRef, &c.Severity, &c.Category, &c.Note)
+	}
+}
+
+// projectConsults projects the consults' text in place and cuts it. Nothing else
+// of the gate view is looked up after them.
+func (v *runLineageViewer) projectConsults(consults []gateViewConsult, self uuid.UUID) {
+	for i := range consults {
+		c := &consults[i]
+		c.Question = gateViewExcerpt(v.projectRunIDs(c.Question, self))
+		c.AnswerSummary = gateViewExcerpt(v.projectRunIDs(c.AnswerSummary, self))
+		for j := range c.CitedEntryRefs {
+			c.CitedEntryRefs[j] = v.projectRunIDs(c.CitedEntryRefs[j], self)
+		}
+	}
+}
+
+// projectAttentionPoints projects the reviewers' text of every item, before what
+// agents wrote in any of them. A second call costs no lookup.
+func (v *runLineageViewer) projectAttentionPoints(items []attentionItem) {
+	for i := range items {
+		self, err := uuid.Parse(items[i].RunID)
+		if err != nil {
+			continue
+		}
+		c := &items[i].Context
+		for _, t := range []*string{&c.Severity, &c.Category, &c.Note, &c.NewEvidence, &c.ConfirmationNote} {
+			*t = v.projectRunIDs(*t, self)
+		}
+		for j := range c.DisputeReasons {
+			c.DisputeReasons[j] = v.projectRunIDs(c.DisputeReasons[j], self)
+		}
+	}
+}
+
+// projectAttention projects the other free text of a run's attention item in place.
+// A question's id stays, because the answer is matched by it.
+func (v *runLineageViewer) projectAttention(it *attentionItem) {
+	self, err := uuid.Parse(it.RunID)
+	if err != nil {
+		return
+	}
+	c := &it.Context
+	for i := range c.FailedCriteria {
+		c.FailedCriteria[i].Path = v.projectRunIDs(c.FailedCriteria[i].Path, self)
+	}
+	c.Reason = v.projectRunIDs(c.Reason, self)
+	for i := range c.Questions {
+		q := &c.Questions[i]
+		for _, t := range []*string{&q.Question, &q.RecommendedDefault} {
+			*t = v.projectRunIDs(*t, self)
+		}
+	}
+	// The literal can come from an operator's approval. The list is the stage
+	// row's own, so it is copied.
+	c.UnsatisfiedAssertions = slices.Clone(c.UnsatisfiedAssertions)
+	for i := range c.UnsatisfiedAssertions {
+		a := &c.UnsatisfiedAssertions[i]
+		a.Literal = v.projectRunIDs(a.Literal, self)
+	}
+	v.projectWaiveProposal(c.WaiveProposal, self)
+}
+
+// projectDelegation projects the reasons of unmet conditions in place: one of
+// them quotes the severity of the open review point.
+func (v *runLineageViewer) projectDelegation(p *runDelegationPayload, self uuid.UUID) {
+	if p == nil {
+		return
+	}
+	for i := range p.Actions {
+		p.Actions[i].UnmetReason = v.projectRunIDs(p.Actions[i].UnmetReason, self)
+	}
+}
+
+// projectCaptainRequest returns l with the raiser's text through
+// projectRunIDs. It copies the request, whose stored text stays. The references
+// in blocks, retire_when and supersedes stay: those to runs, campaigns and
+// requests were checked against the request's own repository, and the others are
+// numbers. Only a session is shown the topic and the detail; for another caller
+// they are left out.
+func (v *runLineageViewer) projectCaptainRequest(l captainrequest.Listed, session bool) captainrequest.Listed {
+	if l.Request == nil {
+		return l
+	}
+	req := *l.Request
+	p := &req.Raised
+	p.Options = slices.Clone(p.Options)
+	if !session {
+		p.Topic, p.Detail = "", ""
+	}
+	texts := []*string{&p.Question, &p.Step, &p.Command, &p.SeatLabel}
+	for i := range p.Options {
+		texts = append(texts, &p.Options[i].Label)
+	}
+	texts = append(texts, &p.Topic, &p.Detail)
+	for _, t := range texts {
+		*t = v.projectRunIDs(*t, uuid.Nil)
+	}
+	l.Request = &req
+	return l
 }
 
 // runResponseForViewer renders r through a fresh per-request viewer: the

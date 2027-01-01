@@ -155,7 +155,7 @@ func TestCutoverLockOrder(t *testing.T) {
 		{"receipt_cutover_observation", "LOCK TABLE ONLY public.receipt_cutover_observation IN ACCESS SHARE MODE", "AccessShareLock"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := newLockTrial(t, db, readClock)
+			a := newLockTrial(t, db, nil)
 			pid := a.s.identity.PID
 			peer, release := peerTransaction(t, db.writer)
 			var args []any
@@ -182,7 +182,7 @@ func TestCutoverLockOrder(t *testing.T) {
 		})
 	}
 	t.Run("covered-install", func(t *testing.T) {
-		a := newLockTrial(t, db, readClock)
+		a := newLockTrial(t, db, nil)
 		start := time.Now()
 		if err := a.acquire(); err != nil {
 			t.Fatal(err)
@@ -237,7 +237,7 @@ func TestCutoverDrain(t *testing.T) {
 	run := createOldRun(t, db.writer, "running")
 	before := snapshot(t, db)
 	older := db.connect(t)
-	a := newLockTrial(t, db, readClock)
+	a := newLockTrial(t, db, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
 	defer cancel()
 
@@ -320,7 +320,7 @@ func checkLockFailures(t *testing.T, db *fixture) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := snapshot(t, db)
-			a := newLockTrial(t, db, readClock)
+			a := newLockTrial(t, db, nil)
 			a.cancelAt = tc.at
 			err := a.acquire()
 			if tc.name == "rollback" {
@@ -356,7 +356,7 @@ func checkLockFailures(t *testing.T, db *fixture) {
 func TestCutoverLastLock(t *testing.T) {
 	// Keep both clock domains fixed from the start, including connect.
 	frozenClock := func() func() clockSample {
-		initial := readClock()
+		initial := newTestReader(nil, nil)()
 		return func() clockSample { return initial }
 	}
 	db := newFixture(t)

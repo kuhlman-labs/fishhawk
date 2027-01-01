@@ -100,7 +100,7 @@ func TestConcernClearTools_TableCoversEveryVerb(t *testing.T) {
 func stdioSession(t *testing.T, baseURL, bearer string) *mcp.ClientSession {
 	t.Helper()
 	ctx := context.Background()
-	srv := mcpserver.NewServer(mcpserver.Config{BackendURL: baseURL, APIToken: bearer})
+	srv := newSchemaCachedMCPServer(mcpserver.Config{BackendURL: baseURL, APIToken: bearer})
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 	ss, err := srv.Connect(ctx, serverTransport, nil)
 	if err != nil {

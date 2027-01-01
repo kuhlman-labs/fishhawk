@@ -41,7 +41,7 @@ func TestCutoverLateCommit(t *testing.T) {
 	owner := lockedPreflight(t, db, a.claimFixture)
 	s := owner.s
 	ev := s.budget.acquisitionEvidence()
-	obs.ready <- receiptObsHandoff{receiptObsBinding{*accepted, s.identity, ev.Started}, readClock()}
+	obs.ready <- receiptObsHandoff{receiptObsBinding{*accepted, s.identity, ev.Started}, receiptObsLiveClock(ev.Started).read().clockSample}
 	obs.open(t)
 	lead := ev.Started.Sub(deadline.Add(-5 * total))
 	if lead < 0 || lead >= total || !ev.Started.Before(owner.firstDial) {

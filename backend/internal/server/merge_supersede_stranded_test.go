@@ -633,9 +633,15 @@ func TestReconcileMerge_SupersedeStranded_CapabilityAbsentIs503(t *testing.T) {
 func TestReconcileMerge_SupersedeStranded_ParkedAndStrandedTogether(t *testing.T) {
 	f := newStrandedFixture(t,
 		strandedSeed{run.StageTypePlan, run.StageStateSucceeded},
-		strandedSeed{run.StageTypeImplement, run.StageStateRunning},
+		strandedSeed{run.StageTypeImplement, run.StageStateSucceeded},
 		strandedSeed{run.StageTypeReview, run.StageStateAwaitingApproval},
 	)
+	// The review gate opened first and the implement stage was reopened after it.
+	reopened, err := f.runRepo.TransitionStage(t.Context(), f.stages[run.StageTypeImplement].ID, run.StageStatePending, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.stages[run.StageTypeImplement] = driveStageTo(t, f.runRepo, reopened, run.StageStateRunning)
 	f.observeMerge(t)
 	impl, review := f.stages[run.StageTypeImplement], f.stages[run.StageTypeReview]
 	f.anchorNow(t, impl.ID, 25*time.Hour)

@@ -319,7 +319,11 @@ func (s *Server) releaseDeferredAcceptanceFixup(ctx context.Context, runID uuid.
 	}
 	reason := fmt.Sprintf("implement review round settled; releasing the acceptance fix-up deferred at sequence %d with %d review concern(s) folded in", newest.Sequence, len(reviewIDs))
 	if ferr := s.routeAcceptanceFixupPass(ctx, runID, implementID, acceptanceStageID, selected, reviewIDs, priorPasses, reason); ferr != nil {
-		page("deferred acceptance fix-up refused on release: " + ferr.Error())
+		text := "deferred acceptance fix-up refused on release: " + ferr.Error()
+		if laterStageAtWork(ferr) {
+			text += laterStageNextStep
+		}
+		page(text)
 		return
 	}
 	fields["reason"] = reason

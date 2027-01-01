@@ -72,7 +72,7 @@ type LockedRecovery struct {
 	Lineage   []RecoveryIdentity
 }
 
-// LockRecoveryTx locks stages before runs on a fresh READ COMMITTED transaction.
+// LockRecoveryTx takes the stage order locks, then locks stages before runs on a fresh READ COMMITTED transaction.
 // The caller owns postgres.SetTenant before use, commit and rollback on any
 // error. Do not acquire run locks (including audit appends) before calling.
 func LockRecoveryTx(ctx context.Context, tx pgx.Tx, target RecoveryTarget) (*LockedRecovery, error) {
@@ -157,6 +157,11 @@ func orderedRecoveryIDs[V any](rows map[uuid.UUID]V) []uuid.UUID {
 // Keep FOR NO KEY UPDATE even on the stage we reset. A concurrent audit
 // writer holding the run lock still needs FK key share on that stage.
 func lockRecoveryRows(ctx context.Context, tx pgx.Tx, owners map[uuid.UUID]uuid.UUID, runs map[uuid.UUID]*Run) error {
+	for _, id := range orderedRecoveryIDs(runs) {
+		if err := lockRunStageOrder(ctx, tx, id); err != nil {
+			return err
+		}
+	}
 	for _, id := range orderedRecoveryIDs(owners) {
 		var owner uuid.UUID
 		var dispatchedAt *time.Time
@@ -202,7 +207,7 @@ func RedriveChildTx(ctx context.Context, tx pgx.Tx, target RecoveryTarget) (*Red
 		return nil, fmt.Errorf("%w: first implement failure is not category B", ErrRedriveNotApplicable)
 	}
 	q := rundb.New(tx)
-	decision.Stage, err = retryLockedStage(ctx, tx, stage.ID, stage.State, StageStatePending)
+	decision.Stage, err = retryLockedStage(ctx, tx, stage.ID, stage.Type, stage.State, StageStatePending)
 	if err != nil {
 		return nil, fmt.Errorf("RedriveChild: reset implement stage failed → pending: %w", err)
 	}

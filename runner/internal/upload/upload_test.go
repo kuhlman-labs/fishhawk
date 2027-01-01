@@ -8708,3 +8708,160 @@ func (c childSwapTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	return c.RoundTripper.RoundTrip(r)
 }
+
+func TestShipPullRequest_MergeCandidateSavedPath(t *testing.T) {
+	const path = "/tmp/logs/verify-v1-0123456789abcdef0123456789abcdef.log"
+	var names []string
+	for i := range 10 {
+		names = append(names, strings.Repeat("<", 199)+strconv.Itoa(i))
+	}
+	args := ShipPullRequestArgs{
+		Outcome: "merge_candidate_verified", Branch: "b", HeadSHA: "h",
+		MergeCandidateResult: "failed", MergeCandidateReason: "verify_failed",
+		MergeCandidateOutputTail:     strings.Repeat("<", 4096),
+		MergeCandidateFailureSummary: &MergeCandidateFailureSummary{Tests: slices.Clone(names)},
+		MergeCandidateCandidateID:    "cand-1", MergeCandidateDiffBaseSHA: strings.Repeat("3", 40),
+		PatchCoverageOutcome: "failed",
+	}
+	want := pullRequestMergeCandidateBody{
+		Outcome: "merge_candidate_verified", Branch: "b", HeadSHA: "h",
+		MergeCandidateResult: "failed", MergeCandidateReason: "verify_failed",
+		MergeCandidateOutputTail:     strings.Repeat("<", 3400),
+		MergeCandidateFailureSummary: &MergeCandidateFailureSummary{Tests: names},
+		MergeCandidateCandidateID:    "cand-1", MergeCandidateDiffBaseSHA: strings.Repeat("3", 40),
+		PatchCoverageOutcome: "failed",
+	}
+	t.Run("pathless", func(t *testing.T) {
+		args.MergeCandidateFailures = "ordinary excerpt"
+		raw, _ := shipMergeCandidateCapture(t, args)
+		legacy, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(raw, legacy) {
+			t.Fatalf("pathless POST differs from legacy bytes (%d vs %d)", len(raw), len(legacy))
+		}
+		t.Logf("legacy POST matches all %d bytes (no failures, 3400 tail bytes)", len(raw))
+	})
+	t.Run("saved", func(t *testing.T) {
+		args.MergeCandidateFailures = path + "\nordinary excerpt"
+		raw, _ := shipMergeCandidateCapture(t, args)
+		var got pullRequestMergeCandidateBody
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.MergeCandidateFailures != path+"\n[failures truncated]" {
+			t.Fatalf("failures = %q, want path and note", got.MergeCandidateFailures)
+		}
+		tail := got.MergeCandidateOutputTail
+		if len(raw) > 32768 || tail == "" || len(tail) >= 4096 || !strings.HasSuffix(args.MergeCandidateOutputTail, tail) {
+			t.Fatalf("POST = %d bytes, tail = %d", len(raw), len(tail))
+		}
+		want.MergeCandidateFailures = got.MergeCandidateFailures
+		want.MergeCandidateOutputTail = tail
+		if !reflect.DeepEqual(got, want) {
+			t.Fatal("lost summary, reason, verdict, train anchors or patch coverage")
+		}
+	})
+}
+
+func TestShrinkMergeCandidateBodyFields_SavedPath(t *testing.T) {
+	const leaf = "verify-v1-0123456789ABCDEF0123456789abcdef.log"
+	const path = "/my logs/" + leaf
+	const line = path + "\n"
+	const marked = line + "[failures truncated]"
+	type report = pullRequestMergeCandidateBody
+	size := func(b report) int {
+		t.Helper()
+		raw, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(raw)
+	}
+	check := func(t *testing.T, in, want report, limit int) {
+		t.Helper()
+		if !shrinkMergeCandidateBodyFields(&in, limit) || size(in) > limit {
+			t.Fatalf("POST %d exceeds %d", size(in), limit)
+		}
+		if !reflect.DeepEqual(in, want) {
+			t.Fatalf("failures %.95q (%d bytes), tail %q, summary %+v, reason %q; want %.95q (%d bytes), %q, %+v, %q (update runner README)",
+				in.MergeCandidateFailures, len(in.MergeCandidateFailures), in.MergeCandidateOutputTail, in.MergeCandidateFailureSummary, in.MergeCandidateReason,
+				want.MergeCandidateFailures, len(want.MergeCandidateFailures), want.MergeCandidateOutputTail, want.MergeCandidateFailureSummary, want.MergeCandidateReason)
+		}
+	}
+	for _, tc := range []struct{ name, failures, tail, wantFailures, wantTail string }{
+		{"unchanged", line + "complete", "tail", line + "complete", "tail"},
+		{"path only", path, "long tail", path, "tail"},
+		{"path with LF", line, "long tail", line, "tail"},
+		{"partial UTF8", line + "a€€" + strings.Repeat("x", 50), "tail", marked + "\na€", "tail"},
+		{"marker alone", line + strings.Repeat("x", 50), "tail", marked, "tail"},
+		{"tail suffix", line + strings.Repeat("x", 50), "long tail", marked, "tail"},
+		{"no room for note", line + "details", "tail", line, ""},
+		{"no room for LF", line + "details", "tail", path, ""},
+		{"last resort", line + "details", "tail", "/my logs/verify-v1-", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := report{MergeCandidateFailures: tc.failures, MergeCandidateOutputTail: tc.tail}
+			want := report{MergeCandidateFailures: tc.wantFailures, MergeCandidateOutputTail: tc.wantTail}
+			limit := size(want)
+			if tc.name == "partial UTF8" {
+				limit += 2
+			}
+			check(t, in, want, limit)
+			if tc.name == "no room for note" {
+				t.Logf("retained %q at %d bytes", want.MergeCandidateFailures, limit)
+			}
+		})
+	}
+	t.Run("raw limit", func(t *testing.T) {
+		in := report{MergeCandidateFailures: line + strings.Repeat("<", 8192-len(line))}
+		want := report{MergeCandidateFailures: marked + "\n" + strings.Repeat("<", 8192-len(marked)-1)}
+		check(t, in, want, size(in)-1)
+	})
+	for _, tc := range []struct {
+		name    string
+		summary MergeCandidateFailureSummary
+		reason  string
+	}{
+		{"drop tests", MergeCandidateFailureSummary{Lossy: true, BuildFailed: []string{"build"}, Packages: []string{"pkg"}}, "reason"},
+		{"drop builds", MergeCandidateFailureSummary{Lossy: true, Packages: []string{"pkg"}}, "reason"},
+		{"drop packages", MergeCandidateFailureSummary{Lossy: true}, "reason"},
+		{"reason prefix", MergeCandidateFailureSummary{Lossy: true}, "rea"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := MergeCandidateFailureSummary{Tests: []string{"test"}, BuildFailed: []string{"build"}, Packages: []string{"pkg"}}
+			in := report{MergeCandidateFailures: line + "excerpt", MergeCandidateOutputTail: "tail", MergeCandidateReason: "reason", MergeCandidateFailureSummary: &s}
+			want := report{MergeCandidateFailures: marked, MergeCandidateReason: tc.reason, MergeCandidateFailureSummary: &tc.summary}
+			check(t, in, want, size(want))
+			if s.Lossy || len(s.Tests) != 1 || len(s.BuildFailed) != 1 || len(s.Packages) != 1 {
+				t.Errorf("caller summary mutated: %+v", s)
+			}
+		})
+	}
+	t.Run("impossible", func(t *testing.T) {
+		base := report{Branch: "immutable", HeadSHA: "h", MergeCandidateResult: "failed", MergeCandidateCandidateID: "cand", MergeCandidateDiffBaseSHA: "base", PatchCoverageOutcome: "failed"}
+		in := base
+		in.MergeCandidateFailures = line + "excerpt"
+		if shrinkMergeCandidateBodyFields(&in, size(base)-1) || in != base {
+			t.Fatalf("impossible envelope: %+v", in)
+		}
+	})
+	atLimit := "/" + strings.Repeat("d", 512-len(leaf)-2) + "/" + leaf
+	t.Run("512 bytes", func(t *testing.T) {
+		want := report{MergeCandidateFailures: atLimit + "\n[failures truncated]"}
+		check(t, report{MergeCandidateFailures: atLimit + "\nexcerpt", MergeCandidateOutputTail: strings.Repeat("x", 100)}, want, size(want))
+	})
+	for name, first := range map[string]string{
+		"relative": path[1:], "embedded": "prefix " + path, "second line": "first\n" + path,
+		"wrong basename": "/tmp/pre" + leaf, "short": strings.Replace(path, "01", "0", 1),
+		"long": strings.Replace(path, "01", "001", 1), "nonhex": strings.Replace(path, "0", "g", 1),
+		"suffix": path + ".bak", "whitespace": path + " ", "CR": path + "\r", "513 bytes": "/d" + atLimit[1:],
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := report{MergeCandidateFailures: first + "\nexcerpt", MergeCandidateOutputTail: "long tail"}
+			want := report{MergeCandidateOutputTail: "tail"}
+			check(t, in, want, size(want))
+		})
+	}
+}

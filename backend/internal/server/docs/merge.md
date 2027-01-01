@@ -724,7 +724,10 @@ never has to push to a branch ADR-035 declares runner-owned.
   residual cases after the pre-flight passes: a precondition CHANGES between
   the pre-flight and the re-open (a concurrent writer); a repository READ
   fails inside `run.FixupStage`'s own admission, which re-reads after the
-  append; or a `TransitionStage` WRITE fails in its mutation phase.
+  append; or a `TransitionStage` WRITE fails in its mutation phase. One
+  changed precondition costs nothing: when a later stage went to work in that
+  window, the trigger is settled by a `stage_conflict_resolution_failed` row
+  with `not_started: true`, which the budget count leaves out.
 - **Re-open preconditions are PRE-FLIGHTED (#4304).** `startConflictResolutionPass`
   calls `run.FixupApplicable` — `run.FixupStage`'s own read-only admission —
   AFTER the budget-spent check (so at the ceiling the 422 still names the

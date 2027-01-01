@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +74,7 @@ func TestVerifyOutput_File(t *testing.T) {
 		if size != 0 {
 			raw = "HEAD" + strings.Repeat("a", size/2-4) + strings.Repeat("b", size-size/2-4) + "TAIL"
 		}
-		path, w, c := saveVerifyOutput(root, raw)
+		path, _, w, c := saveVerifyOutput(root, raw)
 		requireOutputOK(t, w)
 		requireOutputOK(t, c)
 		if filepath.Dir(path) != outputLeaf(root) || !regexp.MustCompile(`^verify-v1-[a-f0-9]{32}\.log$`).MatchString(filepath.Base(path)) {
@@ -95,7 +97,7 @@ func TestVerifyOutput_File(t *testing.T) {
 	existing := filepath.Join(outputLeaf(root), name)
 	requireOutputOK(t, os.WriteFile(existing, []byte("collision"), 0600))
 	requireOutputOK(t, os.Chtimes(existing, time.Unix(1, 0), time.Unix(1, 0)))
-	path, w, c := s.save(root, "replacement")
+	path, _, w, c := s.save(root, "replacement")
 	got, err := os.ReadFile(existing)
 	if path != "" || !errors.Is(w, unix.EEXIST) || c != nil || err != nil || string(got) != "collision" {
 		t.Fatalf("collision modified old entry: path=%s write=%v cleanup=%v read=%v value=%q", path, w, c, err, got)
@@ -159,7 +161,7 @@ func TestVerifyOutput_Directory(t *testing.T) {
 					requireOutputOK(t, os.WriteFile(git, []byte("gitdir: elsewhere"), 0600))
 				}
 			}
-			path, w, c := saveVerifyOutput(base, "unsafe")
+			path, _, w, c := saveVerifyOutput(base, "unsafe")
 			entries, err := os.ReadDir(target)
 			requireOutputOK(t, err)
 			if path != "" || w == nil || c != nil || len(entries) != 0 {
@@ -180,6 +182,17 @@ func TestVerifyOutput_Directory(t *testing.T) {
 }
 
 func TestVerifyOutput_Retention(t *testing.T) {
+	t.Run("age", testVerifyOutputAge)
+	t.Run("size pressure", testVerifyOutputSizePressure)
+}
+
+func seedOutputFile(t *testing.T, path string, stamp time.Time) {
+	t.Helper()
+	requireOutputOK(t, os.WriteFile(path, []byte("keep"), 0600))
+	requireOutputOK(t, os.Chtimes(path, stamp, stamp))
+}
+
+func testVerifyOutputAge(t *testing.T) {
 	base := outputRoot(t)
 	leaf := outputLeaf(base)
 	requireOutputOK(t, os.Mkdir(leaf, 0700))
@@ -187,19 +200,15 @@ func TestVerifyOutput_Retention(t *testing.T) {
 	boundary := now.Add(-7 * 24 * time.Hour)
 	old := boundary.Add(-time.Second)
 	name := func(id int) string { return filepath.Join(leaf, fmt.Sprintf("verify-v1-%032x.log", id)) }
-	seed := func(path string, stamp time.Time) {
-		requireOutputOK(t, os.WriteFile(path, []byte("keep"), 0600))
-		requireOutputOK(t, os.Chtimes(path, stamp, stamp))
-	}
 	expired, current, exact, young, near := name(1), name(2), name(3), name(4), name(5)+".bak"
 	link, target, dir := name(6), filepath.Join(base, "target"), name(7)
 	child := filepath.Join(dir, filepath.Base(expired))
 	requireOutputOK(t, os.Mkdir(dir, 0700))
 	for _, p := range []string{expired, current, near, target, child} {
-		seed(p, old)
+		seedOutputFile(t, p, old)
 	}
-	seed(exact, boundary)
-	seed(young, now)
+	seedOutputFile(t, exact, boundary)
+	seedOutputFile(t, young, now)
 	requireOutputOK(t, os.Symlink(target, link))
 	requireOutputOK(t, os.Chtimes(dir, old, old))
 	s := hostVerifyOutput
@@ -209,7 +218,8 @@ func TestVerifyOutput_Retention(t *testing.T) {
 		f, err := os.Open(leaf)
 		requireOutputOK(t, err)
 		defer f.Close()
-		requireOutputOK(t, s.sweep(f, filepath.Base(current), uid, boundary))
+		_, err = s.sweep(f, filepath.Base(current), uid, now, true)
+		requireOutputOK(t, err)
 	}
 	sweep(os.Geteuid() + 1)
 	if _, err := os.Stat(expired); err != nil {
@@ -226,14 +236,87 @@ func TestVerifyOutput_Retention(t *testing.T) {
 	}
 	// The save itself must sweep with one clock read, excluding its own
 	// file even if the injectable clock makes that file appear expired.
-	seed(expired, old)
+	seedOutputFile(t, expired, old)
 	calls := 0
 	s.now = func() time.Time { calls++; return now }
-	p, w, c := s.save(base, "new")
+	p, _, w, c := s.save(base, "new")
 	requireOutputOK(t, w)
 	requireOutputOK(t, c)
 	if _, err := os.Stat(expired); !os.IsNotExist(err) || calls != 1 || readOutput(t, p) != "new" {
 		t.Error("save did not sweep once and preserve current file")
+	}
+}
+
+func testVerifyOutputSizePressure(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	boundary := now.Add(-7 * 24 * time.Hour)
+	old := boundary.Add(-time.Second)
+	root := outputRoot(t)
+	dir := outputLeaf(root)
+	requireOutputOK(t, os.Mkdir(dir, 0700))
+	sparseOutputFiles(t, dir, 268435456, now)
+	path := func(id int) string { return filepath.Join(dir, outputTestName(id)) }
+	victim, attempt, expired := path(1), path(2), path(3)
+	seedOutputFile(t, victim, boundary.Add(time.Hour))
+	seedOutputFile(t, attempt, old)
+	seedOutputFile(t, expired, old)
+	wrong := path(4) + ".bak"
+	upper := filepath.Join(dir, "verify-v1-"+strings.Repeat("A", 32)+".log")
+	for _, p := range []string{wrong, upper} {
+		seedOutputFile(t, p, boundary)
+	}
+	link, sub := path(5), path(6)
+	target := filepath.Join(root, "target")
+	seedOutputFile(t, target, boundary)
+	requireOutputOK(t, os.Symlink(target, link))
+	stamp := unix.NsecToTimespec(boundary.UnixNano())
+	requireOutputOK(t, unix.UtimesNanoAt(unix.AT_FDCWD, link, []unix.Timespec{stamp, stamp}, unix.AT_SYMLINK_NOFOLLOW))
+	requireOutputOK(t, os.Mkdir(sub, 0700))
+	requireOutputOK(t, os.Chtimes(sub, boundary, boundary))
+	// Even with a full directory, failed attempts only sweep by age.
+	store := hostVerifyOutput
+	store.now = func() time.Time { return now }
+	store.name = func() string { return filepath.Base(attempt) }
+	_, pruned, w, c := store.save(root, "replacement")
+	if !errors.Is(w, unix.EEXIST) || c != nil || pruned.files != 0 || readOutput(t, attempt) != "keep" || readOutput(t, victim) != "keep" {
+		t.Fatalf("collision triggered size cleanup: %v %v %+v", w, c, pruned)
+	}
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Errorf("collision skipped age cleanup: %v", err)
+	}
+	requireOutputOK(t, os.Remove(attempt))
+	sweep := func(uid int) verifyOutputPruned {
+		f, err := os.Open(dir)
+		requireOutputOK(t, err)
+		defer f.Close()
+		pruned, err := store.sweep(f, "", uid, now, true)
+		requireOutputOK(t, err)
+		return pruned
+	}
+	if got := sweep(os.Geteuid() + 1); got.files != 0 || readOutput(t, victim) != "keep" {
+		t.Fatalf("foreign owner pruned: %+v", got)
+	}
+	// Replace the directory by name after listing. Stat and unlink must
+	// both use the checked directory, even for an identical basename.
+	moved := dir + ".moved"
+	store.names = func(f *os.File) ([]string, error) {
+		names, err := hostVerifyOutput.names(f)
+		requireOutputOK(t, os.Rename(dir, moved))
+		requireOutputOK(t, os.Mkdir(dir, 0700))
+		seedOutputFile(t, victim, boundary)
+		return names, err
+	}
+	got := sweep(os.Geteuid())
+	if got.files != 1 || got.bytes != 4 || readOutput(t, victim) != "keep" {
+		t.Errorf("wrong size victims or replacement directory touched: %+v", got)
+	}
+	if _, err := os.Stat(filepath.Join(moved, filepath.Base(victim))); !os.IsNotExist(err) {
+		t.Errorf("eligible victim survived: %v", err)
+	}
+	for _, p := range []string{wrong, upper, link, sub} {
+		if _, err := os.Lstat(filepath.Join(moved, filepath.Base(p))); err != nil {
+			t.Errorf("ineligible %s removed: %v", p, err)
+		}
 	}
 }
 
@@ -390,7 +473,7 @@ func TestMergeCandidateVerify_OutputLifecycle(t *testing.T) {
 			}
 			calls := 0
 			save := saveVerifyOutput
-			saveVerifyOutput = func(base, data string) (string, error, error) { calls++; return save(base, data) }
+			saveVerifyOutput = func(base, data string) (string, verifyOutputPruned, error, error) { calls++; return save(base, data) }
 			t.Cleanup(func() { saveVerifyOutput = save })
 			u, a := outputStage(t, mcvCfg(dispatch, tc.cmd), req, nil)
 			checkExit(t, tc.status)
@@ -435,9 +518,9 @@ func TestMergeCandidateVerify_OutputLifecycle(t *testing.T) {
 		captureHostExec(t, true, 0)
 		stubSeed(t, func(string) error { return fmt.Errorf("%w: invalid go.sum", gateiso.ErrSeedCheckout) })
 		save := saveVerifyOutput
-		saveVerifyOutput = func(_, _ string) (string, error, error) {
+		saveVerifyOutput = func(_, _ string) (string, verifyOutputPruned, error, error) {
 			t.Error("refused seed reached store")
-			return "", io.ErrShortWrite, nil
+			return "", verifyOutputPruned{}, io.ErrShortWrite, nil
 		}
 		t.Cleanup(func() { saveVerifyOutput = save })
 		u, a := outputStage(t, mcvCfg(dispatch, "false"), req, nil)
@@ -465,9 +548,9 @@ func TestMergeCandidateVerify_OutputLifecycle(t *testing.T) {
 				ev.Payload = []byte(tc.payload)
 				return ev, "FAIL", "failed", tc.disp
 			}
-			saveVerifyOutput = func(_, _ string) (string, error, error) {
+			saveVerifyOutput = func(_, _ string) (string, verifyOutputPruned, error, error) {
 				t.Error("unconfirmed gate reached store")
-				return "", io.ErrShortWrite, nil
+				return "", verifyOutputPruned{}, io.ErrShortWrite, nil
 			}
 			u, a := outputStage(t, mcvCfg(dispatch, "false"), req, nil)
 			if a.MergeCandidateFailures != "FAIL\n" || strings.Contains(u.log.String(), "merge_candidate_verify_output_") {
@@ -634,4 +717,269 @@ func TestMergeCandidateVerify_OutputErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Exercise the host's real name generator and the uploader's independent
+// first-line recognizer together, including JSON escape expansion.
+func TestMergeCandidateVerify_OutputBudget(t *testing.T) {
+	outputRoot(t)
+	installGateState(t, nil)
+	dispatch, tip, _, _ := mcvRepo(t)
+	req := mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tip, Cause: "base_advance"}
+	var rows strings.Builder
+	for i := range 10 {
+		fmt.Fprintf(&rows, "--- FAIL: %s%d (0.01s)\n", strings.Repeat("<", 199), i)
+	}
+	tail := strings.Repeat("<", 4096)
+	raw := rows.String() + tail
+	u, a := outputStage(t, mcvCfg(dispatch, "printf '%s' '"+raw+"'; exit 7"), req, nil)
+	if u.path == "" || u.data != raw || a.MergeCandidateOutputTail != tail ||
+		a.MergeCandidateFailureSummary == nil || len(a.MergeCandidateFailureSummary.Tests) != 10 ||
+		!strings.HasPrefix(a.MergeCandidateFailures, u.path+"\n"+rows.String()) {
+		t.Fatalf("missing saved output, escaped tail, test names or pre-upload signal for %q", u.path)
+	}
+	var post []byte
+	var status int
+	transport := watchTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s", r.Method)
+		}
+		defer r.Body.Close()
+		var err error
+		post, err = io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		status = http.StatusOK
+		if len(post) > 32768 {
+			status = http.StatusRequestEntityTooLarge
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"transitioned":true}`))}, nil
+	})
+	client := upload.Client{BaseURL: "https://backend.invalid", HTTP: &http.Client{Transport: transport}}
+	_, err := client.ShipPullRequest(t.Context(), a)
+	var got struct {
+		Head     string `json:"head_sha"`
+		Result   string `json:"merge_candidate_result"`
+		Reason   string `json:"merge_candidate_reason"`
+		Failures string `json:"merge_candidate_failures"`
+	}
+	requireOutputOK(t, json.Unmarshal(post, &got))
+	t.Logf("HTTP %d, %d bytes, failures=%q verdict=%s/%s", status, len(post), got.Failures, got.Result, got.Reason)
+	requireOutputOK(t, err)
+	if status != 200 || got.Head != tip || got.Result != "failed" || got.Reason != "verify_failed" || got.Failures != u.path+"\n[failures truncated]" {
+		t.Error("POST lost saved path, note or head-bound verdict (update runner README and MCP runbook)")
+	}
+}
+
+func outputTestName(id int) string { return fmt.Sprintf("verify-v1-%032x.log", id) }
+
+// Keep the 256 MiB fixtures cheap even when running the whole table in CI.
+func sparseOutputFiles(t *testing.T, dir string, total int64, stamp time.Time) {
+	t.Helper()
+	for i := 100; total > 0; i++ {
+		size := min(total, 8388608)
+		path := filepath.Join(dir, outputTestName(i))
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		requireOutputOK(t, err)
+		requireOutputOK(t, f.Truncate(size))
+		requireOutputOK(t, f.Close())
+		var st unix.Stat_t
+		requireOutputOK(t, unix.Stat(path, &st))
+		if st.Size != size || st.Blocks*512 >= size {
+			t.Fatalf("verify output fixtures require sparse files: %s allocated %d bytes for %d logical bytes", path, st.Blocks*512, size)
+		}
+		requireOutputOK(t, os.Chtimes(path, stamp, stamp))
+		total -= size
+	}
+}
+
+func TestMergeCandidateVerify_OutputRetention(t *testing.T) {
+	dispatch, tip, _, _ := mcvRepo(t)
+	installGateState(t, nil)
+	cfg := mcvCfg(dispatch, "echo FAIL; exit 7")
+	req := mergeCandidateVerifyRequest{Branch: "a", ExpectedHeadSHA: tip, Cause: "base_advance"}
+	now := time.Unix(2000000000, 0)
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	expired, stale := outputTestName(1), outputTestName(2)
+	b, c, a := outputTestName(3), outputTestName(4), outputTestName(5)
+	current, writing := outputTestName(6), outputTestName(7)
+	for _, tc := range []struct {
+		name         string
+		ballast      int64
+		order        []string
+		files, freed int
+		left         int64
+		warning      bool
+	}{
+		{"oldest first", 268435448, []string{expired, a, b}, 2, 5, 268435456, false},
+		{"exact limit", 268435443, []string{expired}, 0, 0, 268435456, false},
+		{"before stat", 268435448, []string{expired, b}, 1, 3, 268435456, false},
+		{"before unlink", 268435448, []string{expired, a, b}, 1, 3, 268435456, false},
+		{"size denied", 268435448, []string{expired, a, b, c}, 2, 6, 268435455, true},
+		{"age vanished", 268435443, []string{stale, expired}, 0, 0, 268435456, false},
+		{"age denied", 268435442, []string{stale, expired}, 0, 0, 268435456, true},
+		{"age still charged", 268435448, []string{stale, expired, a, b, c}, 3, 8, 268435454, true},
+		{"unfinished newest", 268435447, []string{expired, a, b}, 2, 5, 268435456, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := outputLeaf(outputRoot(t))
+			requireOutputOK(t, os.Mkdir(dir, 0700))
+			path := func(name string) string { return filepath.Join(dir, name) }
+			seed := func(name, data string, stamp time.Time) {
+				requireOutputOK(t, os.WriteFile(path(name), []byte(data), 0600))
+				requireOutputOK(t, os.Chtimes(path(name), stamp, stamp))
+			}
+			sparseOutputFiles(t, dir, tc.ballast, now.Add(-time.Hour))
+			seed(expired, "x", cutoff.Add(-time.Second))
+			if strings.HasPrefix(tc.name, "age ") {
+				seed(stale, "x", cutoff.Add(-time.Hour))
+			}
+			// A sorts last by name but precedes the B/C tie within the same second.
+			seed(a, "AA", cutoff.Add(time.Millisecond))
+			seed(b, "BBB", cutoff.Add(2*time.Millisecond))
+			seed(c, "CCC", cutoff.Add(2*time.Millisecond))
+			if tc.name == "unfinished newest" {
+				f, err := os.OpenFile(path(writing), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+				requireOutputOK(t, err)
+				t.Cleanup(func() { requireOutputOK(t, f.Close()) })
+				_, err = f.WriteString("F")
+				requireOutputOK(t, err)
+				requireOutputOK(t, os.Chtimes(path(writing), now, now))
+			}
+			s := hostVerifyOutput
+			s.now = func() time.Time { return now }
+			s.name = func() string { return current }
+			s.names = func(d *os.File) ([]string, error) {
+				requireOutputOK(t, os.Chtimes(path(current), cutoff, cutoff))
+				names, err := hostVerifyOutput.names(d)
+				slices.Sort(names)
+				slices.Reverse(names) // Present C before B and expired last.
+				if tc.name == "before stat" {
+					requireOutputOK(t, os.Remove(path(a)))
+				}
+				return names, err
+			}
+			var order []string
+			s.unlink = func(fd int, name string, flags int) error {
+				order = append(order, name)
+				switch {
+				case name == a && tc.name == "before unlink", name == stale && tc.name == "age vanished":
+					requireOutputOK(t, unix.Unlinkat(fd, name, flags))
+				case name == a && tc.name == "size denied", name == stale && tc.warning:
+					return unix.EPERM
+				}
+				return unix.Unlinkat(fd, name, flags)
+			}
+			save := saveVerifyOutput
+			saveVerifyOutput = s.save
+			t.Cleanup(func() { saveVerifyOutput = save })
+			u, report := outputStage(t, cfg, req, nil)
+			entries, err := os.ReadDir(dir)
+			requireOutputOK(t, err)
+			var total int64
+			sizes := map[string]int64{}
+			for _, entry := range entries {
+				info, err := entry.Info()
+				requireOutputOK(t, err)
+				total += info.Size()
+				if entry.Name() < outputTestName(100) {
+					sizes[entry.Name()] = info.Size()
+				}
+			}
+			t.Logf("unlink order=%v remaining=%d sizes (excluding ballast)=%v current=%q", order, total, sizes, readOutput(t, path(current)))
+			want := map[string]int64{current: 5}
+			if tc.files == 0 || tc.name == "size denied" {
+				want[a] = 2
+			}
+			if tc.files == 0 {
+				want[b] = 3
+			}
+			if !slices.Contains(tc.order, c) {
+				want[c] = 3
+			}
+			if tc.warning && tc.name != "size denied" {
+				want[stale] = 1
+			}
+			if tc.name == "unfinished newest" {
+				want[writing] = 1
+				if readOutput(t, path(writing)) != "F" {
+					t.Error("unfinished log changed")
+				}
+			}
+			if !slices.Equal(order, tc.order) || total != tc.left || !reflect.DeepEqual(sizes, want) {
+				t.Errorf("remaining=%d want %d, order=%v want %v, sizes=%v want %v (update runner README and MCP runbook)", total, tc.left, order, tc.order, sizes, want)
+			}
+			if u.path != path(current) || u.data != "FAIL\n" || report.MergeCandidateResult != "failed" ||
+				report.MergeCandidateReason != "verify_failed" || report.MergeCandidateFailures != u.path+"\nFAIL\n" {
+				t.Errorf("lost saved path or changed failed report: %q %s/%s %q", u.path, report.MergeCandidateResult, report.MergeCandidateReason, report.MergeCandidateFailures)
+			}
+			log := u.log.String()
+			warnings := logLines(log, "merge_candidate_verify_output_cleanup_failed")
+			if (len(warnings) == 1) != tc.warning || len(warnings) > 1 {
+				t.Errorf("cleanup warnings=%d want warning=%v", len(warnings), tc.warning)
+			}
+			events := logLines(log, "merge_candidate_verify_output_size_pruned")
+			if tc.files == 0 {
+				if len(events) != 0 {
+					t.Errorf("unexpected size event %v", events)
+				}
+				return
+			}
+			var event map[string]string
+			if len(events) != 1 || json.Unmarshal([]byte(events[0]), &event) != nil || event["head_sha"] != tip ||
+				event["files_deleted"] != fmt.Sprint(tc.files) || event["bytes_freed"] != fmt.Sprint(tc.freed) {
+				t.Errorf("size events %v, want one for head %s with %d files / %d bytes", events, tip, tc.files, tc.freed)
+			}
+		})
+	}
+
+	t.Run("unfinished newest with older removals denied", func(t *testing.T) {
+		root := outputRoot(t)
+		dir := outputLeaf(root)
+		requireOutputOK(t, os.Mkdir(dir, 0700))
+		sparseOutputFiles(t, dir, 268435456, now.Add(-2*time.Hour))
+		path := filepath.Join(dir, writing)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		requireOutputOK(t, err)
+		defer f.Close()
+		_, err = f.WriteString("unfinished")
+		requireOutputOK(t, err)
+		requireOutputOK(t, os.Chtimes(path, now, now))
+		s := hostVerifyOutput
+		s.now = func() time.Time { return now }
+		s.unlink = func(fd int, name string, flags int) error {
+			if name != writing {
+				return unix.EPERM
+			}
+			return unix.Unlinkat(fd, name, flags)
+		}
+		_, pruned, w, cleanup := s.save(root, "new")
+		requireOutputOK(t, w)
+		got, err := os.ReadFile(path)
+		if !errors.Is(cleanup, unix.EPERM) || pruned.files != 0 || err != nil || string(got) != "unfinished" {
+			t.Errorf("older removals denied: cleanup=%v pruned=%+v unfinished=%q read=%v (update runner README and MCP runbook)", cleanup, pruned, got, err)
+		}
+	})
+
+	t.Run("one hour boundary", func(t *testing.T) {
+		root := outputRoot(t)
+		dir := outputLeaf(root)
+		requireOutputOK(t, os.Mkdir(dir, 0700))
+		sparseOutputFiles(t, dir, 268435456, now)
+		exact, younger := filepath.Join(dir, a), filepath.Join(dir, b)
+		hour := now.Add(-time.Hour)
+		seedOutputFile(t, exact, hour)
+		seedOutputFile(t, younger, hour.Add(time.Nanosecond))
+		s := hostVerifyOutput
+		s.now = func() time.Time { return now }
+		_, _, w, cleanup := s.save(root, "new")
+		requireOutputOK(t, w)
+		requireOutputOK(t, cleanup)
+		_, err := os.Stat(exact)
+		got, readErr := os.ReadFile(younger)
+		if !os.IsNotExist(err) || readErr != nil || string(got) != "keep" {
+			t.Errorf("one hour old: stat=%v, one ns younger: content=%q read=%v (update runner README and MCP runbook)", err, got, readErr)
+		}
+	})
 }

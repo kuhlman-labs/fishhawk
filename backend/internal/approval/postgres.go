@@ -42,8 +42,11 @@ func (r *postgresRepo) Submit(ctx context.Context, p SubmitParams) (*SubmitResul
 		return nil, fmt.Errorf("approval: StageID required")
 	}
 
-	if p.Observed == nil {
+	if p.Observed == nil && p.Admit == nil {
 		return submit(ctx, approvaldb.New(r.pool), p)
+	}
+	if p.Observed == nil {
+		return r.submitAdmitted(ctx, p)
 	}
 	var out *SubmitResult
 	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
@@ -86,6 +89,32 @@ func (r *postgresRepo) Submit(ctx context.Context, p SubmitParams) (*SubmitResul
 			out.Approval.PlanArtifactID = planID
 		}
 		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *postgresRepo) submitAdmitted(ctx context.Context, p SubmitParams) (*SubmitResult, error) {
+	var out *SubmitResult
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		q := approvaldb.New(tx)
+		existing, err := q.GetApprovalByApprover(ctx, approvaldb.GetApprovalByApproverParams{
+			StageID: p.StageID, ApproverSubject: p.ApproverSubject,
+		})
+		if err == nil {
+			out = &SubmitResult{Approval: rowToApproval(existing)}
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("approval: fetch existing: %w", err)
+		}
+		if err := p.Admit(ctx, tx); err != nil {
+			return err
+		}
+		out, err = submit(ctx, q, p)
+		return err
 	})
 	if err != nil {
 		return nil, err

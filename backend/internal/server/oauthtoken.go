@@ -109,6 +109,9 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request, 
 	verifier := r.PostForm.Get("code_verifier")
 	resource := r.PostForm.Get("resource")
 
+	consent, lookupErr := s.cfg.OAuthStore.LookupAuthorizationCode(r.Context(), code)
+	consentErr := s.consentStillAdmin(r, consent, lookupErr)
+
 	now := s.nowFunc()
 	grant, err := s.cfg.OAuthStore.RedeemAuthorizationCode(r.Context(), code, func(c *oauthstore.AuthorizationCode) error {
 		if c.ClientID != clientID {
@@ -123,11 +126,15 @@ func (s *Server) tokenAuthorizationCode(w http.ResponseWriter, r *http.Request, 
 		if resource != "" && !oauthas.ResourceMatches(c.Resource, resource) {
 			return &oauthas.Error{Code: oauthas.ErrCodeInvalidGrant, Description: "requested resource does not match the authorization code's audience"}
 		}
-		return nil
+		return consentErr
 	}, oauthstore.RedemptionRequest{
 		AccessTokenExpiry:  now.Add(s.oauthAS.accessTokenTTL),
 		RefreshTokenExpiry: now.Add(s.oauthAS.refreshTokenTTL),
 	})
+	if consentOutage(consentErr, err) {
+		s.writeConsentUnverifiable(w, r)
+		return
+	}
 	if err != nil {
 		// RFC 6749 §4.1.2 replay response: a SECOND presentation of an
 		// already-redeemed code revokes every token descended from it. The
@@ -164,6 +171,9 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request, clientID s
 	refreshToken := r.PostForm.Get("refresh_token")
 	resource := r.PostForm.Get("resource")
 
+	consent, lookupErr := s.cfg.OAuthStore.LookupConsentForRefreshToken(r.Context(), refreshToken)
+	consentErr := s.consentStillAdmin(r, consent, lookupErr)
+
 	now := s.nowFunc()
 	grant, err := s.cfg.OAuthStore.RotateRefreshToken(r.Context(), refreshToken, func(t *oauthstore.RefreshToken) error {
 		if t.ClientID != clientID {
@@ -172,11 +182,15 @@ func (s *Server) tokenRefresh(w http.ResponseWriter, r *http.Request, clientID s
 		if resource != "" && !oauthas.ResourceMatches(t.Audience, resource) {
 			return &oauthas.Error{Code: oauthas.ErrCodeInvalidGrant, Description: "requested resource does not match the refresh token's audience"}
 		}
-		return nil
+		return consentErr
 	}, oauthstore.RotationRequest{
 		AccessTokenExpiry:  now.Add(s.oauthAS.accessTokenTTL),
 		RefreshTokenExpiry: now.Add(s.oauthAS.refreshTokenTTL),
 	})
+	if consentOutage(consentErr, err) {
+		s.writeConsentUnverifiable(w, r)
+		return
+	}
 	if err != nil {
 		s.writeOAuthError(w, r, http.StatusBadRequest, oauthas.ErrCodeInvalidGrant,
 			"the refresh token is invalid, expired, revoked, or already used")

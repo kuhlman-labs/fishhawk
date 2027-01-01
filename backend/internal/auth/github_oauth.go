@@ -150,7 +150,7 @@ func (g GitHubOAuth) FetchSessionProfile(ctx context.Context, exchange OAuthExch
 	if err != nil {
 		return nil, err
 	}
-	exchange.observeProfile(profile, original, hops, g.urls.UserURL)
+	exchange.observeProfile(profile, original, hops, g.urls.UserURL, g.urls.OrgsURL)
 	return profile, nil
 }
 

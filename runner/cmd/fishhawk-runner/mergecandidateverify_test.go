@@ -360,9 +360,9 @@ func TestMergeCandidateEvidence_RedactsBeforeTheCut(t *testing.T) {
 // tree reports not_executed — never failed — and ships exactly once.
 func TestMergeCandidateVerify_NotExecutedArms(t *testing.T) {
 	original := saveVerifyOutput
-	saveVerifyOutput = func(_, _ string) (string, error, error) {
+	saveVerifyOutput = func(_, _ string) (string, verifyOutputPruned, error, error) {
 		t.Error("not_executed touched the verify output store")
-		return "", nil, nil
+		return "", verifyOutputPruned{}, nil, nil
 	}
 	t.Cleanup(func() { saveVerifyOutput = original })
 	dispatch, tipA, _, _ := mcvRepo(t)

@@ -563,9 +563,14 @@ func TestTokenLogin_MintDiagnostics(t *testing.T) {
 				{400, "validation_failed", "check the provider"},
 				{401, "token_verification_failed", "check the deployment"},
 				{403, "insufficient_permission", "check your permission"},
+				{403, "insufficient_role", "this login can't create a token on this server; ask a workspace admin"},
 				{403, "scope_not_allowed", "ask the operator"},
+				{503, "service_unavailable", "the server could not check"},
 				{503, "tokens_unconfigured", "ask the operator"},
 			} {
+				if mode == "dedicated" && tc.code == "insufficient_role" {
+					tc.remedy = "this login can't create an adr:ratify credential on this server; ask a workspace admin"
+				}
 				t.Run(tc.code, func(t *testing.T) {
 					check(t, tc.status, envelope(tc.code, ""), fmt.Sprintf("HTTP %d (%s): %s", tc.status, tc.code, tc.remedy), "issuance_failed")
 				})

@@ -41,6 +41,10 @@ const hostDispatchReasonEarlierStageFailed = "earlier_stage_failed"
 // succeeded. A failed plan stage answers earlier_stage_failed.
 const hostDispatchReasonPlanNotSucceeded = "plan_not_succeeded"
 
+// hostDispatchReasonImplementNotFinished is the `reason` detail on the 409
+// dispatch_not_admissible for a stage behind an unfinished implement stage.
+const hostDispatchReasonImplementNotFinished = "implement_not_finished"
+
 // hostDispatchReasonFanInVerifyPending is the `reason` detail on the
 // decomposed-parent fan-in verify hold's 409 dispatch_not_admissible (#4846):
 // a decomposed parent's initial acceptance hold or its first-round
@@ -191,6 +195,13 @@ type hostDispatchResponse struct {
 // Plan hold: on the same two arms and the same read, a stage sequenced after a
 // plan stage that has not succeeded returns 409 dispatch_not_admissible with
 // reason plan_not_succeeded (details plan_stage_id, plan_state).
+//
+// Implement hold (ADR-115 D1): on the same two arms and the same read, a stage
+// sequenced after an implement stage that is unfinished returns 409
+// dispatch_not_admissible with reason implement_not_finished (details
+// implement_stage_id, implement_state). It follows the fan-in verify hold, whose
+// remedy is the more exact one, and the CAS below refuses the same way when the
+// implement stage was reopened after the read.
 //
 // Campaign dispatch hold (E83.100 / #4234): with Config.CampaignRepo wired,
 // an IMPLEMENT stage in either admissible arm whose run (or nearest
@@ -370,7 +381,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// (concurrency.Store.Admit) runs as ONE transaction on ONE connection that
 	// never waits on another admission (a group try-lock miss answers queued).
 	// Full lock order: this admission mutex → the group advisory lock → the
-	// stage row (FOR UPDATE) → the run row (only on paths that already take
+	// run's stage order lock → the stage row (FOR UPDATE) → the run row (only on paths that already take
 	// stage-then-run; Admit itself never locks a run row).
 	//
 	// postUnlock hooks (#4811) run AFTER the fence below is released: this
@@ -664,6 +675,11 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if held := run.UnfinishedImplementAhead(runStages, stage); held != nil {
+		s.writeImplementNotFinished(w, r, stageID, held.ID, held.State)
+		return
+	}
+
 	// Superseded merge-candidate pass (#4811): an implement stage whose live
 	// verify-only pass was triggered for a head the run has since moved past
 	// is settled not_executed and refused, never spawned. Only the two
@@ -816,6 +832,11 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 			s.writeTerminalRunRefusal(w, r, runID, rte.State)
 			return
 		}
+		var inf run.ImplementNotFinishedError
+		if errors.As(err, &inf) {
+			s.writeImplementNotFinished(w, r, stageID, inf.ImplementStageID, inf.ImplementState)
+			return
+		}
 		// A concurrent writer changed the state under us. Re-load and honour the
 		// same contract as the early dispatched arm, including routing
 		// confirmation. A different non-admissible state yields 409.
@@ -894,6 +915,13 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		CapacityWarning: capWarning,
 		StageExecution:  updated.Attempt(),
 	})
+}
+
+func (s *Server) writeImplementNotFinished(w http.ResponseWriter, r *http.Request, stageID, implementID uuid.UUID, state run.StageState) {
+	s.writeError(w, r, http.StatusConflict, "dispatch_not_admissible",
+		"stage is held until the implement stage before it has finished; it keeps its place in the run; the host dispatcher starts it after that, or dispatch it again then",
+		map[string]any{"stage_id": stageID.String(), "reason": hostDispatchReasonImplementNotFinished,
+			"implement_stage_id": implementID.String(), "implement_state": string(state)})
 }
 
 // writeHostDispatch can resolve local routing and emit reconciliation

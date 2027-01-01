@@ -395,10 +395,17 @@ func (s *Server) listAttention(w http.ResponseWriter, r *http.Request, list atte
 	if resp.Degraded == nil {
 		resp.Degraded = []attentionDegraded{}
 	}
+	// After the cut, so that an item nobody sees costs no lookup, and with the
+	// captain requests first: a person copies their commands.
+	viewer := s.newRunLineageViewer(ctx)
 	if list != nil && captainRequestRefusedActor(IdentityFrom(ctx).Subject) == "" {
-		if !s.appendAttentionInbox(w, r, filter, list, limit, &resp) {
+		if !s.appendAttentionInbox(w, r, filter, list, limit, &resp, viewer) {
 			return
 		}
+	}
+	viewer.projectAttentionPoints(resp.Items)
+	for i := range resp.Items {
+		viewer.projectAttention(&resp.Items[i])
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }

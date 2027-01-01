@@ -678,16 +678,12 @@ type Config struct {
 	// "/access-denied"; validated by isSafeRelativeRedirect.
 	AuthAccessDeniedRedirect string
 
-	// AccountRoles resolves a cookie-session caller's role within its
-	// tenant workspace account (ADR-057 / E44.5, #1829). The account-
-	// ownership middleware's write tiers consult it to bound a resolved
-	// OAuth cookie: an admin role clears the destructive/admin tier, a
-	// member (or NULL/unknown role) clears only the operator-decision tier.
-	// Nil is the untenanted-allow posture — a deployment without a database
-	// wires no reader, so the role check is skipped and only the ownership
-	// check applies. Wired from account.NewStore(accountdb.New(pool)) in
-	// serve.go; bearer/mcp identities never reach it (role-bounding is
-	// cookie-only).
+	// AccountRoles resolves a browser session's workspace role for writes
+	// and repository visibility (ADR-057). Only an explicit admin result
+	// clears admin writes or bypasses a configured mirror. A database-free
+	// server normally resolves no browser sessions. If a custom server does
+	// resolve one without AccountRoles, it has member access only. Bearer
+	// and MCP identities do not use this reader.
 	AccountRoles AccountRoles
 
 	// RepoVisibility is the per-identity forge repo-permission mirror behind

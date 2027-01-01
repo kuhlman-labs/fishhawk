@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 )
 
@@ -69,7 +71,7 @@ func readAttentionInbox(parent context.Context, filter *repoFilter, list attenti
 	return out.page, out.err
 }
 
-func (s *Server) appendAttentionInbox(w http.ResponseWriter, r *http.Request, filter *repoFilter, list attentionListFunc, limit int, resp *attentionResponse) bool {
+func (s *Server) appendAttentionInbox(w http.ResponseWriter, r *http.Request, filter *repoFilter, list attentionListFunc, limit int, resp *attentionResponse, viewer *runLineageViewer) bool {
 	ctx := r.Context()
 	page, err := readAttentionInbox(ctx, filter, list)
 	if ctx.Err() != nil {
@@ -98,8 +100,19 @@ func (s *Server) appendAttentionInbox(w http.ResponseWriter, r *http.Request, fi
 		ClosedEscalationCount:        &page.ClosedEscalationCount,
 		EscalationCompletenessNotice: escalationCompletenessNotice,
 	}
-	for _, l := range page.Items[:min(slots, len(page.Items))] {
-		resp.Items = append(resp.Items, s.attentionInboxItem(IdentityFrom(ctx), l, page.AsOf))
+	shown := page.Items[:min(slots, len(page.Items))]
+	// Every command before any other text: what it looks up is remembered, so
+	// the other texts of the response can't use up its lookups. Then what the
+	// reviewers wrote in the parked items.
+	for _, l := range shown {
+		if l.Request != nil {
+			viewer.projectRunIDs(l.Request.Raised.Command, uuid.Nil)
+		}
+	}
+	viewer.projectAttentionPoints(resp.Items)
+	id := IdentityFrom(ctx)
+	for _, l := range shown {
+		resp.Items = append(resp.Items, s.attentionInboxItem(id, viewer.projectCaptainRequest(l, captainRequestSession(id)), page.AsOf))
 	}
 	return true
 }

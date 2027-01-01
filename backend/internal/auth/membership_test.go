@@ -2,87 +2,154 @@ package auth_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
-	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 )
 
-// The Amendment A2 admission matrix is driven against a REAL migrated
-// database (the account_members rows are the authoritative source)
-// with a FAKE forge lister (the auto-join bootstrap's only live read)
-// — never a pre-seeded shortcut around the resolver.
-
-type fakeOrgLister struct {
-	keys  []string
-	err   error
-	calls int
-}
-
-func (f *fakeOrgLister) ListUserOrgKeys(context.Context, string) ([]string, error) {
-	f.calls++
-	if f.err != nil {
-		return nil, f.err
+// Exercise the same paired token, profile and membership clients as the
+// callback. Even the residency authorities dial only this private server.
+type membershipForge struct {
+	keys      []string
+	err       error
+	calls     atomic.Int32
+	redirects atomic.Int32
+	host      string
+	option    auth.OAuthOption
+	lister    auth.ForgeMembershipLister
+	client    interface {
+		ExchangeForSession(context.Context, string) (auth.OAuthExchange, error)
+		FetchSessionProfile(context.Context, auth.OAuthExchange) (*auth.GitHubProfile, error)
 	}
-	return f.keys, nil
 }
 
-func newMembershipPool(t *testing.T) *pgxpool.Pool {
+func newMembershipForge(t *testing.T, provider, mode string) *membershipForge {
 	t.Helper()
-	url := pgtest.NewURL(t)
-	if err := postgres.MigrateUp(url); err != nil {
-		t.Fatalf("MigrateUp: %v", err)
+	f := &membershipForge{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"access_token":%q}`, r.FormValue("code"))
+	})
+	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
+		login := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		fmt.Fprintf(w, `{"id":42,"login":%q,"username":%q}`, login, login)
+	})
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+		f.redirects.Add(1)
+		http.Redirect(w, r, "/user", http.StatusTemporaryRedirect)
+	})
+	list := func(w http.ResponseWriter, r *http.Request) {
+		f.calls.Add(1)
+		if mode == "list-redirect" && r.URL.Path != "/final" {
+			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
+			return
+		}
+		if f.err != nil {
+			http.Error(w, f.err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		rows := make([]map[string]string, 0, len(f.keys))
+		for _, key := range f.keys {
+			rows = append(rows, map[string]string{"login": key, "full_path": key})
+		}
+		if err := json.NewEncoder(w).Encode(rows); err != nil {
+			t.Error(err)
+		}
 	}
-	pool, err := pgxpool.New(context.Background(), url)
+	mux.HandleFunc("/orgs", list)
+	mux.HandleFunc("/api/v4/groups", list)
+	mux.HandleFunc("/final", list)
+	start := httptest.NewTLSServer
+	if mode == "unsupported" {
+		start = httptest.NewServer
+	}
+	srv := start(mux)
+	t.Cleanup(srv.Close)
+	f.host = srv.Listener.Addr().String()
+	issuer, api := srv.URL, srv.URL
+	transport := srv.Client().Transport.(*http.Transport).Clone()
+	t.Cleanup(transport.CloseIdleConnections)
+	if mode == "residency" {
+		issuer, api = "https://acme.ghe.com", "https://api.acme.ghe.com"
+		transport.TLSClientConfig.ServerName = "example.com"
+		transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, f.host)
+		}
+	}
+	f.option = auth.WithOAuthTransport(transport)
+	user := api + "/user"
+	if mode == "uncertain" {
+		user = api + "/redirect"
+	}
+	f.configure(provider, issuer, api, user)
+	return f
+}
+
+func (f *membershipForge) configure(provider, issuer, api, user string) {
+	if provider == "github" {
+		gh := auth.NewGitHubOAuth("id", "secret", "cb", auth.OAuthURLs{
+			AuthorizeURL: issuer + "/authorize", TokenURL: issuer + "/token", UserURL: user, OrgsURL: api + "/orgs",
+		}, f.option)
+		f.client, f.lister = gh, gh
+	} else {
+		f.client = auth.NewGitLabOAuth(issuer, "id", "secret", "cb", auth.GitLabOAuthURLs{
+			TokenURL: issuer + "/token", UserURL: user,
+		}, f.option)
+		f.lister = auth.NewGitLabMembershipLister(api, f.option)
+	}
+}
+
+func (f *membershipForge) profile(t *testing.T, login string) auth.GitHubProfile {
+	t.Helper()
+	exchange, err := f.client.ExchangeForSession(t.Context(), login)
 	if err != nil {
-		t.Fatalf("pool: %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(pool.Close)
-	return pool
+	p, err := f.client.FetchSessionProfile(t.Context(), exchange)
+	if err != nil || p.Login != login || p.ID != 42 {
+		t.Fatalf("profile = %+v, err = %v", p, err)
+	}
+	return *p
 }
 
-func newMembershipFixture(t *testing.T) (*pgxpool.Pool, *fakeOrgLister, auth.MembershipResolver) {
-	t.Helper()
-	pool := newMembershipPool(t)
-	lister := &fakeOrgLister{}
-	resolver := auth.NewMembershipResolver(
-		auth.NewAccountMembershipStore(accountdb.New(pool)),
-		map[string]auth.ForgeMembershipLister{"github": lister})
-	return pool, lister, resolver
+func newMembershipFixture(t *testing.T) (*pgxpool.Pool, *membershipForge, auth.MembershipResolver) {
+	return membershipFixture(t, "github")
 }
 
-// newEMUFixture is newMembershipFixture under EMU posture: the
-// deployment's OAuth host is a data-resident <slug>.ghe.com endpoint,
-// so an underscore-bearing login yields an enterprise short code.
-func newEMUFixture(t *testing.T) (*pgxpool.Pool, *fakeOrgLister, auth.MembershipResolver) {
-	t.Helper()
-	pool := newMembershipPool(t)
-	lister := &fakeOrgLister{}
-	resolver := auth.NewMembershipResolver(
-		auth.NewAccountMembershipStore(accountdb.New(pool)),
-		map[string]auth.ForgeMembershipLister{"github": lister},
-		auth.WithEMUOAuthHost("https://acme.ghe.com/login/oauth/authorize"))
-	return pool, lister, resolver
+func newEMUFixture(t *testing.T) (*pgxpool.Pool, *membershipForge, auth.MembershipResolver) {
+	return membershipFixture(t, "github", auth.WithEMUOAuthHost("https://acme.ghe.com/login/oauth/authorize"))
 }
 
-// newGitLabFixture registers a gitlab group lister alongside github.
-func newGitLabFixture(t *testing.T) (*pgxpool.Pool, *fakeOrgLister, auth.MembershipResolver) {
+func newGitLabFixture(t *testing.T) (*pgxpool.Pool, *membershipForge, auth.MembershipResolver) {
+	return membershipFixture(t, "gitlab")
+}
+
+func membershipFixture(t *testing.T, provider string, opts ...auth.ResolverOption) (*pgxpool.Pool, *membershipForge, auth.MembershipResolver) {
 	t.Helper()
-	pool := newMembershipPool(t)
-	lister := &fakeOrgLister{}
-	resolver := auth.NewMembershipResolver(
-		auth.NewAccountMembershipStore(accountdb.New(pool)),
-		map[string]auth.ForgeMembershipLister{"gitlab": lister})
-	return pool, lister, resolver
+	pool := pgtest.NewPool(t)
+	f := newMembershipForge(t, provider, "direct")
+	return pool, f, auth.NewMembershipResolver(auth.NewAccountMembershipStore(accountdb.New(pool)),
+		map[string]auth.ForgeMembershipLister{provider: f.lister}, opts...)
 }
 
 // seedGitHubAccount inserts a github account with the given
@@ -122,10 +189,9 @@ func seedMemberFor(t *testing.T, pool *pgxpool.Pool, provider string, accountID 
 	}
 }
 
-func resolve(t *testing.T, r auth.MembershipResolver, provider string) ([]uuid.UUID, error) {
+func resolve(t *testing.T, r auth.MembershipResolver, f *membershipForge) ([]uuid.UUID, error) {
 	t.Helper()
-	return r.ResolveAccounts(context.Background(), provider, "gho_tok",
-		auth.GitHubProfile{ID: 42, Login: "octocat"})
+	return r.ResolveAccounts(t.Context(), "github", "octocat", f.profile(t, "octocat"))
 }
 
 // (a) An invited row admits with the forge lister ERRORING — the
@@ -137,7 +203,7 @@ func TestMembership_InvitedRowAdmits_ForgeErroring(t *testing.T) {
 	seedMember(t, pool, accountID, "octocat", auth.MemberOriginInvited)
 	lister.err = errors.New("github is down")
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -157,15 +223,15 @@ func TestMembership_InvitedRowAdmits_ForgeNeverCalled(t *testing.T) {
 	seedMember(t, pool, accountID, "octocat", auth.MemberOriginInvited)
 	lister.keys = []string{"acme-corp"} // a healthy forge would return this
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
 	if len(got) != 1 || got[0] != accountID {
 		t.Errorf("admitted = %v, want [%s]", got, accountID)
 	}
-	if lister.calls != 0 {
-		t.Errorf("forge lister called %d times on the invited-admit path, want 0", lister.calls)
+	if lister.calls.Load() != 0 {
+		t.Errorf("forge lister called %d times on the invited-admit path, want 0", lister.calls.Load())
 	}
 }
 
@@ -178,7 +244,7 @@ func TestMembership_AutoJoinBootstrap_MintsAuditedRow(t *testing.T) {
 	accountID := seedGitHubAccount(t, pool, "acme-corp", "organization", &role)
 	lister.keys = []string{"acme-corp", "unrelated-org"}
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -215,7 +281,7 @@ func TestMembership_AutoJoinReverify_PredicateFailed_Denies(t *testing.T) {
 		seedMember(t, pool, accountID, "octocat", auth.MemberOriginAutoJoin)
 		lister.keys = []string{"acme-corp"} // still a live org member
 
-		got, err := resolve(t, r, "github")
+		got, err := resolve(t, r, lister)
 		if err != nil {
 			t.Fatalf("ResolveAccounts: %v", err)
 		}
@@ -231,7 +297,7 @@ func TestMembership_AutoJoinReverify_PredicateFailed_Denies(t *testing.T) {
 		seedMember(t, pool, accountID, "octocat", auth.MemberOriginAutoJoin)
 		lister.keys = nil // live list no longer contains acme-corp
 
-		got, err := resolve(t, r, "github")
+		got, err := resolve(t, r, lister)
 		if err != nil {
 			t.Fatalf("ResolveAccounts: %v", err)
 		}
@@ -251,7 +317,7 @@ func TestMembership_AutoJoinReverify_PredicateHolds_Admits(t *testing.T) {
 	seedMember(t, pool, accountID, "octocat", auth.MemberOriginAutoJoin)
 	lister.keys = []string{"acme-corp"}
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -268,7 +334,7 @@ func TestMembership_NoRowNoPolicy_Denies(t *testing.T) {
 	seedGitHubAccount(t, pool, "acme-corp", "organization", nil)
 	lister.keys = []string{"acme-corp"} // org member, but the account has no auto-join policy
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -285,7 +351,7 @@ func TestMembership_ForgeError_NoInvitedRow_FailsClosed(t *testing.T) {
 	seedGitHubAccount(t, pool, "acme-corp", "organization", &role)
 	lister.err = errors.New("github is down")
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err == nil {
 		t.Fatalf("ResolveAccounts = %v, want fail-closed error", got)
 	}
@@ -338,8 +404,8 @@ func TestMembership_UnregisteredProvider_Denies(t *testing.T) {
 	if len(got) != 0 {
 		t.Errorf("admitted = %v, want deny (no gitlab lister registered)", got)
 	}
-	if lister.calls != 0 {
-		t.Errorf("forge lister called %d times for an unregistered provider, want 0", lister.calls)
+	if lister.calls.Load() != 0 {
+		t.Errorf("forge lister called %d times for an unregistered provider, want 0", lister.calls.Load())
 	}
 }
 
@@ -354,10 +420,10 @@ func TestMembership_KeyGranularityPairing_NoCrossGranularityAdmission(t *testing
 		seedGitHubAccount(t, pool, "acme", "enterprise", &role)
 		lister.keys = []string{"acme"} // org membership only
 
-		got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
+		got, err := r.ResolveAccounts(context.Background(), "github", "octocat",
 			// A login with no underscore derives NO enterprise key, so
 			// the only candidate pair is ("acme", organization).
-			auth.GitHubProfile{ID: 42, Login: "octocat"})
+			lister.profile(t, "octocat"))
 		if err != nil {
 			t.Fatalf("ResolveAccounts: %v", err)
 		}
@@ -373,8 +439,8 @@ func TestMembership_KeyGranularityPairing_NoCrossGranularityAdmission(t *testing
 		seedGitHubAccount(t, pool, "acme", "organization", &role)
 		lister.keys = nil // NOT an org member of acme
 
-		got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-			auth.GitHubProfile{ID: 42, Login: "alice_acme"})
+		got, err := r.ResolveAccounts(context.Background(), "github", "alice_acme",
+			lister.profile(t, "alice_acme"))
 		if err != nil {
 			t.Fatalf("ResolveAccounts: %v", err)
 		}
@@ -392,8 +458,8 @@ func TestMembership_KeyGranularityPairing_NoCrossGranularityAdmission(t *testing
 		seedMember(t, pool, accountID, "octocat", auth.MemberOriginAutoJoin)
 		lister.keys = []string{"acme"} // org membership only
 
-		got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-			auth.GitHubProfile{ID: 42, Login: "octocat"})
+		got, err := r.ResolveAccounts(context.Background(), "github", "octocat",
+			lister.profile(t, "octocat"))
 		if err != nil {
 			t.Fatalf("ResolveAccounts: %v", err)
 		}
@@ -423,8 +489,8 @@ func TestMembership_TwoPairMixedGranularity_NoCrossAdmission(t *testing.T) {
 	crossEnt := seedGitHubAccount(t, pool, "beta", "enterprise", &role)
 	lister.keys = []string{"beta"} // org membership of beta only
 
-	got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-		auth.GitHubProfile{ID: 42, Login: "alice_acme"})
+	got, err := r.ResolveAccounts(context.Background(), "github", "alice_acme",
+		lister.profile(t, "alice_acme"))
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -445,8 +511,8 @@ func TestMembership_EMUEnterpriseAutoJoin_Admits(t *testing.T) {
 	accountID := seedGitHubAccount(t, pool, "acme", "enterprise", &role)
 	lister.keys = nil // no org membership at all
 
-	got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-		auth.GitHubProfile{ID: 42, Login: "alice_acme"})
+	got, err := r.ResolveAccounts(context.Background(), "github", "alice_acme",
+		lister.profile(t, "alice_acme"))
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -476,8 +542,8 @@ func TestMembership_GitHubDotComPosture_UnderscoreLogin_DerivesNoEnterpriseKey(t
 	seedGitHubAccount(t, pool, "acme", "enterprise", &role)
 	lister.keys = nil
 
-	got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-		auth.GitHubProfile{ID: 42, Login: "alice_acme"})
+	got, err := r.ResolveAccounts(context.Background(), "github", "alice_acme",
+		lister.profile(t, "alice_acme"))
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -495,8 +561,8 @@ func TestMembership_EMUPosture_NoUnderscoreLogin_OrgAutoJoinUnaffected(t *testin
 	orgID := seedGitHubAccount(t, pool, "acme-corp", "organization", &role)
 	lister.keys = []string{"acme-corp"}
 
-	got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-		auth.GitHubProfile{ID: 42, Login: "octocat"})
+	got, err := r.ResolveAccounts(context.Background(), "github", "octocat",
+		lister.profile(t, "octocat"))
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -514,8 +580,8 @@ func TestMembership_EMUPosture_NoMatchingEnterpriseAccount_Denies(t *testing.T) 
 	seedGitHubAccount(t, pool, "other-ent", "enterprise", &role)
 	lister.keys = nil
 
-	got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-		auth.GitHubProfile{ID: 42, Login: "alice_acme"})
+	got, err := r.ResolveAccounts(context.Background(), "github", "alice_acme",
+		lister.profile(t, "alice_acme"))
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -533,8 +599,8 @@ func TestMembership_EMUReverify_ShortCodeChanged_Denies(t *testing.T) {
 	seedMember(t, pool, accountID, "alice_other", auth.MemberOriginAutoJoin)
 	lister.keys = nil
 
-	got, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-		auth.GitHubProfile{ID: 42, Login: "alice_other"})
+	got, err := r.ResolveAccounts(context.Background(), "github", "alice_other",
+		lister.profile(t, "alice_other"))
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -552,8 +618,8 @@ func TestMembership_GitLabGroupAutoJoin_Admits(t *testing.T) {
 	accountID := seedProviderAccount(t, pool, "gitlab", "acme/platform", "group", &role)
 	lister.keys = []string{"acme/platform", "unrelated/group"}
 
-	got, err := r.ResolveAccounts(context.Background(), "gitlab", "gl-tok",
-		auth.GitHubProfile{ID: 7, Login: "gl-user"})
+	got, err := r.ResolveAccounts(context.Background(), "gitlab", "gl-user",
+		lister.profile(t, "gl-user"))
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -578,8 +644,8 @@ func TestMembership_GitLabListerError_NoInvitedRow_FailsClosed(t *testing.T) {
 	accountID := seedProviderAccount(t, pool, "gitlab", "acme/platform", "group", &role)
 	lister.err = errors.New("gitlab is down")
 
-	got, err := r.ResolveAccounts(context.Background(), "gitlab", "gl-tok",
-		auth.GitHubProfile{ID: 7, Login: "gl-user"})
+	got, err := r.ResolveAccounts(context.Background(), "gitlab", "gl-user",
+		lister.profile(t, "gl-user"))
 	if err == nil {
 		t.Fatalf("ResolveAccounts = %v, want fail-closed error", got)
 	}
@@ -594,16 +660,16 @@ func TestMembership_GitLabInvitedRow_ListerNeverCalled(t *testing.T) {
 	seedMemberFor(t, pool, "gitlab", accountID, "gl-user", auth.MemberOriginInvited)
 	lister.keys = []string{"acme/platform"}
 
-	got, err := r.ResolveAccounts(context.Background(), "gitlab", "gl-tok",
-		auth.GitHubProfile{ID: 7, Login: "gl-user"})
+	got, err := r.ResolveAccounts(context.Background(), "gitlab", "gl-user",
+		lister.profile(t, "gl-user"))
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
 	if len(got) != 1 || got[0] != accountID {
 		t.Fatalf("admitted = %v, want [%s]", got, accountID)
 	}
-	if lister.calls != 0 {
-		t.Errorf("gitlab lister called %d times on the invited-admit path, want 0", lister.calls)
+	if lister.calls.Load() != 0 {
+		t.Errorf("gitlab lister called %d times on the invited-admit path, want 0", lister.calls.Load())
 	}
 }
 
@@ -626,8 +692,8 @@ func TestMembership_InvitedRow_UnregisteredProviderLister_StillAdmits(t *testing
 	if len(got) != 1 || got[0] != accountID {
 		t.Fatalf("admitted = %v, want [%s] (invited grants are forge-independent)", got, accountID)
 	}
-	if ghLister.calls != 0 {
-		t.Errorf("github lister called %d times resolving a gitlab login, want 0", ghLister.calls)
+	if ghLister.calls.Load() != 0 {
+		t.Errorf("github lister called %d times resolving a gitlab login, want 0", ghLister.calls.Load())
 	}
 }
 
@@ -651,45 +717,64 @@ func TestMembership_UnregisteredProviderLister_NoInvitedRow_Denies(t *testing.T)
 // A failed grant mint aborts the admission: the minted row IS the
 // audit record, so if it can't be written the admission doesn't happen.
 func TestMembership_MintGrantError_FailsClosed(t *testing.T) {
-	lister := &fakeOrgLister{keys: []string{"acme-corp"}}
+	lister := newMembershipForge(t, "github", "direct")
+	lister.keys = []string{"acme-corp"}
 	role := "member"
 	accountID := uuid.New()
 	store := &fakeMembershipStore{
-		policies: []auth.AutoJoinAccount{{
-			AccountID: accountID, AccountKey: "acme-corp",
-			Granularity: "organization", AutoJoinRole: role,
+		policies: []accountdb.LockGrantAccountRow{{
+			ID: accountID, AccountKey: "acme-corp",
+			Granularity: "organization", AutoJoinRole: &role,
 		}},
-		upsertErr: errors.New("write failed"),
+		mintErr: errors.New("write failed"),
 	}
 	r := auth.NewMembershipResolver(store,
-		map[string]auth.ForgeMembershipLister{"github": lister})
+		map[string]auth.ForgeMembershipLister{"github": lister.lister})
 
-	got, err := resolve(t, r, "github")
-	if err == nil {
-		t.Fatalf("ResolveAccounts = %v, want fail-closed error on mint failure", got)
+	got, err := resolve(t, r, lister)
+	if !errors.Is(err, store.mintErr) || len(got) != 0 || store.mints != 1 || lister.calls.Load() != 1 {
+		t.Fatalf("ResolveAccounts = %v, err=%v, want fail-closed error on mint failure", got, err)
 	}
 }
 
-// fakeMembershipStore drives the store-error branches the real SQL
-// cannot be made to fail on demand.
+// The fake preserves the pair intersection and accepts the resolver's
+// binding verbatim, isolating the resolver from the SQL writer's own fence.
 type fakeMembershipStore struct {
-	grants    []auth.MemberGrant
-	policies  []auth.AutoJoinAccount
-	upsertErr error
-	gotPairs  []auth.MembershipKey
+	grants   []accountdb.GrantInventoryRow
+	policies []accountdb.LockGrantAccountRow
+	mintErr  error
+	gotPairs []auth.MembershipKey
+	mints    int
 }
 
-func (f *fakeMembershipStore) ListMemberGrants(context.Context, string, string) ([]auth.MemberGrant, error) {
+func (f *fakeMembershipStore) ListGrantConflicts(context.Context, accountdb.ListGrantConflictsParams) ([]accountdb.GrantInventoryRow, error) {
 	return f.grants, nil
 }
 
-func (f *fakeMembershipStore) ListAutoJoinAccounts(_ context.Context, _ string, pairs []auth.MembershipKey) ([]auth.AutoJoinAccount, error) {
+func (f *fakeMembershipStore) ListAutoJoinAccounts(_ context.Context, _ string, pairs []auth.MembershipKey) ([]accountdb.LockGrantAccountRow, error) {
 	f.gotPairs = pairs
-	return f.policies, nil
+	var matches []accountdb.LockGrantAccountRow
+	for _, p := range f.policies {
+		if slices.Contains(pairs, auth.MembershipKey{Key: p.AccountKey, Granularity: p.Granularity}) {
+			matches = append(matches, p)
+		}
+	}
+	return matches, nil
 }
 
-func (f *fakeMembershipStore) UpsertAutoJoinGrant(context.Context, uuid.UUID, uuid.UUID, string, string, string) error {
-	return f.upsertErr
+func (f *fakeMembershipStore) MintAutoJoinGrant(_ context.Context, p accountdb.LockGrantAccountRow, claim accountdb.ListGrantConflictsParams) (*accountdb.GrantInventoryRow, error) {
+	f.mints++
+	if f.mintErr != nil {
+		return nil, f.mintErr
+	}
+	m := accountdb.MemberGrant{ID: uuid.New(), AccountID: p.ID, Provider: claim.Provider, MemberRef: &claim.MemberRef,
+		Role: p.AutoJoinRole, Origin: auth.MemberOriginAutoJoin, GrantRevision: 1}
+	if claim.ForgeHost != nil {
+		m.ForgeHost, m.ForgeUserID = claim.ForgeHost, claim.ForgeUserID
+	}
+	g := accountdb.GrantInventoryRow{MemberGrant: m, AccountKey: p.AccountKey, Granularity: p.Granularity, AutoJoinRole: p.AutoJoinRole}
+	f.grants = append(f.grants, g)
+	return &g, nil
 }
 
 // The resolver hands the store PAIRS, each key bound to the
@@ -697,13 +782,14 @@ func (f *fakeMembershipStore) UpsertAutoJoinGrant(context.Context, uuid.UUID, uu
 // (1) (the SQL half is asserted by the DB-backed denial tests above).
 func TestMembership_DerivedPairsStayGranularityBound(t *testing.T) {
 	store := &fakeMembershipStore{}
-	lister := &fakeOrgLister{keys: []string{"acme-corp"}}
+	lister := newMembershipForge(t, "github", "direct")
+	lister.keys = []string{"acme-corp", "acme-corp"}
 	r := auth.NewMembershipResolver(store,
-		map[string]auth.ForgeMembershipLister{"github": lister},
+		map[string]auth.ForgeMembershipLister{"github": lister.lister},
 		auth.WithEMUOAuthHost("https://acme.ghe.com/login/oauth/authorize"))
 
-	if _, err := r.ResolveAccounts(context.Background(), "github", "gho_tok",
-		auth.GitHubProfile{ID: 42, Login: "alice_acme"}); err != nil {
+	if _, err := r.ResolveAccounts(context.Background(), "github", "alice_acme",
+		lister.profile(t, "alice_acme")); err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
 	want := []auth.MembershipKey{
@@ -730,11 +816,11 @@ func TestMembership_MultiAccount_DeterministicOrder(t *testing.T) {
 	seedMember(t, pool, b, "octocat", auth.MemberOriginInvited)
 	lister.keys = nil
 
-	first, err := resolve(t, r, "github")
+	first, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
-	second, err := resolve(t, r, "github")
+	second, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -772,7 +858,7 @@ func TestMembership_MultiAccount_DeterministicOrder(t *testing.T) {
 // test that admitted only the user account would still pass under that
 // broken short circuit; asserting the org account too catches it. Each
 // account mints exactly one origin='auto_join' row and a second resolve
-// leaves both at 1 — the shared-haveGrant no-remint guarantee across the
+// leaves both at 1 — the shared occupancy no-remint guarantee across the
 // two evalAutoJoin calls and across resolves. Admission does NOT turn on
 // the lister call itself; that no-call independence is what M2/M3 prove,
 // so M1 asserts no zero call-count.
@@ -784,7 +870,7 @@ func TestMembership_UserGranularityAutoJoin_Admits(t *testing.T) {
 	lister.keys = []string{"acme-corp"} // healthy forge: octocat is an org member
 
 	for i := 1; i <= 2; i++ {
-		got, err := resolve(t, r, "github")
+		got, err := resolve(t, r, lister)
 		if err != nil {
 			t.Fatalf("ResolveAccounts (resolve #%d): %v", i, err)
 		}
@@ -819,29 +905,30 @@ func TestMembership_UserGranularityAutoJoin_Admits(t *testing.T) {
 
 // M2 [real pgtest]: the SAME admission with the provider ABSENT from the
 // lister map — no forge call is possible, and the user-granularity
-// account still admits. The fake lister (registered under a DIFFERENT
+// account still admits. The lister (registered under a DIFFERENT
 // provider) records ZERO calls, the executable no-call evidence for
 // `user-granularity-admission-does-not-depend-on-the-listing-call`.
 func TestMembership_UserGranularity_UnregisteredLister_StillAdmits(t *testing.T) {
-	pool := newMembershipPool(t)
-	// A fake lister registered under 'gitlab' only; resolving 'github'
+	pool := pgtest.NewPool(t)
+	// A lister registered under 'gitlab' only; resolving 'github'
 	// finds no lister, so no forge call is even reachable for github.
-	lister := &fakeOrgLister{keys: []string{"some-org"}}
+	lister := newMembershipForge(t, "github", "direct")
+	lister.keys = []string{"some-org"}
 	r := auth.NewMembershipResolver(
 		auth.NewAccountMembershipStore(accountdb.New(pool)),
-		map[string]auth.ForgeMembershipLister{"gitlab": lister})
+		map[string]auth.ForgeMembershipLister{"gitlab": lister.lister})
 	role := "member"
 	accountID := seedGitHubAccount(t, pool, "octocat", "user", &role)
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
 	if len(got) != 1 || got[0] != accountID {
 		t.Fatalf("admitted = %v, want [%s] (a user-granularity account admits with no forge configured)", got, accountID)
 	}
-	if lister.calls != 0 {
-		t.Errorf("forge lister called %d times admitting a user-granularity account with the provider unregistered, want 0", lister.calls)
+	if lister.calls.Load() != 0 {
+		t.Errorf("forge lister called %d times admitting a user-granularity account with the provider unregistered, want 0", lister.calls.Load())
 	}
 	assertMemberRowCount(t, pool, accountID, 1)
 }
@@ -856,7 +943,7 @@ func TestMembership_UserGranularity_ListerError_StillAdmits(t *testing.T) {
 	accountID := seedGitHubAccount(t, pool, "octocat", "user", &role)
 	lister.err = errors.New("github is down")
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v — a forge error must not deny a user-granularity account", err)
 	}
@@ -876,7 +963,7 @@ func TestMembership_ForgeError_NoUserGranularityAccount_FailsClosed(t *testing.T
 	seedGitHubAccount(t, pool, "acme-corp", "organization", &role)
 	lister.err = errors.New("github is down")
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err == nil {
 		t.Fatalf("ResolveAccounts = %v, want fail-closed error (no user-granularity account admits)", got)
 	}
@@ -893,7 +980,7 @@ func TestMembership_UserGranularity_LoginMismatch_Denies(t *testing.T) {
 	seedGitHubAccount(t, pool, "someone-else", "user", &role)
 	lister.keys = nil
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -914,7 +1001,7 @@ func TestMembership_UserGranularityPairing_NoCrossGranularityAdmission(t *testin
 		seedGitHubAccount(t, pool, "octocat", "organization", &role)
 		lister.keys = nil // NOT an org member of 'octocat'
 
-		got, err := resolve(t, r, "github")
+		got, err := resolve(t, r, lister)
 		if err != nil {
 			t.Fatalf("ResolveAccounts: %v", err)
 		}
@@ -931,7 +1018,7 @@ func TestMembership_UserGranularityPairing_NoCrossGranularityAdmission(t *testin
 		seedGitHubAccount(t, pool, "acme-corp", "user", &role)
 		lister.keys = []string{"acme-corp"} // an org membership of the same name
 
-		got, err := resolve(t, r, "github")
+		got, err := resolve(t, r, lister)
 		if err != nil {
 			t.Fatalf("ResolveAccounts: %v", err)
 		}
@@ -952,7 +1039,7 @@ func TestMembership_UserGranularityReverify_KeyChanged_Denies(t *testing.T) {
 	seedMember(t, pool, accountID, "octocat", auth.MemberOriginAutoJoin)
 	lister.keys = nil
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -963,42 +1050,33 @@ func TestMembership_UserGranularityReverify_KeyChanged_Denies(t *testing.T) {
 }
 
 // M8 [fake store]: a mint failure on the user path fails CLOSED. The fake
-// store's upsertErr is the only way to force the write to fail on demand;
-// the minted row IS the audit record, so a failed write must abort the
+// store returns a write failure before the list can run. The minted
+// row IS the audit record, so a failed write must abort the
 // admission. (M9 covers the no-duplicate-row property, which is only
 // observable against the REAL store.)
 func TestMembership_UserGranularity_MintGrantError_FailsClosed(t *testing.T) {
-	lister := &fakeOrgLister{keys: []string{"some-org"}}
+	lister := newMembershipForge(t, "github", "direct")
+	lister.keys = []string{"some-org"}
 	role := "member"
 	accountID := uuid.New()
 	store := &fakeMembershipStore{
-		policies: []auth.AutoJoinAccount{{
-			AccountID: accountID, AccountKey: "octocat",
-			Granularity: "user", AutoJoinRole: role,
+		policies: []accountdb.LockGrantAccountRow{{
+			ID: accountID, AccountKey: "octocat",
+			Granularity: "user", AutoJoinRole: &role,
 		}},
-		upsertErr: errors.New("write failed"),
+		mintErr: errors.New("write failed"),
 	}
 	r := auth.NewMembershipResolver(store,
-		map[string]auth.ForgeMembershipLister{"github": lister})
+		map[string]auth.ForgeMembershipLister{"github": lister.lister})
 
-	got, err := resolve(t, r, "github")
-	if err == nil {
-		t.Fatalf("ResolveAccounts = %v, want fail-closed error on user-path mint failure", got)
+	got, err := resolve(t, r, lister)
+	if !errors.Is(err, store.mintErr) || len(got) != 0 || store.mints != 1 || lister.calls.Load() != 0 {
+		t.Fatalf("ResolveAccounts = %v, err=%v, want fail-closed error before listing on user-path mint failure", got, err)
 	}
 }
 
-// M9 [real pgtest]: idempotence. A second resolve for an already-granted
-// user account admits WITHOUT re-minting the grant. Read against the REAL
-// store — a re-mint is committed state, invisible to the fake (condition
-// 3). The row COUNT alone is TAUTOLOGICAL here: UpsertAutoJoinGrant's ON
-// CONFLICT (account_id, provider, member_ref) DO UPDATE keeps the count at
-// 1 even if the resolver re-upserts, so a count assertion cannot
-// distinguish one upsert from two (the test_vacuity concern). The system
-// transaction id xmin CAN: a second upsert fires DO UPDATE and writes a
-// NEW row version with a fresh xmin, whereas the haveGrant bootstrap guard
-// (which skips the mint when the persisted grant already exists) leaves
-// xmin untouched. So the load-bearing assertion is xmin unchanged across
-// the two resolves; the count stays as a belt-and-suspenders check.
+// M9: the second login keeps the same row version. Count alone cannot
+// detect a writer that updates the slot on conflict.
 func TestMembership_UserGranularity_SecondResolve_NoDuplicateRow(t *testing.T) {
 	pool, lister, r := newMembershipFixture(t)
 	role := "member"
@@ -1006,7 +1084,7 @@ func TestMembership_UserGranularity_SecondResolve_NoDuplicateRow(t *testing.T) {
 	lister.keys = nil
 
 	// First resolve mints the grant.
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts (resolve #1): %v", err)
 	}
@@ -1016,7 +1094,7 @@ func TestMembership_UserGranularity_SecondResolve_NoDuplicateRow(t *testing.T) {
 	xmin1 := memberRowXmin(t, pool, accountID)
 
 	// Second resolve re-verifies the existing grant and must NOT re-upsert.
-	got, err = resolve(t, r, "github")
+	got, err = resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts (resolve #2): %v", err)
 	}
@@ -1026,7 +1104,7 @@ func TestMembership_UserGranularity_SecondResolve_NoDuplicateRow(t *testing.T) {
 	xmin2 := memberRowXmin(t, pool, accountID)
 
 	if xmin2 != xmin1 {
-		t.Errorf("account_members row xmin changed %q -> %q: the second resolve re-upserted the grant (haveGrant bootstrap guard bypassed)", xmin1, xmin2)
+		t.Errorf("account_members row xmin changed %q -> %q: the second resolve rewrote an occupied slot", xmin1, xmin2)
 	}
 	assertMemberRowCount(t, pool, accountID, 1) // no duplicate minted row
 }
@@ -1034,7 +1112,7 @@ func TestMembership_UserGranularity_SecondResolve_NoDuplicateRow(t *testing.T) {
 // CROSS-BOUNDARY (condition 2), user tier: single-tenant CONFIG →
 // bootstrap CREATE → resolver ADMISSION. The bootstrap writes the one
 // implicit account at granularity=user, and the REAL resolver then
-// admits its owner login with NO forge membership read — the exact
+// admits its owner login even on a failed membership read — the exact
 // personal-namespace path #2925 stands up. Seeding a row by hand would
 // pass even if the bootstrap wrote a granularity/account_key the
 // resolver's pair binding does not match; driving the real bootstrap
@@ -1060,7 +1138,7 @@ func TestMembershipResolver_AdmitsViaSingleTenantBootstrap_UserGranularity(t *te
 	// not need it.
 	lister.err = errors.New("forge unreachable")
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -1146,7 +1224,7 @@ func TestMembershipResolver_AdmitsViaSingleTenantBootstrap(t *testing.T) {
 	// The signing-in user is a member of the configured org on the forge.
 	lister.keys = []string{"acme-corp"}
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -1189,7 +1267,7 @@ func TestMembershipResolver_SingleTenantBootstrap_NonMatchingGranularityDenied(t
 
 	lister.keys = []string{"acme-corp"} // an ORG key of the same name
 
-	got, err := resolve(t, r, "github")
+	got, err := resolve(t, r, lister)
 	if err != nil {
 		t.Fatalf("ResolveAccounts: %v", err)
 	}
@@ -1197,4 +1275,715 @@ func TestMembershipResolver_SingleTenantBootstrap_NonMatchingGranularityDenied(t
 		t.Fatalf("admitted = %v, want none — an organization key must not admit an enterprise-granularity account", got)
 	}
 	assertMemberRowCount(t, pool, accountID, 0)
+}
+
+// Count attempts before the transactional writer can independently fence
+// an occupied slot. A nil winner models a policy change while waiting.
+type admissionStore struct {
+	auth.MembershipStore
+	mints int
+	lost  bool
+}
+
+func (s *admissionStore) MintAutoJoinGrant(ctx context.Context, p accountdb.LockGrantAccountRow, c accountdb.ListGrantConflictsParams) (*accountdb.GrantInventoryRow, error) {
+	s.mints++
+	if s.lost {
+		return nil, nil
+	}
+	return s.MembershipStore.MintAutoJoinGrant(ctx, p, c)
+}
+
+type grantFixture struct {
+	pool            *pgxpool.Pool
+	reader          *accountdb.Queries
+	store           *admissionStore
+	forge           *membershipForge
+	provider, grain string
+	profile         auth.GitHubProfile
+	resolver        auth.AdmissionResolver
+}
+
+func newGrantFixture(t *testing.T, provider, mode string) *grantFixture {
+	t.Helper()
+	pool := pgtest.NewPool(t)
+	conn, err := pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Release)
+	f := newMembershipForge(t, provider, mode)
+	f.keys = []string{"team"}
+	store := &admissionStore{MembershipStore: auth.NewAccountMembershipStore(accountdb.New(pool))}
+	r := auth.NewMembershipResolver(store, map[string]auth.ForgeMembershipLister{provider: f.lister},
+		auth.WithEMUOAuthHost("https://acme.ghe.com"))
+	return &grantFixture{pool: pool, reader: accountdb.New(conn), store: store, forge: f, provider: provider,
+		grain:   map[string]string{"github": "organization", "gitlab": "group"}[provider],
+		profile: f.profile(t, "alice_acme"), resolver: r.(auth.AdmissionResolver)}
+}
+
+func (f *grantFixture) account(t *testing.T, key, grain string) uuid.UUID {
+	t.Helper()
+	role := "member"
+	return seedProviderAccount(t, f.pool, f.provider, key, grain, &role)
+}
+
+func (f *grantFixture) exec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), sql, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *grantFixture) seed(t *testing.T, workspace uuid.UUID, login, origin, host string, id int64) uuid.UUID {
+	t.Helper()
+	grant := uuid.New()
+	f.exec(t, `INSERT INTO account_members (id, account_id, provider, member_ref, origin, forge_host, forge_user_id)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6::text,''),NULLIF($7::bigint,0))`, grant, workspace, f.provider, login, origin, host, id)
+	return grant
+}
+
+func (f *grantFixture) inventory(t *testing.T) []accountdb.GrantInventoryRow {
+	t.Helper()
+	rows, err := f.reader.ListGrantInventory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func (f *grantFixture) resolve(t *testing.T, calls int32, mints int) []auth.Admission {
+	t.Helper()
+	got, err := f.resolver.ResolveAdmissions(t.Context(), f.provider, "alice_acme", f.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.forge.calls.Load() != calls || f.store.mints != mints {
+		t.Errorf("list calls = %d, mint attempts = %d, want %d/%d", f.forge.calls.Load(), f.store.mints, calls, mints)
+	}
+	return got
+}
+
+func (f *grantFixture) unchanged(t *testing.T, calls int32, want ...auth.Admission) {
+	t.Helper()
+	before := f.inventory(t)
+	got := f.resolve(t, calls, 0)
+	if !slices.EqualFunc(got, want, func(a, b auth.Admission) bool { return a.AccountID == b.AccountID && a.GrantID == b.GrantID }) {
+		t.Errorf("admissions = %+v, want %+v", got, want)
+	}
+	if after := f.inventory(t); !reflect.DeepEqual(before, after) {
+		t.Errorf("grant set changed from %+v to %+v", before, after)
+	}
+}
+
+// Fail just one statement at the adapter boundary. The other read and
+// the independent inventory remain available.
+type failingGrantRead struct {
+	accountdb.DBTX
+	query string
+	fault error
+}
+
+func (db failingGrantRead) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	if strings.HasPrefix(query, "-- name: "+db.query+" ") {
+		return nil, db.fault
+	}
+	return db.DBTX.Query(ctx, query, args...)
+}
+
+func TestGrantAdmission(t *testing.T) {
+	for _, provider := range []string{"github", "gitlab"} {
+		t.Run(provider, func(t *testing.T) {
+			for _, name := range []string{"bound", "wrong-id", "wrong-host", "wrong-port", "wrong-provider", "wrong-login", "changed-login", "changed-id", "absent-proof"} {
+				t.Run(name, func(t *testing.T) {
+					f := newGrantFixture(t, provider, "direct")
+					a := f.account(t, "team", f.grain)
+					host, id, login := f.forge.host, f.profile.ID, f.profile.Login
+					switch name {
+					case "wrong-id":
+						id++
+					case "wrong-host":
+						host = strings.Replace(host, "127.0.0.1", "localhost", 1)
+					case "wrong-port":
+						host = "127.0.0.1:1"
+					case "wrong-provider":
+						other := map[string]string{"github": "gitlab", "gitlab": "github"}[provider]
+						// Same listener, ID and login, different issuing provider.
+						u := "https://" + host
+						f.forge.configure(other, u, u, u+"/user")
+						f.profile = f.forge.profile(t, login)
+					case "wrong-login":
+						login = "previous"
+					case "changed-login":
+						login = "changed"
+						f.profile.Login = login
+					case "changed-id":
+						id++
+						f.profile.ID = id
+					case "absent-proof":
+						f.profile = auth.GitHubProfile{Login: login, ID: id}
+					}
+					g := f.seed(t, a, login, "invited", host, id)
+					if name == "bound" {
+						f.unchanged(t, 0, auth.Admission{AccountID: a, GrantID: g})
+					} else {
+						f.unchanged(t, 1)
+					}
+				})
+			}
+			t.Run("reserved-under-alias", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "team", f.grain)
+				old := f.seed(t, a, "old", "invited", f.forge.host, 42)
+				f.exec(t, `UPDATE account_members SET revoked_at=now(),retired_member_ref=member_ref,member_ref=NULL WHERE id=$1`, old)
+				f.seed(t, a, f.profile.Login, "invited", "", 0)
+				b := f.account(t, "other", f.grain)
+				g := f.seed(t, b, f.profile.Login, "invited", f.forge.host, 42)
+				f.unchanged(t, 0, auth.Admission{AccountID: b, GrantID: g})
+			})
+			t.Run("uncertain", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "uncertain")
+				f.account(t, "team", f.grain)
+				if f.forge.redirects.Load() != 1 {
+					t.Fatal("profile did not follow the redirect")
+				}
+				f.unchanged(t, 1)
+			})
+			t.Run("empty-login", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				f.profile.Login = ""
+				got, err := f.resolver.ResolveAdmissions(t.Context(), provider, "token", f.profile)
+				if err == nil || err.Error() != "auth: membership resolution requires a login" || len(got) != 0 || f.forge.calls.Load() != 0 {
+					t.Errorf("empty login: admissions=%v err=%v list=%d", got, err, f.forge.calls.Load())
+				}
+			})
+			// The migrated store forbids partial bindings and a missing
+			// current ref on active grants. Inject them directly here.
+			for _, name := range []string{"no-ref", "other-ref", "other-provider", "host-only", "id-only", "bad-origin"} {
+				t.Run("invalid-row/"+name, func(t *testing.T) {
+					p := auth.GitHubProfile{ID: 42, Login: "alice"}
+					m := accountdb.MemberGrant{ID: uuid.New(), AccountID: uuid.New(), Provider: provider, Origin: "invited", MemberRef: &p.Login}
+					switch name {
+					case "no-ref":
+						m.MemberRef = nil
+					case "other-ref":
+						other := "other"
+						m.MemberRef = &other
+					case "other-provider":
+						m.Provider = "other"
+					case "host-only":
+						host := "example.com"
+						m.ForgeHost = &host
+					case "id-only":
+						m.ForgeUserID = &p.ID
+					case "bad-origin":
+						m.Origin = "unknown"
+					}
+					store := &fakeMembershipStore{grants: []accountdb.GrantInventoryRow{{MemberGrant: m}}}
+					got, err := auth.NewMembershipResolver(store, nil).ResolveAccounts(t.Context(), provider, "token", p)
+					if err != nil || len(got) != 0 || store.mints != 0 {
+						t.Errorf("invalid grant admitted %v, err=%v, attempts=%d", got, err, store.mints)
+					}
+				})
+			}
+			t.Run("invited-no-list", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "invitation", f.grain)
+				g := f.seed(t, a, f.profile.Login, "invited", "", 0)
+				f.account(t, "team", f.grain)
+				f.account(t, f.profile.Login, "user")
+				f.unchanged(t, 0, auth.Admission{AccountID: a, GrantID: g})
+			})
+			for _, origin := range []string{"invited", "auto_join"} {
+				for _, mode := range []string{"uncertain", "unsupported"} {
+					t.Run("legacy/"+mode+"/"+origin, func(t *testing.T) {
+						f := newGrantFixture(t, provider, mode)
+						a := f.account(t, "team", f.grain)
+						g := f.seed(t, a, f.profile.Login, origin, "", 0)
+						calls := int32(0)
+						if origin == "auto_join" {
+							calls = 1
+						}
+						f.unchanged(t, calls, auth.Admission{AccountID: a, GrantID: g})
+					})
+				}
+			}
+			t.Run("new-mint", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				f.minted(t, f.account(t, "team", f.grain), 1, true)
+			})
+			t.Run("repeated-mint", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "team", f.grain)
+				f.minted(t, a, 1, true)
+				g := f.inventory(t)[0].ID
+				f.store.mints = 0
+				f.profile = f.forge.profile(t, f.profile.Login)
+				f.unchanged(t, 2, auth.Admission{AccountID: a, GrantID: g})
+			})
+			t.Run("auto-recheck", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "team", f.grain)
+				g := f.seed(t, a, f.profile.Login, "auto_join", f.forge.host, 42)
+				f.unchanged(t, 1, auth.Admission{AccountID: a, GrantID: g})
+				f.exec(t, `UPDATE accounts SET account_key='departed' WHERE id=$1`, a)
+				f.unchanged(t, 2)
+			})
+			t.Run("revoked", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "team", f.grain)
+				g := f.seed(t, a, f.profile.Login, "auto_join", f.forge.host, 42)
+				f.exec(t, `UPDATE account_members SET revoked_at=now() WHERE id=$1`, g)
+				f.unchanged(t, 1)
+			})
+			t.Run("retired", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "team", f.grain)
+				g := f.seed(t, a, "displaced", "invited", f.forge.host, 42)
+				f.exec(t, `UPDATE account_members SET revoked_at=now(),retired_member_ref=member_ref,member_ref=NULL WHERE id=$1`, g)
+				f.unchanged(t, 1)
+			})
+			t.Run("conflict-plus-good", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "conflict", f.grain)
+				f.seed(t, a, f.profile.Login, "invited", f.forge.host, 43)
+				b := f.account(t, "team", f.grain)
+				g := f.seed(t, b, f.profile.Login, "auto_join", f.forge.host, 42)
+				f.unchanged(t, 1, auth.Admission{AccountID: b, GrantID: g})
+			})
+			t.Run("policy-loss", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "team", f.grain)
+				f.seed(t, a, f.profile.Login, "auto_join", f.forge.host, 42)
+				f.exec(t, `UPDATE accounts SET auto_join_role=NULL WHERE id=$1`, a)
+				f.unchanged(t, 1)
+			})
+			t.Run("lost-during-mint", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				f.account(t, "team", f.grain)
+				f.store.lost = true
+				if got := f.resolve(t, 1, 1); len(got) != 0 || len(f.inventory(t)) != 0 {
+					t.Errorf("lost policy admitted %v", got)
+				}
+			})
+			t.Run("self", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				f.forge.err = errors.New("unavailable")
+				f.minted(t, f.account(t, f.profile.Login, "user"), 1, true)
+			})
+			t.Run("unsupported", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "unsupported")
+				f.minted(t, f.account(t, "team", f.grain), 1, false)
+			})
+			if provider == "github" {
+				t.Run("residency", func(t *testing.T) {
+					f := newGrantFixture(t, provider, "residency")
+					f.minted(t, f.account(t, "acme", "enterprise"), 1, false)
+				})
+			}
+			t.Run("empty-list", func(t *testing.T) {
+				f := newMembershipForge(t, provider, "direct")
+				store := &fakeMembershipStore{}
+				r := auth.NewMembershipResolver(store, map[string]auth.ForgeMembershipLister{provider: f.lister})
+				got, err := r.ResolveAccounts(t.Context(), provider, "alice", f.profile(t, "alice"))
+				if err != nil || len(got) != 0 || f.calls.Load() != 1 || !slices.Equal(store.gotPairs, []auth.MembershipKey{{Key: "alice", Granularity: "user"}}) {
+					t.Errorf("empty list: admissions=%v err=%v calls=%d last query=%v", got, err, f.calls.Load(), store.gotPairs)
+				}
+			})
+			t.Run("uncertain-self", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "uncertain")
+				f.account(t, f.profile.Login, "user")
+				f.unchanged(t, 1)
+			})
+			t.Run("uncertain-reservation", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "uncertain")
+				a := f.account(t, "team", f.grain)
+				f.seed(t, a, "old", "invited", "other.example", 42)
+				f.seed(t, a, f.profile.Login, "invited", "", 0)
+				f.unchanged(t, 1)
+			})
+			t.Run("different-authority", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "team", f.grain)
+				f.seed(t, a, "old", "invited", "other.example", 42)
+				g := f.seed(t, a, f.profile.Login, "invited", "", 0)
+				f.unchanged(t, 0, auth.Admission{AccountID: a, GrantID: g})
+			})
+			t.Run("legacy-list-redirect", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "list-redirect")
+				a := f.account(t, "team", f.grain)
+				g := f.seed(t, a, f.profile.Login, "auto_join", "", 0)
+				f.unchanged(t, 2, auth.Admission{AccountID: a, GrantID: g})
+			})
+			t.Run("list-redirect", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "list-redirect")
+				f.account(t, "team", f.grain)
+				f.unchanged(t, 2)
+			})
+			for name, query := range map[string]string{"grant-read": "ListGrantConflicts", "policy-read": "ListAutoJoinAccountsByKeys"} {
+				t.Run(name, func(t *testing.T) {
+					f := newGrantFixture(t, provider, "direct")
+					// No later query can mask the first failure. Ignoring a
+					// grant fault would fall through to a clean empty walk.
+					// Ignoring a policy fault would return the self grant.
+					f.forge.keys = nil
+					f.profile = f.forge.profile(t, "alice")
+					if name == "policy-read" {
+						a := f.account(t, f.profile.Login, "user")
+						f.seed(t, a, f.profile.Login, "auto_join", "", 0)
+					}
+					before := f.inventory(t)
+					fault := errors.New(name + " unavailable")
+					f.store.MembershipStore = auth.NewAccountMembershipStore(accountdb.New(failingGrantRead{f.pool, query, fault}))
+					got, err := f.resolver.ResolveAdmissions(t.Context(), provider, f.profile.Login, f.profile)
+					if !errors.Is(err, fault) || len(got) != 0 || f.forge.calls.Load() != 0 || f.store.mints != 0 ||
+						!reflect.DeepEqual(before, f.inventory(t)) {
+						t.Errorf("%s: admissions=%v err=%v list=%d mint=%d", name, got, err, f.forge.calls.Load(), f.store.mints)
+					}
+				})
+			}
+			t.Run("duplicate-policy", func(t *testing.T) {
+				f := newMembershipForge(t, provider, "direct")
+				role := "member"
+				p := accountdb.LockGrantAccountRow{ID: uuid.New(), Provider: provider, AccountKey: "alice", Granularity: "user", AutoJoinRole: &role}
+				store := &fakeMembershipStore{policies: []accountdb.LockGrantAccountRow{p, p}}
+				r := auth.NewMembershipResolver(store, nil)
+				got, err := r.ResolveAccounts(t.Context(), provider, "alice", f.profile(t, "alice"))
+				if err != nil || !slices.Equal(got, []uuid.UUID{p.ID}) || store.mints != 1 {
+					t.Errorf("duplicate policies returned %v, err=%v attempts=%d", got, err, store.mints)
+				}
+			})
+			t.Run("enterprise", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				a := f.account(t, "acme", "enterprise")
+				if provider == "gitlab" {
+					f.unchanged(t, 1)
+					return
+				}
+				// This fake echoes the reservation claim. Only the real
+				// writer below strips the binding on enterprise insert.
+				role := "member"
+				fake := &fakeMembershipStore{policies: []accountdb.LockGrantAccountRow{{ID: a, Provider: provider,
+					AccountKey: "acme", Granularity: "enterprise", AutoJoinRole: &role}}}
+				r := auth.NewMembershipResolver(fake, map[string]auth.ForgeMembershipLister{provider: f.forge.lister},
+					auth.WithEMUOAuthHost("https://acme.ghe.com"))
+				got, err := r.ResolveAccounts(t.Context(), provider, f.profile.Login, f.profile)
+				if err != nil || !slices.Equal(got, []uuid.UUID{a}) || len(fake.grants) != 1 ||
+					fake.grants[0].ForgeHost == nil || *fake.grants[0].ForgeHost != f.forge.host || fake.grants[0].ForgeUserID == nil || *fake.grants[0].ForgeUserID != f.profile.ID {
+					t.Errorf("enterprise writer received %+v, admissions %v, error %v", fake.grants, got, err)
+				}
+				f.minted(t, a, 2, false)
+			})
+			t.Run("mint-error", func(t *testing.T) {
+				f := newGrantFixture(t, provider, "direct")
+				self := f.account(t, f.profile.Login, "user")
+				f.seed(t, self, f.profile.Login, "auto_join", "", 0)
+				f.account(t, "team", f.grain)
+				f.exec(t, `ALTER TABLE account_members ADD CONSTRAINT refuse_mint CHECK (false) NOT VALID`)
+				before := f.inventory(t)
+				got, err := f.resolver.ResolveAdmissions(t.Context(), provider, f.profile.Login, f.profile)
+				if err == nil || !strings.Contains(err.Error(), "refuse_mint") || len(got) != 0 || f.store.mints != 1 || f.forge.calls.Load() != 1 {
+					t.Errorf("group mint fault after self admission: admissions=%v err=%v attempts=%d", got, err, f.store.mints)
+				}
+				if !reflect.DeepEqual(before, f.inventory(t)) {
+					t.Error("failed mint changed the grant set")
+				}
+			})
+		})
+	}
+}
+
+func (f *grantFixture) minted(t *testing.T, accountID uuid.UUID, calls int32, bound bool) {
+	t.Helper()
+	got := f.resolve(t, calls, 1)
+	rows := f.inventory(t)
+	if len(rows) != 1 || len(got) != 1 || got[0].AccountID != accountID || got[0].GrantID != rows[0].ID ||
+		rows[0].AccountID != accountID || rows[0].Provider != f.provider || rows[0].MemberRef == nil || *rows[0].MemberRef != f.profile.Login ||
+		rows[0].Origin != "auto_join" || rows[0].Role == nil || *rows[0].Role != "member" || rows[0].RevokedAt.Valid || rows[0].GrantRevision != 1 {
+		t.Fatalf("admissions=%+v stored=%+v, want one new grant for %s", got, rows, accountID)
+	}
+	g := rows[0]
+	if bound {
+		if g.ForgeHost == nil || *g.ForgeHost != f.forge.host || g.ForgeUserID == nil || *g.ForgeUserID != f.profile.ID {
+			t.Errorf("missing or wrong binding: %+v", g)
+		}
+	} else if g.ForgeHost != nil || g.ForgeUserID != nil {
+		t.Errorf("unexpected binding: %+v", g)
+	}
+}
+
+// Exercise the next sign-in and the role reader using the issued cookie.
+func (f *grantFixture) signIn(t *testing.T, grant uuid.UUID) *auth.Session {
+	t.Helper()
+	got, err := f.resolver.ResolveAdmissions(t.Context(), f.provider, f.profile.Login, f.profile)
+	if err != nil || len(got) != 1 || got[0].GrantID != grant {
+		t.Fatalf("admissions=%v err=%v, want only grant %s", got, err, grant)
+	}
+	issuer, err := auth.NewPostgresRepository(f.pool).(auth.AdmissionRepository).ForAdmission(got[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, session, err := issuer.SignIn(t.Context(), f.provider, f.profile, got[0].AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+func (f *grantFixture) checkRole(t *testing.T, cookie *auth.Session, wantAdmin bool) {
+	t.Helper()
+	user, session, err := auth.NewPostgresRepository(f.pool).Authenticate(t.Context(), cookie.PlainText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := account.WithCookieEvidence(t.Context(), func(context.Context) account.CookieEvidence {
+		return account.CookieEvidence{SessionID: uuid.MustParse(session.ID), UserID: uuid.MustParse(user.ID),
+			AccountID: uuid.MustParse(session.AccountID), ForgeUser: session.VerifiedForgeUser(user)}
+	})
+	role, err := account.NewStore(accountdb.New(f.pool)).MemberRole(ctx, session.AccountID, f.provider, f.provider+":"+user.GitHubLogin)
+	if err != nil || (role == "admin") != wantAdmin {
+		t.Fatalf("role=%q err=%v, want admin=%t", role, err, wantAdmin)
+	}
+}
+
+func (f *grantFixture) change(t *testing.T, r *account.MemberChange, action account.MemberAction) account.MemberResult {
+	t.Helper()
+	r.Action = action
+	result, err := account.ChangeMember(t.Context(), accountdb.New(f.pool), *r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.GrantID, r.Revision = result.Grant.ID, result.Grant.GrantRevision
+	return result
+}
+
+func TestGrantHostChange(t *testing.T) {
+	for _, mode := range []string{"verified", "unbound"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGrantFixture(t, "github", "direct")
+			a := f.account(t, "team", "organization")
+			old := f.seed(t, a, f.profile.Login, "invited", f.forge.host, 42)
+			f.exec(t, "UPDATE account_members SET role='admin' WHERE id=$1", old)
+			session := f.signIn(t, old)
+			f.checkRole(t, session, true)
+			r := account.MemberChange{MemberSelection: account.MemberSelection{Provider: "github", AccountKey: "team", MemberRef: f.profile.Login, GrantID: old, Revision: 1}}
+			revoked := f.change(t, &r, account.MemberRevoke)
+			if revoked.EndedSessions != 1 {
+				t.Fatal("old session not swept")
+			}
+			next := newMembershipForge(t, "github", "direct")
+			proof := identity.ForgeUser{Provider: "github", Subject: "github:" + f.profile.Login, Host: next.host, UserID: 42}
+			if mode == "verified" {
+				r.Authority, r.Proof = next.host, proof
+			} else {
+				r.Unsupported, r.Unbound = true, true
+			}
+			m := f.change(t, &r, account.MemberReplace).Grant
+			if m.ID == old || *m.Role != "member" || m.Origin != "invited" || m.RevokedAt.Valid {
+				t.Fatalf("replacement=%+v", m)
+			}
+			r.Role = "admin"
+			f.change(t, &r, account.MemberInvite)
+			rows := f.inventory(t)
+			if len(rows) != 2 || rows[0].ID != old || *rows[0].RetiredMemberRef != f.profile.Login || rows[0].RevokedAt != revoked.Grant.RevokedAt ||
+				*rows[0].ForgeHost != f.forge.host || *rows[0].ForgeUserID != 42 || rows[1].ID != m.ID || *rows[1].Role != "admin" {
+				t.Fatalf("replacement lost history or new grant: %+v", rows)
+			}
+			if _, _, err := auth.NewPostgresRepository(f.pool).Authenticate(t.Context(), session.PlainText); !errors.Is(err, auth.ErrSessionNotFound) {
+				t.Fatalf("old cookie: %v", err)
+			}
+			f.unchanged(t, 1)
+			if mode == "unbound" {
+				if m.ForgeHost != nil || m.ForgeUserID != nil {
+					t.Fatal("unsupported replacement bound")
+				}
+			} else if *rows[1].ForgeHost != next.host || *rows[1].ForgeUserID != 42 {
+				t.Fatal("wrong new holder")
+			}
+			f.profile = next.profile(t, f.profile.Login)
+			f.checkRole(t, f.signIn(t, m.ID), mode == "verified")
+			if mode == "unbound" {
+				// A genuinely unsupported authority returns the same ID without a host.
+				f.profile = newMembershipForge(t, "github", "unsupported").profile(t, f.profile.Login)
+				f.checkRole(t, f.signIn(t, m.ID), true)
+				f.profile = next.profile(t, f.profile.Login)
+				r.Role, r.Unsupported, r.Unbound, r.Authority, r.Proof = "", false, false, next.host, proof
+				f.change(t, &r, account.MemberEnroll)
+				f.checkRole(t, f.signIn(t, m.ID), true)
+			}
+		})
+	}
+}
+
+func TestReturnToGrantHost(t *testing.T) {
+	for _, mode := range []string{"direct", "unsupported"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGrantFixture(t, "github", "direct")
+			a := f.account(t, "team", "organization")
+			original := f.profile
+			old := f.seed(t, a, original.Login, "invited", f.forge.host, 42)
+			f.exec(t, "UPDATE account_members SET role='admin' WHERE id=$1", old)
+			first := f.signIn(t, old)
+			f.checkRole(t, first, true)
+			r := account.MemberChange{MemberSelection: account.MemberSelection{Provider: "github", AccountKey: "team", MemberRef: original.Login, GrantID: old, Revision: 1}}
+			f.change(t, &r, account.MemberRevoke)
+			next := newMembershipForge(t, "github", mode)
+			proof := identity.ForgeUser{Provider: "github", Subject: "github:" + original.Login, Host: next.host, UserID: 42}
+			unbound := mode == "unsupported"
+			if unbound {
+				r.Unsupported, r.Unbound = true, true
+			} else {
+				r.Authority, r.Proof = next.host, proof
+			}
+			second := f.change(t, &r, account.MemberReplace).Grant
+			f.profile = next.profile(t, original.Login)
+			away := f.signIn(t, second.ID)
+			r.Unbound, r.AcknowledgeLoginOnly = false, unbound
+			f.change(t, &r, account.MemberRevoke)
+			proof.Host = f.forge.host
+			r.Unsupported, r.AcknowledgeLoginOnly, r.Authority, r.Proof = false, false, proof.Host, proof
+			back := f.change(t, &r, account.MemberReplace)
+			if !back.Returned || back.RemovedLoginOnly != unbound || back.Grant.ID != old || back.Grant.GrantRevision != 4 ||
+				back.Grant.Origin != "invited" || *back.Grant.Role != "member" || back.Grant.RevokedAt.Valid || back.Grant.RetiredMemberRef != nil {
+				t.Fatalf("wrong return after host change: %+v (update account/README.md, fishhawkd/README.md, docs/ARCHITECTURE.md and docs/deploy/self-hosted.md)", back)
+			}
+			rows := f.inventory(t)
+			if unbound && len(rows) != 1 || !unbound && (len(rows) != 2 || rows[1].ID != second.ID || *rows[1].RetiredMemberRef != original.Login) {
+				t.Fatalf("wrong displaced grant: %+v", rows)
+			}
+			f.profile = original
+			f.checkRole(t, f.signIn(t, old), false)
+			r.Role = "admin"
+			f.change(t, &r, account.MemberInvite)
+			f.checkRole(t, f.signIn(t, old), true)
+			for _, cookie := range []*auth.Session{first, away} {
+				if _, _, err := auth.NewPostgresRepository(f.pool).Authenticate(t.Context(), cookie.PlainText); !errors.Is(err, auth.ErrSessionNotFound) {
+					t.Errorf("ended cookie after return: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnboundReplacementConflicts(t *testing.T) {
+	for _, name := range []string{"other-login", "other-workspace", "automatic", "uncertain", "supported", "no-invitation"} {
+		t.Run(name, func(t *testing.T) {
+			mode := "unsupported"
+			if name == "uncertain" || name == "supported" {
+				mode = name
+			}
+			f := newGrantFixture(t, "github", mode)
+			a := f.account(t, "team", f.grain)
+			login, origin := f.profile.Login, "invited"
+			if name == "other-login" {
+				login = "bob"
+			}
+			old := f.seed(t, a, login, "invited", f.forge.host, 42)
+			f.exec(t, "UPDATE account_members SET revoked_at=now(),retired_member_ref=member_ref,member_ref=NULL WHERE id=$1", old)
+			if name == "other-workspace" {
+				other := f.account(t, "other", f.grain)
+				id := f.seed(t, other, login, origin, "", 0)
+				f.unchanged(t, 0, auth.Admission{AccountID: other, GrantID: id})
+				// Without the other invitation short-circuit, the reservation
+				// must still block auto-join in its own workspace.
+				f.exec(t, "DELETE FROM account_members WHERE id=$1", id)
+			} else if name != "no-invitation" {
+				if name == "automatic" {
+					origin = "auto_join"
+				}
+				f.seed(t, a, f.profile.Login, origin, "", 0)
+			}
+			f.unchanged(t, 1)
+		})
+	}
+}
+
+func TestEnterpriseConversion(t *testing.T) {
+	f := newGrantFixture(t, "github", "direct")
+	a := f.account(t, "acme", "enterprise")
+	f.exec(t, "UPDATE accounts SET auto_join_role='admin' WHERE id=$1", a)
+	id := f.seed(t, a, f.profile.Login, "auto_join", "", 0)
+	f.exec(t, "UPDATE account_members SET role='admin' WHERE id=$1", id)
+	session := f.signIn(t, id)
+	f.checkRole(t, session, true)
+	f.exec(t, `INSERT INTO sessions(id,user_id,account_id,admitted_grant_id,token_hash,sliding_expires_at,absolute_expires_at,forge_subject,forge_host,forge_user_id)
+		SELECT gen_random_uuid(),user_id,account_id,admitted_grant_id,'other',sliding_expires_at,absolute_expires_at,forge_subject,forge_host,43 FROM sessions WHERE id=$1`, session.ID)
+	r := account.MemberChange{MemberSelection: account.MemberSelection{Provider: "github", AccountKey: "acme", MemberRef: f.profile.Login, GrantID: id, Revision: 1},
+		Role: "member", Authority: f.forge.host, Proof: identity.ForgeUser{Provider: "github", Subject: "github:" + f.profile.Login, Host: f.forge.host, UserID: 42}}
+	result := f.change(t, &r, account.MemberInvite)
+	if result.EndedSessions != 1 {
+		t.Fatalf("conversion ended %d sessions", result.EndedSessions)
+	}
+	f.checkRole(t, session, false)
+	f.checkRole(t, f.signIn(t, id), false)
+	rows := f.inventory(t)
+	if len(rows) != 1 || rows[0].ID != id || rows[0].Origin != "invited" || *rows[0].Role != "member" ||
+		*rows[0].ForgeHost != f.forge.host || *rows[0].ForgeUserID != 42 || f.forge.calls.Load() != 1 {
+		t.Fatalf("enterprise invitation changed on sign-in: %+v", rows)
+	}
+}
+
+func TestEnterpriseReservation(t *testing.T) {
+	for _, which := range []string{"same", "other"} {
+		t.Run(which, func(t *testing.T) {
+			f := newGrantFixture(t, "github", "direct")
+			a := f.account(t, "acme", "enterprise")
+			host := f.forge.host
+			if which == "other" {
+				host = "other.example"
+			}
+			id := f.seed(t, a, "former", "invited", host, 42)
+			f.exec(t, "UPDATE account_members SET revoked_at=now(),retired_member_ref=member_ref,member_ref=NULL WHERE id=$1", id)
+			if which == "same" {
+				f.unchanged(t, 1)
+				return
+			}
+			got := f.resolve(t, 1, 1)
+			rows := f.inventory(t)
+			if len(got) != 1 || len(rows) != 2 || rows[1].ID != got[0].GrantID || rows[1].ForgeHost != nil || rows[1].ForgeUserID != nil {
+				t.Fatalf("other host blocked unbound enterprise grant: %v %+v", got, rows)
+			}
+		})
+	}
+}
+
+func TestPersonalGrantConfiguration(t *testing.T) {
+	for _, name := range []string{"invalid-list", "mismatched-list", "api-as-issuer"} {
+		t.Run(name, func(t *testing.T) {
+			f := newGrantFixture(t, "github", "direct")
+			a := f.account(t, f.profile.Login, "user")
+			home := "https://" + f.forge.host
+			u := auth.OAuthURLs{AuthorizeURL: home + "/authorize", TokenURL: home + "/token", UserURL: home + "/user", OrgsURL: home + "/orgs"}
+			switch name {
+			case "invalid-list":
+				u.OrgsURL += "?unexpected=true"
+			case "mismatched-list":
+				other := newMembershipForge(t, "github", "direct")
+				u.OrgsURL = "https://" + other.host + "/orgs"
+			case "api-as-issuer":
+				u.AuthorizeURL = "https://api.github.com/authorize"
+			}
+			if _, err := auth.ConfiguredGrantAuthority("github", u, ""); err == nil {
+				t.Error("offline grant creation allowed")
+			}
+			client := auth.NewGitHubOAuth("id", "secret", "cb", u, f.forge.option)
+			f.forge.client = client
+			f.profile = f.forge.profile(t, f.profile.Login)
+			f.resolver = auth.NewMembershipResolver(f.store, map[string]auth.ForgeMembershipLister{"github": client}).(auth.AdmissionResolver)
+			before := f.inventory(t)
+			got, err := f.resolver.ResolveAdmissions(t.Context(), "github", f.profile.Login, f.profile)
+			if err != nil || len(got) != 0 || f.store.mints != 0 || !reflect.DeepEqual(f.inventory(t), before) {
+				t.Fatalf("new personal grant: admissions=%v err=%v mints=%d rows=%v", got, err, f.store.mints, f.inventory(t))
+			}
+			host, id := f.forge.host, f.profile.ID
+			if name == "api-as-issuer" {
+				host, id = "", 0
+			}
+			grant := f.seed(t, a, f.profile.Login, "auto_join", host, id)
+			f.exec(t, "UPDATE account_members SET role='member' WHERE id=$1", grant)
+			f.signIn(t, grant)
+			if rows := f.inventory(t); len(rows) != 1 || rows[0].ID != grant || rows[0].GrantRevision != 1 {
+				t.Fatalf("existing grant changed: %+v", rows)
+			}
+		})
+	}
 }
