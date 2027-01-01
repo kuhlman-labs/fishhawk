@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"io/fs"
 	"net/http"
@@ -31,8 +33,8 @@ import (
 //
 //	(a) /mcp refuses a session-cookie request (with or without a bearer) with
 //	    the 401 challenge, before any tool runs;
-//	(b) auth.Repository.SignIn has exactly ONE production caller, the forge
-//	    sign-in callback;
+//	(b) only the forge callback calls SignIn, and only postgresRepo.SignIn
+//	    calls CreateSession;
 //	(c) no route mints a session from a bearer: the session cookie is written
 //	    with a value only inside that callback, and a bearer GET to each
 //	    callback route without a valid OAuth state sets no session cookie;
@@ -196,29 +198,40 @@ func eachFunc(f *ast.File, visit func(fn string, body ast.Node)) {
 // signInCallbackSite is the ONE production site that creates a session.
 const signInCallbackSite = "internal/server/auth.go:handleForgeCallback"
 
-// TestHumanOnlyProperty_SingleSignInCaller is check (b): an AST scan of every
-// non-test .go file under backend/ finds exactly ONE call to a SignIn method —
-// auth.Repository.SignIn in the forge sign-in callback. A second caller (a
-// route minting a session some other way) fails here naming it. See
-// COUNTERFACTUAL 1.
+// TestHumanOnlyProperty_SingleSignInCaller is check (b). Count selectors
+// across the whole backend, including package initializers and method values.
+// Even at the two allowed sites the reference must be a direct call.
 func TestHumanOnlyProperty_SingleSignInCaller(t *testing.T) {
 	t.Parallel()
-	var sites []string
+	want := map[string][]string{
+		"SignIn":        {"internal/server/auth.go:(*Server).handleForgeCallback"},
+		"CreateSession": {"internal/auth/postgres.go:(*postgresRepo).SignIn"},
+	}
+	got := map[string][]string{}
 	walkBackendNonTest(t, func(rel string, f *ast.File) {
-		eachFunc(f, func(fn string, body ast.Node) {
-			ast.Inspect(body, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok {
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "SignIn" {
-						sites = append(sites, rel+":"+fn)
-					}
-				}
+		ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || want[sel.Sel.Name] == nil {
 				return true
-			})
+			}
+			fn := "<package>"
+			if decl, ok := stack[1].(*ast.FuncDecl); ok {
+				fn = decl.Name.Name
+				if decl.Recv != nil {
+					fn = "(" + types.ExprString(decl.Recv.List[0].Type) + ")." + fn
+				}
+			}
+			if call, ok := stack[len(stack)-1].(*ast.CallExpr); !ok || call.Fun != sel {
+				fn += " (method value)"
+			}
+			got[sel.Sel.Name] = append(got[sel.Sel.Name], rel+":"+fn)
+			return true
 		})
 	})
-	if want := []string{signInCallbackSite}; !reflect.DeepEqual(sites, want) {
-		t.Errorf("production SignIn callers = %v, want exactly %v: a session may be minted only by the forge "+
-			"sign-in callback (ADR-143 D1 rests on it)", sites, want)
+	for method, sites := range want {
+		if !reflect.DeepEqual(got[method], sites) {
+			t.Errorf("production %s references = %v, want exactly %v (ADR-143 D1, server/docs/auth.md)", method, got[method], sites)
+		}
 	}
 }
 
@@ -346,6 +359,9 @@ func TestHumanOnlyProperty_SessionMintedOnlyByCallback(t *testing.T) {
 			t.Run(route+"/"+name, func(t *testing.T) {
 				before := sessions()
 				w := get(route, tok.PlainText, state)
+				if w.Code != http.StatusBadRequest || decodeErrorEnvelope(t, w).Code != "validation_failed" {
+					t.Errorf("invalid OAuth state returned %d, want 400 validation_failed", w.Code)
+				}
 				if sessionSet(w) {
 					t.Errorf("a bearer GET without a valid OAuth state set a session cookie (status %d)", w.Code)
 				}
@@ -362,6 +378,226 @@ func TestHumanOnlyProperty_SessionMintedOnlyByCallback(t *testing.T) {
 					"the refusal arms would pass vacuously:\n%s", w.Code, before, sessions(), w.Body.String())
 			}
 		})
+	}
+}
+
+// The legacy methods deliberately accept the login. Hiding a capability
+// must stop even a resolver that could mint an automatic grant.
+type callbackAdmissionProbe struct {
+	*fakeMembershipResolver
+	*fakeAuthRepo
+	fault        string
+	admissions   []auth.Admission
+	prepared     auth.Admission
+	otherSession uuid.UUID
+	calls        []string
+}
+
+func (p *callbackAdmissionProbe) ResolveAdmissions(context.Context, string, string, auth.GitHubProfile) ([]auth.Admission, error) {
+	p.calls = append(p.calls, "resolve")
+	if p.fault == "resolve-error" {
+		return p.admissions, errors.New("membership store unavailable")
+	}
+	return p.admissions, nil
+}
+
+func (p *callbackAdmissionProbe) ForAdmission(a auth.Admission) (auth.AdmissionIssuer, error) {
+	p.calls = append(p.calls, "prepare")
+	p.prepared = a
+	if p.fault == "issuer-nil" {
+		return nil, nil
+	}
+	issuer, err := p.fakeAuthRepo.ForAdmission(a)
+	if p.fault == "prepare-error" {
+		err = errors.New("preparation failed")
+	}
+	// The resolver owns the result slice. Reusing its backing storage
+	// must not change the selected account or the expected receipt.
+	p.admissions[0] = auth.Admission{AccountID: uuid.New(), GrantID: uuid.New()}
+	return &callbackIssuer{issuer, p}, err
+}
+
+type callbackIssuer struct {
+	auth.AdmissionIssuer
+	probe *callbackAdmissionProbe
+}
+
+func (i *callbackIssuer) SignIn(ctx context.Context, provider string, profile auth.GitHubProfile, accountID uuid.UUID) (*auth.User, *auth.Session, error) {
+	p := i.probe
+	p.calls = append(p.calls, "sign-in")
+	u, s, err := i.AdmissionIssuer.SignIn(ctx, provider, profile, accountID)
+	// Even on error, provide otherwise usable results to isolate the guard.
+	switch p.fault {
+	case "sign-in-error":
+		err = errors.New("issuance failed")
+	case "user-nil":
+		u = nil
+	case "session-nil":
+		s = nil
+	case "blank-secret":
+		s.PlainText = ""
+	case "whitespace-secret":
+		s.PlainText = "   "
+	case "session-user":
+		s.UserID = uuid.NewString()
+	case "session-account":
+		s.AccountID = uuid.NewString()
+	case "zero-session":
+		s.ID = uuid.Nil.String()
+	case "zero-user":
+		u.ID, s.UserID = uuid.Nil.String(), uuid.Nil.String()
+	}
+	return u, s, err
+}
+
+func (i *callbackIssuer) StoredAdmission() (auth.StoredAdmission, bool) {
+	p := i.probe
+	p.calls = append(p.calls, "receipt")
+	r, ok := i.AdmissionIssuer.StoredAdmission()
+	switch p.fault {
+	case "receipt-missing":
+		ok = false // all IDs still match
+	case "other-session":
+		r.SessionID = p.otherSession
+	case "other-user":
+		r.UserID = uuid.New()
+	case "other-account":
+		r.AccountID = uuid.New()
+	case "other-grant":
+		r.GrantID = uuid.New()
+	case "zero-session":
+		r.SessionID = uuid.Nil
+	case "zero-user":
+		r.UserID = uuid.Nil
+	}
+	return r, ok
+}
+
+func TestCallbackAdmission(t *testing.T) {
+	_, gh := stubGitHubOAuthServer(t)
+	_, gl, _ := stubGitLabOAuthServer(t, "gluser", nil)
+	for _, provider := range []string{"github", "gitlab"} {
+		t.Run(provider, func(t *testing.T) {
+			for _, name := range []string{
+				"resolver-only", "repository-only", "neither", "empty", "resolve-error",
+				"malformed", "missing-account", "prepare-error", "issuer-nil", "sign-in-error",
+				"user-nil", "session-nil", "blank-secret", "whitespace-secret", "receipt-missing",
+				"other-session", "other-user", "other-account", "other-grant", "session-user",
+				"session-account", "zero-user", "zero-session", "success",
+			} {
+				t.Run(name, func(t *testing.T) {
+					checkCallbackAdmission(t, gh, gl, provider, name)
+				})
+			}
+		})
+	}
+}
+
+func checkCallbackAdmission(t *testing.T, gh *auth.GitHubOAuth, gl *auth.GitLabOAuth, provider, name string) {
+	first := auth.Admission{AccountID: testAccountID, GrantID: uuid.New()}
+	p := &callbackAdmissionProbe{
+		fakeMembershipResolver: &fakeMembershipResolver{ids: []uuid.UUID{testAccountID}},
+		fakeAuthRepo:           newFakeAuthRepo(),
+		fault:                  name,
+		admissions:             []auth.Admission{first},
+	}
+	vis := newFakeRepoVisibility(nil)
+	cfg := Config{AuthRepo: p, AuthMembership: p, RepoVisibility: vis, GitHubOAuth: gh, GitLabOAuth: gl}
+	wantCalls := []string{"resolve", "prepare", "sign-in", "receipt"}
+	wantStatus, wantCode := http.StatusInternalServerError, "internal_error"
+	wantLocation := ""
+	switch name {
+	case "other-session":
+		_, other, err := p.SignIn(t.Context(), provider, auth.GitHubProfile{ID: 99, Login: "other"}, first.AccountID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.otherSession = uuid.MustParse(other.ID)
+	case "resolver-only", "repository-only", "neither":
+		if name != "repository-only" {
+			cfg.AuthRepo = struct{ auth.Repository }{p}
+		}
+		if name != "resolver-only" {
+			cfg.AuthMembership = struct{ auth.MembershipResolver }{p}
+		}
+		wantCalls = nil
+	case "empty":
+		p.admissions = nil
+		wantCalls = wantCalls[:1]
+		wantStatus, wantLocation = http.StatusFound, "/access-denied?reason=no_admitting_account"
+	case "resolve-error":
+		wantCalls = wantCalls[:1]
+		wantStatus, wantCode = http.StatusBadGateway, "membership_resolution_failed"
+	case "malformed", "missing-account":
+		if name == "malformed" {
+			p.admissions[0].GrantID = uuid.Nil
+		} else {
+			p.admissions[0].AccountID = uuid.Nil
+		}
+		wantCalls = wantCalls[:1]
+	case "prepare-error", "issuer-nil":
+		wantCalls = wantCalls[:2]
+	case "sign-in-error":
+		wantCalls = wantCalls[:3]
+	case "success":
+		p.admissions = append(p.admissions, auth.Admission{AccountID: uuid.New(), GrantID: uuid.New()})
+		wantStatus, wantLocation = http.StatusFound, "/next"
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v0/auth/"+provider+"/callback?code=abc&state=valid", nil)
+	req.AddCookie(&http.Cookie{Name: auth.StateCookieName, Value: "valid"})
+	req.AddCookie(&http.Cookie{Name: auth.NextCookieName, Value: "/next"})
+	w := httptest.NewRecorder()
+	New(cfg).Handler().ServeHTTP(w, req)
+	if w.Code != wantStatus || w.Header().Get("Location") != wantLocation {
+		t.Errorf("got %d %q, want %d %q", w.Code, w.Header().Get("Location"), wantStatus, wantLocation)
+	}
+	if got := p.fakeMembershipResolver.calls; got != 0 || !reflect.DeepEqual(p.calls, wantCalls) {
+		t.Errorf("legacy resolutions = %d, calls = %v, want 0 and %v", got, p.calls, wantCalls)
+	}
+	wantSessions, wantPurge := 0, 0
+	if len(wantCalls) >= 3 {
+		wantSessions = 1
+	}
+	if name == "success" {
+		wantPurge = 1
+	}
+	if name == "other-session" {
+		wantSessions++
+		for id, session := range p.sessions {
+			if (session.RevokedAt == nil) != (id == p.otherSession.String()) {
+				t.Errorf("rejected receipt cleanup: other=%t revoked=%t", id == p.otherSession.String(), session.RevokedAt != nil)
+			}
+		}
+	}
+	if len(p.sessions) != wantSessions || vis.purgeCall != wantPurge {
+		t.Errorf("sessions/purges = %d/%d, want %d/%d", len(p.sessions), vis.purgeCall, wantSessions, wantPurge)
+	}
+	cleared := map[string]int{}
+	var session, csrf string
+	for _, c := range w.Result().Cookies() {
+		switch {
+		case (c.Name == auth.StateCookieName || c.Name == auth.NextCookieName) && c.MaxAge < 0 && c.Value == "":
+			cleared[c.Name]++
+		case name == "success" && c.Name == auth.SessionCookieName:
+			session = c.Value
+		case name == "success" && c.Name == CSRFCookieName:
+			csrf = c.Value
+		default:
+			t.Errorf("unexpected Set-Cookie for %s", c.Name)
+		}
+	}
+	if cleared[auth.StateCookieName] != 1 || cleared[auth.NextCookieName] != 1 {
+		t.Errorf("transient cookies cleared = %v, want state and next once", cleared)
+	}
+	if name == "success" {
+		u, s, err := p.Authenticate(t.Context(), session)
+		if err != nil || csrf == "" || u.Provider != provider || s.AccountID != first.AccountID.String() || p.prepared != first {
+			t.Errorf("expected CSRF and the first admitted session for %s, err=%v", provider, err)
+		}
+	} else if w.Code == wantStatus && wantStatus != http.StatusFound {
+		if got := decodeErrorEnvelope(t, w).Code; got != wantCode {
+			t.Errorf("error code = %q, want %q", got, wantCode)
+		}
 	}
 }
 

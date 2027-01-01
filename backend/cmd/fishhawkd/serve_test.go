@@ -4519,12 +4519,15 @@ func TestServe_SingleTenantPartialConfig_FailsStartup(t *testing.T) {
 	}
 }
 
-// denyAllMembership is a deny-all auth.MembershipResolver for the cross-layer
-// denial-log test: it returns an empty account set, driving the callback down
-// the no-admitting-account branch.
+// denyAllMembership returns an empty admission set without touching the
+// captured config's closed database pool.
 type denyAllMembership struct{}
 
 func (denyAllMembership) ResolveAccounts(_ context.Context, _, _ string, _ authpkg.GitHubProfile) ([]uuid.UUID, error) {
+	return nil, nil
+}
+
+func (denyAllMembership) ResolveAdmissions(context.Context, string, string, authpkg.GitHubProfile) ([]authpkg.Admission, error) {
 	return nil, nil
 }
 
@@ -4576,6 +4579,7 @@ func TestServe_SingleTenantProfileReachesDenialLog(t *testing.T) {
 	t.Cleanup(func() { newServer = orig })
 
 	code, log := serveWithProfile(t, "-db", pgtest.NewURL(t),
+		"-single-tenant-provider", "github",
 		"-single-tenant-account-key", "Octocat",
 		"-single-tenant-granularity", "user",
 		bootstrapAbortFlag)
@@ -4601,6 +4605,9 @@ func TestServe_SingleTenantProfileReachesDenialLog(t *testing.T) {
 	if w.Code != http.StatusFound {
 		t.Fatalf("callback status = %d, want 302:\n%s", w.Code, w.Body.String())
 	}
+	if got := w.Header().Get("Location"); got != "/access-denied?reason=no_admitting_account" {
+		t.Errorf("denial redirect = %q, want only the no_admitting_account reason", got)
+	}
 
 	var rec map[string]any
 	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
@@ -4618,6 +4625,9 @@ func TestServe_SingleTenantProfileReachesDenialLog(t *testing.T) {
 	}
 	if rec == nil {
 		t.Fatalf("no denial record in log:\n%s", buf.String())
+	}
+	if rec["provider"] != "github" || rec["login"] != "octocat" || rec["configured_provider"] != "github" {
+		t.Errorf("wrong authenticated or configured identity in denial record: %+v", rec)
 	}
 	if got, _ := rec["configured_account_key"].(string); got != "Octocat" {
 		t.Errorf("configured_account_key = %q, want %q (the flag value threaded through serve.go)\nrecord: %+v", got, "Octocat", rec)
@@ -10224,5 +10234,26 @@ func TestServe_CharterLeaseWarning(t *testing.T) {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("missing %q in %s", want, buf.String())
 		}
+	}
+}
+
+func TestServeGitHubGrantWarning(t *testing.T) {
+	const setting = "FISHHAWKD_OAUTH_AUTHORIZE_URL"
+	const value = "https://api.github.com/private-marker"
+	c := newMemberCLI(t)
+	t.Setenv(setting, value)
+	var ready int
+	captureServerConfigAndProbe(t, func(srv *server.Server) {
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		ready = w.Code
+	})
+	_, log := serveWithProfile(t, "-db", c.db, "-oauth-client-id", "id", "-oauth-client-secret", "secret", "-oauth-callback-url", "https://example.com/cb", bootstrapAbortFlag)
+	if ready != http.StatusOK || !strings.Contains(log, "new GitHub auto-join disabled") || !strings.Contains(log, setting) || strings.Contains(log, "private-marker") {
+		t.Errorf("readiness=%d, expected redacted warning naming %s: %s", ready, setting, log)
+	}
+	code, out, diag := c.run(t, "invite", memberLogin+" --unbound")
+	if code != exitUsage || out != "" || !strings.Contains(diag, setting) || strings.Contains(diag, "private-marker") || len(c.snapshot(t)) != 0 {
+		t.Errorf("CLI exit=%d out=%q log=%q", code, out, diag)
 	}
 }

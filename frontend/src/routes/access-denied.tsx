@@ -19,8 +19,8 @@ const REASONS = {
     remedy: `The person who runs the server needs to set up its database and workspace. If one person or organization uses it, they can set ${SETTING} to that GitHub login or organization.`,
   },
   no_admitting_account: {
-    why: 'No workspace here includes your account.',
-    remedy: `Ask a workspace admin to invite you. If you run this server for yourself, you can set ${SETTING} to your GitHub login instead.`,
+    why: 'No workspace accepted this sign-in.',
+    remedy: `Ask a workspace admin to invite you. After a login change, an operator must update the workspace grant. If you run this server for yourself, you can set ${SETTING} to your GitHub login instead.`,
   },
   unknown: {
     why: "Your account isn't a member of any workspace here.",

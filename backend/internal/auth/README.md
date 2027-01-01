@@ -4,7 +4,7 @@ Authentication helpers for fishhawkd: the GitHub and GitLab OAuth sign-in flows,
 
 ## OAuth sign-in + sessions (E4.2 / ADR-005)
 
-`Repository.SignIn` upserts the `users` row and creates a `sessions` row
+`postgresRepo.SignIn` upserts the `users` row and creates a `sessions` row
 with the SHA-256 hash of an opaque session token. The plaintext goes into
 the `fishhawk_session` cookie (HttpOnly, Secure, SameSite=Lax). Middleware
 tries the cookie before bearer authentication. It resolves the session to
@@ -32,7 +32,8 @@ Only direct token and profile responses on matching configured HTTPS
 authorities can supply evidence. The public GitHub user API maps
 `api.github.com` to `github.com`. Explicit ports are significant. A redirect
 on either leg, an uncertain origin or a standalone `FetchProfile` leaves
-the observation empty. The ordinary sign-in and membership rules still apply.
+the observation empty. Only an otherwise eligible unbound grant can admit
+an uncertain sign-in.
 
 `SignIn` checks the observed provider, qualified login and positive numeric ID
 against the explicit inputs before applying the legacy GitHub default.
@@ -43,81 +44,162 @@ copy only while the linked user, provider, login and ID still match. A rename
 can invalidate the observation. Current user data and a newer sign-in cannot
 supply evidence to an older cookie. The observation grants no live authority.
 
-Apply 0142 before deploying new binaries. Old writers continue to create
-sessions with NULL observations. Existing cookies remain valid subject to
-revocation, a 24-hour sliding expiry and a seven-day absolute lifetime.
-The profile read precedes session creation and event emission follows
-authentication, so the observation can be slightly older than seven days
-at emission. Keep 0142 during a binary rollback. Once all dependent binaries
-have retired, rolling the migration back permanently discards this evidence.
+Session lifetime is bounded by revocation, a 24-hour sliding expiry and a
+seven-day absolute expiry. The profile read precedes session creation and
+event emission follows authentication, so the observation can be slightly
+older than seven days at emission. The workspace-grant migration records the admitting
+grant separately. Follow the [deployment sequence](../../../docs/deploy/self-hosted.md#rolling-out-workspace-grants)
+before reopening sign-in. The first new sign-in stores a link and blocks
+reversal, even for an unbound grant.
 
 ### Endpoint binding — deployment default only (E44.16 / #2094)
 
-The web sign-in flow carries **zero** per-installation (Mode 2) endpoint routing, by sequencing not omission. Every operation runs at or **before** the user is identified, so none can know which installation (hence which data-resident host) applies:
-
-| Operation | Read | Identification stage | Host |
-|---|---|---|---|
-| `AuthorizeURL` | browser redirect | anonymous (only a state nonce) | deployment default |
-| `ExchangeForSession` via `ExchangeCode` | POST token | anonymous (bare code) — **excluded** from any overridable set | deployment default |
-| `FetchSessionProfile` via `FetchProfile` | GET `/user` | the INITIAL identifying read (subject established *by* this call) | deployment default |
-| `ListUserOrgKeys` | GET `/user/orgs` | org-discovery that establishes *which* installation | deployment default |
-
-The installation only becomes known **after** `ListUserOrgKeys` returns, at which point the flow is over. `GitHubOAuth` therefore has no `ResolveBaseURL` hook at all — each request targets the Mode 1 `FISHHAWKD_OAUTH_*` / `api.github.com` endpoints configured on the client, and there is structurally nothing to route through. The `oauth_base_url` per-installation override (migration 0055) has **no genuine post-identification web-OAuth consumer**, so its per-installation leg is deferred alongside the identity provider's (see `backend/internal/identity`). Pinned by `TestWebOAuthFlow_DeploymentDefaultHostOnly` (all four operations asserted against one host).
+Web OAuth uses the deployment's endpoints. No installation has been
+selected when the client constructs `AuthorizeURL`, exchanges the code or
+fetches the profile. Even the optional `ListUserOrgKeys` call discovers
+memberships before workspace selection. An invitation can skip that call
+entirely. The callback never requires installation registration or reads
+`installations.oauth_base_url` to route these requests. See
+`TestWebOAuthFlow_DeploymentDefaultHostOnly` for the GitHub flow.
 
 ## Workspace-membership login gate (E44.3 / #1827, ADR-057 Amendment A2)
 
-The OAuth callback consults `Config.AuthMembership` (a `MembershipResolver`) AFTER the profile fetch and BEFORE `SignIn` — a successful GitHub login is NOT admission. The resolved account binds the session (`sessions.account_id`, migration 0056, FK `ON DELETE SET NULL`), is stamped onto `server.Identity.AccountID` by the cookie path, and surfaces as `account_id` on `/v0/auth/me`.
+After the paired OAuth profile read, `AdmissionResolver.ResolveAdmissions`
+selects grants from `account_members`. `MembershipResolver.ResolveAccounts`
+projects the same walk to sorted account UUIDs for compatibility. Those IDs
+alone cannot authorize session issuance.
 
-**Admission source = `account_members` rows (authoritative), not a live forge match.** `account_members.origin` distinguishes the two grant kinds:
+**Holder and reservation checks.** Before evaluating invitations, the
+resolver reads the login slot and identity reservations in each workspace.
+A bound row needs the exact current provider-qualified login and an
+observation matching its canonical host (including port) and numeric ID.
+Without verified proof a matching provider and ID can exclude a reserved
+holder but cannot establish a match. An unresolved rename, a reused bound
+login, a revocation or a retired identity blocks that workspace even
+beside another invitation or a matching policy. Other workspaces remain
+independent.
 
-- **`invited`** — operator-granted. Admits **DB-only**: no forge call on this path, so forge-API availability can never lock out an invited member. This is the reliable grant.
-- **`auto_join`** — minted at login by the bootstrap below, and **re-verified against its policy predicate at every login**: the account must still carry `auto_join_role` and its `(account_key, granularity)` pair must still be one the user's memberships derive. A failed predicate stops admitting; the row is kept for audit.
+On a known unsupported authority, an active unbound invitation takes
+precedence over retired reservations at that same login in that workspace.
+`AdmissionConflicts` applies this exception at resolution and locked issuance.
+It never permits an automatic grant, a different login or an uncertain
+profile to bypass a reservation.
 
-**Auto-join bootstrap** is the ONLY live-forge read. E44.8 (#1832) generalized it from one membership source to three, all behind the SAME `ForgeMembershipLister` seam, dispatched through a **provider-keyed lister map** (`NewMembershipResolver(store, listers, opts...)`). A provider absent from the map denies **the auto-join path only** — the lister lookup happens AFTER the invited-grant check, so an invited grant for a provider whose forge is unconfigured still admits. Conditioning invited admission on lister registration would break the DB-only, forge-independent contract above.
+**Admission order.** The resolver returns all eligible active `invited`
+grants first, without listing memberships. Otherwise it evaluates the exact
+`user` pair before consulting the provider's `ForgeMembershipLister` and
+combines personal matches with matches from a successful list.
+An existing `auto_join` grant needs an enabled `auto_join_role` and its own
+matching pair on every sign-in. A failed
+predicate leaves the row intact. Sign-in never binds, moves, upgrades or
+renews an existing grant. The callback chooses the first admitted account
+in UUID order.
 
 | Granularity | Provider | Source | Live forge call |
 |---|---|---|---|
 | `organization` | github | `GitHubOAuth.ListUserOrgKeys` — GET `/user/orgs` with the USER's OAuth token, never an App token | yes |
-| `enterprise` | github, **EMU posture only** | the enterprise short code split off the EMU login itself (`emu.go`) | **no** |
+| `enterprise` | github, **EMU posture only** | the enterprise short code split off the EMU login itself (`emu.go`) | no enterprise API, requires a successful GitHub list |
 | `group` | gitlab | `GitLabMembershipLister.ListUserOrgKeys` — GET `/api/v4/groups` with the USER's OAuth token, never `FISHHAWKD_GITLAB_TOKEN`; **paginated** to exhaustion (Link `rel="next"`, else a full page implies another) under a 50-page cap, each page body read under a 4 MiB byte cap | yes |
 | `user` | any | the authenticated login itself — the single pair `{login, "user"}` (`selfPairs`, E44.35 / #2925). The personal-namespace tier: `account_key == authenticated login`, byte-exact | **no** |
 
-A match with no existing grant upserts an audited `origin='auto_join'` row (role = the policy's `auto_join_role`, `member_ref` = the forge login) and admits.
+**Policy keys.** `ListAutoJoinAccountsByKeys` pairs each key with its own
+granularity by position. Membership in an organization named `acme` cannot
+satisfy an enterprise policy for `acme`. GitHub enterprise matching derives
+the short code from `<username>_<shortcode>` only under `IsEMUOAuthHost`
+(data-resident `<slug>.ghe.com`). The full login remains the subject and
+member reference. An underscore alone cannot establish EMU membership.
 
-**The `user` tier is forge-INDEPENDENT (E44.35 / #2925).** Its predicate `authenticated login == account_key` derives no authority from the forge beyond the profile fetch that already happened, so `evalAutoJoin` runs it over `selfPairs(login)` **BEFORE** the lister lookup — the same placement, and for the same reason, as the invited-grant check. This is what makes a personal-namespace self-host admit its owner when the forge is unreachable or unregistered. The forge call **still happens** whenever a healthy lister is registered — its result is needed for the org/group/EMU granularities — and the two admitted sets (forge-independent user pair, forge-derived pairs) are **unioned**, so a login owning a `user` account AND belonging to auto-join orgs is admitted to both. Two fail-closed edges MOVED as a result: an unregistered lister and a forge-read error now deny only when NO user-granularity account admits (below).
+**First automatic grant.** For a free slot and an enabled matching policy,
+`account.AutoJoinGrant` conditionally inserts an `auto_join` row with the
+policy role. A concurrent winner must match the same automatic grant,
+holder and policy. A known conflict excludes that workspace. A storage
+error or unexplained miss fails resolution, even after a personal match.
 
-**Keys stay bound to their granularity.** The derived membership set is a list of `(key, granularity)` PAIRS, and `ListAutoJoinAccountsByKeys` matches them **pair-wise** (two positionally-paired arrays `unnest`ed together) — never `account_key = ANY(keys) AND granularity = ANY(granularities)`, whose cartesian product would admit a mere org member of "acme" into an ENTERPRISE account keyed "acme", and a derived enterprise short code into an ORGANIZATION account of the same key. The identical pairing governs re-verification of an existing `auto_join` grant: it re-admits only when its account's own `(account_key, granularity)` is a derived pair.
+- On a supported authority, bind to the paired profile observation. A new
+  list-derived grant also needs a direct list from the paired authority,
+  including every GitLab page. A redirected or mismatched list cannot
+  establish a new binding or alter the session observation. A malformed
+  or mismatched list endpoint blocks even personal grant creation. Public
+  GitHub requires the OAuth host `github.com` and API host `api.github.com`.
+  A misplaced public endpoint disables new grants and logs the setting name.
+- A complete configuration incapable of proof (HTTP, split OAuth hosts or a
+  coherent GitHub residency pair) supports unbound invitations and automatic
+  grants. `ConfiguredGrantAuthority` shares the web defaults and endpoint
+  checks with offline commands. Unreadable or incomplete configuration
+  cannot authorize creation. Enterprise auto-join always stays unbound,
+  even with proof. Check reservations on the observed host when available.
+  A selected invitation with proof converts enterprise auto-join to an
+  ordinary bound invitation.
+- An uncertain exchange or profile read, including a successful redirect,
+  creates or renews no grant. Existing unbound rows can still admit by
+  current login and their ordinary predicate. A recycled login can inherit
+  this access, including admin. Unbound grants cannot establish ratification
+  eligibility. See [operator enrollment](../../../docs/deploy/self-hosted.md#managing-workspace-grants).
 
-**EMU posture gate.** An Enterprise Managed User login is IdP-assigned as `<username>_<shortcode>`. A public github.com login may contain only alphanumerics and hyphens, so it cannot contain an underscore — which is precisely why the short-code derivation is gated on `IsEMUOAuthHost` (the deployment's configured OAuth host being a data-resident `<slug>.ghe.com` endpoint, E44.2/#1826). Ungated, a crafted `alice_acme` login on a github.com deployment would claim the "acme" enterprise. The FULL login (short code included) stays the identity key everywhere else — `member_ref`, `Subject`, `canonicalGitHubLogin` are unchanged.
+**Issuance.** `AdmissionRepository.ForAdmission` prepares a single-use
+`AdmissionIssuer` with the resolver's private snapshot. `SignIn` checks the
+profile, then locks the account followed by the selected grant in a tenant
+transaction. It rechecks the login, binding, reservations, revision, role,
+origin, active state and applicable policy before writing the user and
+session. It sets `sessions.admitted_grant_id` exactly once on the new row and
+reads back the link, owner, account, token hash match, observation and
+issuance time. The stored `issued_at` must be at least the grant's
+`updated_at`. Failure rolls back the issuance transaction. Only after
+commit can the issuer return the plaintext and report `StoredAdmission`
+(session, user, account and grant IDs).
+Direct fixture calls without preparation store no link and report no receipt.
 
-**GitLab browser sign-in is LIVE (E44.22 / #2109).** The group-membership seam (`GitLabMembershipLister`, #1832) shipped ahead of a sign-in flow; that flow now exists. `GitLabOAuth` (`gitlab_oauth.go`) mirrors `GitHubOAuth` — `AuthorizeURL` → `{base}/oauth/authorize`, `ExchangeForSession` → `{base}/oauth/token`, `FetchSessionProfile` → `GET {base}/api/v4/user` — and `GET /v0/auth/gitlab/{login,callback}` (`server/auth.go`, via the provider-parameterized `handleForgeCallback`) threads `provider="gitlab"` through `MembershipResolver.ResolveAccounts`, `Repository.SignIn`, and the repo-acl mirror purge, so `provider="gitlab"` is reachable in production once `FISHHAWKD_GITLAB_OAUTH_*` is configured (endpoint host: `FISHHAWKD_GITLAB_BASE_URL`, the same base the lister uses). The requested OAuth scope is **`read_api`**, which authorizes BOTH `GET /api/v4/user` (the profile) and `GET /api/v4/groups` (the auto-join list) — `read_user` grants only the former and would deny every group auto-join. Identity is forge-scoped: `users` carries a `provider` discriminator (migration 0061) with `UNIQUE (provider, github_user_id)`, so a GitLab numeric id never overwrites a GitHub user of the same id.
+The cookie path carries `sessions.account_id` to `Identity.AccountID` and
+`/v0/auth/me`. A NULL admission link, even with 0142 evidence, confers no
+admin authority. A pre-deploy browser session remains valid until expiry or
+revocation. Requests made with that browser session have member-level access. Sign in again for admin. See the
+[server role checks](../server/docs/auth.md) and [grant lifecycle](../account/README.md).
 
-**SSO boundary — what lands now vs deferred.** Landing: SSO **delegated to the forge's OAuth** — GitHub Enterprise OAuth on the data-resident endpoint (so the IdP-backed EMU login is what Fishhawk sees), and GitLab OAuth on its instance. Deferred to the v1 SSO/SAML roadmap item: Fishhawk acting as its own SAML SP, and SCIM provisioning. Enterprise membership here is derived from the login, not from a SAML assertion or an enterprise-membership API.
+Enrollment ends sessions linked to that grant in this workspace whose
+recorded identity conflicts with the verified holder. Revocation and
+replacement end all sessions linked to that grant plus matching unlinked
+sessions. The grant change and session endings commit together. Other
+grants' sessions remain untouched. The count covers browser sessions only.
+Remove repository permission first and review API and OAuth tokens
+separately as described in [removing access](../../../docs/deploy/self-hosted.md#removing-access).
 
-**Fail-closed modes** (each pinned by a test):
+**GitLab browser sign-in (#2109).** `GitLabOAuth` uses
+`FISHHAWKD_GITLAB_BASE_URL` for `/oauth/authorize`, `/oauth/token` and
+`/api/v4/user`. The `read_api` scope also covers `/api/v4/groups`, which
+`read_user` cannot read. The callback passes `provider="gitlab"` through
+resolution, issuance and mirror invalidation. The unique user key
+`(provider, github_user_id)` keeps GitLab and GitHub IDs separate.
+
+**SSO boundary.** GitHub Enterprise and GitLab handle SSO through their
+OAuth flows. Fishhawk acting as a SAML service provider and SCIM
+provisioning remain deferred to the v1 SSO/SAML roadmap.
+
+**Admission outcomes**
 
 | Mode | Behavior |
 |---|---|
-| `Config.AuthMembership == nil` | deny ALL sign-ins: 302 to the access-denied redirect carrying `reason=no_membership_resolver` (the ONLY parameter — the page is unauthenticated and names no login), no session, no cookie. The page names this a deployment-configuration fault, not a per-user one (E44.31 / #2467) |
-| Forge error during auto-join eval, neither an invited grant NOR a user-granularity account admits | resolver error → callback 502 `membership_resolution_failed`, no session |
-| Forge error during auto-join eval, invited grant present | invited admission stands (DB-only); auto-join eval degrades closed |
-| Forge error during auto-join eval, a user-granularity account admits | **admits** the user account (its predicate never needed the forge); the forge-derived org/group set is simply dropped for this sign-in (E44.35 / #2925) |
-| No admitting account | 302 to `Config.AuthAccessDeniedRedirect` (default `/access-denied`, validated by `isSafeRelativeRedirect`) carrying `reason=no_admitting_account` (the ONLY parameter — the page is unauthenticated and names no login), no session, no cookie. The page names the single-tenant-key and admin-invite remedies (E44.31 / #2467) |
-| Provider with NO registered lister (gitlab with `FISHHAWKD_GITLAB_BASE_URL` unset), neither an invited grant NOR a user-granularity account admits | deny — no forge-derived auto-join eval is possible without a live membership read |
-| Provider with NO registered lister, invited grant OR user-granularity account present | **admits** — invited grants are DB-only and forge-independent; the user tier is likewise forge-independent, so neither can be gated on forge configuration |
+| `Config.AuthMembership == nil` | deny all sign-ins with 302 to the denial page carrying only `reason=no_membership_resolver`, no session issued |
+| Eligible invitation | skip list dispatch entirely, even if the provider has no registered lister |
+| No lister | only eligible invitations or personal accounts can admit |
+| List error | retain an admitted personal account, otherwise return 502 `membership_resolution_failed` |
+| No admitting account or selected grant changed or vanished before issuance | log the denial and redirect (302) to `Config.AuthAccessDeniedRedirect` (default `/access-denied`) with only `reason=no_admitting_account` and no session |
 | Underscore-bearing login on github.com posture | no enterprise key derived at all → no enterprise admission (spoofing guard) |
 | EMU posture, login with no underscore / empty half (`alice_`, `_acme`) | no enterprise key contributed; org auto-join unaffected |
-| GitLab group listing errors, non-200, undecodable, exceeds the 50-page cap, or returns a page body over the 4 MiB read cap | error → auto-join eval fails closed (whole sign-in, absent an invited grant). The forge body is semi-trusted input on an auth path, so an oversized page is rejected outright rather than truncated-and-parsed — a truncated listing is a partial membership set, and admitting on one is what this contract forbids |
-| `UpsertAutoJoinGrant` write fails | error, no admission — the minted row IS the audit record |
+| GitLab group response is non-200, undecodable, exceeds 50 pages or exceeds 4 MiB on a page | reject the whole list as a list error, never admit from a partial result |
+| Grant lookup, policy read or automatic insert fails | 502 `membership_resolution_failed` even if another account qualified |
+| Missing admission capability, invalid selection, failed preparation, other sign-in errors or rejected receipt | 500 `internal_error` before mirror purge or session and CSRF cookies. On receipt rejection, attempt to revoke the issued session and log cleanup failure. |
 | Session with no resolvable account (deleted account → FK SET NULL, or a pre-gate session) | `/v0/auth/me` 403 `account_unresolved` |
 
-Multi-account members are admitted deterministically: the resolver returns a sorted set and the callback binds the FIRST account (a picker is out of scope for v0).
+**`/user/orgs` caveat.** Third-party application restrictions or the single
+`per_page=100` page can omit a real membership. An operator can independently
+verify the holder and invite them without relying on this list.
 
-**`/user/orgs` caveat.** GET `/user/orgs` can omit an org when the OAuth app is blocked by that org's third-party-application access restrictions (and the client reads a single `per_page=100` page), so a genuine org member may fail AUTO-JOIN. That failure is safe (fail-closed, access denied) and the remedy is an explicit `invited` `account_members` row, which admits DB-only regardless of what the forge reports. Auto-join is a best-effort bootstrap; invited rows are the reliable grant.
-
-Wiring: `serve.go` builds `NewMembershipResolver(NewAccountMembershipStore(accountdb.New(pool)), resolveMembershipListers(…), WithEMUOAuthHost(githubEndpoints.OAuth.AuthorizeURL))` when both OAuth and the database are configured. `resolveMembershipListers` registers `github` whenever OAuth is configured and `gitlab` when `FISHHAWKD_GITLAB_BASE_URL` is set (no token needed — see `backend/cmd/fishhawkd/README.md` for the config asymmetry against the token-gated gitlab forge provider). EMU posture needs no new flag: it is derived from the existing endpoint config. The admission queries live in `backend/internal/account/queries.sql` (`ListMemberGrantsByRef`, `ListAutoJoinAccountsByKeys`, `UpsertAccountMemberWithOrigin`).
-
-Under the **single-tenant deployment profile** (ADR-057 Mode 1, E44.9 / #1833) this gate is unchanged: `account.EnsureSingleTenantAccount` bootstraps ONE `accounts` row with an `auto_join_role` at startup, so it is the only account auto-join can match and admission is scoped to the customer's enterprise / org / group. Invited rows remain the forge-independent fallback. See `backend/internal/account/README.md` and `docs/deploy/self-hosted.md`.
+`serve.go` wires `NewMembershipResolver` to `NewAccountMembershipStore`,
+`resolveMembershipListers` and `WithEMUOAuthHost`. The single-tenant profile
+bootstraps an account with an automatic policy and uses the same checks.
+See [server configuration](../../cmd/fishhawkd/README.md). The main cases
+are `TestGrantAuthority`, `TestGrantAdmission`, `TestAdmittedSignIn` and
+`TestAdmissionInterleaving`.
 
 ## GitHub App manifest flow (E4.7)
 

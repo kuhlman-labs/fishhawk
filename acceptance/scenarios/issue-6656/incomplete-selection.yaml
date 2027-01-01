@@ -1,0 +1,14 @@
+id: scenario:issue-6656/incomplete-selection
+statement: An incomplete member bind or revoke command exits 2 and identifies the missing grant selector on stderr.
+verify_hint: Use the candidate CLI with a dummy database option, provider, account key and member ref, omitting the grant ID. Check exit 2 and the --grant-id diagnostic before any connection attempt.
+steps: In the designated read-only candidate 2c42771478210e049678eb82985e7047a1624bba, export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd backend && go build -o "$D/fishhawkd" ./cmd/fishhawkd). Run "$D/fishhawkd" member bind --db postgres://localhost:1/dummy --provider github --account-key acme --member-ref alice --revision 1 --forge-host github.com --forge-user-id 123 then "$D/fishhawkd" member revoke --db postgres://localhost:1/dummy --provider github --account-key acme --member-ref alice --revision 1 --forge-host github.com --forge-user-id 123. Capture each exit and stderr independently. Verify that Bind and revoke exit 2 naming --grant-id before connection.
+assertions:
+    expected: Bind and revoke exit 2 naming --grant-id before connection.
+    observed_at_record: Both exited 2 with --grant-id required and no connection diagnostic.
+    repro_handle: In the designated read-only candidate 2c42771478210e049678eb82985e7047a1624bba, export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd backend && go build -o "$D/fishhawkd" ./cmd/fishhawkd). Run "$D/fishhawkd" member bind --db postgres://localhost:1/dummy --provider github --account-key acme --member-ref alice --revision 1 --forge-host github.com --forge-user-id 123 then "$D/fishhawkd" member revoke --db postgres://localhost:1/dummy --provider github --account-key acme --member-ref alice --revision 1 --forge-host github.com --forge-user-id 123. Capture each exit and stderr independently.
+origin:
+    issue: 6656
+    pr: 6737
+    run_id: c971751f-260d-49af-ba63-9bb3eabe81e5
+    head_sha: 2c42771478210e049678eb82985e7047a1624bba
+    recorded_at: 2027-01-01T00:16:05Z

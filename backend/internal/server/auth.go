@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 )
 
@@ -123,8 +126,8 @@ func (s *Server) handleGitLabCallback(w http.ResponseWriter, r *http.Request) {
 
 // handleForgeCallback is the provider-parameterized OAuth callback.
 // Verifies state, exchanges the code, fetches the forge profile, runs the
-// workspace-membership gate under `provider`, upserts the user + creates a
-// session, sets the session + CSRF cookies, and redirects to the SPA. The
+// workspace-membership gate under `provider`, and verifies the committed
+// session and grant before purging the mirror or issuing cookies. The
 // caller has already checked the provider's OAuth client and AuthRepo are
 // wired.
 func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, provider string, oauth forgeOAuth, cookiePath string) {
@@ -197,14 +200,23 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 		http.Redirect(w, r, s.accessDeniedRedirect(accessDeniedNoResolver), http.StatusFound)
 		return
 	}
-	accountIDs, err := s.cfg.AuthMembership.ResolveAccounts(r.Context(), provider, exchange.AccessToken(), *profile)
+	// Resolution can mint an automatic grant. Check both capabilities first,
+	// including when a wrapper exposes only the older interface.
+	resolver, canResolve := s.cfg.AuthMembership.(auth.AdmissionResolver)
+	repo, canIssue := s.cfg.AuthRepo.(auth.AdmissionRepository)
+	if !canResolve || !canIssue {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"workspace admission unavailable", nil)
+		return
+	}
+	admissions, err := resolver.ResolveAdmissions(r.Context(), provider, exchange.AccessToken(), *profile)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadGateway, "membership_resolution_failed",
 			"could not resolve workspace membership; sign-in denied",
 			map[string]any{"error": err.Error(), "provider": provider})
 		return
 	}
-	if len(accountIDs) == 0 {
+	denyAdmission := func() {
 		// Name the CONFIGURED single-tenant profile beside the authenticated
 		// login so the two first-boot foot-guns docs/deploy/self-hosted.md warns
 		// about are diagnosable from this one server-side line (#2468): a
@@ -233,16 +245,49 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 		}
 		s.cfg.Logger.Info("oauth sign-in denied: no admitting account", logArgs...)
 		http.Redirect(w, r, s.accessDeniedRedirect(accessDeniedNoAccount), http.StatusFound)
+	}
+	if len(admissions) == 0 {
+		denyAdmission()
 		return
 	}
 	// Deterministic-first: the resolver returns a sorted set; a
 	// multi-account picker is out of scope for v0.
-	accountID := accountIDs[0]
-
-	user, sess, err := s.cfg.AuthRepo.SignIn(r.Context(), provider, *profile, accountID)
+	selected := admissions[0]
+	if selected.AccountID == uuid.Nil || selected.GrantID == uuid.Nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"incomplete workspace admission", nil)
+		return
+	}
+	issuer, err := repo.ForAdmission(selected)
+	if err != nil || issuer == nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"could not prepare sign-in", map[string]any{internalCauseKey: err})
+		return
+	}
+	user, sess, err := issuer.SignIn(r.Context(), provider, *profile, selected.AccountID)
+	if errors.Is(err, account.ErrGrantConflict) {
+		denyAdmission()
+		return
+	}
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"sign-in failed", map[string]any{"error": err.Error()})
+		return
+	}
+	stored, ok := issuer.StoredAdmission()
+	if !ok || !matchesAdmission(selected, stored, user, sess) {
+		// Revoke the issued session, never an ID from a rejected receipt.
+		if sess != nil {
+			id, revokeErr := uuid.Parse(sess.ID)
+			if revokeErr == nil {
+				revokeErr = s.cfg.AuthRepo.Revoke(r.Context(), id)
+			}
+			if revokeErr != nil {
+				s.cfg.Logger.Error("failed to revoke session after rejected admission receipt", "error", revokeErr)
+			}
+		}
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"could not verify stored sign-in", nil)
 		return
 	}
 
@@ -320,9 +365,19 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 		"user_id", user.ID,
 		"login", user.GitHubLogin,
 		"session_id", sess.ID,
-		"account_id", accountID.String(),
+		"account_id", selected.AccountID.String(),
 	)
 	http.Redirect(w, r, redirect, http.StatusFound)
+}
+
+// The receipt must describe this exact sign-in, including the associations
+// on the returned session. A pair of matching zero IDs proves nothing.
+func matchesAdmission(selected auth.Admission, stored auth.StoredAdmission, user *auth.User, sess *auth.Session) bool {
+	return user != nil && sess != nil && strings.TrimSpace(sess.PlainText) != "" &&
+		stored.SessionID != uuid.Nil && stored.SessionID.String() == sess.ID &&
+		stored.UserID != uuid.Nil && stored.UserID.String() == user.ID && sess.UserID == user.ID &&
+		stored.AccountID == selected.AccountID && sess.AccountID == selected.AccountID.String() &&
+		stored.GrantID == selected.GrantID
 }
 
 // handleGetMe implements GET /v0/auth/me. Returns the authenticated

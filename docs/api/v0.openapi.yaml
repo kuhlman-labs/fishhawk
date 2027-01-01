@@ -17575,19 +17575,27 @@ paths:
       operationId: githubCallback
       summary: GitHub OAuth callback
       description: |
-        Verifies the state, exchanges the code for a GitHub access token,
-        fetches the GitHub profile, then runs the workspace-membership gate
-        (E44.3 / ADR-057 Amendment A2) BEFORE any session exists: an
-        `invited` `account_members` row admits DB-only; a `user`-granularity
-        account whose `account_key` equals the authenticated login admits with
-        NO forge read (E44.35 / #2925); otherwise the user's live org list is
-        intersected with org-granularity accounts whose `auto_join_role` policy
-        is set (minting an audited `auto_join` row on first match). Only an
-        admitted user gets a `fishhawk_session` cookie, bound to the resolved
-        account. A user no account admits is redirected to the access-denied
-        page with NO session cookie; a forge error during auto-join evaluation
-        fails closed only when neither an invited grant NOR a user-granularity
-        account admits.
+        Verifies state, exchanges the code and fetches the GitHub profile.
+        Eligible invitations take priority without a membership list.
+        Otherwise the workspace gate (ADR-057 A2) checks enabled auto-join
+        policies against the exact personal login and live organizations
+        (`/user/orgs`). Enterprise auto-join requires a matching EMU short
+        code and always stays unbound. A list error preserves an eligible
+        personal account.
+
+        A bound grant requires the current GitHub login and matching
+        canonical host and numeric user ID. A revoked grant or conflicting
+        reservation blocks that workspace even when auto-join matches.
+        On supported authorities, personal and organization auto-join bind
+        new grants to direct, paired sign-in evidence. Organization grants
+        require a direct list read for that binding. Unsupported authorities
+        allow unbound invitations and auto-join. An uncertain sign-in can
+        use an eligible existing unbound grant but creates or renews nothing.
+
+        The callback verifies the committed session link to the exact grant
+        in the first eligible account by UUID before setting `fishhawk_session`.
+        If no account qualifies, the browser is redirected to the denial page
+        without a session cookie. Unlinked sessions cannot confer admin access.
       security: []
       tags: [auth]
       parameters:
@@ -17655,22 +17663,27 @@ paths:
       operationId: gitlabCallback
       summary: GitLab OAuth callback
       description: |
-        Verifies the state, exchanges the code for a GitLab access token,
-        fetches the GitLab profile, then runs the workspace-membership gate
-        (E44.3 / ADR-057 Amendment A2) with `provider=gitlab` BEFORE any
-        session exists: an `invited` `account_members` row admits DB-only; a
-        `user`-granularity account whose `account_key` equals the authenticated
-        login admits with NO forge read (E44.35 / #2925); otherwise the user's
-        live GitLab group list (`GET /api/v4/groups` with the signing-in
-        user's OAuth token) is intersected with group-granularity accounts
-        whose `auto_join_role` policy is set (minting an audited `auto_join`
-        row on first match). Only an admitted user gets a `fishhawk_session`
-        cookie, bound to the resolved account. A user no account admits is
-        redirected to the access-denied page with NO session cookie; a forge
-        error during auto-join evaluation fails closed only when neither an
-        invited grant NOR a user-granularity account admits. The user identity
-        is scoped by provider so
-        a GitLab numeric id never collides with a GitHub user of the same id.
+        Verifies state, exchanges the code and fetches the GitLab profile.
+        Eligible invitations take priority without a membership list.
+        Otherwise the workspace gate (ADR-057 A2) checks enabled auto-join
+        policies against the exact personal login and live groups
+        (`/api/v4/groups` with the user's OAuth token). A list error preserves
+        an eligible personal account. GitLab and GitHub numeric IDs belong
+        to separate providers.
+
+        A bound grant requires the current GitLab login and matching
+        canonical host and numeric user ID. A revoked grant or conflicting
+        reservation blocks that workspace even when auto-join matches.
+        On supported authorities, new automatic grants bind to direct,
+        paired sign-in evidence. Group grants also require a direct read of
+        every list page for that binding. Unsupported authorities allow
+        unbound invitations and auto-join. An uncertain sign-in can use an
+        eligible existing unbound grant but creates or renews nothing.
+
+        The callback verifies the committed session link to the exact grant
+        in the first eligible account by UUID before setting `fishhawk_session`.
+        If no account qualifies, the browser is redirected to the denial page
+        without a session cookie. Unlinked sessions cannot confer admin access.
       security: []
       tags: [auth]
       parameters:

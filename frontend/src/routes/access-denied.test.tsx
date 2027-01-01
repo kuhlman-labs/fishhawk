@@ -27,7 +27,7 @@ function renderPage(query = '', signOut = vi.fn(async () => {})) {
 
 describe('AccessDenied', () => {
   const SETUP = /This is a setup problem/;
-  const NOT_ADMITTED = /No workspace here includes your account/;
+  const NOT_ADMITTED = /No workspace accepted this sign-in/;
 
   it('says what is wrong and who can fix it, with no reason given', () => {
     renderPage();
@@ -37,9 +37,12 @@ describe('AccessDenied', () => {
     expect(screen.queryByText(SETUP)).toBeNull();
   });
 
-  it('names both ways in when no workspace includes the account', () => {
+  it('explains how to get access after a login change', () => {
     renderPage('?reason=no_admitting_account');
     expect(screen.getByText(NOT_ADMITTED)).toBeInTheDocument();
+    expect(screen.getByText(/login change/)).toHaveTextContent(
+      /operator must update the workspace grant/,
+    );
     expect(screen.getByText(/Ask a workspace admin to invite you/)).toHaveTextContent(
       'FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY',
     );
