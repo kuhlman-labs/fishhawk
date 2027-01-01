@@ -218,7 +218,8 @@ func (s *Server) decodeSeatRequest(w http.ResponseWriter, r *http.Request) (firs
 
 // handleAttachFirstOfficerSeat implements POST /v0/first-officer-seats. Order:
 // write:approvals; configured; body; human caller; anchor visible (404);
-// captain gate (403); live anchor (409 first_officer_anchor_terminal); no
+// captain gate (403); admin role for a browser session without a sitting
+// captain (403/503, requireSeatRole); live anchor (409 first_officer_anchor_terminal); no
 // active seat token (409 first_officer_seat_exists); Issue; post-issue
 // convergence; first_officer_seat_attached; 201 with the token ONCE.
 func (s *Server) handleAttachFirstOfficerSeat(w http.ResponseWriter, r *http.Request) {
@@ -253,6 +254,9 @@ func (s *Server) handleAttachFirstOfficerSeat(w http.ResponseWriter, r *http.Req
 	}
 	basis, ok := s.authorizeSeatCaptainAct(w, r, rec)
 	if !ok {
+		return
+	}
+	if !s.requireSeatRole(w, r, basis) {
 		return
 	}
 	if rec.terminal {

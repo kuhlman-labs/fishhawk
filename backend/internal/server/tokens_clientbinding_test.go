@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
@@ -138,6 +139,7 @@ func newAcmeLoginFixture(t *testing.T, mut func(*Config)) *acmeLoginFixture {
 	cfg := Config{
 		Addr:                  "127.0.0.1:0",
 		APITokenRepo:          fx.repo,
+		AccountRoles:          fakeAccountRoles{role: account.RoleAdmin},
 		AuditRepo:             fx.aud,
 		Logger:                slog.New(slog.NewTextHandler(fx.logs, nil)),
 		OperatorRepo:          acmeRepo,

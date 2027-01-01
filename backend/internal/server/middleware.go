@@ -605,6 +605,10 @@ func (id Identity) cookieEvidence(ctx context.Context) account.CookieEvidence {
 // fake in tests. Both consumers pass the authenticated request context.
 type AccountRoles interface {
 	MemberRole(ctx context.Context, accountID, provider, subject string) (string, error)
+	// LoginMayCreateToken and AdminSince decide where no cookie session
+	// exists: at device login and at the OAuth token endpoint.
+	LoginMayCreateToken(ctx context.Context, subject string, holder identity.ForgeUser) (bool, error)
+	AdminSince(ctx context.Context, accountID, provider, subject string, issued time.Time) (bool, error)
 }
 
 // accountTier classifies a run-scoped route for centralized account

@@ -1,0 +1,20 @@
+# Files outside frontend/ that its checks read (#6774). A change to one of them
+# starts the frontend checks. scripts/verify-change reads this list. The ts filter
+# in .github/workflows/ci.yml repeats it, and scripts/test-ci-workflows.py compares
+# the two. A `*` doesn't cross a slash.
+#
+# outside-inputs.ts refuses to read an unlisted file with readFile, readdir (also
+# their Sync forms) or createReadStream, and to load it as an import in Vite. A test
+# that expects or catches an error can hide the refusal. Add everything else by hand:
+#   - what a tool reads: .editorconfig (Prettier), .gitignore (Tailwind);
+#   - type-only imports, CSS @import and new URL(..., import.meta.url);
+#   - files that a test checks, copies or reads in any other way, such as openAsBlob
+#     or another process;
+#   - a symbolic link that an import goes through: Vite shows only its target.
+# List files, not folders: a folder here allows reading it, but starts nothing.
+.editorconfig
+.gitignore
+backend/internal/audit/categories.go
+backend/internal/captainrequest/testdata/render/*.txt.golden
+docs/spec/plan-standard-v1.schema.json
+testdata/wire/*.json
