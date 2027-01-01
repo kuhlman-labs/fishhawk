@@ -241,6 +241,14 @@ One workflow stage. The `required: [id, type, executor]` list is enforced on the
 | `concurrency` | `stage_concurrency` | optional |  |  |
 | `gate_container` | `gate_container` | optional |  | PER-STAGE gate container override (E51.3 / #2136): replaces the workflow-level `gate_container` for this stage's gate commands. Resolved by stage IDENTITY, so two stages of one type may declare different images. Under `extends`, a deriving stage that names a source (image, or dockerfile + context) REPLACES the base stage's source rather than blending with it. See docs/spec/workflow-v2.md § 'Gate container (gate_container)'. |
 | `target` | `stage_target` | optional |  |  |
+| `replay` | `stage_replay` | optional |  | Acceptance stages only. Advisory regression corpus settings merge by key under extends. At least one member must remain after inheritance. An empty override preserves a populated base. If the server cannot serve a declaration, its warning names the reason and the runner reports host_fallback or default for the value it uses. |
+
+##### `stage_replay`
+
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `max_scenarios` | integer | optional | min: `0` | Repository demand (ADR-161 D1), advisory (D6). Sample at most this many scenarios (0 through 9223372036854775807). A served 0 disables replay. Even a declared 0 can go unserved, in which case the runner uses FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS or the default of 25. |
+| `time_cap` | string | optional | pattern: `^([0-9]+(ns\|us\|ms\|s\|m\|h))+$` | Repository demand (ADR-161 D1), advisory (D6). Total replay time requested in the prompt, 1 through 9223372036854775807 ns. A declared 0s is refused because the budget must be positive. The legacy fallback FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS accepts positive whole seconds only, so host 0 selects the 600-second default. |
 
 ##### `stage_target`
 
@@ -1054,6 +1062,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage/properties/gate_container` | added | new at the newer major |
 | `/$defs/stage/properties/needs` | added | new at the newer major |
 | `/$defs/stage/properties/permissions` | added | new at the newer major |
+| `/$defs/stage/properties/replay` | added | new at the newer major |
 | `/$defs/stage/properties/target` | added | new at the newer major |
 | `/$defs/stage_concurrency` | added | new at the newer major |
 | `/$defs/stage_concurrency/properties/group` | added | new at the newer major |
@@ -1063,6 +1072,9 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage_permissions/properties/network` | added | new at the newer major |
 | `/$defs/stage_permissions/properties/shell` | added | new at the newer major |
 | `/$defs/stage_permissions/properties/write` | added | new at the newer major |
+| `/$defs/stage_replay` | added | new at the newer major |
+| `/$defs/stage_replay/properties/max_scenarios` | added | new at the newer major |
+| `/$defs/stage_replay/properties/time_cap` | added | new at the newer major |
 | `/$defs/stage_target` | added | new at the newer major |
 | `/$defs/stage_target/properties/provision` | added | new at the newer major |
 | `/$defs/stage_target/properties/provisioner` | added | new at the newer major |
@@ -1218,6 +1230,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage/properties/gate_container` | added | new at the newer major |
 | `/$defs/stage/properties/needs` | added | new at the newer major |
 | `/$defs/stage/properties/permissions` | added | new at the newer major |
+| `/$defs/stage/properties/replay` | added | new at the newer major |
 | `/$defs/stage/properties/target` | added | new at the newer major |
 | `/$defs/stage/properties/type` | changed | enum members differ |
 | `/$defs/stage_concurrency` | added | new at the newer major |
@@ -1230,6 +1243,9 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/stage_permissions/properties/network` | added | new at the newer major |
 | `/$defs/stage_permissions/properties/shell` | added | new at the newer major |
 | `/$defs/stage_permissions/properties/write` | added | new at the newer major |
+| `/$defs/stage_replay` | added | new at the newer major |
+| `/$defs/stage_replay/properties/max_scenarios` | added | new at the newer major |
+| `/$defs/stage_replay/properties/time_cap` | added | new at the newer major |
 | `/$defs/stage_target` | added | new at the newer major |
 | `/$defs/stage_target/properties/provision` | added | new at the newer major |
 | `/$defs/stage_target/properties/provisioner` | added | new at the newer major |

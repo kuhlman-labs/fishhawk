@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
@@ -9053,5 +9054,59 @@ func TestEffectiveGateContainer(t *testing.T) {
 	}
 	if spec.GateContainerSourceWorkflow != "workflow" {
 		t.Errorf("GateContainerSourceWorkflow = %q, want the wire value \"workflow\"", spec.GateContainerSourceWorkflow)
+	}
+}
+
+// Shared with fishhawk validate. Compare every workflow and stage, including
+// the base, so a merge cannot silently change its parent or a silent sibling.
+func TestParseBytes_AcceptanceReplay(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../../testdata/wire/acceptance_replay_validation.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		Cases []struct {
+			Name, YAML, Expect, Path, Message, Member string
+			Resolved                                  map[string][]*spec.StageReplay
+		}
+	}
+	if err := json.Unmarshal(data, &corpus); err != nil || len(corpus.Cases) == 0 {
+		t.Fatalf("invalid replay cases: %v", err)
+	}
+	for _, tc := range corpus.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			got, err := spec.ParseBytes([]byte(tc.YAML))
+			if tc.Expect == "ACCEPT" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				resolved := make(map[string][]*spec.StageReplay)
+				for name, wf := range got.Workflows {
+					for _, stage := range wf.Stages {
+						resolved[name] = append(resolved[name], stage.Replay)
+					}
+				}
+				if !reflect.DeepEqual(resolved, tc.Resolved) {
+					actual, _ := json.Marshal(resolved)
+					want, _ := json.Marshal(tc.Resolved)
+					t.Fatalf("resolved replay = %s, want %s", actual, want)
+				}
+				return
+			}
+			var path, message string
+			var schema *spec.SchemaError
+			var semantic *spec.ValidationError
+			switch {
+			case errors.As(err, &schema):
+				path, message = schema.Path, schema.Message
+			case errors.As(err, &semantic):
+				path, message = semantic.Path, semantic.Message
+			default:
+				t.Fatalf("ParseBytes = %v, want rejection at %s", err, tc.Path)
+			}
+			if path != tc.Path || (tc.Message != "" && message != tc.Message) || !strings.Contains(message, tc.Member) {
+				t.Fatalf("got %v, want %s message %q member %q", err, tc.Path, tc.Message, tc.Member)
+			}
+		})
 	}
 }

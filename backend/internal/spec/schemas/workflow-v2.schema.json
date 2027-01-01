@@ -385,6 +385,27 @@
         },
         "target": {
           "$ref": "#/$defs/stage_target"
+        },
+        "replay": {
+          "$ref": "#/$defs/stage_replay",
+          "description": "Acceptance stages only. Advisory regression corpus settings merge by key under extends. At least one member must remain after inheritance. An empty override preserves a populated base. If the server cannot serve a declaration, its warning names the reason and the runner reports host_fallback or default for the value it uses."
+        }
+      }
+    },
+    "stage_replay": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "max_scenarios": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Repository demand (ADR-161 D1), advisory (D6). Sample at most this many scenarios (0 through 9223372036854775807). A served 0 disables replay. Even a declared 0 can go unserved, in which case the runner uses FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS or the default of 25."
+        },
+        "time_cap": {
+          "type": "string",
+          "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$",
+          "description": "Repository demand (ADR-161 D1), advisory (D6). Total replay time requested in the prompt, 1 through 9223372036854775807 ns. A declared 0s is refused because the budget must be positive. The legacy fallback FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS accepts positive whole seconds only, so host 0 selects the 600-second default."
         }
       }
     },

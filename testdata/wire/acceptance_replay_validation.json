@@ -1,0 +1,834 @@
+{
+  "fields": [
+    {"field": "stages[].replay.max_scenarios", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"},
+    {"field": "stages[].replay.time_cap", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}
+  ],
+  "cases": [
+    {
+      "name": "absent",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, null]}
+    },
+    {
+      "name": "both",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 2, "time_cap": "1m30s"}]}
+    },
+    {
+      "name": "count",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 2}]}
+    },
+    {
+      "name": "time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 1m30s}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"time_cap": "1m30s"}]}
+    },
+    {
+      "name": "zero",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 0}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 0}]}
+    },
+    {
+      "name": "integral",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 1.0}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 1}]}
+    },
+    {
+      "name": "exact",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 9007199254740993}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 9007199254740993}]}
+    },
+    {
+      "name": "max_count",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 9223372036854775807}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 9223372036854775807}]}
+    },
+    {
+      "name": "min_time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 1ns}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"time_cap": "1ns"}]}
+    },
+    {
+      "name": "ten_minutes",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 10m}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"time_cap": "10m"}]}
+    },
+    {
+      "name": "max_time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 9223372036854775807ns}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"time_cap": "9223372036854775807ns"}]}
+    },
+    {
+      "name": "mixed_units",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 01h0m2s3ms4us5ns}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"time_cap": "01h0m2s3ms4us5ns"}]}
+    },
+    {
+      "name": "inherited",
+      "yaml": "version: \"2\"\nworkflows:\n  base:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n  orchard:\n    extends: base\n    stages:\n      - id: taste\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 2, "time_cap": "1m30s"}], "base": [null, {"max_scenarios": 2, "time_cap": "1m30s"}]}
+    },
+    {
+      "name": "empty_override",
+      "yaml": "version: \"2\"\nworkflows:\n  base:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n  orchard:\n    extends: base\n    stages:\n      - id: taste\n        replay: {}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 2, "time_cap": "1m30s"}], "base": [null, {"max_scenarios": 2, "time_cap": "1m30s"}]}
+    },
+    {
+      "name": "zero_override",
+      "yaml": "version: \"2\"\nworkflows:\n  base:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n  orchard:\n    extends: base\n    stages:\n      - id: taste\n        replay: {max_scenarios: 0}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 0, "time_cap": "1m30s"}], "base": [null, {"max_scenarios": 2, "time_cap": "1m30s"}]}
+    },
+    {
+      "name": "time_override",
+      "yaml": "version: \"2\"\nworkflows:\n  base:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n  orchard:\n    extends: base\n    stages:\n      - id: taste\n        replay: {time_cap: 10m}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 2, "time_cap": "10m"}], "base": [null, {"max_scenarios": 2, "time_cap": "1m30s"}]}
+    },
+    {
+      "name": "null_override_max_scenarios",
+      "yaml": "version: \"2\"\nworkflows:\n  base:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n  orchard:\n    extends: base\n    stages:\n      - id: taste\n        replay: {max_scenarios: null}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/max_scenarios"
+    },
+    {
+      "name": "null_override_time_cap",
+      "yaml": "version: \"2\"\nworkflows:\n  base:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n  orchard:\n    extends: base\n    stages:\n      - id: taste\n        replay: {time_cap: null}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap"
+    },
+    {
+      "name": "distinct",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 5, time_cap: 11s}\n      - id: inspect\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 0, time_cap: 1m30s}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 5, "time_cap": "11s"}, {"max_scenarios": 0, "time_cap": "1m30s"}]}
+    },
+    {
+      "name": "provision",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 5, time_cap: 11s}\n        egress: {target_hosts: [localhost:8090]}\n        target:\n          stage_environment: true\n          provision: {argv: [tools/start, preview], teardown_argv: [tools/stop], timeout_secs: 90, ready_timeout_secs: 12}\n      - id: inspect\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 0, time_cap: 1m30s}\n        egress: {target_hosts: [localhost:8090]}\n        target:\n          stage_environment: true\n          provision: {argv: [tools/start, preview], teardown_argv: [tools/stop], timeout_secs: 90, ready_timeout_secs: 12}\nforge_checks: {wait: 2m, mode: shadow}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 5, "time_cap": "11s"}, {"max_scenarios": 0, "time_cap": "1m30s"}]}
+    },
+    {
+      "name": "silent_sibling",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n      - id: inspect\n        type: acceptance\n        executor: {agent: claude-code}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, {"max_scenarios": 2, "time_cap": "1m30s"}, null]}
+    },
+    {
+      "name": "null",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: null\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay",
+      "keyword": "type"
+    },
+    {
+      "name": "empty",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay",
+      "keyword": "minProperties"
+    },
+    {
+      "name": "typo",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cp: 1s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay",
+      "member": "time_cp",
+      "keyword": "additionalProperties"
+    },
+    {
+      "name": "quoted_count",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: \"2\"}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/max_scenarios",
+      "keyword": "type"
+    },
+    {
+      "name": "fraction",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 1.5}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/max_scenarios",
+      "keyword": "type"
+    },
+    {
+      "name": "negative",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: -1}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/max_scenarios",
+      "keyword": "minimum"
+    },
+    {
+      "name": "numeric_time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 600}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap",
+      "keyword": "type"
+    },
+    {
+      "name": "fraction_time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 1.5s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap",
+      "keyword": "pattern"
+    },
+    {
+      "name": "null_count",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: null}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/max_scenarios"
+    },
+    {
+      "name": "count_overflow",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 9223372036854775808}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/max_scenarios",
+      "message": "replay.max_scenarios must be an integer from 0 through 9223372036854775807"
+    },
+    {
+      "name": "max_uint",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 18446744073709551615}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/max_scenarios",
+      "message": "replay.max_scenarios must be an integer from 0 through 9223372036854775807"
+    },
+    {
+      "name": "exponent",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 1e40}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/max_scenarios",
+      "message": "replay.max_scenarios must be an integer from 0 through 9223372036854775807"
+    },
+    {
+      "name": "null_time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: null}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap"
+    },
+    {
+      "name": "empty_time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: \"\"}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap"
+    },
+    {
+      "name": "number_zero",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 0}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap"
+    },
+    {
+      "name": "unitless",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: \"600\"}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap"
+    },
+    {
+      "name": "negative_time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: -1s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap"
+    },
+    {
+      "name": "malformed",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: soon}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap"
+    },
+    {
+      "name": "zero_time",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 0s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap",
+      "message": "replay.time_cap must total 1 through 9223372036854775807 nanoseconds"
+    },
+    {
+      "name": "zero_terms",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 0m0s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap",
+      "message": "replay.time_cap must total 1 through 9223372036854775807 nanoseconds"
+    },
+    {
+      "name": "term_overflow",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 9223372036854775808ns}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap",
+      "message": "replay.time_cap must total 1 through 9223372036854775807 nanoseconds"
+    },
+    {
+      "name": "suffix_overflow",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 1ns9223372036854775808ns}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap",
+      "message": "replay.time_cap must total 1 through 9223372036854775807 nanoseconds"
+    },
+    {
+      "name": "total_overflow",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 9223372036854775807ns1ns}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap",
+      "message": "replay.time_cap must total 1 through 9223372036854775807 nanoseconds"
+    },
+    {
+      "name": "positive_wrap",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 9223372036854775807ns9223372036854775807ns3ns}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay/time_cap",
+      "message": "replay.time_cap must total 1 through 9223372036854775807 nanoseconds"
+    },
+    {
+      "name": "implement",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: implement\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1/replay",
+      "message": "replay is valid only on an acceptance stage"
+    },
+    {
+      "name": "plan",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, replay: {time_cap: 1s}, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/0/replay",
+      "message": "replay is valid only on an acceptance stage"
+    },
+    {
+      "name": "legacy_0.5",
+      "yaml": "version: \"0.5\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: implement\n        executor: {agent: claude-code}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, null]}
+    },
+    {
+      "name": "legacy_replay_0.5",
+      "yaml": "version: \"0.5\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: implement\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1",
+      "member": "replay"
+    },
+    {
+      "name": "legacy_1.1",
+      "yaml": "version: \"1.1\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: implement\n        executor: {agent: claude-code}\n",
+      "expect": "ACCEPT",
+      "resolved": {"orchard": [null, null]}
+    },
+    {
+      "name": "legacy_replay_1.1",
+      "yaml": "version: \"1.1\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: implement\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 2, time_cap: 1m30s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/stages/1",
+      "member": "replay"
+    },
+    {
+      "name": "root",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\nreplay: {max_scenarios: 2, time_cap: 1m30s}\n",
+      "expect": "REJECT",
+      "path": "/",
+      "member": "replay"
+    },
+    {
+      "name": "workflow",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n    replay: {max_scenarios: 2, time_cap: 1m30s}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard",
+      "member": "replay"
+    },
+    {
+      "name": "defaults",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\ndefaults: {replay: {max_scenarios: 2, time_cap: 1m30s}}\n",
+      "expect": "REJECT",
+      "path": "/defaults",
+      "member": "replay"
+    },
+    {
+      "name": "workflow_defaults",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n    defaults: {replay: {max_scenarios: 2, time_cap: 1m30s}}\n",
+      "expect": "REJECT",
+      "path": "/workflows/orchard/defaults",
+      "member": "replay"
+    },
+    {
+      "name": "wait_first",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {time_cap: 0s}\nforge_checks: {wait: 30s}\n",
+      "expect": "REJECT",
+      "path": "/forge_checks/wait",
+      "message": "forge_checks.wait must be a duration from 1m through 24h inclusive"
+    },
+    {
+      "name": "wait_before_count",
+      "yaml": "version: \"2\"\nworkflows:\n  orchard:\n    stages:\n      - {id: design, type: plan, executor: {agent: claude-code}}\n      - id: taste\n        type: acceptance\n        executor: {agent: claude-code}\n        replay: {max_scenarios: 9223372036854775808}\nforge_checks: {wait: 30s}\n",
+      "expect": "REJECT",
+      "path": "/forge_checks/wait",
+      "message": "forge_checks.wait must be a duration from 1m through 24h inclusive"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "both",
+      "case": "both",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 2, "time_cap": "1m30s"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 2, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 2, "served": 2, "sampled_out": 6}
+    },
+    {
+      "name": "count",
+      "case": "count",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 2}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}],
+      "applied": {"max_scenarios": 2, "time_cap_ns": 11000000000},
+      "verdict": {"cap": 2, "served": 2, "sampled_out": 6}
+    },
+    {
+      "name": "time",
+      "case": "time",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "1m30s"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 5, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 5, "served": 5, "sampled_out": 3}
+    },
+    {
+      "name": "zero",
+      "case": "zero",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 0}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}],
+      "applied": {"max_scenarios": 0, "time_cap_ns": 11000000000},
+      "verdict": {"cap": 0, "served": 0, "sampled_out": 8}
+    },
+    {
+      "name": "inherited",
+      "case": "inherited",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 2, "time_cap": "1m30s"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 2, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 2, "served": 2, "sampled_out": 6}
+    },
+    {
+      "name": "empty_override",
+      "case": "empty_override",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 2, "time_cap": "1m30s"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 2, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 2, "served": 2, "sampled_out": 6}
+    },
+    {
+      "name": "zero_override",
+      "case": "zero_override",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 0, "time_cap": "1m30s"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 0, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 0, "served": 0, "sampled_out": 8}
+    },
+    {
+      "name": "time_override",
+      "case": "time_override",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 2, "time_cap": "10m"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 2, "time_cap_ns": 600000000000},
+      "verdict": {"cap": 2, "served": 2, "sampled_out": 6}
+    },
+    {
+      "name": "exact",
+      "case": "exact",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 9007199254740993}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}],
+      "applied": {"max_scenarios": 9007199254740993, "time_cap_ns": 11000000000},
+      "verdict": {"cap": 9007199254740993, "served": 8, "sampled_out": 0}
+    },
+    {
+      "name": "max_count",
+      "case": "max_count",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 9223372036854775807}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}],
+      "applied": {"max_scenarios": 9223372036854775807, "time_cap_ns": 11000000000},
+      "verdict": {"cap": 9223372036854775807, "served": 8, "sampled_out": 0}
+    },
+    {
+      "name": "max_time",
+      "case": "max_time",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "9223372036854775807ns"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 5, "time_cap_ns": 9223372036854775807},
+      "verdict": {"cap": 5, "served": 5, "sampled_out": 3}
+    },
+    {
+      "name": "invalid_host",
+      "case": "both",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 2, "time_cap": "1m30s"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "bad", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "-1"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 2, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 2, "served": 2, "sampled_out": 6}
+    },
+    {
+      "name": "host",
+      "case": "absent",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z"},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}],
+      "applied": {"max_scenarios": 5, "time_cap_ns": 11000000000},
+      "verdict": {"cap": 5, "served": 5, "sampled_out": 3}
+    },
+    {
+      "name": "defaults",
+      "case": "absent",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z"},
+      "host": {},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}],
+      "applied": {"max_scenarios": 25, "time_cap_ns": 600000000000},
+      "verdict": {"cap": 25, "served": 8, "sampled_out": 0}
+    },
+    {
+      "name": "count_default",
+      "case": "count",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 2}},
+      "host": {},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "default"}],
+      "applied": {"max_scenarios": 2, "time_cap_ns": 600000000000},
+      "verdict": {"cap": 2, "served": 2, "sampled_out": 6}
+    },
+    {
+      "name": "time_default",
+      "case": "time",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "1m30s"}},
+      "host": {},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 25, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 25, "served": 8, "sampled_out": 0}
+    },
+    {
+      "name": "silent_sibling",
+      "case": "silent_sibling",
+      "workflow": "orchard",
+      "stage_index": 2,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z"},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}],
+      "applied": {"max_scenarios": 5, "time_cap_ns": 11000000000},
+      "verdict": {"cap": 5, "served": 5, "sampled_out": 3}
+    },
+    {
+      "name": "first",
+      "case": "distinct",
+      "workflow": "orchard",
+      "stage_index": 1,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 5, "time_cap": "11s"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 5, "time_cap_ns": 11000000000},
+      "verdict": {"cap": 5, "served": 5, "sampled_out": 3}
+    },
+    {
+      "name": "second",
+      "case": "distinct",
+      "workflow": "orchard",
+      "stage_index": 2,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 0, "time_cap": "1m30s"}},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 0, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 0, "served": 0, "sampled_out": 8}
+    },
+    {
+      "name": "provision",
+      "case": "provision",
+      "workflow": "orchard",
+      "stage_index": 2,
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 0, "time_cap": "1m30s"}, "acceptance_provision": {"argv": ["tools/start", "preview"], "teardown_argv": ["tools/stop"], "timeout_secs": 90, "ready_timeout_secs": 12, "repo": "example/orchard"}, "acceptance_stage_environment": true, "egress_target_hosts": ["localhost:8090"]},
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}],
+      "applied": {"max_scenarios": 0, "time_cap_ns": 90000000000},
+      "verdict": {"cap": 0, "served": 0, "sampled_out": 8}
+    },
+    {
+      "name": "plan",
+      "case": "both",
+      "workflow": "orchard",
+      "stage_index": 0,
+      "response": {"stage_type": "plan", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z"},
+      "host": {},
+      "demand_sources": []
+    }
+  ],
+  "conversion": {
+    "stage_type": "acceptance",
+    "stage_execution": 7,
+    "stage_attempt": "2026-12-01T12:34:56Z",
+    "acceptance_replay": {"max_scenarios": 0, "time_cap": "1m30s"},
+    "acceptance_provision": {"argv": ["tools/start", "preview"], "teardown_argv": ["tools/stop"], "timeout_secs": 90, "ready_timeout_secs": 12, "repo": "example/orchard"},
+    "acceptance_stage_environment": true,
+    "egress_target_hosts": ["localhost:8090"],
+    "acceptance_run_branch": "orchard/preview",
+    "acceptance_pull_request_number": 42,
+    "acceptance_issue_number": 17,
+    "acceptance_criteria": [{"id": "taste", "statement": "Check the harvest", "verify_hint": "Read the basket", "drivable": true, "preconditions": ["seed"]}],
+    "acceptance_retired_scenarios": [{"id": "scenario:issue-12/inspect", "reason": "Replaced by taste", "run_id": "60010000-0000-4000-8000-000000000012", "pr": 41, "retired_at": "2026-11-30T00:00:00Z"}]
+  },
+  "wire": [
+    {
+      "name": "absent",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z"},
+      "expect": "ACCEPT",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "applied": {"max_scenarios": 5, "time_cap_ns": 11000000000},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}]
+    },
+    {
+      "name": "null",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": null},
+      "expect": "ACCEPT",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "applied": {"max_scenarios": 5, "time_cap_ns": 11000000000},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}]
+    },
+    {
+      "name": "empty",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {}},
+      "expect": "ACCEPT",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "applied": {"max_scenarios": 5, "time_cap_ns": 11000000000},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}]
+    },
+    {
+      "name": "future",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"future": true}},
+      "expect": "ACCEPT",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "applied": {"max_scenarios": 5, "time_cap_ns": 11000000000},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}]
+    },
+    {
+      "name": "future_zero",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"future": true, "max_scenarios": 0}},
+      "expect": "ACCEPT",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "applied": {"max_scenarios": 0, "time_cap_ns": 11000000000},
+      "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}]
+    },
+    {
+      "name": "non_object",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": []},
+      "expect": "fetch_prompt",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "acceptance_replay"
+    },
+    {
+      "name": "null_count",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": null, "time_cap": "11s"}},
+      "expect": "fetch_prompt",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "max_scenarios"
+    },
+    {
+      "name": "null_time",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 2, "time_cap": null}},
+      "expect": "fetch_prompt",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "quoted_count",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": "2"}},
+      "expect": "fetch_prompt",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "max_scenarios"
+    },
+    {
+      "name": "numeric_time",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": 600}},
+      "expect": "fetch_prompt",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "fraction",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 1.5}},
+      "expect": "fetch_prompt",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "max_scenarios"
+    },
+    {
+      "name": "overflow",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": 9223372036854775808}},
+      "expect": "fetch_prompt",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "max_scenarios"
+    },
+    {
+      "name": "future_null",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"future": true, "time_cap": null}},
+      "expect": "fetch_prompt",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "negative",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"max_scenarios": -1}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "max_scenarios"
+    },
+    {
+      "name": "future_negative",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"future": true, "max_scenarios": -1}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "max_scenarios"
+    },
+    {
+      "name": "empty_time",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": ""}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "unitless",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "600"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "fraction_time",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "1.5s"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "malformed",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "soon"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "negative_time",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "-1s"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "zero_time",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "0s"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "zero_terms",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "0m0s"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "term_overflow",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "9223372036854775808ns"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "suffix_overflow",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "1ns9223372036854775808ns"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "total_overflow",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "9223372036854775807ns1ns"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    },
+    {
+      "name": "positive_wrap",
+      "response": {"stage_type": "acceptance", "stage_execution": 7, "stage_attempt": "2026-12-01T12:34:56Z", "acceptance_replay": {"time_cap": "9223372036854775807ns9223372036854775807ns3ns"}},
+      "expect": "config",
+      "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11"},
+      "field": "time_cap"
+    }
+  ],
+  "hosts": [
+    {"name": "unset", "host": {}, "applied": {"max_scenarios": 25, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "empty", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": ""}, "applied": {"max_scenarios": 25, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "blank", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": " ", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": " "}, "applied": {"max_scenarios": 25, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "padded", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": " 5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11 "}, "applied": {"max_scenarios": 25, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "malformed", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "five", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "11s"}, "applied": {"max_scenarios": 25, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "negative", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "-1", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "-1"}, "applied": {"max_scenarios": 25, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "overflow", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "9223372036854775808", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "9223372036854775808"}, "applied": {"max_scenarios": 25, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "zero", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "0", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "0"}, "applied": {"max_scenarios": 0, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "max", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "9223372036854775807", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "9223372036"}, "applied": {"max_scenarios": 9223372036854775807, "time_cap_ns": 9223372036000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}]},
+    {"name": "seconds_overflow", "host": {"FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS": "5", "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS": "9223372037"}, "applied": {"max_scenarios": 5, "time_cap_ns": 600000000000}, "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "default"}]}
+  ],
+  "audit": [
+    {"name": "spec_host", "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}], "saved": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}]},
+    {"name": "host_spec", "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}], "saved": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}]},
+    {"name": "defaults", "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}], "saved": [{"field": "stages[].replay.max_scenarios", "source": "default"}, {"field": "stages[].replay.time_cap", "source": "default"}]},
+    {"name": "host", "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}], "saved": [{"field": "stages[].replay.max_scenarios", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS"}, {"field": "stages[].replay.time_cap", "source": "host_fallback", "variable": "FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS"}]},
+    {"name": "spec", "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}], "saved": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}]},
+    {"name": "partial_count", "demand_sources": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}], "saved": [{"field": "stages[].replay.max_scenarios", "source": "spec", "level": "stage"}, {"field": "stages[].replay.time_cap", "source": "unreported"}]},
+    {"name": "partial_time", "demand_sources": [{"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}], "saved": [{"field": "stages[].replay.time_cap", "source": "spec", "level": "stage"}, {"field": "stages[].replay.max_scenarios", "source": "unreported"}]},
+    {"name": "unreported", "demand_sources": [], "saved": [{"field": "stages[].replay.max_scenarios", "source": "unreported"}, {"field": "stages[].replay.time_cap", "source": "unreported"}]}
+  ]
+}
