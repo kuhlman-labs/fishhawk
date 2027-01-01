@@ -1,0 +1,14 @@
+id: scenario:issue-6821/stage-reads-on-empty-history
+statement: On the seeded running implement stage with no calibration history or plan, GET /v0/runs/{run_id}/stages and GET /v0/stages/{stage_id} each return HTTP 200 within the five-second client window and report agent_timeout_seconds of 900 on the implement stage.
+verify_hint: POST /v0/dev/fixtures with scenario implement-running. Take run_id and stages.implement from runs.target-run in the 201 response. Read GET /v0/runs/{run_id}/stages and GET /v0/stages/{stage_id} with a five-second limit each, repeat and compare the matching items[].id and detail id, running state and numeric agent_timeout_seconds.
+steps: 'At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario": "implement-running"} there. Use runs.target-run or the sole run and set P=/v0/runs/{run_id}. Take stages.implement from runs.target-run. GET /v0/calibration?workflow_id=feature_change, then twice alternate GET P/stages and GET /v0/stages/{stages.implement} with a five-second timeout per request, then repeat calibration. Match list items[].id and detail id to the seeded implement ID. Check that both stage routes return 200 within five seconds each with running implement state and numeric agent_timeout_seconds 900.'
+assertions:
+    expected: both stage routes return 200 within five seconds each with running implement state and numeric agent_timeout_seconds 900.
+    observed_at_record: Run e0e9bb75-187b-4e6c-8018-1c454e38f259, stage c00f3456-a025-41f5-a362-b1d20b60927b. List/detail returned 200 in 6/4 ms then 4/3 ms. All matched running implement and numeric 900.
+    repro_handle: 'At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario": "implement-running"} there. Use runs.target-run or the sole run and set P=/v0/runs/{run_id}. Take stages.implement from runs.target-run. GET /v0/calibration?workflow_id=feature_change, then twice alternate GET P/stages and GET /v0/stages/{stages.implement} with a five-second timeout per request, then repeat calibration. Match list items[].id and detail id to the seeded implement ID.'
+origin:
+    issue: 6821
+    pr: 6825
+    run_id: e1a8952b-590a-4446-9241-44a756c2d116
+    head_sha: 56b9701b1907faf9e5ccf75d4fbf0cfe7695bd05
+    recorded_at: 2027-01-01T18:25:35Z

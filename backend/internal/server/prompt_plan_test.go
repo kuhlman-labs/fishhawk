@@ -1159,3 +1159,8 @@ func TestPlanPrompt_BothEndpointsRenderKeyedPlanPath(t *testing.T) {
 		}
 	}
 }
+
+func (r *planPromptRunRepo) WorkflowIDsForRuns(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+
+	return workflowIDsIn(r.runs, ids), nil
+}

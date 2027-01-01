@@ -6195,3 +6195,33 @@ func TestRunOperationsTx(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgres_WorkflowIDsForRuns(t *testing.T) {
+	repo := run.NewPostgresRepository(pgtest.NewPool(t))
+	reader, ok := repo.(interface {
+		WorkflowIDsForRuns(context.Context, []uuid.UUID) (map[uuid.UUID]string, error)
+	})
+	if !ok {
+		t.Fatal("postgres run store lacks WorkflowIDsForRuns")
+	}
+	a := makeRun(t, repo)
+	b, err := repo.CreateRun(t.Context(), run.CreateRunParams{Repo: a.Repo, WorkflowID: "other", WorkflowSHA: "deadbeef", TriggerSource: run.TriggerCLI})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeRun(t, repo)
+	ids := []uuid.UUID{b.ID, a.ID, a.ID, uuid.New()}
+	got, err := reader.WorkflowIDsForRuns(t.Context(), ids)
+	want := map[uuid.UUID]string{a.ID: "feature_change", b.ID: "other"}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("lookup = %v, %v, want %v", got, err, want)
+	}
+	if got, err := reader.WorkflowIDsForRuns(t.Context(), nil); err != nil || len(got) != 0 {
+		t.Fatalf("empty = %v, %v", got, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got, err := reader.WorkflowIDsForRuns(ctx, ids); !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("cancelled = %v, %v", got, err)
+	}
+}

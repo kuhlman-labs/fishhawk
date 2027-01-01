@@ -2069,6 +2069,10 @@ func (r *runResolver) resolveStage(ctx context.Context, runUUID uuid.UUID, stage
 	defer cancel()
 	stages, err := r.api.ListRunStages(fetchCtx, runUUID)
 	if err != nil {
+		var timeout interface{ Timeout() bool }
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+			return Stage{}, fmt.Errorf("stage lookup timed out for run %s: %w. Nothing was started by this lookup. Check the run's state with fishhawk_get_run_status, then repeat the call once if still needed", runUUID, err)
+		}
 		return Stage{}, fmt.Errorf("resolve stage_id: list stages for run %s: %w", runUUID, err)
 	}
 
