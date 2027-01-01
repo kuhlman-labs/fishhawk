@@ -4825,7 +4825,7 @@ func checkpointRefBadSegment(ref string) bool {
 // the ref travels only in params.ref, and no reason text is interpolated.
 const (
 	inspectCheckpointRefPrecondition = "the failed implement stage's failure reason names a checkpoint ref the runner pinned for this run's and stage's failed attempt (params.ref); it lives in the runner host's local repository, and a hosted CI job does not keep it"
-	inspectCheckpointRefReason       = "read the pinned work with git show on params.ref before retrying, resuming or restarting, so finished work is recovered rather than redone. A held gate-verified pin is resumed by fishhawk_retry_stage itself; uncommitted agent work pinned after a kill, a stash pin and a stranded fix-up commit come back only when you apply or cherry-pick them"
+	inspectCheckpointRefReason       = "inspect the pinned commit with git show on params.ref before retrying, resuming or restarting. A pin alone is for inspection, even after verification. A fishhawk_retry_stage retry can resume the work only if the backend recorded a matching resume checkpoint. Without one, an ordinary implement retry runs the agent and gate again from the branch. Apply or cherry-pick uncommitted agent work pinned after a kill, a stash pin or a stranded fix-up commit to recover it"
 )
 
 // assertionCompoundFragment is the fragment of the runner's compound

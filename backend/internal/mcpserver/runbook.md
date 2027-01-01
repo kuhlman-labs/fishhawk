@@ -676,9 +676,12 @@ check was skipped. Resolve parentage first. For a decomposition child use
 Before retrying a failed implement stage, read any checkpoint ref its
 `failure_reason` names (also the `inspect_checkpoint_ref` `next_actions` entry's
 `params.ref`, a `refs/fishhawk/checkpoints/<run>/<stage>...` ref in the runner
-host's local repository) with `git show`: a retry re-runs from the branch, so
-work pinned only at that ref is redone unless you apply or cherry-pick it —
-except a held gate-verified checkpoint, which the runner resumes itself.
+host's local repository) with `git show`. A pin alone is for inspection, even
+after verification, including when commit fails after a passing gate. A
+`fishhawk_retry_stage` retry can resume the work only if the backend recorded a
+matching resume checkpoint. Without one, an ordinary implement retry runs the
+agent and gate again from the branch. Apply or cherry-pick pinned work to
+recover it, including killed work, stashes and stranded fix-up commits.
 
 ### Decomposed-parent native path (`fishhawk_run_children` / `fishhawk_consolidate_slices`)
 
