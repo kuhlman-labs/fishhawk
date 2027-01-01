@@ -43,6 +43,7 @@ If a point fails or cannot be read, do not merge. Stop and report it.
 4. **Other work on `main`.** Wait until all of this is true, because a merge now could make the work of another run worthless:
    - `fishhawk_all_stop` with `action: status` shows no stop.
    - `fishhawk_get_merge_queue` with `base_ref: main` shows no entry at all, live, held or yielded, no unresolved landing reservation and no `merge_window`. If this run has an entry, stop and report it: the queue may already own its merge. Report also an entry of another run that stays.
+   - The same answer carries `occupancies` for `main`, and the list is empty. It names the merges that were begun through `fishhawk_merge_run` or the queue and are not settled, also those without a queue entry, and a merge window in effect. It shows only the account of your sign-in. Until #5737 is done, it also leaves out a delegated merge and GitHub's auto-merge. If the field is missing or reads as not reported, this point fails. Until #6814 is done, the tool leaves it out, so no administrator merge is possible before that. Never read a credential file to get it another way.
    - No other live run is resolving a conflict while its approved scope, with later amendments, holds a file that this pull request changes, deletes or renames. `fishhawk_merge_run` checks this itself; here you do it. Skip it only if the pull request changes nothing but `docs/` and `*.md`. Otherwise go through the running runs (`fishhawk_list_runs`). A run resolves a conflict if its implement stage is `dispatched` or `running`, and its newest `stage_conflict_resolution_triggered` row (`fishhawk_list_audit`) has no later `conflict_resolution_pushed` or `stage_conflict_resolution_failed`. If you cannot establish its scope, wait.
 5. **The account.** `gh api user --jq .login` is the user who gave the permission, and a member listed in the approval gate of the run's workflow. Without an approval, the run ends after the merge only if a listed member merged.
 6. **The merged result.** Fetch `main` and the branch. Note the tip of `main` and the tree that the merge will give:
@@ -53,7 +54,7 @@ If a point fails or cannot be read, do not merge. Stop and report it.
    git merge-tree --write-tree origin/main "<full head>"
    ```
 
-   The last command must exit 0: after a conflict it prints a tree as well, but not a usable one. If the head contains the tip of `main`, this is enough. If not, read what is new on `main`. If it touches the same files, or something that the change relies on, the change needs a rebase: follow "If the change itself needs another commit" in step 5 of the skill, on the same run. Otherwise run the focused tests of the change on the merged tree, in a separate checkout.
+   The last command must exit 0: after a conflict it prints a tree as well, but not a usable one. If the head contains the tip of `main`, this is enough. If not, read what is new on `main`. If it touches the same files, or something that the change relies on, the change needs a rebase: follow "If the change itself needs another commit" in step 5 of the skill, on the same run. Otherwise test the merged tree in a separate checkout: merge the head into `origin/main` there, check that `git rev-parse 'HEAD^{tree}'` gives the tree from above, and never push the result. The focused tests of the change are enough, with one exception. Run the full verify with the `verify-gate` skill if the pull request or the new part of `main` adds, changes, deletes or renames a migration, or touches anything else that a check judges across the whole tree, such as a registry or a number that may exist only once. Two migrations with the same number can merge without a conflict, and the focused tests of the change may miss it.
 
 ## 3. Merge
 
@@ -63,13 +64,13 @@ Tests and waiting take time. So read points 1 to 5 once more directly before the
 gh pr merge <number> --repo <owner/name> --squash --admin --match-head-commit "<full head>"
 ```
 
-Call it once. Never leave out `--match-head-commit`, and never change a branch rule or use another credential. A small gap stays: the command pins the head, but not the tip of `main` or the checks. The queue read also does not show a merge that Fishhawk is sending to GitHub at this moment without a queue entry. Section 4 looks for both.
+Call it once. Never leave out `--match-head-commit`, and never change a branch rule or use another credential. A small gap stays: the command pins the head, but not the tip of `main` or the checks. Another merge can also begin after your last read of the queue, or be one that `occupancies` does not show. Section 4 looks for both.
 
 If the call is refused or no answer comes, read the pull request first. If it is merged, go on with section 4, whoever merged it. If not, report it and do not repeat the call.
 
 ## 4. Afterwards
 
-1. Read the merged pull request: its head is the one you named and its base is `main`. Fetch its merge commit. The only parent is the tip of `main` that you noted, and its tree is the one from point 6. If one differs, find out why, check the result now and tell the user. Do the same if another pull request landed right after yours.
+1. Read the merged pull request: its head is the one you named and its base is `main`. Fetch its merge commit. The only parent is the tip of `main` that you noted, and its tree is the one from point 6. If one differs, find out why, check the result now and tell the user. Do the same if another pull request landed right after yours. To see what landed, fetch `main` and read `git log --first-parent --format='%H %s' "<noted tip>..origin/main"`. Do not rely on `external_advances`: it does not list every move of `main`.
 2. Read point 2 of section 2 once more for the same head. Report a result that is red or running again.
 3. Do the checks after a merge from step 7 of the skill.
 4. Report to the user: the pull request, the head, the merge commit, the permission with its date, and the checks you relied on. Read who merged, the reviews on GitHub and the run's `merge_verdict_recorded` rows before you write it. Read the run's state too: say that the merge settled the run only if it is `succeeded`, otherwise report what holds it. Say whether an approval or a verdict exists from earlier. The administrator merge adds neither.
