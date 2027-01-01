@@ -846,6 +846,37 @@ It covers evidence assembly (`releaseevidence`) → notes render (`releasenotes`
 - Returns 503 when `AuditRepo` is nil (unconfigured), 400 on a bad `since` timestamp, 200 with `samples=0` when no data exists yet.
 - MCP surface: `fishhawk_runtime_calibration` tool in `backend/cmd/fishhawk-mcp/tools.go` — agents call this before writing a plan to self-correct `predicted_runtime_minutes`.
 
+**Stage time limits (#6821).** `GET /v0/runs/{run_id}/stages` and
+`GET /v0/stages/{stage_id}` report `agent_timeout_seconds` without waiting for
+runtime statistics. For implement stages they use the last complete workflow
+p95, even when stale. A cold read omits only the p95 term. Until the first
+refresh finishes, the estimate can be smaller than the limit in force at
+dispatch, so `fishhawk_await_stage` can briefly report a running stage as
+overdue. Read the stage again before acting on that report.
+
+A complete scan, including one with no samples, is fresh for 60 seconds.
+A cold or stale read can start one background refresh with a ten-second
+deadline independent of the request. All workflows share one background
+slot per process. If it is busy, the read returns its snapshot immediately
+and a later read tries again. Shutdown stops admission, cancels background
+refreshes and drains them within the server's shutdown bound.
+
+A workflow refresh reads the entire cross-chain `runtime_observed` history
+once, then resolves the distinct referenced runs for eligible implement
+observations in one batch. It skips the second read when there are no IDs
+to resolve or no workflow filter. Every matching observation counts, including
+repeats and failures. Malformed payloads and other stages are skipped.
+A failed read, missing run mapping, cancellation, deadline or panic leaves
+the last good value and its timestamp intact until a refresh succeeds.
+The server logs a warning and the next read tries again.
+
+Approval, review, signing and prompt resolution still use synchronous
+calibration. Callers share a refresh per workflow. A live waiter can retry
+once if the owner publishes nothing. The gate takes the greater of the spec
+timeout and 1.5 × p95. Implement runtime also considers twice the approved
+prediction. Both are capped at twice the spec timeout. A later read can
+reflect different history from the one used at dispatch.
+
 ## Operator merge window verbs (`merge_window_handlers.go`, ADR-156 / #5753)
 
 - `POST /v0/repos/{owner}/{name}/merge-windows` opens and

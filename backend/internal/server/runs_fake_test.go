@@ -52,10 +52,8 @@ type fakeRepo struct {
 	// params the handler built.
 	lastCreateRunParams run.CreateRunParams
 
-	// getRunCalls counts GetRun invocations so the calibration cache
-	// tests can assert a cache hit skips the filterRuntimeObservedSamples
-	// per-entry run-resolve N+1.
-	getRunCalls int
+	getRunCalls     int
+	workflowBatches [][]uuid.UUID
 }
 
 func newFakeRepo() *fakeRepo {
@@ -430,4 +428,21 @@ func testOperatorIdentity() Identity {
 // s.Handler(), which would overwrite the identity via bearerAuth).
 func withAuth(req *http.Request) *http.Request {
 	return req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, testOperatorIdentity()))
+}
+
+func workflowIDsIn(runs map[uuid.UUID]*run.Run, ids []uuid.UUID) map[uuid.UUID]string {
+	result := make(map[uuid.UUID]string)
+	for _, id := range ids {
+		if r := runs[id]; r != nil {
+			result[id] = r.WorkflowID
+		}
+	}
+	return result
+}
+
+func (r *fakeRepo) WorkflowIDsForRuns(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.workflowBatches = append(r.workflowBatches, append([]uuid.UUID(nil), ids...))
+	return workflowIDsIn(r.runs, ids), nil
 }

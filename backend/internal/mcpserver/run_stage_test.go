@@ -6209,3 +6209,84 @@ func TestRunStage_SpecProvisionQueuedPrepare(t *testing.T) {
 func TestRunStage_SpecProvisionAdvisory(t *testing.T) {
 	checkSpecAdvisory(t, true)
 }
+
+type lookupDeadline struct{}
+
+func (lookupDeadline) Error() string        { return "deadline alias" }
+func (lookupDeadline) Is(target error) bool { return target == context.DeadlineExceeded }
+
+type lookupTimeout struct{}
+
+func (lookupTimeout) Error() string { return "transport stalled" }
+func (lookupTimeout) Timeout() bool { return true }
+
+const lookupRemedy = "Nothing was started by this lookup. Check the run's state with fishhawk_get_run_status, then repeat the call once if still needed"
+
+func TestRunStage_ResolveStageTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cause   error
+		timeout bool
+	}{
+		{"wrapped deadline", fmt.Errorf("read: %w", context.DeadlineExceeded), true},
+		{"deadline via Is", lookupDeadline{}, true},
+		{"transport", lookupTimeout{}, true},
+		{"cancelled", context.Canceled, false},
+		{"ordinary", errors.New("transport failure"), false},
+		{"http 500", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			r := newResolver(srv, nil)
+			argv := captureArgv(t)
+			id := uuid.New()
+			seedChildRun(fb, id, "pending")
+			path := "/v0/runs/" + id.String()
+			var lists, markers, reads atomic.Int32
+			start := time.Now()
+			r.api.http.Transport = crTransport(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case req.URL.Path == path+"/stages":
+					lists.Add(1)
+					deadline, ok := req.Context().Deadline()
+					if !ok || deadline.Before(start.Add(5*time.Second)) || deadline.After(time.Now().Add(5*time.Second)) {
+						t.Errorf("stage list deadline %v, want five seconds from lookup", deadline)
+					}
+					if tc.cause != nil {
+						return nil, tc.cause
+					}
+					return &http.Response{StatusCode: 500, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"oops"}}`))}, nil
+				case strings.HasSuffix(req.URL.Path, "/host-dispatch"):
+					markers.Add(1)
+				case req.URL.Path == path:
+					reads.Add(1)
+				}
+				return srv.Client().Transport.RoundTrip(req)
+			})
+			_, _, err := r.runStage(t.Context(), nil, RunStageInput{RunID: id.String(), Workflow: "wf", Stage: "implement", GitHubRepo: "x/y"})
+			if err == nil || !strings.Contains(err.Error(), id.String()) {
+				t.Fatalf("missing lookup error for %s: %v", id, err)
+			}
+			if tc.cause != nil {
+				if !errors.Is(err, tc.cause) {
+					t.Errorf("lost cause: %v", err)
+				}
+			} else {
+				var ae *apiError
+				if !errors.As(err, &ae) || ae.StatusCode != 500 {
+					t.Errorf("lost HTTP error: %v", err)
+				}
+			}
+			if tc.timeout {
+				if !strings.Contains(err.Error(), "stage lookup timed out") || !strings.HasSuffix(err.Error(), lookupRemedy) {
+					t.Errorf("missing lookup recovery: %v", err)
+				}
+			} else if !strings.HasPrefix(err.Error(), "resolve stage_id: list stages for run ") || strings.Contains(err.Error(), "fishhawk_get_run_status") || strings.Contains(err.Error(), "Nothing was started") {
+				t.Errorf("non-timeout changed: %v", err)
+			}
+			if reads.Load() == 0 || lists.Load() != 1 || markers.Load() != 0 || len(*argv) != 0 {
+				t.Errorf("run reads=%d lists=%d markers=%d argv=%v", reads.Load(), lists.Load(), markers.Load(), *argv)
+			}
+		})
+	}
+}
