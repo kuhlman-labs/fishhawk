@@ -1,8 +1,10 @@
-import type { StandardV1Plan } from '@/api/plan';
+import type { DisplayPlan } from '@/api/plan';
 import { Fact } from '@/components/ui/fact';
 import { SectionTitle } from '@/components/ui/page';
 import { OutLink } from '@/components/ui/text-link';
 import { FileList } from './file-list';
+import { PlanEvidence } from './plan-evidence';
+import type { usePlanWarnings } from './plan-warnings';
 
 const CHANGES: Record<string, string> = {
   create: 'New',
@@ -11,22 +13,32 @@ const CHANGES: Record<string, string> = {
 };
 
 /** A plan reads as a document. All of it was written by an agent, so it stays text. */
-export function PlanDocument({ plan }: { plan: StandardV1Plan }) {
-  const files = plan.scope?.files ?? [];
-  const lines = plan.scope?.estimated_lines_changed;
-  const risks = plan.risks_and_assumptions ?? [];
+export function PlanDocument({
+  plan,
+  warnings,
+}: {
+  plan: DisplayPlan;
+  warnings: ReturnType<typeof usePlanWarnings>;
+}) {
+  const { files, lines, risks, issue, writer } = plan;
   return (
     <>
-      <p className="break-words whitespace-pre-wrap">{plan.summary}</p>
+      <section>
+        <SectionTitle>The agent’s plan</SectionTitle>
+        {plan.summary && <p className="break-words whitespace-pre-wrap">{plan.summary}</p>}
+      </section>
+      <PlanEvidence plan={plan} warnings={warnings} />
 
       <section>
         <SectionTitle>Risks and assumptions</SectionTitle>
         {risks.length === 0 ? (
-          <p>None. The plan names no risks or assumptions.</p>
+          <p>
+            {plan.gaps.has('risks') ? 'Unknown' : 'None. The plan names no risks or assumptions.'}
+          </p>
         ) : (
           <ul className="list-disc space-y-2 pl-5">
             {risks.map((risk, i) => (
-              <li key={i} className="break-words">
+              <li key={i} className="break-words whitespace-pre-wrap">
                 {risk}
               </li>
             ))}
@@ -37,7 +49,7 @@ export function PlanDocument({ plan }: { plan: StandardV1Plan }) {
       <section>
         <SectionTitle>Steps</SectionTitle>
         <ol className="list-decimal space-y-3 pl-6">
-          {(plan.approach ?? []).map((step) => (
+          {plan.steps.map((step) => (
             <li key={step.step} value={step.step} className="break-words whitespace-pre-wrap">
               {step.description}
             </li>
@@ -48,10 +60,8 @@ export function PlanDocument({ plan }: { plan: StandardV1Plan }) {
       <section>
         <SectionTitle>Tests and undoing it</SectionTitle>
         <dl>
-          <Fact label="Tests">{plan.verification?.test_strategy || 'The plan names none.'}</Fact>
-          <Fact label="How to undo it">
-            {plan.verification?.rollback_plan || "The plan doesn't say."}
-          </Fact>
+          <Fact label="Tests">{plan.tests ?? 'Unknown'}</Fact>
+          <Fact label="How to undo it">{plan.rollback ?? 'Unknown'}</Fact>
         </dl>
       </section>
 
@@ -60,27 +70,26 @@ export function PlanDocument({ plan }: { plan: StandardV1Plan }) {
         {lines !== undefined && (
           <p className="text-muted mb-3">About {lines} lines, by the agent&apos;s estimate.</p>
         )}
-        <FileList
-          files={files.map((f) => ({
-            path: f.path,
-            note: Object.hasOwn(CHANGES, f.operation) ? CHANGES[f.operation] : f.operation,
-          }))}
-        />
+        {!files.length ? (
+          <p>Unknown</p>
+        ) : (
+          <FileList
+            files={files.map((f) => ({
+              path: f.path,
+              note: CHANGES[f.operation],
+            }))}
+          />
+        )}
       </section>
 
       <section>
         <SectionTitle>Where it came from</SectionTitle>
         <dl>
           <Fact label="Issue">
-            {plan.ticket_reference?.url ? (
-              <OutLink href={plan.ticket_reference.url}>{plan.ticket_reference.id}</OutLink>
-            ) : (
-              'Unknown'
-            )}
+            {issue ? <OutLink href={issue.url}>{issue.id}</OutLink> : 'Unknown'}
           </Fact>
           <Fact label="Written by">
-            {[plan.generated_by?.agent, plan.generated_by?.model].filter(Boolean).join(', ') ||
-              'Unknown'}
+            {writer ? [writer.agent, writer.model].join(', ') : 'Unknown'}
           </Fact>
         </dl>
       </section>

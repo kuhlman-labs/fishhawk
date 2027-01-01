@@ -36,7 +36,9 @@ changes don't pay the install/test cost.
   (`client.ts`), TS mirrors of the OpenAPI schemas (`types.ts`,
   `plan.ts`), and a small `useAsync` hook for component-level
   data loading.
-- `src/work/` — the parts the work pages share.
+- `src/work/` — the parts the work pages share. The planning step renders
+  `plan-document.tsx`. It shares `plan-evidence.tsx` and `plan-warnings.ts`
+  with the plan decision, using the display reader in `src/api/plan.ts`.
 - `src/run-narrative/` — the evidence page's data layer
   (#1715): pure derivations (`narrative.ts`) and the composed loader
   (`use-run-narrative.ts`). See "Evidence data layer" below.
@@ -50,10 +52,6 @@ changes don't pay the install/test cost.
   state of a piece of work.
 - `src/attention/` — the answers each kind of decision may offer
   (`decision-verbs.ts`).
-- `src/plan/` — the plan-document renderer (`plan-document.tsx`)
-  and its section primitives (`sections.tsx`). Each `standard_v1`
-  field is its own section so the side nav anchors line up
-  one-to-one.
 - `src/components/ui/` — shadcn-copied primitives (currently just
   `Button`; add more on demand, never as a library dep).
 - `src/lib/cn.ts` — `clsx + tailwind-merge` class helper.
@@ -205,9 +203,19 @@ Neither inbox kind offers controls on that route. The queue holds no forms.
   unknown and offers no second answer.
 - **Never call an answer unrecorded on a guess.** After a server error or a lost
   race the answer may be stored, so the screen says that it couldn't confirm it.
-- **Answer only what was read.** The plan and incomplete-change screens read the
-  current version again before they send, and refuse if it changed. A small gap
-  remains until the server checks it (#6529).
+- **Answer only what was read.** Both plan answers send the displayed
+  `plan_artifact_id`. The server checks it against the stage’s newest
+  `standard_v1` plan and refuses a stale answer with `409 plan_changed`.
+  The incomplete-change screen separately rechecks the queue before sending.
+- **Read consequences from that artifact.** Show partial delivery and remaining
+  work, architectural decisions, splits or reasons against splitting, model
+  recommendations and known gaps in checking before the answers. Exclusions,
+  removed paths and acceptance checks each have a counted disclosure. An
+  unreadable deciding field blocks answers. The latest recorded step warnings
+  may concern another revision. Wait for them or the read deadline and report
+  gaps in warnings or model advice without blocking a readable plan.
+  `src/decisions/plan-fields.test.tsx` accounts for each schema field on this
+  screen, including deliberate omissions.
 - **Report what the server did.** An approval that leaves the plan waiting says
   that it still needs more. A repeat submission reports the earlier answer.
 - **Fail closed.** A missing id, an unreadable plan or an unknown kind gets no
@@ -280,6 +288,11 @@ Shared parts live in `src/work/`. The rules they keep:
   `#audit`. An entry link redirects to `/record/runs/:id/:sequence`.
 - **No answers here.** Decisions have their own screens. `Waiting` lists the ones
   that belong to a page, and says when the queue couldn't be checked in full.
+- **Planning shows the newest plan for the step.** An unsupported version
+  gets a notice even if an older plan is readable. A metadata-only listing
+  loads that artifact by ID. The document adds steps, files, tests, rollback
+  and provenance to the shared plan evidence. A different artifact on refresh
+  starts a fresh read of the step’s warnings.
 - **Each read fails on its own.** Only a missing run or campaign fails the page.
 - **Unknown is never good news.** An unreadable merge record, an unknown state, a
   GitHub check without a result and a rules check without a recorded pass are all

@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import { api } from '@/api/client';
-import { isStandardV1Plan, type StandardV1Plan } from '@/api/plan';
+import { loadPlan, selectPlan, type DisplayPlan } from '@/api/plan';
 import type { Artifact, AttentionItem } from '@/api/types';
 import { useAsync } from '@/api/use-async';
 import { DECISION_VERBS } from '@/attention/decision-verbs';
 import { Button } from '@/components/ui/button';
+import { Details } from '@/components/ui/details';
 import { Notice } from '@/components/ui/notice';
+import { PlanEvidence } from '@/work/plan-evidence';
+import { usePlanWarnings } from '@/work/plan-warnings';
 import { latestVerdicts, verdictText } from './latest-verdicts';
 import {
   Answers,
@@ -19,13 +22,6 @@ import {
 } from './parts';
 import { useAnswer } from './use-answer';
 
-/** The plan being decided is the newest one; earlier rounds stay listed. */
-function newestPlan(artifacts: Artifact[]): Artifact | undefined {
-  return artifacts
-    .filter((a) => a.kind === 'plan' && a.schema_version === 'standard_v1')
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
-}
-
 interface Props {
   item: AttentionItem;
   /** True when Fishhawk couldn't read everything it knows about this work. */
@@ -33,17 +29,27 @@ interface Props {
 }
 
 export function PlanDecision({ item, incomplete }: Props) {
-  if (!item.stage_id || !item.run_id) {
+  if (!item.stage_id?.trim() || !item.run_id?.trim()) {
     return (
       <CannotAnswer>
         Fishhawk didn&apos;t say which plan this is, so no answer can be recorded.
       </CannotAnswer>
     );
   }
-  return <LoadedPlan item={item} incomplete={incomplete} stageId={item.stage_id} />;
+  return (
+    <LoadedPlan
+      key={item.id}
+      runId={item.run_id}
+      item={item}
+      incomplete={incomplete}
+      stageId={item.stage_id}
+    />
+  );
 }
 
-function LoadedPlan({ item, incomplete, stageId }: Props & { stageId: string }) {
+type Addressed = Props & { stageId: string; runId: string };
+
+function LoadedPlan({ item, incomplete, stageId, runId }: Addressed) {
   const state = useAsync(
     () => Promise.all([api.getStage(stageId), api.listStageArtifacts(stageId)]),
     [stageId],
@@ -64,16 +70,43 @@ function LoadedPlan({ item, incomplete, stageId }: Props & { stageId: string }) 
     );
   }
   const [stage, artifacts] = state.data;
-  if (stage.state !== 'awaiting_approval') {
+  if (stage?.state !== 'awaiting_approval') {
     return (
       <CannotAnswer>
         This plan is no longer waiting. Someone may have answered it, or the work may have moved on.
       </CannotAnswer>
     );
   }
-  const artifact = newestPlan(artifacts.items);
-  const plan = artifact?.content;
-  if (!artifact || !isStandardV1Plan(plan)) {
+  const selected = selectPlan(artifacts?.items, stageId, 'decision');
+  if (
+    stage.id !== stageId ||
+    stage.run_id !== runId ||
+    stage.type !== 'plan' ||
+    selected.status !== 'selected'
+  ) {
+    return (
+      <CannotAnswer>
+        Fishhawk can&apos;t identify this plan. Reload the page to try again.
+      </CannotAnswer>
+    );
+  }
+  return (
+    <ReadPlan
+      key={selected.artifact.id}
+      artifact={selected.artifact}
+      item={item}
+      incomplete={incomplete}
+      runId={runId}
+      stageId={stageId}
+    />
+  );
+}
+
+function ReadPlan({ artifact, ...props }: Addressed & { artifact: Artifact }) {
+  const content = useAsync(() => loadPlan(artifact), [artifact.id]);
+  const warnings = usePlanWarnings(props.runId, props.stageId, artifact.id);
+  if (content.status === 'loading') return <p role="status">Loading the plan…</p>;
+  if (content.status === 'error' || !content.data) {
     return (
       <CannotAnswer>
         Fishhawk can&apos;t show this plan, so it shouldn&apos;t be approved from here.
@@ -82,11 +115,10 @@ function LoadedPlan({ item, incomplete, stageId }: Props & { stageId: string }) 
   }
   return (
     <PlanQuestion
-      item={item}
-      incomplete={incomplete}
-      stageId={stageId}
-      planId={artifact.id}
-      plan={plan}
+      {...props}
+      warnings={warnings}
+      planId={content.data.id}
+      plan={content.data.plan}
     />
   );
 }
@@ -97,7 +129,12 @@ function PlanQuestion({
   stageId,
   planId,
   plan,
-}: Props & { stageId: string; planId: string; plan: StandardV1Plan }) {
+  warnings,
+}: Addressed & {
+  planId: string;
+  plan: DisplayPlan;
+  warnings: ReturnType<typeof usePlanWarnings>;
+}) {
   const [message, setMessage] = useState('');
   const [earlier, setEarlier] = useState<string | null>(null);
   const { submitting, failure, send, returnToQueue } = useAnswer({
@@ -107,7 +144,7 @@ function PlanQuestion({
 
   const verdicts = latestVerdicts(item.context.review_verdicts ?? []);
   const rejections = verdicts.filter((v) => v.verdict === 'reject').length;
-  const files = plan.scope.files.length;
+  const files = plan.files.length;
   const text = message.trim();
   const [approve, reject] = DECISION_VERBS.plan_gate;
 
@@ -138,23 +175,33 @@ function PlanQuestion({
     );
 
   return (
-    <article className="space-y-6">
-      <Question title="Approve this plan?" item={item}>
-        <p>An agent will do this for &ldquo;{item.title}&rdquo;.</p>
-      </Question>
+    <article className="space-y-6 [overflow-wrap:anywhere]">
+      {plan.canAnswer ? (
+        <Question title="Approve this plan?" item={item}>
+          <p>The agent proposes this plan for &ldquo;{item.title}&rdquo;.</p>
+        </Question>
+      ) : (
+        <CannotAnswer>Some of the agent’s plan is unreadable.</CannotAnswer>
+      )}
 
-      <Evidence label="The plan">{plan.summary}</Evidence>
+      {plan.summary && <Evidence label="The plan">{plan.summary}</Evidence>}
+      <PlanEvidence plan={plan} warnings={warnings} />
 
       <dl>
         <Fact label="Changes">
-          {files === 1 ? '1 file' : `${files} files`}
-          {plan.scope.estimated_lines_changed !== undefined &&
-            `, about ${plan.scope.estimated_lines_changed} lines`}
+          {plan.gaps.has('files')
+            ? 'File count unknown'
+            : files === 1
+              ? '1 file'
+              : `${files} files`}
+          {plan.lines !== undefined && `, about ${plan.lines} lines`}
         </Fact>
         <Fact label="Risks it names">
-          {plan.risks_and_assumptions?.length
-            ? plan.risks_and_assumptions.join('\n')
-            : 'None. The plan names no risks or assumptions.'}
+          {plan.risks.length
+            ? plan.risks.join('\n')
+            : plan.gaps.has('risks')
+              ? 'Unknown'
+              : 'None. The plan names no risks or assumptions.'}
         </Fact>
         <Fact label="Reviews">
           {[
@@ -169,34 +216,29 @@ function PlanQuestion({
         <Fact label="Not checked">The code. None has been written yet.</Fact>
       </dl>
 
-      <details>
-        <summary className="cursor-pointer underline underline-offset-4">
-          Show the steps, files and tests
-        </summary>
-        <div className="mt-4 space-y-4">
-          <ol className="list-decimal space-y-2 pl-6">
-            {plan.approach.map((step) => (
-              <li key={step.step} className="break-words whitespace-pre-wrap">
-                {step.description}
-              </li>
-            ))}
-          </ol>
-          <ul aria-label="Planned files" className="space-y-2">
-            {plan.scope.files.map((file) => (
-              <li key={`${file.operation}:${file.path}`} className="flex flex-wrap gap-x-3">
-                <span className="text-muted w-16">
-                  {{ create: 'Add', modify: 'Change', delete: 'Delete' }[file.operation]}
-                </span>
-                <code className="text-code font-mono break-all">{file.path}</code>
-              </li>
-            ))}
-          </ul>
-          <dl>
-            <Fact label="Tests">{plan.verification.test_strategy}</Fact>
-            <Fact label="If it goes wrong">{plan.verification.rollback_plan}</Fact>
-          </dl>
-        </div>
-      </details>
+      <Details label="Show the steps, files and tests">
+        <ol className="list-decimal space-y-2 pl-6">
+          {plan.steps.map((step) => (
+            <li key={step.step} value={step.step} className="break-words whitespace-pre-wrap">
+              {step.description}
+            </li>
+          ))}
+        </ol>
+        <ul aria-label="Planned files" className="space-y-2">
+          {plan.files.map((file) => (
+            <li key={`${file.operation}:${file.path}`} className="flex flex-wrap gap-x-3">
+              <span className="text-muted w-16">
+                {{ create: 'Add', modify: 'Change', delete: 'Delete' }[file.operation]}
+              </span>
+              <code className="text-code font-mono break-all">{file.path}</code>
+            </li>
+          ))}
+        </ul>
+        <dl>
+          <Fact label="Tests">{plan.tests ?? 'Unknown'}</Fact>
+          <Fact label="If it goes wrong">{plan.rollback ?? 'Unknown'}</Fact>
+        </dl>
+      </Details>
 
       {rejections > 0 && (
         <Notice tone="warning">
@@ -211,39 +253,42 @@ function PlanQuestion({
       )}
       <FailureNotice failure={failure} />
 
-      {!earlier && (!failure || failure.canAnswer) && (
-        <div className="space-y-4">
-          <TextArea
-            id="message"
-            label="Condition or change"
-            help="If you approve, the agent must follow this. If you reject, say what should change."
-            value={message}
-            onChange={setMessage}
-            disabled={submitting}
-          />
-          <Answers
-            submitting={submitting}
-            hint={text ? "You can't undo this here." : 'To reject it, say what should change.'}
-          >
-            <Button
-              variant="primary"
-              data-decision-verb={approve}
+      {plan.canAnswer &&
+        warnings.status !== 'loading' &&
+        !earlier &&
+        (!failure || failure.canAnswer) && (
+          <div className="space-y-4">
+            <TextArea
+              id="message"
+              label="Condition or change"
+              help="If you approve, the agent must follow this. If you reject, say what should change."
+              value={message}
+              onChange={setMessage}
               disabled={submitting}
-              onClick={() => answer('approve')}
+            />
+            <Answers
+              submitting={submitting}
+              hint={text ? "You can't undo this here." : 'To reject it, say what should change.'}
             >
-              {approve} {text ? 'with this condition' : 'plan'}
-            </Button>
-            <Button
-              variant="secondary"
-              data-decision-verb={reject}
-              disabled={submitting || !text}
-              onClick={() => text && answer('reject')}
-            >
-              {reject} plan
-            </Button>
-          </Answers>
-        </div>
-      )}
+              <Button
+                variant="primary"
+                data-decision-verb={approve}
+                disabled={submitting}
+                onClick={() => answer('approve')}
+              >
+                {approve} {text ? 'with this condition' : 'plan'}
+              </Button>
+              <Button
+                variant="secondary"
+                data-decision-verb={reject}
+                disabled={submitting || !text}
+                onClick={() => text && answer('reject')}
+              >
+                {reject} plan
+              </Button>
+            </Answers>
+          </div>
+        )}
       <WorkLink item={item} />
     </article>
   );
