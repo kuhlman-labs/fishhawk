@@ -231,10 +231,13 @@ func TestRunbook_DecomposedPathConditionalDispatchAndUnionMerge(t *testing.T) {
 
 	retry := decompositionGuidanceSection(t, "runbook", rb,
 		"before retrying a failed implement stage, read any checkpoint ref", "### decomposed-parent native path")
-	for _, want := range []string{"`inspect_checkpoint_ref`", "`params.ref`", "refs/fishhawk/checkpoints/", "`git show`", "a retry re-runs from the branch"} {
+	for _, want := range []string{"`inspect_checkpoint_ref`", "`params.ref`", "refs/fishhawk/checkpoints/", "`git show`", "pin alone is for inspection", "even after verification", "only if the backend recorded a matching resume checkpoint", "agent and gate again from the branch", "apply or cherry-pick"} {
 		if !strings.Contains(retry, want) {
 			t.Errorf("runbook retry checkpoint line lacks %q", want)
 		}
+	}
+	if strings.Contains(retry, "except a held gate-verified checkpoint, which the runner resumes itself") {
+		t.Error("runbook promises an unconditional resume")
 	}
 	mergeGuidanceADR110(t, "runbook retry checkpoint line", retry)
 }

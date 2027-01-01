@@ -4892,10 +4892,13 @@ A/C retry. ` + retryHandoffGuidance + `
 CHECKPOINT REFS (#5215). A failed implement stage's failure_reason, and the
 inspect_checkpoint_ref next_actions entry's params.ref, may name a
 refs/fishhawk/checkpoints/<run>/<stage>... ref pinning the failed attempt's
-work in the runner host's local repository. Read it (git show <ref>) before
-you retry: a retry re-runs from the branch, so work pinned only at that ref is
-redone unless you apply or cherry-pick it, except where the runner resumes a
-held gate-verified checkpoint itself.
+work in the runner host's local repository. Inspect the pinned commit with
+git show <ref> before you retry. A pin alone is for inspection, even after
+verification, including when commit fails after a passing gate. A
+fishhawk_retry_stage retry can resume the work only if the backend recorded a
+matching resume checkpoint. Without one, an ordinary implement retry runs the
+agent and gate again from the branch. Apply or cherry-pick pinned work to
+recover it, including killed work, stashes and stranded fix-up commits.
 
 Returns the updated Stage row plus parked / next_step / warnings on
 retry. Returns a tool error on:

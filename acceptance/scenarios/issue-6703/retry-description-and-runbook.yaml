@@ -1,0 +1,14 @@
+id: scenario:issue-6703/retry-description-and-runbook
+statement: The fishhawk_retry_stage description and fishhawk://runbook both direct the operator to inspect the pinned commit before retrying. Both explain that even a verified pin alone is for inspection, that resume requires a recorded resume checkpoint and that an ordinary retry without one reruns from the branch.
+verify_hint: Using a localhost implement-running fixture token, compare the fishhawk_retry_stage CHECKPOINT REFS paragraph in POST /mcp tools/list with the retry paragraph returned by POST /mcp resources/read for fishhawk://runbook. Check each for the git show instruction, the checkpoint condition and the fallback independently.
+steps: 'At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario": "implement-running"} there. Use runs.target-run or the sole run. Set R=run_id, P=/v0/runs/R and S=stages. POST {} to P/signing-key. For signed POSTs send the exact JSON bytes to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key, then send identical bytes with signature in X-Fishhawk-Signature. Sign {} and POST to P/mcp-token. Use token as Bearer. For MCP POST /mcp JSON-RPC 2.0 id 1, Content-Type application/json, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method matching method, Mcp-Name matching params.name or uri when present. Prefix params._meta keys protocolVersion 2026-07-28, clientCapabilities {} and clientInfo {"name":"acceptance","version":"1"} with io.modelcontextprotocol/. Read SSE data.result and follow nextCursor as params.cursor on lists. Use tools/list to read fishhawk_retry_stage.description at CHECKPOINT REFS. Use resources/read with uri fishhawk://runbook and inspect the failed implement retry paragraph in contents[0].text independently. Check that both served texts independently direct git show before retry, classify verified pins as inspection only, require a matching recorded resume checkpoint and describe ordinary branch reruns.'
+assertions:
+    expected: Both served texts independently direct git show before retry, classify verified pins as inspection only, require a matching recorded resume checkpoint and describe ordinary branch reruns.
+    observed_at_record: CHECKPOINT REFS and the runbook retry paragraph each specify git show before retry, explicitly include commit failure after a passing gate, condition resume on a matching backend checkpoint and say ordinary retry runs the agent and gate again from the branch.
+    repro_handle: POST /mcp
+origin:
+    issue: 6703
+    pr: 6829
+    run_id: 8c05e4bf-ebff-410c-9d90-6b73c80c16c8
+    head_sha: 623b2c271f24ec142eaa991edc5b6653ac58e100
+    recorded_at: 2027-01-01T20:58:12Z

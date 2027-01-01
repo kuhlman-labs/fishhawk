@@ -4438,30 +4438,26 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 
 // TestRetryStage_DescriptionNamesCheckpointRef pins the #5215 rule 1
 // CHECKPOINT REFS paragraph on the SERVED fishhawk_retry_stage description: a
-// failed implement stage's named checkpoint ref is read before retrying,
-// because a retry re-runs from the branch. Anchors are flattened so a hard
-// wrap does not redden it while removing the rule does.
+// failed implement stage's named checkpoint ref is inspected before retrying,
+// and a resume requires a recorded checkpoint. Flattening ignores hard wraps.
 func TestRetryStage_DescriptionNamesCheckpointRef(t *testing.T) {
 	desc := fixupGuidanceFlatten(registeredToolDescription(t, "fishhawk_retry_stage"))
-	for _, want := range []string{
-		"refs/fishhawk/checkpoints/",
-		"before you retry",
-		"inspect_checkpoint_ref",
-		"params.ref",
-		"a retry re-runs from the branch",
-		"held gate-verified checkpoint",
-	} {
-		if !strings.Contains(desc, want) {
-			t.Errorf("fishhawk_retry_stage description lacks %q", want)
-		}
-	}
 	start := strings.Index(desc, "checkpoint refs (#5215)")
 	if start < 0 {
-		t.Fatalf("fishhawk_retry_stage description lacks the CHECKPOINT REFS paragraph")
+		t.Fatal("fishhawk_retry_stage description lacks the CHECKPOINT REFS paragraph")
 	}
 	end := strings.Index(desc[start:], "returns the updated stage row")
 	if end < 0 {
-		t.Fatalf("CHECKPOINT REFS paragraph is not followed by the returns paragraph")
+		t.Fatal("CHECKPOINT REFS paragraph is not followed by the returns paragraph")
+	}
+	paragraph := desc[start : start+end]
+	for _, want := range []string{"refs/fishhawk/checkpoints/", "failure_reason", "inspect_checkpoint_ref", "params.ref", "git show", "before you retry", "pin alone is for inspection", "even after verification", "only if the backend recorded a matching resume checkpoint", "agent and gate again from the branch", "apply or cherry-pick"} {
+		if !strings.Contains(paragraph, want) {
+			t.Errorf("CHECKPOINT REFS lacks %q", want)
+		}
+	}
+	if strings.Contains(paragraph, "except where the runner resumes a held gate-verified checkpoint itself") {
+		t.Error("CHECKPOINT REFS promises an unconditional resume")
 	}
 	mergeGuidanceADR110(t, "fishhawk_retry_stage CHECKPOINT REFS", desc[start:start+end])
 }
