@@ -491,3 +491,7 @@ SELECT r.id, r.repo, r.trigger_ref, r.pull_request_url, r.created_at,
   JOIN audit_entries e ON e.run_id = recent.run_id
                       AND e.category = ANY(sqlc.arg('merge_categories')::text[])
  ORDER BY recent.newest DESC, r.id ASC, e.sequence ASC;
+
+-- name: ListRunWorkflowIDs :many
+SELECT id, workflow_id FROM runs
+WHERE id = ANY(sqlc.arg('run_ids')::uuid[]);

@@ -3,10 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"sort"
+	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 )
@@ -105,8 +109,8 @@ func (s *Server) handleGetCalibration(w http.ResponseWriter, r *http.Request) {
 // non-empty — whose run resolves to that workflow. The since cutoff drops
 // entries older than the timestamp (zero time disables it). Best-effort:
 // entries that fail to decode, lack a run id, or whose run can't be
-// resolved are skipped. Shared by handleGetCalibration and
-// implementCalibrationP95 so the two stay in lockstep.
+// resolved are skipped for a workflow filter. The p95 cache requires a
+// complete batch instead.
 func (s *Server) filterRuntimeObservedSamples(ctx context.Context, entries []*audit.Entry, stageType, workflowID string, since time.Time) []runtimeObservedPayload {
 	var samples []runtimeObservedPayload
 	for _, e := range entries {
@@ -137,8 +141,7 @@ func (s *Server) filterRuntimeObservedSamples(ctx context.Context, entries []*au
 	return samples
 }
 
-// implementP95CacheTTL bounds how long a memoized implement-stage p95
-// is reused before implementCalibrationP95 re-scans the audit log.
+// Older snapshots remain usable while a refresh runs or after a failure.
 const implementP95CacheTTL = 60 * time.Second
 
 // p95CacheEntry memoizes the result of one implement-stage p95 scan.
@@ -150,47 +153,195 @@ type p95CacheEntry struct {
 	computedAt time.Time
 }
 
-// implementCalibrationP95 loads runtime_observed audit entries for the
-// workflow, filters them to implement-stage samples, and returns the
-// observed p95 actual-runtime in minutes. Returns ok=false when the
-// AuditRepo is unconfigured, the ListAll scan fails, or there are zero
-// samples — letting callers fall back rather than fail. Reuses the same
-// load + filter + computeCalibration path as handleGetCalibration so the
-// p95 it returns is identical to what the calibration endpoint reports.
-//
-// Results are memoized per workflow_id for implementP95CacheTTL so the
-// per-implement-prompt-fetch caller doesn't run a full ListAll scan
-// (plus the filterRuntimeObservedSamples GetRun N+1) every time. Both a
-// positive (ok=true) and a zero-sample (ok=false) outcome are cached
-// since both are real scan results; an unconfigured AuditRepo or a
-// failed scan returns 0,false uncached so a transient failure is
-// retried on the next fetch. The whole check-compute-store runs under
-// p95CacheMu so concurrent fetches for the same workflow dedupe to a
-// single scan.
-func (s *Server) implementCalibrationP95(ctx context.Context, workflowID string) (p95Minutes float64, ok bool) {
-	s.p95CacheMu.Lock()
-	defer s.p95CacheMu.Unlock()
+type runWorkflowReader interface {
+	WorkflowIDsForRuns(context.Context, []uuid.UUID) (map[uuid.UUID]string, error)
+}
 
-	if entry, found := s.p95Cache[workflowID]; found && s.nowFunc().Sub(entry.computedAt) < implementP95CacheTTL {
-		return entry.value, entry.ok
-	}
-
-	if s.cfg.AuditRepo == nil {
-		return 0, false
-	}
+// loadImplementP95 deduplicates the lookup, never the observations. An
+// unresolved run might belong to this workflow, so it invalidates the scan.
+func (s *Server) loadImplementP95(ctx context.Context, workflowID string) (p95CacheEntry, error) {
 	category := "runtime_observed"
 	entries, err := s.cfg.AuditRepo.ListAll(ctx, audit.ListAllParams{Category: &category})
 	if err != nil {
-		return 0, false
+		return p95CacheEntry{}, fmt.Errorf("list runtime observations: %w", err)
 	}
-	samples := s.filterRuntimeObservedSamples(ctx, entries, "implement", workflowID, time.Time{})
+	var samples []runtimeObservedPayload
+	var ids, sampleRuns []uuid.UUID
+	seen := make(map[uuid.UUID]bool)
+	for _, e := range entries {
+		var sample runtimeObservedPayload
+		if json.Unmarshal(e.Payload, &sample) != nil || sample.StageType != "implement" {
+			continue
+		}
+		if workflowID != "" {
+			if e.RunID == nil {
+				continue
+			}
+			id := *e.RunID
+			sampleRuns = append(sampleRuns, id)
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+		samples = append(samples, sample)
+	}
+	if len(ids) > 0 {
+		reader, ok := s.cfg.RunRepo.(runWorkflowReader)
+		if !ok {
+			return p95CacheEntry{}, fmt.Errorf("run workflow batch lookup unavailable")
+		}
+		workflows, err := reader.WorkflowIDsForRuns(ctx, ids)
+		if err != nil {
+			return p95CacheEntry{}, fmt.Errorf("resolve run workflows: %w", err)
+		}
+		matches := samples[:0]
+		for i, id := range sampleRuns {
+			wf, found := workflows[id]
+			if !found {
+				return p95CacheEntry{}, fmt.Errorf("unresolved run %s", id)
+			}
+			if wf == workflowID {
+				matches = append(matches, samples[i])
+			}
+		}
+		samples = matches
+	}
+	return p95CacheEntry{value: computeCalibration(workflowID, "implement", samples).ActualP95Minutes, ok: len(samples) > 0}, nil
+}
 
-	value, ok := 0.0, false
-	if len(samples) > 0 {
-		value, ok = computeCalibration(workflowID, "implement", samples).ActualP95Minutes, true
+// One history scan at a time across all background readers in the process.
+// Synchronous budget decisions only coordinate with their own workflow.
+var p95BackgroundBusy atomic.Bool
+
+type p95Refresh struct {
+	result    p95CacheEntry // pinned before waking callers, even if a replacement wins immediately
+	done      chan struct{}
+	cancel    context.CancelFunc // only set for a background owner
+	published bool               // read after done closes; an empty scan also publishes
+}
+
+// beginP95 atomically snapshots the cache and elects a single owner. A true
+// third return delegates the load to the synchronous caller.
+func (s *Server) beginP95(workflowID string, background bool) (p95CacheEntry, *p95Refresh, bool) {
+	s.p95CacheMu.Lock()
+	defer s.p95CacheMu.Unlock()
+	entry, found := s.p95Cache[workflowID]
+	if s.cfg.AuditRepo == nil || (found && s.nowFunc().Sub(entry.computedAt) < implementP95CacheTTL) {
+		return entry, nil, false
 	}
-	s.p95Cache[workflowID] = p95CacheEntry{value: value, ok: ok, computedAt: s.nowFunc()}
-	return value, ok
+	if current := s.p95Refreshes[workflowID]; current != nil {
+		return entry, current, false
+	}
+	if background && (s.p95Stopped || !p95BackgroundBusy.CompareAndSwap(false, true)) {
+		return entry, nil, false
+	}
+	refresh := &p95Refresh{done: make(chan struct{})}
+	s.p95Refreshes[workflowID] = refresh
+	if background {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		refresh.cancel = cancel
+		s.bgP95.Add(1)
+		go func() {
+			defer s.bgP95.Done()
+			defer p95BackgroundBusy.Store(false)
+			defer cancel()
+			s.refreshP95(ctx, workflowID, refresh)
+		}()
+	}
+	return entry, refresh, !background
+}
+
+func (s *Server) stopP95Refreshes() {
+	s.p95CacheMu.Lock()
+	defer s.p95CacheMu.Unlock()
+	s.p95Stopped = true
+	for _, refresh := range s.p95Refreshes {
+		if refresh.cancel != nil {
+			refresh.cancel()
+		}
+	}
+}
+
+func (s *Server) refreshP95(ctx context.Context, workflowID string, refresh *p95Refresh) {
+	var entry p95CacheEntry
+	var err error
+	defer func() {
+		panicked := recover()
+		if panicked != nil {
+			err = fmt.Errorf("panic: %v", panicked)
+		}
+		s.finishP95(ctx, workflowID, refresh, entry, err)
+		if panicked != nil && refresh.cancel == nil {
+			panic(panicked)
+		}
+	}()
+	entry, err = s.loadImplementP95(ctx, workflowID)
+}
+
+func (s *Server) finishP95(ctx context.Context, workflowID string, refresh *p95Refresh, entry p95CacheEntry, err error) {
+	s.p95CacheMu.Lock()
+	now := s.nowFunc()
+	old, found := s.p95Cache[workflowID]
+	if err == nil && ctx.Err() == nil {
+		entry.computedAt = now
+		s.p95Cache[workflowID] = entry
+		refresh.published = true
+	}
+	refresh.result = s.p95Cache[workflowID]
+	delete(s.p95Refreshes, workflowID)
+	close(refresh.done)
+	s.p95CacheMu.Unlock()
+
+	if !refresh.published {
+		if err == nil {
+			err = ctx.Err()
+		}
+		age := "none"
+		if found {
+			age = now.Sub(old.computedAt).String()
+		}
+		s.cfg.Logger.Warn("implement p95 refresh failed", "workflow_id", workflowID, "cause", err, "kept_age", age)
+	}
+}
+
+func (s *Server) p95Snapshot(workflowID string) (float64, bool) {
+	s.p95CacheMu.Lock()
+	defer s.p95CacheMu.Unlock()
+	entry := s.p95Cache[workflowID]
+	return entry.value, entry.ok
+}
+
+// implementCalibrationP95 waits for a complete budget decision. A waiter
+// whose owner failed may join or own one replacement with its own context.
+func (s *Server) implementCalibrationP95(ctx context.Context, workflowID string) (float64, bool) {
+	for attempt := 0; ; attempt++ {
+		entry, refresh, owner := s.beginP95(workflowID, false)
+		if refresh == nil {
+			return entry.value, entry.ok
+		}
+		if owner {
+			s.refreshP95(ctx, workflowID, refresh)
+			return refresh.result.value, refresh.result.ok
+		}
+		select {
+		case <-ctx.Done():
+			return s.p95Snapshot(workflowID)
+		case <-refresh.done:
+			if ctx.Err() != nil {
+				return s.p95Snapshot(workflowID)
+			}
+			if refresh.published || attempt > 0 {
+				return refresh.result.value, refresh.result.ok
+			}
+		}
+	}
+}
+
+// stageReadP95 never waits for a scan, including one it just started.
+func (s *Server) stageReadP95(workflowID string) (float64, bool) {
+	entry, _, _ := s.beginP95(workflowID, true)
+	return entry.value, entry.ok
 }
 
 // computeCalibration derives statistics from the filtered sample slice.

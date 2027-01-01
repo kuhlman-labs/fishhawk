@@ -4222,6 +4222,24 @@ func (s *Server) computeAppBotIdentity(ctx context.Context) (name, email string)
 // given run stage. Returns 0 when the workflow spec is absent or unparseable
 // — the runner falls back to its own 15-minute constant in that case.
 func (s *Server) resolveAgentTimeout(ctx context.Context, runRow *run.Run, stageType run.StageType) int {
+	resolved := s.resolveSpecTimeout(ctx, runRow, stageType)
+	if stageType == run.StageTypeImplement && resolved != 0 {
+		return int(s.resolveImplementTimeout(ctx, runRow, resolved).Seconds())
+	}
+	return int(resolved.Seconds())
+}
+
+// Only the two observability GETs use the last complete p95 without waiting.
+func (s *Server) resolveStageReadAgentTimeout(ctx context.Context, runRow *run.Run, stageType run.StageType) int {
+	resolved := s.resolveSpecTimeout(ctx, runRow, stageType)
+	if stageType == run.StageTypeImplement && resolved != 0 {
+		term := implementP95Term(s.stageReadP95(runRow.WorkflowID))
+		return int(s.implementTimeoutWithP95(ctx, runRow, resolved, term).Seconds())
+	}
+	return int(resolved.Seconds())
+}
+
+func (s *Server) resolveSpecTimeout(ctx context.Context, runRow *run.Run, stageType run.StageType) time.Duration {
 	if runRow.WorkflowSpec == nil {
 		return 0
 	}
@@ -4254,18 +4272,7 @@ func (s *Server) resolveAgentTimeout(ctx context.Context, runRow *run.Run, stage
 			}
 		}
 	}
-	resolved := spec.ResolveStageTimeout(wf, specStage, spec.DefaultStageTimeout)
-	// Implement stages get a dynamically-widened runtime kill cap (#523):
-	// correctly-scoped work whose actual runtime lands in the deep
-	// calibration tail should be allowed to finish rather than being
-	// SIGKILLed mid-tail. Every other stage type keeps the spec-resolved
-	// value unchanged. Both call sites that pass run.StageTypeImplement
-	// (prompt.go:248/399 wire value and the :226/377 prompt-text hint)
-	// flow through here, so the hint and the kill cap can't diverge.
-	if stageType == run.StageTypeImplement {
-		return int(s.resolveImplementTimeout(ctx, runRow, resolved).Seconds())
-	}
-	return int(resolved.Seconds())
+	return spec.ResolveStageTimeout(wf, specStage, spec.DefaultStageTimeout)
 }
 
 // Dynamic implement-stage timeout terms (#523, #994). The shared
@@ -4291,18 +4298,23 @@ const (
 // budget would make the approval gate self-satisfying — any prediction X
 // yields a budget ≥ 2X up to the ceiling, so nothing could ever fail.
 //
-// Three surfaces consume it so they all cite the same number and source:
-// checkPlanBudget (approval gate + 422/audit payloads), resolveImplementTimeout
-// (kill-cap base), and runPlanReviews (the plan-review prompt's Budget check
-// gate evidence). Fail-open: calibration unavailability leaves the budget at
-// the spec-resolved floor. Reuses the memoized implementCalibrationP95
-// (60s TTL), so prompt build and approval gate read the same cached p95.
+// Approval and plan review wait for calibration. On a refresh failure
+// the last complete result still applies, if available.
 func (s *Server) resolvePlanGateBudget(ctx context.Context, workflowID string, specResolved time.Duration) (time.Duration, string) {
+	return planGateBudgetWithP95(specResolved, implementP95Term(s.implementCalibrationP95(ctx, workflowID)))
+}
+
+func implementP95Term(p95 float64, ok bool) time.Duration {
+	if ok && p95 > 0 {
+		return time.Duration(p95 * implementP95Multiplier * float64(time.Minute))
+	}
+	return 0
+}
+
+func planGateBudgetWithP95(specResolved, p95Term time.Duration) (time.Duration, string) {
 	candidate, source := specResolved, "spec"
-	if p95, ok := s.implementCalibrationP95(ctx, workflowID); ok && p95 > 0 {
-		if p95Term := time.Duration(p95 * implementP95Multiplier * float64(time.Minute)); p95Term > candidate {
-			candidate, source = p95Term, "p95"
-		}
+	if p95Term > candidate {
+		candidate, source = p95Term, "p95"
 	}
 	if ceiling := specResolved * implementTimeoutCeilingFactor; candidate > ceiling {
 		candidate, source = ceiling, "ceiling"
@@ -4317,22 +4329,15 @@ func (s *Server) resolvePlanGateBudget(ctx context.Context, workflowID string, s
 // to predicted_runtime_minutes×2 when an approved plan is loadable, then
 // re-clamps the result to spec×implementTimeoutCeilingFactor.
 //
-// Best-effort throughout: a plan-load or calibration failure leaves the
-// candidate at the spec floor. Crucially, at PLAN-stage prompt build there
-// is no approved plan yet, so loadApprovedPlanForRun returns nil and the
-// plan term falls back to the floor — the implement budget shown to the
-// planner stays spec-resolved (no circularity).
+// Use one p95 snapshot for the shared base and its log record.
 func (s *Server) resolveImplementTimeout(ctx context.Context, runRow *run.Run, specResolved time.Duration) time.Duration {
-	// Shared base (#994): max(spec, p95×1.5) clamped to spec×2 — the same
-	// number checkPlanBudget gates on, so gate and kill cap cannot drift.
-	candidate, winner := s.resolvePlanGateBudget(ctx, runRow.WorkflowID, specResolved)
+	term := implementP95Term(s.implementCalibrationP95(ctx, runRow.WorkflowID))
+	return s.implementTimeoutWithP95(ctx, runRow, specResolved, term)
+}
 
-	// Raw p95 term, re-read for the log line below (memoized — the same
-	// cached scan resolvePlanGateBudget just consulted).
-	var planTerm, p95Term time.Duration
-	if p95, ok := s.implementCalibrationP95(ctx, runRow.WorkflowID); ok && p95 > 0 {
-		p95Term = time.Duration(p95 * implementP95Multiplier * float64(time.Minute))
-	}
+func (s *Server) implementTimeoutWithP95(ctx context.Context, runRow *run.Run, specResolved, p95Term time.Duration) time.Duration {
+	candidate, winner := planGateBudgetWithP95(specResolved, p95Term)
+	var planTerm time.Duration
 
 	// Plan term: predicted_runtime_minutes × 2. Best-effort — any load
 	// failure or absent/zero prediction leaves the candidate at the base.

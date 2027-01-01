@@ -1,11 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // calibrationAuditFake is an audit.Repository for calibration tests.
@@ -391,11 +395,8 @@ func TestComputeCalibration_Percentiles(t *testing.T) {
 	}
 }
 
-// TestImplementCalibrationP95_Cache exercises the per-workflow TTL memo
-// added in #639: a hit within implementP95CacheTTL skips both the
-// AuditRepo.ListAll scan and the filterRuntimeObservedSamples GetRun
-// N+1, the TTL ages entries out, distinct workflows key independently,
-// a scan error is not cached, and a zero-sample result is cached.
+// Cache hits skip both the audit scan and workflow batch. Only a complete
+// scan, including one without samples, resets the per-workflow TTL.
 func TestImplementCalibrationP95_Cache(t *testing.T) {
 	const wf = "feature_change"
 
@@ -405,7 +406,14 @@ func TestImplementCalibrationP95_Cache(t *testing.T) {
 		runA := uuid.New()
 		rr.runs[runA] = &run.Run{ID: runA, Repo: "x/y", WorkflowID: wf, State: run.StatePending}
 		now := time.Now().UTC()
-		seedRuntimeObserved(t, f, runA, 10, 12, "medium", "succeeded", now)
+		seedRuntimeObserved(t, f, runA, 10, 8, "medium", "succeeded", now)
+		seedRuntimeObserved(t, f, runA, 10, 12, "medium", "failed", now)
+		other := uuid.New()
+		f.entries = append(f.entries,
+			&audit.Entry{Category: "runtime_observed", RunID: &other, Payload: []byte("{")},
+			&audit.Entry{Category: "runtime_observed", RunID: &other, Payload: []byte(`{"stage_type":"plan","actual_minutes":99}`)},
+			&audit.Entry{Category: "runtime_observed", Payload: []byte(`{"stage_type":"implement","actual_minutes":75}`)},
+		)
 
 		clock := now
 		s := New(Config{Addr: "127.0.0.1:0", AuditRepo: f, RunRepo: rr})
@@ -416,14 +424,48 @@ func TestImplementCalibrationP95_Cache(t *testing.T) {
 		if !oka || !okb {
 			t.Fatalf("ok = %v / %v, want both true", oka, okb)
 		}
-		if p95a != p95b {
-			t.Errorf("p95 = %v then %v, want identical across the cache hit", p95a, p95b)
+		if p95a != 12 || p95a != p95b {
+			t.Errorf("p95 = %v then %v, want 12 across the cache hit", p95a, p95b)
 		}
 		if f.listAllCalls != 1 {
 			t.Errorf("ListAll calls = %d, want 1 (second call is a cache hit)", f.listAllCalls)
 		}
-		if rr.getRunCalls != 1 {
-			t.Errorf("GetRun calls = %d, want 1 (cache hit skips the N+1 resolve)", rr.getRunCalls)
+		if rr.getRunCalls != 0 || len(rr.workflowBatches) != 1 || len(rr.workflowBatches[0]) != 1 || rr.workflowBatches[0][0] != runA {
+			t.Errorf("GetRun calls = %d, batches %v, want zero and one batch of %v", rr.getRunCalls, rr.workflowBatches, runA)
+		}
+	})
+
+	t.Run("empty replaces positive and unfiltered keeps global rows", func(t *testing.T) {
+		rr := newFakeRepo()
+		id := uuid.New()
+		rr.runs[id] = &run.Run{ID: id, WorkflowID: wf}
+		f := &calibrationAuditFake{}
+		now := time.Now()
+		seedRuntimeObserved(t, f, id, 10, 26, "medium", "succeeded", now)
+		s := New(Config{AuditRepo: f, RunRepo: rr})
+		s.nowFunc = func() time.Time { return now }
+		if got, ok := s.implementCalibrationP95(t.Context(), wf); !ok || got != 26 {
+			t.Fatal(got, ok)
+		}
+		now = now.Add(implementP95CacheTTL + time.Second)
+		f.entries[0].RunID = nil
+		for range 2 {
+			if got, ok := s.implementCalibrationP95(t.Context(), wf); ok || got != 0 {
+				t.Fatal(got, ok)
+			}
+		}
+		if f.listAllCalls != 2 || cachedP95(s, wf) != (p95CacheEntry{computedAt: now}) {
+			t.Fatal("empty result not cached")
+		}
+		seedRuntimeObserved(t, f, id, 10, 8, "medium", "failed", now)
+		if got, ok := s.implementCalibrationP95(t.Context(), ""); !ok || got != 26 || len(rr.workflowBatches) != 1 || rr.getRunCalls != 0 {
+			t.Fatalf("global=%v,%v batches=%v GetRun=%d", got, ok, rr.workflowBatches, rr.getRunCalls)
+		}
+	})
+	t.Run("unconfigured", func(t *testing.T) {
+		s := New(Config{})
+		if got, ok := s.implementCalibrationP95(t.Context(), wf); ok || got != 0 || len(s.p95Cache) != 0 {
+			t.Fatal("cached absent storage")
 		}
 	})
 
@@ -546,5 +588,408 @@ func TestGetCalibration_CalibrationRatioZeroWhenNoPredicted(t *testing.T) {
 	res := computeCalibration("", "implement", samples)
 	if res.CalibrationRatio != 0 {
 		t.Errorf("calibration_ratio = %v, want 0 when predicted is 0", res.CalibrationRatio)
+	}
+}
+
+func waitP95[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(timescale.D(2 * time.Second)):
+		t.Fatal("timed out waiting for p95 barrier")
+		var zero T
+		return zero
+	}
+}
+
+type cancelledP95Repo struct {
+	*fakeRepo
+	second  uuid.UUID
+	entered chan struct{}
+}
+
+func (r *cancelledP95Repo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if id == r.second && r.entered != nil {
+		close(r.entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return r.fakeRepo.GetRun(ctx, id)
+}
+
+func (r *cancelledP95Repo) WorkflowIDsForRuns(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	if r.entered != nil {
+		close(r.entered)
+		<-ctx.Done()
+	}
+	return r.fakeRepo.WorkflowIDsForRuns(ctx, ids)
+}
+
+func cachedP95(s *Server, wf string) p95CacheEntry {
+	s.p95CacheMu.Lock()
+	defer s.p95CacheMu.Unlock()
+	return s.p95Cache[wf]
+}
+
+func TestImplementCalibrationP95_CancelledRefresh(t *testing.T) {
+	const wf = "feature_change"
+	first, second := uuid.New(), uuid.New()
+	rr := &cancelledP95Repo{fakeRepo: newFakeRepo(), second: second}
+	for _, id := range []uuid.UUID{first, second} {
+		rr.runs[id] = &run.Run{ID: id, WorkflowID: wf}
+	}
+	f := &calibrationAuditFake{}
+	now := time.Now()
+	seedRuntimeObserved(t, f, first, 10, 26, "medium", "succeeded", now)
+	s := New(Config{RunRepo: rr, AuditRepo: f})
+	s.nowFunc = func() time.Time { return now }
+	if got, ok := s.implementCalibrationP95(t.Context(), wf); !ok || got != 26 {
+		t.Fatalf("prime = %v,%v", got, ok)
+	}
+	old := cachedP95(s, wf)
+	now = now.Add(implementP95CacheTTL + time.Second)
+	f.entries = nil
+	seedRuntimeObserved(t, f, first, 10, 8, "medium", "succeeded", now)
+	seedRuntimeObserved(t, f, second, 10, 42, "medium", "failed", now)
+	rr.entered = make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := callP95(s, ctx, wf)
+	waitP95(t, rr.entered)
+	cancel()
+	got := waitP95(t, done)
+	if current := cachedP95(s, wf); current != old || got.value != 26 || !got.ok {
+		t.Fatalf("cancelled refresh returned %+v, cache %+v, want prior %+v", got, current, old)
+	}
+	rr.entered = nil
+	if got, ok := s.implementCalibrationP95(t.Context(), wf); !ok || got != 42 {
+		t.Fatalf("retry = %v,%v", got, ok)
+	}
+}
+
+// p95Audit lets each scan block independently of the others. No callback
+// runs under the bookkeeping lock.
+type p95Audit struct {
+	calibrationAuditFake
+	load         func(context.Context, int) ([]*audit.Entry, error)
+	active, peak int
+}
+
+func (f *p95Audit) ListAll(ctx context.Context, _ audit.ListAllParams) ([]*audit.Entry, error) {
+	f.mu.Lock()
+	f.listAllCalls++
+	n := f.listAllCalls
+	f.active++
+	f.peak = max(f.peak, f.active)
+	f.mu.Unlock()
+	defer func() { f.mu.Lock(); f.active--; f.mu.Unlock() }()
+	return f.load(ctx, n)
+}
+
+func (f *p95Audit) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listAllCalls
+}
+
+type partialP95Runs struct {
+	*fakeRepo
+	failure error
+}
+
+func (r partialP95Runs) WorkflowIDsForRuns(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	out, _ := r.fakeRepo.WorkflowIDsForRuns(ctx, ids)
+	delete(out, ids[1])
+	return out, r.failure
+}
+
+func TestImplementCalibrationP95_RefreshFailure(t *testing.T) {
+	const wf = "feature_change"
+	for _, mode := range []string{"audit prefix", "batch prefix", "missing ID", "hidden reader", "nil reader"} {
+		t.Run(mode, func(t *testing.T) {
+			first, second := uuid.New(), uuid.New()
+			rr := newFakeRepo()
+			for _, id := range []uuid.UUID{first, second} {
+				rr.runs[id] = &run.Run{ID: id, WorkflowID: wf}
+			}
+			rows := []*audit.Entry{runtimeObservedImplementEntry(first, 8), runtimeObservedImplementEntry(second, 42)}
+			f := &p95Audit{}
+			f.load = func(context.Context, int) ([]*audit.Entry, error) {
+				if mode == "audit prefix" {
+					return rows[:1], errors.New("audit failed")
+				}
+				return rows, nil
+			}
+			var runs run.Repository = rr
+			wantBatches := 0
+			cause := "audit failed"
+			switch mode {
+			case "batch prefix":
+				runs = partialP95Runs{rr, errors.New("batch failed")}
+				wantBatches = 2
+				cause = "batch failed"
+			case "missing ID":
+				runs = partialP95Runs{rr, nil}
+				wantBatches = 2
+				cause = "unresolved run"
+			case "hidden reader":
+				runs = struct{ run.Repository }{rr}
+				cause = "batch lookup unavailable"
+			case "nil reader":
+				runs = nil
+				cause = "batch lookup unavailable"
+			}
+			var log bytes.Buffer
+			s := New(Config{AuditRepo: f, RunRepo: runs, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+			now := time.Now()
+			s.nowFunc = func() time.Time { return now }
+			if got, ok := s.implementCalibrationP95(t.Context(), wf); ok || got != 0 || len(s.p95Cache) != 0 || len(s.p95Refreshes) != 0 {
+				t.Fatalf("cold failure = %v,%v cache=%v", got, ok, s.p95Cache)
+			}
+			old := p95CacheEntry{value: 26, ok: true, computedAt: now.Add(-2 * time.Minute)}
+			s.p95Cache[wf] = old
+			if got, ok := s.implementCalibrationP95(t.Context(), wf); !ok || got != 26 || cachedP95(s, wf) != old || len(s.p95Refreshes) != 0 {
+				t.Fatalf("stale failure = %v,%v cache=%v", got, ok, s.p95Cache)
+			}
+			if f.calls() != 2 || len(rr.workflowBatches) != wantBatches || rr.getRunCalls != 0 {
+				t.Fatalf("scans=%d batches=%v GetRun=%d", f.calls(), rr.workflowBatches, rr.getRunCalls)
+			}
+			for _, part := range []string{"level=WARN", "workflow_id=" + wf, cause} {
+				if strings.Count(log.String(), part) != 2 {
+					t.Errorf("expected %q twice in %s", part, log.String())
+				}
+			}
+			if !strings.Contains(log.String(), "kept_age=none") || !strings.Contains(log.String(), "kept_age=2m0s") {
+				t.Errorf("missing age: %s", log.String())
+			}
+			s.cfg.RunRepo = rr
+			f.load = func(context.Context, int) ([]*audit.Entry, error) { return rows, nil }
+			if got, ok := s.implementCalibrationP95(t.Context(), wf); !ok || got != 42 || f.calls() != 3 {
+				t.Fatalf("recovery = %v,%v", got, ok)
+			}
+		})
+	}
+}
+
+type p95WaitContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c *p95WaitContext) Done() <-chan struct{} {
+	c.waiting <- struct{}{}
+	return c.Context.Done()
+}
+
+func p95Barrier(t *testing.T) (<-chan struct{}, func()) {
+	t.Helper()
+	ch := make(chan struct{})
+	release := sync.OnceFunc(func() { close(ch) })
+	t.Cleanup(release)
+	return ch, release
+}
+
+func callP95(s *Server, ctx context.Context, wf string) <-chan p95CacheEntry {
+	result := make(chan p95CacheEntry, 1)
+	go func() {
+		v, ok := s.implementCalibrationP95(ctx, wf)
+		result <- p95CacheEntry{value: v, ok: ok}
+	}()
+	return result
+}
+
+func requireP95(t *testing.T, reply <-chan p95CacheEntry, want float64) {
+	t.Helper()
+	if got := waitP95(t, reply); got.value != want || got.ok != (want != 0) {
+		t.Fatalf("p95=%+v, want %v", got, want)
+	}
+}
+
+func staleP95Server(f *p95Audit, id uuid.UUID) *Server {
+	rr := newFakeRepo()
+	rr.runs[id] = &run.Run{ID: id, WorkflowID: "wf"}
+	s := New(Config{RunRepo: rr, AuditRepo: f})
+	now := time.Now()
+	s.nowFunc = func() time.Time { return now }
+	s.p95Cache["wf"] = p95CacheEntry{value: 26, ok: true, computedAt: now.Add(-2 * time.Minute)}
+	return s
+}
+
+func TestImplementCalibrationP95_SharedFlight(t *testing.T) {
+	for _, name := range []string{"positive", "empty"} {
+		t.Run(name, func(t *testing.T) {
+			id := uuid.New()
+			entered := make(chan struct{})
+			hold, release := p95Barrier(t)
+			f := &p95Audit{load: func(_ context.Context, n int) ([]*audit.Entry, error) {
+				if n == 1 {
+					close(entered)
+					<-hold
+					if name == "empty" {
+						return nil, nil
+					}
+				}
+				return []*audit.Entry{runtimeObservedImplementEntry(id, 34)}, nil
+			}}
+			s := staleP95Server(f, id)
+			owner := callP95(s, t.Context(), "wf")
+			waitP95(t, entered)
+			live := &p95WaitContext{t.Context(), make(chan struct{}, 2)}
+			waiter := callP95(s, live, "wf")
+			waitP95(t, live.waiting)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			short := &p95WaitContext{ctx, make(chan struct{}, 2)}
+			leaving := callP95(s, short, "wf")
+			waitP95(t, short.waiting)
+			cancel()
+			requireP95(t, leaving, 26)
+			requireP95(t, callP95(s, t.Context(), "other"), 0)
+			release()
+			want := 34.0
+			if name == "empty" {
+				want = 0
+			}
+			requireP95(t, owner, want)
+			requireP95(t, waiter, want)
+			if f.calls() != 2 || f.peak != 2 {
+				t.Errorf("calls=%d peak=%d, want one scan per workflow and overlap", f.calls(), f.peak)
+			}
+		})
+	}
+}
+
+func TestImplementCalibrationP95_CancelledOwnerRetry(t *testing.T) {
+	for _, name := range []string{"cancelled", "error", "two failures", "competing"} {
+		t.Run(name, func(t *testing.T) {
+			id := uuid.New()
+			first, releaseFirst := p95Barrier(t)
+			second, releaseSecond := p95Barrier(t)
+			entered := make(chan context.Context, 3)
+			f := &p95Audit{load: func(ctx context.Context, n int) ([]*audit.Entry, error) {
+				switch n {
+				case 1:
+					entered <- ctx
+					<-first
+					if name == "error" {
+						return nil, errors.New("read failed")
+					}
+					return nil, ctx.Err()
+				case 2:
+					entered <- ctx
+					<-second
+					if name == "two failures" {
+						return nil, errors.New("replacement failed")
+					}
+					return []*audit.Entry{runtimeObservedImplementEntry(id, 34)}, nil
+				default:
+					return nil, nil
+				}
+			}}
+			s := staleP95Server(f, id)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			owner := callP95(s, ctx, "wf")
+			if waitP95(t, entered) != ctx {
+				t.Fatal("owner context changed")
+			}
+			count := 1
+			if name == "competing" {
+				count = 5
+			}
+			joined := make(chan struct{}, 2*count)
+			waiters := make([]<-chan p95CacheEntry, count)
+			for i := range waiters {
+				waiters[i] = callP95(s, &p95WaitContext{t.Context(), joined}, "wf")
+				waitP95(t, joined)
+			}
+			if name != "error" {
+				cancel()
+			}
+			releaseFirst()
+			requireP95(t, owner, 26)
+			replacement := waitP95(t, entered)
+			if _, ok := replacement.(*p95WaitContext); !ok || replacement.Err() != nil {
+				t.Fatal("replacement did not use live waiter context")
+			}
+			for range count - 1 {
+				waitP95(t, joined)
+			}
+			releaseSecond()
+			want := 34.0
+			if name == "two failures" {
+				want = 26
+			}
+			for _, w := range waiters {
+				requireP95(t, w, want)
+			}
+			if got := cachedP95(s, "wf"); f.calls() != 2 || f.peak != 1 || got.value != want || !got.ok {
+				t.Errorf("scans=%d peak=%d stored=%+v", f.calls(), f.peak, got)
+			}
+		})
+	}
+}
+
+func TestImplementCalibrationP95_Deadline(t *testing.T) {
+	id := uuid.New()
+	f := &p95Audit{load: func(ctx context.Context, n int) ([]*audit.Entry, error) {
+		if n == 1 {
+			<-ctx.Done()
+		}
+		return []*audit.Entry{runtimeObservedImplementEntry(id, 34)}, nil
+	}}
+	s := staleP95Server(f, id)
+	old := cachedP95(s, "wf")
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(10*time.Millisecond))
+	defer cancel()
+	requireP95(t, callP95(s, ctx, "wf"), 26)
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) || cachedP95(s, "wf") != old || len(s.p95Refreshes) != 0 {
+		t.Fatal("deadline changed cache or retained ownership")
+	}
+	requireP95(t, callP95(s, t.Context(), "wf"), 34)
+}
+
+func TestImplementCalibrationP95_Panic(t *testing.T) {
+	for _, name := range []string{"sync", "background"} {
+		t.Run(name, func(t *testing.T) {
+			id := uuid.New()
+			entered := make(chan struct{})
+			hold, release := p95Barrier(t)
+			f := &p95Audit{load: func(_ context.Context, n int) ([]*audit.Entry, error) {
+				if n == 1 {
+					close(entered)
+					<-hold
+					panic("store panic")
+				}
+				return []*audit.Entry{runtimeObservedImplementEntry(id, 34)}, nil
+			}}
+			s := staleP95Server(f, id)
+			var log bytes.Buffer
+			s.cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+			panicValue := make(chan any, 1)
+			if name == "sync" {
+				go func() {
+					defer func() { panicValue <- recover() }()
+					s.implementCalibrationP95(t.Context(), "wf")
+				}()
+			} else {
+				defer func() { release(); s.bgP95.Wait() }()
+				s.stageReadP95("wf")
+			}
+			waitP95(t, entered)
+			ctx := &p95WaitContext{t.Context(), make(chan struct{}, 2)}
+			waiter := callP95(s, ctx, "wf")
+			waitP95(t, ctx.waiting)
+			release()
+			if name == "sync" && waitP95(t, panicValue) != "store panic" {
+				t.Fatal("lost synchronous panic")
+			}
+			s.bgP95.Wait()
+			requireP95(t, waiter, 34)
+			if f.calls() != 2 || len(s.p95Refreshes) != 0 || strings.Count(log.String(), "level=WARN") != 1 || !strings.Contains(log.String(), "panic: store panic") || !strings.Contains(log.String(), "kept_age=2m0s") {
+				t.Fatalf("panic cleanup: calls=%d log=%s", f.calls(), log.String())
+			}
+		})
 	}
 }

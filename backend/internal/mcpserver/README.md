@@ -4451,6 +4451,8 @@ mid-stage amendment a blocking call cannot decide in-band; the plan-local branch
 
 ## `fishhawk_run_stage` internals and cancellation (ADR-024 / #434, runner half #435, compact #647)
 
+If a stage lookup times out, that lookup started nothing, but sibling dispatches can proceed, so check `fishhawk_get_run_status` and repeat the call once only if still needed.
+
 The tool mirrors the CLI's `fishhawk runner start` argv composition; stdout is parsed line-by-line as JSONL and either
 streamed as `notifications/progress` (when the client supplied a progress token) or accumulated for the final tool
 result. The audit log carries the durable record.

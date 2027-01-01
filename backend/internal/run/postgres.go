@@ -297,6 +297,20 @@ func (r *postgresRepo) GetRun(ctx context.Context, id uuid.UUID) (*Run, error) {
 	return getRun(ctx, rundb.New(r.pool), id)
 }
 
+// WorkflowIDsForRuns resolves the distinct runs referenced by a calibration
+// scan. Missing runs are absent from the result.
+func (r *postgresRepo) WorkflowIDsForRuns(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	rows, err := rundb.New(r.pool).ListRunWorkflowIDs(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("list run workflow IDs: %w", err)
+	}
+	workflows := make(map[uuid.UUID]string, len(rows))
+	for _, row := range rows {
+		workflows[row.ID] = row.WorkflowID
+	}
+	return workflows, nil
+}
+
 // GetRunTx runs GetRun on the caller's transaction.
 // The caller owns postgres.SetTenant before use, commit and rollback.
 func GetRunTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Run, error) {
