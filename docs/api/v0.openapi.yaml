@@ -17183,9 +17183,22 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OAuthError' }
-        '403': { $ref: '#/components/responses/OAuthASLoopbackOnly' }
+        '403':
+          description: |
+            `insufficient_role` if the signed-in user isn't an `admin` of the
+            session's workspace, `account_unresolved` if the session has
+            none, or `oauth_as_loopback_only` (#2441).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '429': { $ref: '#/components/responses/OAuthCIMDRateLimited' }
-        '503': { $ref: '#/components/responses/OAuthASUnavailable' }
+        '503':
+          description: |
+            `oauth_as_unconfigured`, or `service_unavailable` if the role could
+            not be read.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
     post:
       operationId: postOAuthAuthorize
       summary: OAuth 2.1 authorization endpoint (consent decision)
@@ -17262,13 +17275,21 @@ paths:
             expired, tampered, or not bound to this session (`error:
             csrf_required`) — or
             the loopback gate refused the route (`error: oauth_as_loopback_only`,
-            #2441 — `--oauth-require-loopback` set on a non-loopback bind). Both
-            use the standard Fishhawk `Error` envelope.
+            #2441 — `--oauth-require-loopback` set on a non-loopback bind).
+            Approval also needs the `admin` role in the session's workspace
+            (`insufficient_role`, `account_unresolved`). Denial needs no role.
+            All use the standard Fishhawk `Error` envelope.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '429': { $ref: '#/components/responses/OAuthCIMDRateLimited' }
-        '503': { $ref: '#/components/responses/OAuthASUnavailable' }
+        '503':
+          description: |
+            `oauth_as_unconfigured`, or `service_unavailable` if the role could
+            not be read.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /v0/oauth/token:
     post:
@@ -17338,6 +17359,10 @@ paths:
           description: |
             RFC 6749 §5.2 error (e.g. `invalid_request`, `invalid_grant`,
             `unauthorized_client`, `unsupported_grant_type`), flat JSON.
+            Exchange and refresh also answer `invalid_grant` unless the
+            consenting user is still an active `admin` of that workspace and
+            their entry hasn't changed since the consent. The user then
+            connects the client again. Nothing is consumed.
           headers:
             Cache-Control:
               schema:
@@ -17364,7 +17389,17 @@ paths:
               schema: { $ref: '#/components/schemas/OAuthError' }
         '403': { $ref: '#/components/responses/OAuthASLoopbackOnly' }
         '429': { $ref: '#/components/responses/OAuthCIMDRateLimited' }
-        '503': { $ref: '#/components/responses/OAuthASUnavailable' }
+        '503':
+          description: |
+            `oauth_as_unconfigured` in the standard `Error` envelope, or the
+            flat `temporarily_unavailable` if the consenting user's role could
+            not be read. Nothing is consumed; retry.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/OAuthError'
 
   # ---------------------------------------------------------------------
   # Liveness — public, unversioned
@@ -18201,6 +18236,11 @@ paths:
         agent token, #4503) is refused `403 run_bound_cannot_mint_tokens`
         before any token is issued, whatever scopes it requests.
 
+        **Role.** A browser session needs the `admin` role in its workspace,
+        read at this request. Otherwise it is refused `403 insufficient_role`,
+        or `403 account_unresolved` without a workspace. A bearer stays
+        bounded by its own scopes.
+
         **Scope ceiling (#4503, #6355).** A bearer can delegate only its
         resolved scopes (`token_scopes`). A cookie session can delegate only
         the operator defaults (`operator_default_scopes`). Both ceilings
@@ -18214,9 +18254,8 @@ paths:
 
         **Tenancy (#4506).** The minted token inherits the caller's
         workspace account: a tenanted caller (a tenanted bearer, or a cookie
-        session resolved to an account) mints a token bound to that account,
-        so the new bearer sees that account's view; an untenanted caller
-        (an operator token or an accountless session) mints an untenanted
+        session) mints a token bound to that account, so the new bearer sees
+        that account's view; an untenanted operator token mints an untenanted
         token. The request and response shapes are unchanged.
       tags: [auth]
       requestBody:
@@ -18248,6 +18287,7 @@ paths:
                           retrievable later.
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
 
   /v0/tokens/login:
     get:
@@ -18323,6 +18363,19 @@ paths:
         Both modes require a verified subject on the selected provider
         (`github:<login>` or `gitlab:<username>`) and at least the configured
         minimum permission on the operator repository.
+
+        The token has no workspace, so in both modes every workspace entry
+        this person has on the server must be an active `admin` entry. An
+        entry bound to a forge account matches by host and numeric ID, also
+        after it was retired. An unbound entry matches by login. A person
+        without any entry needs only the repository permission.
+
+        A login name can change hands, a numeric ID can't. So login is also
+        refused if an unbound entry took over the login of a retired bound
+        one, until it is bound; if an entry bound on another forge host has
+        the same ID or login, until the person is bound as an admin on the
+        current host in that workspace; and, if the forge verifies no numeric
+        ID, while any entry for that provider is bound to one.
 
         Only `scopes: ["adr:ratify"]` selects dedicated issuance (#6355).
         The verified owner and the independently observed permission holder
@@ -18416,6 +18469,8 @@ paths:
         '403':
           description: |
             `insufficient_permission` for a tier below the configured minimum.
+            `insufficient_role` if the workspace entries don't allow it, as
+            described above. The message doesn't say which entry.
             `scope_not_allowed` for excess scopes, mixed or repeated
             `adr:ratify`, or any explicit scope without ordinary defaults.
             `error.details.scope` names the first excess scope, even if blank.
@@ -18436,6 +18491,8 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
+            `service_unavailable` if the workspace entries could not be read.
+
             `tokens_unconfigured` if the token repository lacks OAuth
             issuance support or the deployment lacks a token repository,
             operator repository, identity provider or client credential.
@@ -27957,8 +28014,8 @@ paths:
         `first_officer_attach_requires_human`. While the anchor repository
         has a sitting captain, only that subject may attach
         (`first_officer_attach_not_captain`); a vacant or unreadable captain
-        seat admits any human `write:approvals` holder, and the basis is
-        recorded. One seat per anchor: an active seat token is
+        seat admits any human `write:approvals` holder, a browser session only
+        with the workspace's `admin` role, and the basis is recorded. One seat per anchor: an active seat token is
         `409 first_officer_seat_exists`, and a post-issue convergence keeps
         the OLDEST active token and revokes the rest (a losing concurrent
         attach answers 409). Appends `first_officer_seat_attached`
@@ -27984,7 +28041,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`insufficient_scope` (no `write:approvals`), `first_officer_attach_requires_human` or `first_officer_attach_not_captain`.'
+          description: '`insufficient_scope` (no `write:approvals`), `first_officer_attach_requires_human`, `first_officer_attach_not_captain`, or without a sitting captain `insufficient_role` for a browser session that is not `admin` (`account_unresolved` if it has no workspace).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -28004,7 +28061,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`first_officer_seats_unconfigured` — the token, audit, run or campaign repository is not wired; a store read failure is `service_unavailable`.'
+          description: '`first_officer_seats_unconfigured` — the token, audit, run or campaign repository is not wired; `service_unavailable` on a store read failure, including the role, or the captain record for a browser session that is not `admin`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

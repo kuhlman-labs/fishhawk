@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -387,6 +388,14 @@ type fakeAccountRoles struct {
 
 func (f fakeAccountRoles) MemberRole(_ context.Context, _, _, _ string) (string, error) {
 	return f.role, f.err
+}
+
+func (f fakeAccountRoles) LoginMayCreateToken(context.Context, string, identity.ForgeUser) (bool, error) {
+	return f.role == account.RoleAdmin, f.err
+}
+
+func (f fakeAccountRoles) AdminSince(context.Context, string, string, string, time.Time) (bool, error) {
+	return f.role == account.RoleAdmin, f.err
 }
 
 // newServer builds a Server wired to repo, with the Handler() exposed
