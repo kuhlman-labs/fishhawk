@@ -17,6 +17,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // mbFixture is a real pgtest database with one run (in account) and a Mailbox
@@ -915,5 +916,78 @@ func TestMailbox_Send_RepositoryAnchorChainsOnGlobalPartition(t *testing.T) {
 	listed, err := f.mb.Store().ListByAnchor(ctx, AnchorFilter{Repository: repo})
 	if err != nil || !reflect.DeepEqual(sentSeqsOf(listed), []int64{got.SentSequence}) {
 		t.Errorf("ListByAnchor(repository) = %v (%v), want [%d]", sentSeqsOf(listed), err, got.SentSequence)
+	}
+}
+
+// A guard bypass would leave both a committed sent entry and a projection.
+// Write a probe in the same transaction to also distinguish rollback from
+// committing a suppressed or failed check.
+func TestMailbox_ClearanceGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		wantErr                error
+		calls, sent, projected int
+	}{
+		{"allow", nil, 1, 1, 1},
+		{"suppress", nil, 1, 0, 0},
+		{"guard error", ErrSendGuard, 1, 0, 0},
+		{"late proof", ErrSendGuard, 1, 0, 0},
+		{"begin error", ErrSendGuard, 0, 0, 0},
+		{"invalid recipient", ErrRecipientNotAddressable, 0, 0, 0},
+		{"invalid reply", ErrThreadRootNotFound, 0, 0, 0},
+		{"projection", errInjected, 1, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMailboxFixture(t, 0)
+			ctx := t.Context()
+			params := SendParams{RawMessage: notice(t, map[string]any{"repository": "acme/tools"}), AccountID: &f.account, Actor: mbActor}
+			mb := f.mb
+			end := time.Now().Add(timescale.D(5 * time.Second))
+			switch tc.name {
+			case "begin error":
+				mb = f.withDB(&faultDB{inner: f.pool, failOp: "Begin", failAt: 1, err: errInjected})
+			case "invalid recipient":
+				params.RawMessage = mutateFixture(t, "notice.json", func(m map[string]any) { m["recipient_role"] = "implementer" })
+			case "invalid reply":
+				root := int64(12345)
+				params.ThreadRootSequence = &root
+			case "projection":
+				mb = f.withDB(&faultDB{inner: f.pool, failOp: "Exec", failAt: 1, err: errInjected})
+			case "late proof":
+				end = time.Now().Add(timescale.D(300 * time.Millisecond))
+			}
+			calls := 0
+			row, err := mb.SendGuarded(ctx, params, end, func(c context.Context, tx pgx.Tx) (bool, error) {
+				calls++
+				if d, _ := c.Deadline(); !d.Equal(end) {
+					t.Errorf("guard deadline %v, want %v", d, end)
+				}
+				if tc.name == "late proof" {
+					<-c.Done()
+					return true, nil
+				}
+				if _, err := audit.AppendChainedTx(c, tx, audit.ChainAppendParams{
+					RunID: f.runID, Timestamp: time.Now().UTC(), Category: "guard_probe", Payload: json.RawMessage(`{}`),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "guard error" {
+					return true, errInjected
+				}
+				return tc.name != "suppress", nil
+			})
+			if got, probes, projected := f.chainCount(CategorySent, "", 0), f.chainCount("guard_probe", "", 0), len(f.rows()); got != tc.sent || probes != tc.sent || projected != tc.projected {
+				t.Errorf("sent/probe/projected = %d/%d/%d, want %d/%d/%d", got, probes, projected, tc.sent, tc.sent, tc.projected)
+			}
+			if calls != tc.calls || !errors.Is(err, tc.wantErr) || (row != nil) != (tc.sent == 1) {
+				t.Fatalf("guard calls %d, row %+v, err %v, want calls %d, sent %d, err %v", calls, row, err, tc.calls, tc.sent, tc.wantErr)
+			}
+			if tc.name == "projection" {
+				var pe *ProjectionError
+				if !errors.As(err, &pe) || pe.Sequence != row.SentSequence || errors.Is(err, ErrSendGuard) {
+					t.Fatalf("wrong committed failure: %v", err)
+				}
+			}
+		})
 	}
 }
