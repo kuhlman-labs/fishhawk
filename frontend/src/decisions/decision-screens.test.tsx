@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
+import { TIMEOUT_MS } from '@/api/use-live';
 import { App } from '@/App';
 import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '@/api/client';
 import type { AttentionItem, AttentionItemKind, AttentionList, Stage } from '@/api/types';
@@ -34,11 +35,20 @@ type Reply = { status: number; body?: unknown } | 'network-error';
 
 const stage = {
   id: itemOf('plan_gate').stage_id,
+  run_id: itemOf('plan_gate').run_id,
   state: 'awaiting_approval',
   type: 'plan',
 } as Stage;
 const planContent = (over = {}) => ({
   plan_version: 'standard_v1',
+  ticket_reference: {
+    type: 'github_issue',
+    id: '21',
+    url: 'https://github.com/acme/app/issues/21',
+  },
+  generated_by: { agent: 'planner', model: 'author-model', timestamp: '2026-09-01T20:00:00Z' },
+  predicted_runtime_minutes: 24,
+  predicted_runtime_confidence: 'medium',
   summary: 'Add the queue endpoint.',
   scope: {
     files: [
@@ -54,6 +64,8 @@ const planContent = (over = {}) => ({
 });
 const planArtifact = (content: unknown = planContent(), created_at = '2026-09-01T21:00:00Z') => ({
   id: created_at,
+  stage_id: stage.id,
+  content_hash: 'hash',
   kind: 'plan',
   schema_version: 'standard_v1',
   created_at,
@@ -66,6 +78,9 @@ function open(
     reply = { status: 200, body: {} } as Reply,
     stageReply = { status: 200, body: stage } as Reply,
     artifacts = [planArtifact()] as unknown[],
+    artifactList = { status: 200, body: { items: artifacts } } as Reply,
+    detail = { status: 404 } as Reply,
+    audit = { status: 200, body: { items: [] } } as Reply | Promise<Reply>,
     gate = undefined as Promise<void> | undefined,
     degraded = [] as unknown[],
     captain_inbox = undefined as AttentionList['captain_inbox'],
@@ -86,7 +101,9 @@ function open(
     }
     if (url === '/v0/auth/me') return send({ status: 200, body: { github_login: 'sample' } });
     if (url === '/v0/work') return send({ status: 200, body: NO_WORK });
-    if (url.endsWith('/artifacts')) return send({ status: 200, body: { items: artifacts } });
+    if (url.endsWith('/artifacts')) return send(artifactList);
+    if (url.startsWith('/v0/artifacts/')) return send(detail);
+    if (url.includes('/audit?')) return send(await audit);
     if (url.startsWith('/v0/stages/')) return send(stageReply);
     return send({
       status: 200,
@@ -100,7 +117,11 @@ function open(
     </MemoryRouter>,
   );
   const posts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
-  return { posts, sent: () => JSON.parse(String(posts()[0][1]!.body)) as Record<string, unknown> };
+  return {
+    fetchMock,
+    posts,
+    sent: () => JSON.parse(String(posts()[0][1]!.body)) as Record<string, unknown>,
+  };
 }
 
 const title = () => screen.findByRole('heading', { level: 1 });
@@ -115,10 +136,15 @@ const verbs = () =>
 const onQueue = () => screen.findByRole('heading', { level: 1, name: /needs? you$/ });
 
 beforeEach(() => {
+  vi.stubEnv('TZ', 'UTC');
   vi.unstubAllGlobals();
   document.cookie = `${CSRF_COOKIE_NAME}=tok; Secure; Path=/`;
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
 describe('every decision screen', () => {
   const kinds: AttentionItemKind[] = ['plan_gate', 'split_verdict', 'paged_concern'];
@@ -607,5 +633,522 @@ describe('plan', () => {
     press('Approve with this condition');
     expect(await screen.findByRole('alert')).toHaveTextContent('You are not an approver.');
     expect(screen.getByLabelText('Condition or change')).toHaveValue('Keep it.');
+  });
+});
+
+const warningRow = (sequence: number, warnings: unknown) => ({
+  run_id: stage.run_id,
+  stage_id: stage.id,
+  category: 'plan_warnings',
+  sequence,
+  payload: { warnings },
+});
+const recorded = (...items: unknown[]): Reply => ({
+  status: 200,
+  body: { items, next_cursor: '' },
+});
+const old = {
+  ...planArtifact(planContent({ summary: 'The old revision.' }), '2026-09-01T21:00:00.12Z'),
+  id: 'old',
+};
+const current = {
+  ...planArtifact(
+    planContent({
+      summary: 'The selected revision.',
+      delivery: 'partial',
+      remaining_scope: 'Ship the reader.',
+    }),
+    '2026-09-01T21:00:00.120001Z',
+  ),
+  id: 'selected',
+};
+const metadata = { ...current, content: undefined };
+const unsupported = {
+  ...planArtifact(planContent({ summary: 'Unsupported revision.' }), '2026-09-01T21:00:01Z'),
+  schema_version: 'v2',
+};
+const model = {
+  implement_model: 'fast-model',
+  complexity_assessed: 'medium',
+  rationale: 'Few branches.',
+};
+const architecture = {
+  decision_summary: 'Move the boundary.',
+  rationale: 'Keep one writer.',
+  related_adrs: ['ADR-055', 'ADR-068'],
+};
+const check = { id: 'ac1', statement: 'First statement.', source: 'explicit' };
+const decisionReady = () => screen.findByRole('button', { name: 'Approve plan' });
+
+function beforeAnswers(pattern: string | RegExp) {
+  const content = screen.getByText(pattern);
+  expect(content).toBeVisible();
+  expect(content.closest('details')).toBeNull();
+  expect(
+    content.compareDocumentPosition(screen.getByLabelText('Condition or change')) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+}
+
+it.each(['approve', 'reject'])('decides the displayed revision on %s', async (decision) => {
+  const item = itemOf('plan_gate');
+  item.context.plan_summary = 'Queue synopsis.';
+  const detail = decision === 'reject';
+  const { fetchMock, sent, posts } = open(item, {
+    artifacts: [old, detail ? metadata : current, unsupported],
+    detail: { status: 200, body: current },
+    audit: recorded(warningRow(3, ['Other revision warning.'])),
+  });
+  await decisionReady();
+  const reads = fetchMock.mock.calls.map(([url]) => String(url));
+  expect(reads).toContain(`/v0/stages/${stage.id}`);
+  expect(reads).toContain(`/v0/stages/${stage.id}/artifacts`);
+  expect(reads).toContain(
+    `/v0/runs/${stage.run_id}/audit?limit=500&category=plan_warnings&stage_id=${stage.id}`,
+  );
+  expect(reads.filter((url) => url.startsWith('/v0/artifacts/'))).toEqual(
+    detail ? ['/v0/artifacts/selected'] : [],
+  );
+  beforeAnswers('The selected revision.');
+  beforeAnswers('“Ship the reader.”');
+  beforeAnswers('Other revision warning.');
+  expect(screen.queryByText(/Queue synopsis|The old revision|Unsupported revision/)).toBeNull();
+  if (decision === 'reject') type('Condition or change', 'Revise this.');
+  press(decision === 'reject' ? 'Reject plan' : 'Approve plan');
+  await onQueue();
+  expect(posts()).toHaveLength(1);
+  expect(posts()[0][0]).toBe(`/v0/stages/${stage.id}/approvals`);
+  expect(sent()).toEqual({
+    decision,
+    plan_artifact_id: 'selected',
+    ...(detail ? { comment: 'Revise this.' } : {}),
+  });
+});
+
+describe('Evidence precedes answers', () => {
+  it('shows partial delivery, architecture, child runs and recommendations above the answers', async () => {
+    const child = {
+      scope_hint: 'One change.',
+      predicted_runtime_minutes: 12,
+      predicted_runtime_confidence: 'low',
+    };
+    open(itemOf('plan_gate'), {
+      artifacts: [
+        planArtifact(
+          planContent({
+            delivery: 'partial',
+            remaining_scope: '<em>Still needed</em>',
+            new_architectural_decision: architecture,
+            decomposition: {
+              rationale: 'Fits in child budgets.',
+              sub_plans: [
+                {
+                  ...child,
+                  title: 'Build the index.',
+                  model_recommendation: { ...model, implement_model: 'child-model' },
+                },
+                { ...child, title: 'Use the index.' },
+              ],
+            },
+            model_recommendation: model,
+          }),
+        ),
+      ],
+    });
+    await decisionReady();
+    const warning = screen.getByText(/issue stays open after merge/).closest('[role="alert"]');
+    expect(warning, 'Check frontend/STYLE_GUIDE.md and frontend/README.md').toHaveTextContent(
+      '“<em>Still needed</em>”',
+    );
+    for (const text of [
+      'Add the queue endpoint.',
+      /issue stays open after merge/,
+      'What remains, in the agent’s words',
+      '“<em>Still needed</em>”',
+      /architectural decision proposed by the agent/,
+      'Move the boundary.',
+      'Keep one writer.',
+      /Related ADRs: ADR-055, ADR-068/,
+      'Child runs (two)',
+      'The agent writes, “Fits in child budgets.”',
+      'Build the index.',
+      'Use the index.',
+      /fast-model \(medium complexity\). Few branches/,
+      /child-model/,
+    ])
+      beforeAnswers(text);
+    const list = screen.getByText('Build the index.').closest('ol')!;
+    expect([...list.children].map((li) => li.textContent)).toEqual([
+      expect.stringMatching(/Build the index.*child-model/),
+      'Use the index.',
+    ]);
+    expect(screen.queryByText(/Proposed issue phases/)).toBeNull();
+    expect(document.querySelector('em')).toBeNull();
+    expect(screen.getByLabelText('Condition or change')).toHaveValue('');
+  });
+  it('shows the proposal to split the issue into phases with no related ADRs', async () => {
+    open(itemOf('plan_gate'), {
+      artifacts: [
+        planArtifact(
+          planContent({
+            new_architectural_decision: { ...architecture, related_adrs: [] },
+            split_proposal: {
+              rationale: 'Ship in order.',
+              phases: ['Expand', 'Contract'].map((title, i) => ({
+                title,
+                scope: { files: [planContent().scope.files[i]] },
+              })),
+            },
+          }),
+        ),
+      ],
+    });
+    await decisionReady();
+    for (const text of [
+      /architectural decision proposed by the agent/,
+      'Proposed issue phases (two)',
+      'The agent writes, “Ship in order.”',
+      'Expand',
+      'Contract',
+      'Move the boundary.',
+      'Keep one writer.',
+    ])
+      beforeAnswers(text);
+    expect(screen.getByText('Expand').nextElementSibling).toHaveTextContent('Contract');
+    expect(screen.queryByText(/Related ADRs|Child runs|An agent will do this/)).toBeNull();
+  });
+  it('keeps the reason against splitting and checking gaps visible, with three counted lists one click away', async () => {
+    const criteria = [
+      check,
+      {
+        ...check,
+        id: 'ac2',
+        statement: 'Live statement.',
+        blocking: false,
+        skip_expected: true,
+        expectation_basis: 'See fake test.',
+        requires_live_validation: true,
+      },
+    ];
+    const { sent } = open(itemOf('plan_gate'), {
+      artifacts: [
+        planArtifact(
+          planContent({
+            irreducible: {
+              rationale: 'Must build together.',
+              atomicity_basis: 'One compiler unit.',
+            },
+            scope_removals: [{ path: 'removed.go', reason: 'Already fixed.' }],
+            verification: {
+              ...planContent().verification,
+              out_of_scope: ['<a>Old API</a>', 'Migrations'],
+              acceptance_criteria: criteria,
+            },
+          }),
+        ),
+      ],
+    });
+    await decisionReady();
+    for (const text of [
+      'The agent says the change can’t be split',
+      'Must build together.',
+      'One compiler unit.',
+      /expects acceptance checks to be skipped/,
+      /Some checks need live validation/,
+    ])
+      beforeAnswers(text);
+    for (const [label, contents] of [
+      ['Out of scope (two)', ['<a>Old API</a>', 'Migrations']],
+      ['Paths removed from scope (one)', ['removed.go', 'Already fixed.']],
+      [
+        'Acceptance checks (two)',
+        [
+          'ac1 · Blocking',
+          'First statement.',
+          'ac2 · Advisory',
+          'Live statement.',
+          'Expected to be skipped.',
+          'Basis: See fake test.',
+          'Requires live validation.',
+        ],
+      ],
+      [
+        'Show the steps, files and tests',
+        ['Write the handler.', 'backend/attention.go', 'docs/api.md', 'Unit tests.', 'Revert it.'],
+      ],
+    ] as const) {
+      const toggle = screen.getByText(label);
+      expect(toggle).toBeVisible();
+      const details = toggle.closest('details')!;
+      expect(details.open).toBe(false);
+      expect(details.parentElement?.closest('details')).toBeNull();
+      fireEvent.click(toggle);
+      expect(details.open).toBe(true);
+      for (const value of contents)
+        expect(within(details).getByText(value, { exact: false })).toBeVisible();
+    }
+    expect(screen.queryByRole('link', { name: 'Old API' })).toBeNull();
+    expect(screen.getByLabelText('Condition or change')).toHaveValue('');
+    type('Condition or change', 'Only my condition.');
+    press('Approve with this condition');
+    await onQueue();
+    expect(sent().comment).toBe('Only my condition.');
+  });
+  it.each([
+    [
+      'expected skip',
+      { skip_expected: true, expectation_basis: 'Fixture.' },
+      /expects acceptance checks to be skipped/,
+      /Some checks need live validation/,
+    ],
+    [
+      'live validation',
+      { requires_live_validation: true },
+      /Some checks need live validation/,
+      /expects acceptance checks to be skipped/,
+    ],
+  ] as const)('shows only the notice for %s', async (_, flags, shown, absent) => {
+    const verification = {
+      ...planContent().verification,
+      acceptance_criteria: [{ ...check, ...flags }],
+    };
+    open(itemOf('plan_gate'), { artifacts: [planArtifact(planContent({ verification }))] });
+    await decisionReady();
+    beforeAnswers(shown);
+    expect(screen.queryByText(absent)).toBeNull();
+  });
+  it('explains an explicitly omitted acceptance step', async () => {
+    open(itemOf('plan_gate'), {
+      artifacts: [
+        planArtifact(
+          planContent({
+            verification: { ...planContent().verification, acceptance_surface: 'none' },
+          }),
+        ),
+      ],
+    });
+    await decisionReady();
+    beforeAnswers(/Approval omits the acceptance step/);
+  });
+});
+
+it.each([
+  {},
+  {
+    delivery: 'full',
+    scope_removals: [],
+    verification: { ...planContent().verification, acceptance_criteria: [], out_of_scope: [] },
+  },
+])('Ordinary plan adds no empty sections for %j', async (over) => {
+  open(itemOf('plan_gate'), { artifacts: [planArtifact(planContent(over))] });
+  await decisionReady();
+  expect(document.querySelectorAll('article details')).toHaveLength(1);
+  expect(
+    screen.queryByText(
+      /delivery|stays open|architectural|child runs|issue phases|recommendation|can’t be split|recorded warnings|acceptance|out of scope|removed from scope/i,
+    ),
+  ).toBeNull();
+});
+
+describe('Unreadable plan', () => {
+  it.each([
+    ['list failure', { artifactList: { status: 500 } }, /plan didn't load/],
+    [
+      'detail failure',
+      { artifacts: [old, metadata], detail: { status: 500 } },
+      /can't show this plan/,
+    ],
+    ['missing id', { artifacts: [old, { ...current, id: undefined }] }, /can't identify/],
+    ['blank id', { artifacts: [old, { ...current, id: '  ' }] }, /can't identify/],
+    ['unsupported alone', { artifacts: [unsupported] }, /can't identify/],
+    [
+      'newest unreadable',
+      { artifacts: [old, { ...current, content: null }] },
+      /can't show this plan/,
+    ],
+    ...[{ id: 'other' }, { run_id: 'other' }, { type: 'review' }].map(
+      (over) =>
+        [
+          'wrong stage ' + JSON.stringify(over),
+          { stageReply: { status: 200, body: { ...stage, ...over } } },
+          /can't identify/,
+        ] as const,
+    ),
+    ...[{ id: 'other' }, { stage_id: 'other' }, { kind: 'review' }, { schema_version: 'v2' }].map(
+      (over) =>
+        [
+          'wrong detail ' + JSON.stringify(over),
+          { artifacts: [old, metadata], detail: { status: 200, body: { ...current, ...over } } },
+          /can't show this plan/,
+        ] as const,
+    ),
+  ] as const)('refuses %s', async (_, options, reason) => {
+    const { posts } = open(itemOf('plan_gate'), options);
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(screen.queryByText(/The old revision|The selected revision/)).toBeNull();
+    expect(verbs()).toEqual([]);
+    expect(posts()).toHaveLength(0);
+  });
+  it.each([
+    ['summary', { summary: [] }],
+    ['files', { scope: { files: [{ path: 'good.go', operation: 'modify' }, null] } }],
+    ['line estimate', { scope: { ...planContent().scope, estimated_lines_changed: '100' } }],
+    ['steps', { approach: null }],
+    ['risks', { risks_and_assumptions: [null] }],
+    ['verification', { verification: 4 }],
+    ['tests', { verification: { ...planContent().verification, test_strategy: '' } }],
+    ['rollback', { verification: { ...planContent().verification, rollback_plan: 1 } }],
+    ['delivery', { delivery: 'other' }],
+    ['delivery', { remaining_scope: 'stray' }],
+    ['remaining scope', { delivery: 'partial' }],
+    ['remaining scope', { delivery: 'partial', remaining_scope: '  ' }],
+    [
+      'architectural decision',
+      { new_architectural_decision: { ...architecture, related_adrs: ['ADR-1', false] } },
+    ],
+    [
+      'child runs',
+      { decomposition: { rationale: 'Many files.', sub_plans: [{ title: 'First' }, {}] } },
+    ],
+    [
+      'issue phases',
+      { split_proposal: { rationale: 'Many files.', phases: [{ title: 'First' }, null] } },
+    ],
+    [
+      'issue phases',
+      { split_proposal: { rationale: ' ', phases: [{ title: 'First' }, { title: 'Second' }] } },
+    ],
+    ['reason the change cannot be split', { irreducible: null }],
+    ['scope removals', { scope_removals: [{}] }],
+    [
+      'exclusions',
+      {
+        verification: { ...planContent().verification, out_of_scope: ['Readable exclusion', null] },
+      },
+    ],
+    [
+      'acceptance checks',
+      { verification: { ...planContent().verification, acceptance_criteria: [check, null] } },
+    ],
+  ] as const)('unreadable deciding field %s offers no answer for %j', async (gap, over) => {
+    const { posts } = open(itemOf('plan_gate'), {
+      artifacts: [old, planArtifact(planContent(over), '2026-09-02T00:00:00Z')],
+      audit: recorded(warningRow(2, ['partial: stale warning'])),
+    });
+    expect(await screen.findByText("This can't be answered here")).toBeVisible();
+    expect(await screen.findByText('partial: stale warning')).toBeVisible();
+    expect(screen.getByText(/couldn't read the whole plan/)).toHaveTextContent('Check ' + gap);
+    expect(
+      screen.queryByText(/The old revision|What remains|The agent writes, “”|None. The plan names/),
+    ).toBeNull();
+    if (gap === 'files') expect(screen.getByText('File count unknown')).toBeVisible();
+    if (gap === 'child runs' || gap === 'issue phases')
+      expect(screen.getByText(/\(incomplete\)/)).toBeVisible();
+    if (gap === 'exclusions' || gap === 'acceptance checks') {
+      fireEvent.click(screen.getByText(/\(incomplete\)/));
+      expect(
+        screen.getByText(gap === 'exclusions' ? 'Readable exclusion' : 'First statement.'),
+      ).toBeVisible();
+    }
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(verbs()).toEqual([]);
+    expect(posts()).toHaveLength(0);
+  });
+  it('keeps readable checks without guessing an invalid blocking flag', async () => {
+    const { posts } = open(itemOf('plan_gate'), {
+      artifacts: [
+        planArtifact(
+          planContent({
+            verification: {
+              ...planContent().verification,
+              acceptance_criteria: [{ ...check, blocking: null }],
+            },
+          }),
+        ),
+      ],
+    });
+    fireEvent.click(await screen.findByText('Acceptance checks (incomplete)'));
+    expect(screen.getByText('ac1 · Blocking status unknown')).toBeVisible();
+    expect(screen.getByText('First statement.')).toBeVisible();
+    expect(verbs()).toEqual([]);
+    expect(posts()).toHaveLength(0);
+  });
+  it('allows answers alongside a model-only gap', async () => {
+    open(itemOf('plan_gate'), {
+      artifacts: [planArtifact(planContent({ model_recommendation: null }))],
+    });
+    expect(await decisionReady()).toBeEnabled();
+    beforeAnswers(/Check model recommendation/);
+  });
+});
+
+describe('warnings remain advisory', () => {
+  it.each([
+    [
+      'success',
+      recorded(warningRow(7, ['new.kind <x>']), warningRow(1, ['Old warning'])),
+      false,
+      true,
+    ],
+    ['failure', 'network-error', true, false],
+    [
+      'truncation',
+      { status: 200, body: { items: [warningRow(1, ['Old warning'])], next_cursor: 'more' } },
+      true,
+      false,
+    ],
+    [
+      'mixed',
+      recorded(warningRow(7, ['new.kind <x>', { text: 'Other format' }, null])),
+      true,
+      true,
+    ],
+    ['corrupt newest', recorded(warningRow(1, ['Old warning']), warningRow(7, null)), true, false],
+  ] as const)('waits for %s before offering answers', async (name, reply, gap, shown) => {
+    const pending = Promise.withResolvers<Reply>();
+    open(itemOf('plan_gate'), { audit: pending.promise });
+    expect(await screen.findByText('Loading recorded warnings…')).toBeVisible();
+    expect(screen.getByText('Add the queue endpoint.')).toBeVisible();
+    expect(verbs()).toEqual([]);
+    pending.resolve(reply);
+    expect(await decisionReady()).toBeEnabled();
+    beforeAnswers('Add the queue endpoint.');
+    beforeAnswers(/A reviewer rejected this plan/);
+    expect(screen.queryByText('Old warning')).toBeNull();
+    if (shown) {
+      beforeAnswers(/Latest warnings recorded for this step.*another revision/);
+      beforeAnswers('new.kind <x>');
+    } else expect(screen.queryByText(/Latest warnings/)).toBeNull();
+    if (name === 'mixed') beforeAnswers('Other format');
+    if (gap) beforeAnswers(/couldn't read all recorded warnings. Reload/);
+    else expect(screen.queryByText(/couldn't read all recorded warnings/)).toBeNull();
+    expect(screen.queryByText(/issue stays open/)).toBeNull();
+  });
+  it('keeps a missing review and a failed warning read separate', async () => {
+    const item = itemOf('plan_gate');
+    open(item, {
+      audit: { status: 503 },
+      degraded: [{ reason: 'plan_reviews_unavailable', run_id: item.run_id }],
+    });
+    await decisionReady();
+    beforeAnswers(/couldn't read all recorded warnings/);
+    beforeAnswers(/Unknown whether there are more/);
+    beforeAnswers(/A reviewer rejected this plan/);
+  });
+  it('releases answers at the deadline and ignores a late warning', async () => {
+    vi.useFakeTimers();
+    const pending = Promise.withResolvers<Reply>();
+    await act(async () => {
+      open(itemOf('plan_gate'), { audit: pending.promise });
+    });
+    await act(() => vi.advanceTimersByTimeAsync(TIMEOUT_MS - 1));
+    expect(screen.getByText('Loading recorded warnings…')).toBeVisible();
+    expect(verbs()).toEqual([]);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(button('Approve plan')).toBeEnabled();
+    beforeAnswers(/couldn't read all recorded warnings/);
+    await act(async () => pending.resolve(recorded(warningRow(3, ['Late warning']))));
+    expect(screen.queryByText('Late warning')).toBeNull();
+    beforeAnswers(/couldn't read all recorded warnings/);
   });
 });

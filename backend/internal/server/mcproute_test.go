@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,7 +27,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcpserver"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // ---------------------------------------------------------------------------
@@ -78,13 +82,19 @@ func mcpTestServer(t *testing.T, cfg Config) (*Server, string) {
 	return New(cfg), plain
 }
 
-// testMCPServerFactory is the production wiring serve.go installs, restated
-// here because internal/server deliberately does not import mcpserver (that
-// edge would close an import cycle in mcpserver's test binary). Tests DO
-// import it, which is legal in the other direction and is what keeps the
-// registry-parity assertion honest.
+// Share only SDK schemas for this test binary. Each lookup still builds a
+// fresh registry, resolver and API client bound to the supplied caller.
+var newSchemaCachedMCPServer = func() func(mcpserver.Config) *mcp.Server {
+	cache := mcp.NewSchemaCache()
+	return func(cfg mcpserver.Config) *mcp.Server {
+		cfg.SchemaCacheForTest = cache
+		return mcpserver.NewServer(cfg)
+	}
+}()
+
+// testMCPServerFactory supplies the real registry to the injected HTTP seam.
 func testMCPServerFactory(backendURL, apiToken string) *mcp.Server {
-	return mcpserver.NewServer(mcpserver.Config{BackendURL: backendURL, APIToken: apiToken})
+	return newSchemaCachedMCPServer(mcpserver.Config{BackendURL: backendURL, APIToken: apiToken})
 }
 
 // newMCPPost builds a streamable-HTTP POST the SDK will accept: the
@@ -909,9 +919,107 @@ func TestMCPRoute_ToolRegistryParity(t *testing.T) {
 	}
 }
 
+// TestMCPRoute_WarmSchemaCache exercises both rights on the same warm cache.
+// The concurrent pair tags the otherwise identical lists with distinct limits
+// so a bearer swap cannot pass as two correctly authenticated requests.
+func TestMCPRoute_WarmSchemaCache(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(mcpRouteDeadline))
+	defer cancel()
+	pg := newCRPG(t, captainrequest.Limits{}, nil)
+	tokens := newFakeTokenRepo()
+	issue := func(scope string) string {
+		tok, err := tokens.IssueForAccount(ctx, operatorAgentSubject, []string{scope}, pg.account.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok.PlainText
+	}
+	reader, writer := issue("read:audit"), issue("write:stages")
+	ts := httptest.NewUnstartedServer(nil)
+	s := New(Config{
+		Addr: ts.Listener.Addr().String(), MCPServerFactory: testMCPServerFactory,
+		APITokenRepo: tokens, CaptainRequestDesk: pg.desk, AuditRepo: pg.audit,
+	})
+	next := s.Handler()
+	var mu sync.Mutex
+	var calls []string
+	both := make(chan struct{})
+	var arrivals atomic.Int32
+	ts.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == crCollection {
+			limit := r.URL.Query().Get("limit")
+			mu.Lock()
+			calls = append(calls, limit+":"+strings.Join(r.Header.Values("Authorization"), ","))
+			mu.Unlock()
+			if limit != "" {
+				if arrivals.Add(1) == 2 {
+					close(both)
+				}
+				select {
+				case <-both:
+				case <-ctx.Done():
+					t.Error("the two REST requests did not overlap")
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+	ts.Start()
+	defer ts.Close()
+
+	testMCPServerFactory(ts.URL, reader) // warm even when run alone
+	read := mcpClientSession(t, ctx, ts.URL, reader, nil)
+	write := mcpClientSession(t, ctx, ts.URL, writer, nil)
+	want := mcpDirectTools(t, ctx)
+	for _, cs := range []*mcp.ClientSession{read, write} {
+		if !reflect.DeepEqual(mcpListedTools(t, ctx, cs), want) {
+			t.Error("warm tool listing differs from uncached registry")
+		}
+	}
+	call := func(cs *mcp.ClientSession, limit int) {
+		args := map[string]any{"action": "list"}
+		if limit != 0 {
+			args["limit"] = limit
+		}
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: crTool, Arguments: args})
+		refused, text := cs == write, `"items":[]`
+		if refused {
+			text = "insufficient_scope"
+		}
+		if err != nil || res.IsError != refused || !strings.Contains(toolText(res), text) {
+			t.Errorf("list with limit %d: want refused=%t and %q, got %s", limit, refused, text, toolFailureText(res, err))
+		}
+	}
+	for _, cs := range []*mcp.ClientSession{read, write, write, read} {
+		call(cs, 0)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { call(read, 1) })
+	wg.Go(func() { call(write, 2) })
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	a, b := ":Bearer "+reader, ":Bearer "+writer
+	if len(calls) != 6 || !slices.Equal(calls[:4], []string{a, b, b, a}) ||
+		!slices.Contains(calls[4:], "1"+a) || !slices.Contains(calls[4:], "2"+b) {
+		t.Errorf("got %d REST calls, want one per list with exactly its own bearer in both orders and concurrently", len(calls))
+	}
+}
+
 // mcpToolNamesDirect lists the tools mcpserver.NewServer registers, over the
 // SDK's in-memory transport (no HTTP involved).
 func mcpToolNamesDirect(t *testing.T, ctx context.Context) map[string]bool {
+	t.Helper()
+	names := map[string]bool{}
+	for _, tool := range mcpDirectTools(t, ctx) {
+		names[tool.Name] = true
+	}
+	return names
+}
+
+// Keep the reference independent of the shared cache.
+func mcpDirectTools(t *testing.T, ctx context.Context) []*mcp.Tool {
 	t.Helper()
 	srv := mcpserver.NewServer(mcpserver.Config{BackendURL: "http://127.0.0.1:1", APIToken: "fhk_unused"})
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -927,14 +1035,19 @@ func mcpToolNamesDirect(t *testing.T, ctx context.Context) map[string]bool {
 	}
 	defer cs.Close()
 
-	names := map[string]bool{}
+	return mcpListedTools(t, ctx, cs)
+}
+
+func mcpListedTools(t *testing.T, ctx context.Context, cs *mcp.ClientSession) []*mcp.Tool {
+	t.Helper()
+	var tools []*mcp.Tool
 	for tool, err := range cs.Tools(ctx, nil) {
 		if err != nil {
 			t.Fatalf("list tools: %v", err)
 		}
-		names[tool.Name] = true
+		tools = append(tools, tool)
 	}
-	return names
+	return tools
 }
 
 // ---------------------------------------------------------------------------

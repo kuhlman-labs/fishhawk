@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '@/App';
 import { isDrivePlaneVerb } from '@/attention/decision-verbs';
 import { list, queue, serve, type Reply } from '@/test-api';
@@ -141,7 +141,9 @@ const rowTexts = (name: string) =>
     .getAllByRole('listitem')
     .map((li) => li.textContent);
 
+beforeEach(() => vi.stubEnv('TZ', 'UTC'));
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -819,5 +821,278 @@ describe('campaign page', () => {
     await title();
     expect(screen.getByText('An agent may, when: reviews_clean')).toBeInTheDocument();
     expect(screen.getAllByText('Only a person')).toHaveLength(4);
+  });
+});
+
+describe('planning step', () => {
+  const path = '/runs/r1/stages/s-plan';
+  const listing = '/v0/stages/s-plan/artifacts';
+  const audit = '/v0/runs/r1/audit?limit=500&category=plan_warnings&stage_id=s-plan';
+  const warning = (text: string) =>
+    list(entry(9, 'plan_warnings', { warnings: [text] }, { stage_id: 's-plan' }));
+  const readOnly = () => {
+    expect(document.querySelector('[data-decision-verb]')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Approve|Reject/ })).toBeNull();
+  };
+  it('reads the selected detail, qualifications and one-click evidence without offering decisions', async () => {
+    const model = {
+      implement_model: 'builder',
+      complexity_assessed: 'low',
+      rationale: 'Isolated edits.',
+    };
+    const child = {
+      scope_hint: 'Index.',
+      predicted_runtime_minutes: 3,
+      predicted_runtime_confidence: 'low',
+    };
+    const detail = planArtifact({
+      summary: 'New index plan.',
+      delivery: 'partial',
+      remaining_scope: 'Index tags.',
+      new_architectural_decision: {
+        decision_summary: 'Use a cache.',
+        rationale: 'Avoid scans.',
+        related_adrs: ['ADR-101'],
+      },
+      decomposition: {
+        rationale: 'Child budgets.',
+        sub_plans: [
+          {
+            ...child,
+            title: 'Write.',
+            model_recommendation: { ...model, implement_model: 'writer' },
+          },
+          { ...child, title: 'Read.' },
+        ],
+      },
+      model_recommendation: model,
+      scope_removals: [{ path: 'old.ts', reason: 'Already gone.' }],
+      verification: {
+        ...planArtifact().content.verification,
+        out_of_scope: ['<b>Tag removal</b>'],
+        acceptance_criteria: [
+          {
+            id: 'L',
+            statement: 'Live search.',
+            skip_expected: true,
+            expectation_basis: 'A fixture.',
+            requires_live_validation: true,
+            blocking: false,
+          },
+          { id: 'B', statement: 'Local search.' },
+        ],
+      },
+    });
+    const { fetchMock } = open(path, {
+      [listing]: list({ ...detail, content: undefined }),
+      '/v0/artifacts/a-plan': detail,
+      [audit]: warning('Different revision.'),
+    });
+    expect(await screen.findByText('New index plan.')).toBeVisible();
+    expect(await screen.findByText('Different revision.')).toBeVisible();
+    for (const text of [
+      /Latest warnings.*another revision/,
+      /issue stays open/,
+      'What remains, in the agent’s words',
+      '“Index tags.”',
+      /architectural decision proposed by the agent/,
+      'Use a cache.',
+      'Avoid scans.',
+      /Related ADRs: ADR-101/,
+      'Child runs (two)',
+      'The agent writes, “Child budgets.”',
+      'Write.',
+      'Read.',
+      /writer \(low complexity\)/,
+      /builder \(low complexity\)/,
+      'claude-code, opus',
+      /expects acceptance checks to be skipped/,
+      /Some checks need live validation/,
+    ]) {
+      expect(screen.getByText(text)).toBeVisible();
+    }
+    for (const [label, contents] of [
+      ['Out of scope (one)', ['<b>Tag removal</b>']],
+      ['Paths removed from scope (one)', ['old.ts', 'Already gone.']],
+      [
+        'Acceptance checks (two)',
+        [
+          'L · Advisory',
+          'Live search.',
+          'Expected to be skipped.',
+          'Basis: A fixture.',
+          'Requires live validation.',
+          'B · Blocking',
+          'Local search.',
+        ],
+      ],
+    ] as const) {
+      const toggle = screen.getByText(label);
+      expect(toggle).toBeVisible();
+      const details = toggle.closest('details')!;
+      expect(details.open).toBe(false);
+      fireEvent.click(toggle);
+      for (const value of contents)
+        expect(within(details).getByText(value, { exact: false })).toBeVisible();
+    }
+    expect(fetchMock.mock.calls.map(([url]) => url)).toContain('/v0/artifacts/a-plan');
+    expect(document.querySelector('a[href^="javascript"]')).toBeNull();
+    readOnly();
+  });
+  it('distinguishes proposed issue phases from child runs', async () => {
+    open(path, {
+      [listing]: list(
+        planArtifact({
+          split_proposal: {
+            rationale: 'Separate changes.',
+            phases: ['Expand', 'Contract'].map((title) => ({
+              title,
+              scope: planArtifact().content.scope,
+            })),
+          },
+        }),
+      ),
+    });
+    expect(await screen.findByText('Proposed issue phases (two)')).toBeVisible();
+    expect(screen.getByText('The agent writes, “Separate changes.”')).toBeVisible();
+    expect(screen.getByText('Expand').nextElementSibling).toHaveTextContent('Contract');
+    expect(screen.queryByText(/Child runs/)).toBeNull();
+    readOnly();
+  });
+  it('shows the split refusal and explicit acceptance omission beside a warning gap', async () => {
+    open(path, {
+      [listing]: list(
+        planArtifact({
+          irreducible: { rationale: 'Atomic edit.' },
+          verification: {
+            test_strategy: 'Test.',
+            rollback_plan: 'Undo.',
+            acceptance_surface: 'none',
+          },
+        }),
+      ),
+      [audit]: 500,
+    });
+    expect(await screen.findByText(/couldn't read all recorded warnings. Reload/)).toBeVisible();
+    expect(screen.getByText('The agent says the change can’t be split')).toBeVisible();
+    expect(screen.getByText('Atomic edit.')).toBeVisible();
+    expect(screen.getByText(/Approval omits the acceptance step/)).toBeVisible();
+    readOnly();
+  });
+  it.each([false, true])(
+    'shows unsupported newest schema with older standard plan = %s',
+    async (withOlder) => {
+      const latest = {
+        ...planArtifact({ summary: 'Wrong schema.' }),
+        id: 'future',
+        schema_version: 'v2',
+        created_at: '2026-12-24T10:00:00.000001Z',
+      };
+      open(path, { [listing]: list(...(withOlder ? [planArtifact()] : []), latest) });
+      expect(await screen.findByText(/can't show this plan/)).toBeVisible();
+      expect(screen.queryByText(/hasn't written a plan|Index the titles|Wrong schema/)).toBeNull();
+      readOnly();
+    },
+  );
+  it('reports a blank ID on the newest plan without falling back', async () => {
+    const latest = {
+      ...planArtifact({ summary: 'Missing ID.' }),
+      id: ' ',
+      created_at: '2026-12-24T10:00:01Z',
+    };
+    open(path, { [listing]: list(planArtifact(), latest) });
+    expect(await screen.findByText(/can't show this plan/)).toBeVisible();
+    expect(screen.queryByText(/hasn't written a plan|Index the titles|Missing ID/)).toBeNull();
+    readOnly();
+  });
+  it('reserves the empty state for no plan', async () => {
+    open(path, { [listing]: list() });
+    expect(await screen.findByText(/hasn't written a plan/)).toBeVisible();
+    readOnly();
+  });
+  it.each([500, { ...planArtifact(), id: 'wrong' }])(
+    'reports failed or mismatched detail %j',
+    async (reply) => {
+      open(path, {
+        [listing]: list({ ...planArtifact(), content: undefined }),
+        '/v0/artifacts/a-plan': reply,
+      });
+      expect(
+        await screen.findByText(
+          typeof reply === 'number' ? /plan didn't load/ : /can't show this plan/,
+        ),
+      ).toBeVisible();
+      expect(screen.queryByText('Index the titles.')).toBeNull();
+      readOnly();
+    },
+  );
+  it('names incomplete evidence without false totals or reassuring defaults', async () => {
+    open(path, {
+      [listing]: list(
+        planArtifact({
+          scope: { files: [null] },
+          risks_and_assumptions: [2],
+          approach: null,
+          verification: null,
+          delivery: 'partial',
+          model_recommendation: null,
+          generated_by: { model: 3 },
+          ticket_reference: { url: [], id: '42' },
+        }),
+      ),
+      [audit]: warning('remaining_scope: stale'),
+    });
+    expect(await screen.findByText('remaining_scope: stale')).toBeVisible();
+    const gap = screen.getByText(/couldn't read the whole plan/);
+    expect(gap).not.toHaveTextContent(/Reload/);
+    for (const label of [
+      'files',
+      'risks',
+      'steps',
+      'verification',
+      'tests',
+      'rollback',
+      'remaining scope',
+      'model recommendation',
+    ])
+      expect(gap).toHaveTextContent(label);
+    expect(section('Files').getByText('Unknown')).toBeVisible();
+    expect(section('Risks and assumptions').getByText('Unknown')).toBeVisible();
+    expect(section('Where it came from').getAllByText('Unknown')).toHaveLength(2);
+    expect(screen.queryByText(/What remains|The plan names none/)).toBeNull();
+    readOnly();
+  });
+  it('clears old warnings on refresh and ignores late replies for a replaced plan', async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = open(path, { [audit]: warning('Original warning.') });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByText('Original warning.')).toBeVisible();
+    const original = fetchMock.getMockImplementation()!;
+    const pending = Promise.withResolvers<Response>();
+    let revision = 'second';
+    fetchMock.mockImplementation(async (url, init) => {
+      if (url === listing)
+        return Response.json(list({ ...planArtifact({ summary: revision }), id: revision }));
+      if (url === audit)
+        return revision === 'second' ? pending.promise : Response.json(warning('Current warning.'));
+      return original(url, init);
+    });
+    const refresh = () =>
+      act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+    await refresh();
+    expect(screen.getByText('second')).toBeVisible();
+    expect(screen.queryByText('Original warning.')).toBeNull();
+    expect(screen.getByText('Loading recorded warnings…')).toBeVisible();
+    revision = 'third';
+    await refresh();
+    expect(screen.getByText('third')).toBeVisible();
+    expect(screen.getByText('Current warning.')).toBeVisible();
+    await act(async () => pending.resolve(Response.json(warning('Late warning.'))));
+    expect(screen.queryByText('Late warning.')).toBeNull();
+    expect(screen.getByText('Current warning.')).toBeVisible();
+    readOnly();
   });
 });

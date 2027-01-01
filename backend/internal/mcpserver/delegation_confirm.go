@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -113,7 +114,10 @@ type delegationConfirmOutput struct {
 // reflected one with the closed action enum and the lower-only tier enums
 // applied. Any drift between the struct and these property names panics at
 // registration rather than silently advertising an unconstrained field.
-func delegationConfirmInputSchema() *jsonschema.Schema {
+// All servers share this immutable schema. Finish customization before publication.
+var delegationConfirmInputSchema = sync.OnceValue(buildDelegationConfirmInputSchema)
+
+func buildDelegationConfirmInputSchema() *jsonschema.Schema {
 	s, err := jsonschema.For[delegationConfirmInput](nil)
 	if err != nil {
 		panic(fmt.Sprintf("fishhawk_delegation_confirm input schema: %v", err))

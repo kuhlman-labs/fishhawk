@@ -1,13 +1,19 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -89,6 +95,135 @@ func TestNewServer_ReturnsRegisteredServer(t *testing.T) {
 	srv := NewServer(Config{BackendURL: "http://localhost:8080", APIToken: "tok"})
 	if srv == nil {
 		t.Fatal("NewServer returned nil")
+	}
+}
+
+func TestConfigInternal_SchemaCacheForTest(t *testing.T) {
+	for _, cache := range []*mcp.SchemaCache{nil, mcp.NewSchemaCache()} {
+		opts := Config{SchemaCacheForTest: cache}.internal().serverOptions()
+		if opts.SchemaCache != cache || opts.Instructions != onboardingInstructions {
+			t.Errorf("SchemaCache = %p, want %p, instructions unchanged = %v", opts.SchemaCache, cache, opts.Instructions == onboardingInstructions)
+		}
+	}
+}
+
+func serverToolList(t *testing.T, srv *mcp.Server) []*mcp.Tool {
+	t.Helper()
+	cs := toolSessionWithCapabilities(t, srv, nil)
+	var tools []*mcp.Tool
+	seen := make(map[string]bool)
+	for tool, err := range cs.Tools(t.Context(), nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tool.Name == "" || seen[tool.Name] {
+			t.Fatalf("empty or duplicate tool name %q", tool.Name)
+		}
+		seen[tool.Name] = true
+		tools = append(tools, tool)
+	}
+	if len(tools) == 0 {
+		t.Fatal("empty tool listing")
+	}
+	return tools
+}
+
+// Observe the registered pointers on the server side. The client sees only
+// decoded JSON, which cannot distinguish reuse from identical fresh schemas.
+func serverToolSchemas(t *testing.T, srv *mcp.Server) ([]byte, map[string]*jsonschema.Schema) {
+	t.Helper()
+	var mu sync.Mutex
+	schemas := make(map[string]*jsonschema.Schema)
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			result, err := next(ctx, method, req)
+			if page, ok := result.(*mcp.ListToolsResult); ok && err == nil {
+				mu.Lock()
+				for _, tool := range page.Tools {
+					schemas[tool.Name+".InputSchema"], _ = tool.InputSchema.(*jsonschema.Schema)
+					schemas[tool.Name+".OutputSchema"], _ = tool.OutputSchema.(*jsonschema.Schema)
+				}
+				mu.Unlock()
+			}
+			return result, err
+		}
+	})
+	listing := toolRegCacheJSON(t, serverToolList(t, srv))
+	mu.Lock()
+	defer mu.Unlock()
+	return listing, maps.Clone(schemas)
+}
+
+func TestNewServer_SchemaCacheForTest(t *testing.T) {
+	backend := httptest.NewServer(http.NotFoundHandler())
+	defer backend.Close()
+	cfg := Config{BackendURL: backend.URL, APIToken: "test"}
+	want, uncached := serverToolSchemas(t, NewServer(cfg))
+
+	cache := mcp.NewSchemaCache()
+	cfg.SchemaCacheForTest = cache
+	cold := NewServer(cfg)
+	first, initial := serverToolSchemas(t, cold)
+	// Probe the exact supplied cache independently of Fishhawk's option wiring.
+	probe := mcp.NewServer(&mcp.Implementation{Name: "probe", Version: "0"}, &mcp.ServerOptions{SchemaCache: cache})
+	registerDigest(probe, &runResolver{api: newAPIClient(cfg.internal())})
+	_, direct := serverToolSchemas(t, probe)
+
+	cold.RemoveTools("fishhawk_digest")
+	for _, tool := range serverToolList(t, cold) {
+		if tool.Name == "fishhawk_digest" {
+			t.Fatal("digest survived removal from the cold server")
+		}
+	}
+	warm := NewServer(cfg)
+	second, reused := serverToolSchemas(t, warm)
+	if cold == warm || !bytes.Equal(first, want) || !bytes.Equal(second, want) {
+		t.Error("cold and warm servers must have independent registries matching the complete uncached listing")
+	}
+	for _, key := range []string{"fishhawk_digest.OutputSchema", "fishhawk_handover_brief.OutputSchema", "fishhawk_delegation_confirm.InputSchema"} {
+		if initial[key] == nil || initial[key] != reused[key] || initial[key] != uncached[key] {
+			t.Errorf("%s: expected one explicit schema across uncached, cold and warm builds", key)
+		}
+	}
+	const key = "fishhawk_digest.InputSchema"
+	if initial[key] == nil || uncached[key] == nil || initial[key] == uncached[key] || initial[key] != reused[key] || initial[key] != direct[key] {
+		t.Errorf("DigestInput: inferred schema uncached=%p cold=%p warm=%p SDK=%p, want only the last three identical", uncached[key], initial[key], reused[key], direct[key])
+	}
+}
+
+func TestNewServer_ConcurrentSchemas(t *testing.T) {
+	backend := httptest.NewServer(http.NotFoundHandler())
+	defer backend.Close()
+	explicit := func() []byte {
+		return toolRegCacheJSON(t, []*jsonschema.Schema{digestOutputSchema(), handoverBriefOutputSchema(), delegationConfirmInputSchema()})
+	}
+	before := explicit()
+	var want []byte
+	for _, cache := range []*mcp.SchemaCache{nil, mcp.NewSchemaCache()} {
+		cfg := Config{BackendURL: backend.URL, APIToken: "test", SchemaCacheForTest: cache}
+		var servers [4]*mcp.Server
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range servers {
+			wg.Go(func() {
+				<-start
+				servers[i] = NewServer(cfg)
+			})
+		}
+		close(start)
+		wg.Wait()
+		for i, srv := range servers {
+			got := toolRegCacheJSON(t, serverToolList(t, srv))
+			if want == nil {
+				want = got
+			}
+			if !bytes.Equal(got, want) {
+				t.Errorf("cache=%t server %d: concurrent build changed tool listing", cache != nil, i)
+			}
+		}
+		if !bytes.Equal(explicit(), before) {
+			t.Errorf("cache=%t: concurrent registration modified an explicit schema", cache != nil)
+		}
 	}
 }
 
