@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -412,7 +413,32 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 	return paths
 }
 
-// clearanceResolveScope is the watch clearance's STRICT effective scope
+// clearanceSubmittedScope uses the validated, post-coercion body passed to
+// Create. Neither a later upload on this stage nor another plan stage or
+// approval on the run can change the scope of this submission.
+func clearanceSubmittedScope(runID uuid.UUID, stage *run.Stage, created *artifact.Artifact, body []byte) (map[string]struct{}, string) {
+	if stage == nil || stage.Type != run.StageTypePlan || stage.RunID != runID || runID == uuid.Nil ||
+		created == nil || created.Kind != artifact.KindPlan || created.StageID != stage.ID || stage.ID == uuid.Nil {
+		return nil, watchClearanceEvidenceScopeUnresolved
+	}
+	var p plan.Plan
+	if err := json.Unmarshal(body, &p); err != nil {
+		return nil, watchClearanceEvidenceScopeReadFailed
+	}
+	files := clearancePlanFiles(&p)
+	if len(files) == 0 {
+		return nil, watchClearanceEvidenceScopeUnresolved
+	}
+	return clearanceScopeSet(newClearanceScopeIndex(files)), ""
+}
+
+// clearanceResolveScope keeps peers and watch status on approved amendments
+// only. A pending request widens just the subject of its own event.
+func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (map[string]struct{}, string) {
+	return s.clearanceEffectiveScope(ctx, runRow, nil)
+}
+
+// clearanceEffectiveScope is the watch clearance's STRICT effective scope
 // (E5717.1, #6036 R1, S2, V11; #6192): a read-only COPY of the implement
 // stage's scope composition over the run's whole lifetime. Contract (D77):
 // the resolver may report a lifetime superset of served scope; it is never narrower.
@@ -445,13 +471,14 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 //     top-level scope plus the flat add (prompt.go, approval-remove-scope-
 //     files). A removal that would empty that set keeps every path.
 //  6. lifetime re-folds, AFTER the subtraction (a fix-up serves an amended
-//     path the gate removed): every stage's approved amendments, the union of
+//     path the gate removed): every stage's approved amendments (also pending
+//     for the amendment subject, from the same snapshot), the union of
 //     every stage_fixup_triggered allow_create and, for a fan-out parent,
 //     every child's approved amendments.
 //  7. the final coupled *_test.go sibling fold (#1214), operation-insensitive:
 //     a path any channel declares create or modify (an own amendment counts as
 //     modify, because the fix-up re-folds it through foldScopePaths) derives
-//     its sibling even when another channel declared it delete or rename.
+//     its sibling even when another channel declared it delete.
 //
 // Superset argument: for every implement stage, served = guard(base' + adds +
 // that stage's amendments) plus the fix-up folds. Every base' is inside the
@@ -483,7 +510,8 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 //     stage cannot be verified, a parent or fan-out child in another account
 //     or repository (clearanceInheritedRun), a decomposed child whose slice
 //     does not resolve (requireDecomposedScope's 409), or a non-slice run whose
-//     top-level scope is empty (implement serves it unbounded);
+//     top-level scope is empty (implement serves it unbounded), malformed
+//     scope entries, or a missing or mismatched triggering request;
 //   - scope_read_failed: any read error, a malformed plan (never a walk to the
 //     parent), or an undecodable approval or stage_fixup_triggered payload.
 //
@@ -496,7 +524,7 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 //
 // resolveOverlapScope and overlayOverlapScope are unchanged (advisory,
 // fail-open).
-func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (map[string]struct{}, string) {
+func (s *Server) clearanceEffectiveScope(ctx context.Context, runRow *run.Run, trigger *scopeamendment.Amendment) (map[string]struct{}, string) {
 	p, err := s.clearanceLoadApprovedPlanForRun(ctx, runRow)
 	if err != nil {
 		return nil, clearanceScopeEvidence(err)
@@ -518,7 +546,7 @@ func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (ma
 	}
 	gained, lost := clearanceSliceMoves(eff.sliceMove, sliceKey)
 	fanOutParent := runRow.DecomposedFrom == nil && p.Decomposition != nil && len(p.Decomposition.SubPlans) > 0
-	amended, err := s.clearanceRunAmendments(ctx, runRow.ID)
+	amended, err := s.clearanceRunAmendments(ctx, runRow.ID, trigger)
 	if err != nil {
 		return nil, clearanceScopeEvidence(err)
 	}
@@ -540,9 +568,6 @@ func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (ma
 	if sliceBase {
 		base = clearanceSliceFiles(runRow, p, lost)
 	} else {
-		if len(scopeFilesFromPlan(p)) == 0 {
-			return nil, watchClearanceEvidenceScopeUnresolved
-		}
 		base = clearancePlanFiles(p)
 	}
 	if len(base) == 0 {
@@ -570,12 +595,16 @@ func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (ma
 	scope.foldEntries(amended)
 	scope.foldPaths(allowCreate)
 	scope.foldEntries(childAmended)
+	return clearanceScopeSet(scope), ""
+}
+
+func clearanceScopeSet(scope *clearanceScopeIndex) map[string]struct{} {
 	scope.foldPaths(coupledTestSiblings(scope.files))
 	set := make(map[string]struct{}, len(scope.files))
 	for _, f := range scope.files {
 		set[f.Path] = struct{}{}
 	}
-	return set, ""
+	return set
 }
 
 // clearanceInheritedRun reads run id for an inherited or child read of
@@ -688,15 +717,15 @@ func clearanceSliceKeys(m map[string][]string) []string {
 	return keys
 }
 
-// clearanceRunAmendments returns every APPROVED amendment of EVERY stage of
-// the run (implement folds only the serving stage's; the lifetime union is a
-// superset). A create keeps its operation; every other operation reads as
-// modify, because a fix-up re-folds the stage's amendment paths through
+// clearanceRunAmendments reads all stages once. Splitting approved and
+// pending reads could lose a request approved between them. A create keeps
+// its operation. Every other operation reads as modify, because a fix-up
+// re-folds the stage's amendment paths through
 // foldScopePaths (effectiveFixupScope) and a create or modify wins for the
 // sibling fold. The path set is unchanged. A nil ScopeAmendmentRepo is
 // errClearanceScopeUnresolved (an unwired store cannot prove the absence); a
 // list error is returned wrapped.
-func (s *Server) clearanceRunAmendments(ctx context.Context, runID uuid.UUID) ([]scopeamendment.PathEntry, error) {
+func (s *Server) clearanceRunAmendments(ctx context.Context, runID uuid.UUID, trigger *scopeamendment.Amendment) ([]scopeamendment.PathEntry, error) {
 	if s.cfg.ScopeAmendmentRepo == nil {
 		return nil, fmt.Errorf("%w: no scope amendment repository", errClearanceScopeUnresolved)
 	}
@@ -704,27 +733,79 @@ func (s *Server) clearanceRunAmendments(ctx context.Context, runID uuid.UUID) ([
 	if err != nil {
 		return nil, fmt.Errorf("list scope amendments for run %s: %w", runID, err)
 	}
-	var out []scopeamendment.PathEntry
-	for _, e := range clearanceApprovedEntries(items) {
-		if e.Operation != scopeamendment.OperationCreate {
-			e.Operation = scopeamendment.OperationModify
+	out, err := clearanceAmendmentEntries(runID, items, trigger)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if out[i].Operation != scopeamendment.OperationCreate {
+			out[i].Operation = scopeamendment.OperationModify
 		}
-		out = append(out, e)
 	}
 	return out, nil
 }
 
-// clearanceApprovedEntries returns the {path, operation} entries of the
-// APPROVED amendments only, operation preserved.
-func clearanceApprovedEntries(items []*scopeamendment.Amendment) []scopeamendment.PathEntry {
+// clearanceAmendmentEntries copies contributing entries before any operation
+// normalization. The trigger supplies identity only. Even its paths and status
+// come from the snapshot, which may already show approval.
+func clearanceAmendmentEntries(runID uuid.UUID, items []*scopeamendment.Amendment, trigger *scopeamendment.Amendment) ([]scopeamendment.PathEntry, error) {
+	found := trigger == nil
 	var out []scopeamendment.PathEntry
 	for _, a := range items {
-		if a == nil || a.Status != scopeamendment.StatusApproved {
-			continue
+		if a == nil {
+			return nil, errClearanceScopeUnresolved
 		}
-		out = append(out, a.Paths...)
+		switch a.Status {
+		case scopeamendment.StatusDenied, scopeamendment.StatusLapsed:
+			continue
+		case scopeamendment.StatusPending:
+			if trigger == nil {
+				continue
+			}
+		case scopeamendment.StatusApproved:
+		default:
+			return nil, errClearanceScopeUnresolved
+		}
+		if a.RunID != runID || len(a.Paths) == 0 {
+			return nil, errClearanceScopeUnresolved
+		}
+		if trigger != nil && a.ID == trigger.ID {
+			if trigger.RunID != runID || trigger.ID == uuid.Nil || trigger.StageID == uuid.Nil || a.StageID != trigger.StageID {
+				return nil, errClearanceScopeUnresolved
+			}
+			found = true
+		}
+		for _, e := range a.Paths {
+			if !clearanceValidEntry(e.Path, e.Operation) {
+				return nil, errClearanceScopeUnresolved
+			}
+			out = append(out, e)
+		}
 	}
-	return out
+	if !found {
+		return nil, errClearanceScopeUnresolved
+	}
+	return out, nil
+}
+
+// Stored deletions count as touches even though new amendment requests
+// cannot ask for one. Validate before deduplication, moves or normalization.
+func clearanceValidEntry(path, operation string) bool {
+	path = strings.TrimSpace(path)
+	return path != "" && !strings.HasPrefix(path, "/") && !strings.Contains(path, "..") &&
+		(clearanceIsCode(operation) || operation == string(plan.FileOpDelete))
+}
+
+func clearanceValidScope(scope *plan.Scope) bool {
+	if scope == nil || len(scope.Files) == 0 {
+		return false
+	}
+	for _, file := range scope.Files {
+		if !clearanceValidEntry(file.Path, string(file.Operation)) {
+			return false
+		}
+	}
+	return true
 }
 
 // clearanceLoadFixupAllowCreate is resolveFixupAllowCreate's strict lifetime
@@ -795,7 +876,11 @@ func (s *Server) clearanceChildAmendments(ctx context.Context, runRow *run.Run) 
 			if err != nil {
 				return nil, fmt.Errorf("list scope amendments for child run %s: %w", child.ID, err)
 			}
-			out = append(out, clearanceApprovedEntries(items)...)
+			entries, err := clearanceAmendmentEntries(child.ID, items, nil)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, entries...)
 		}
 		if len(page) < pageSize {
 			return out, nil
@@ -803,7 +888,8 @@ func (s *Server) clearanceChildAmendments(ctx context.Context, runRow *run.Run) 
 	}
 }
 
-// clearancePlanFiles is the plan's full declared scope (top-level, then every
+// clearancePlanFiles returns nil for an unusable top-level or sub-plan scope.
+// Otherwise it returns the full declared scope (top-level, then every
 // sub_plan) with every sub_plan's entries folded into ONE path index, so a
 // path declared create or modify anywhere reads as code for the sibling fold.
 // Linear in the plan's declared entries (#6192 H2): the union is indexed once
@@ -814,12 +900,19 @@ func clearancePlanFiles(p *plan.Plan) []scopeFile {
 	if clearanceWorkObserved != nil {
 		clearanceWorkObserved(clearanceWorkPlan, 1)
 	}
-	x := newClearanceScopeIndex(scopeFilesFromApprovedPlanFull(p))
-	if p == nil || p.Decomposition == nil {
+	if p == nil || !clearanceValidScope(&p.Scope) {
+		return nil
+	}
+	x := newClearanceScopeIndex(scopeFilesFromPlan(p))
+	if p.Decomposition == nil {
 		return x.files
 	}
 	for i := range p.Decomposition.SubPlans {
-		x.foldEntries(clearanceScopeEntries(scopeFilesFromScope(p.Decomposition.SubPlans[i].Scope)))
+		scope := p.Decomposition.SubPlans[i].Scope
+		if !clearanceValidScope(scope) {
+			return nil
+		}
+		x.foldEntries(clearanceScopeEntries(scopeFilesFromScope(scope)))
 	}
 	return x.files
 }
@@ -907,11 +1000,11 @@ func clearanceScopeEntries(files []scopeFile) []scopeamendment.PathEntry {
 
 // clearanceSliceFiles is resolveDecomposedScopeFiles' pure twin: the linked
 // sub_plan's scope with every lost (moved-away) path dropped, then its coupled
-// *_test.go siblings folded. nil when no sub_plan links, its scope is nil, or
-// nothing survives the moves (requireDecomposedScope's 409).
+// *_test.go siblings folded. nil when no sub_plan links, its raw scope is
+// unusable, or nothing survives the moves (requireDecomposedScope's 409).
 func clearanceSliceFiles(runRow *run.Run, p *plan.Plan, lost []string) []scopeFile {
 	matched, _ := matchDecomposedSubPlan(runRow, p)
-	if matched == nil || matched.Scope == nil {
+	if matched == nil || !clearanceValidScope(matched.Scope) {
 		return nil
 	}
 	var files []scopeFile
