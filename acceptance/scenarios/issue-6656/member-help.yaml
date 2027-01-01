@@ -1,21 +1,14 @@
 id: scenario:issue-6656/member-help
 statement: The fishhawkd help command exits 0 and advertises member invite, list, bind and revoke.
 verify_hint: Inspect the candidate fishhawkd help exit code and stderr usage lines for all four verbs.
-steps: From the designated checkout at 9eb247a9 export GOPROXY=off GOFLAGS=-buildvcs=false W=$(mktemp -d). Run (cd backend && go build -o "$W/fishhawkd" ./cmd/fishhawkd). Run "$W/fishhawkd" help . Capture each exit status and stderr separately. Exit 0 and advertise member invite, list, bind and revoke.
-steps_carried_from: head 9eb247a95926302cdaa22c6f35d25652ca6976bd recorded_at 2026-12-31T16:38:16Z
+steps: In the designated read-only candidate 2c42771478210e049678eb82985e7047a1624bba, export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd backend && go build -o "$D/fishhawkd" ./cmd/fishhawkd). Run "$D/fishhawkd" help. Capture each exit and stderr independently. Verify that Help exits 0 and advertises member invite, list, bind and revoke on stderr.
 assertions:
-    expected: Exit 0 with member invite, list, bind and revoke on stderr.
-    observed_at_record: |-
-        help exit 0, stderr Usage: fishhawkd [serve|migrate|token|account|installation|member|oauth|decision-index|precedent-tuning|approver-members|reconcile-orphan-children|sweep-stale-runs|repo|ops-probe|version] [flags]
-          member invite          Invite a forge user by verified identity or use --unbound on unsupported forges.
-          member list            List active, revoked and retired grants with IDs and revisions.
-          member bind            Enroll, rename, renew or replace a grant holder.
-          member revoke          Revoke a grant and end matching workspace browser sessions.
-          approver-members         Dry-run approvals.members: evaluate recorded approvers against a spec's members gates; exits 1 if any human would be refused (#4116).
-    repro_handle: From the designated checkout at 9eb247a9 export GOPROXY=off GOFLAGS=-buildvcs=false W=$(mktemp -d). Run (cd backend && go build -o "$W/fishhawkd" ./cmd/fishhawkd). Run "$W/fishhawkd" help . Capture each exit status and stderr separately. Exit 0 and advertise member invite, list, bind and revoke.
+    expected: Help exits 0 and advertises member invite, list, bind and revoke on stderr.
+    observed_at_record: Exit 0. Stderr listed member invite, member list, member bind and member revoke.
+    repro_handle: In the designated read-only candidate 2c42771478210e049678eb82985e7047a1624bba, export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd backend && go build -o "$D/fishhawkd" ./cmd/fishhawkd). Run "$D/fishhawkd" help. Capture each exit and stderr independently.
 origin:
     issue: 6656
     pr: 6737
     run_id: c971751f-260d-49af-ba63-9bb3eabe81e5
-    head_sha: 0ee6d2e8b48e7ba3c026ad0988b9014adba5dd2f
-    recorded_at: 2026-12-31T19:18:39Z
+    head_sha: 2c42771478210e049678eb82985e7047a1624bba
+    recorded_at: 2027-01-01T00:16:05Z
