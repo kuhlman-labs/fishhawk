@@ -16,6 +16,16 @@ def run(args, cwd, **kw):
     return subprocess.run(args, cwd=cwd, text=True, capture_output=True, **kw)
 
 cases = ["clean", "backend", "frontend", "staged", "untracked", "deleted", "renamed_out", "newline", "unknown_base", "frontend_failure", "verify_refused", "verify_red", "gate_script"]
+# Files outside frontend/ that its checks read start those checks (#6774);
+# their neighbours don't.
+READ = [".editorconfig", ".gitignore", "backend/internal/audit/categories.go",
+        "backend/internal/captainrequest/testdata/render/action.txt.golden",
+        "docs/spec/plan-standard-v1.schema.json", "testdata/wire/attention_list.json"]
+NOT_READ = ["backend/internal/audit/audit.go",
+            "backend/internal/captainrequest/testdata/render/action.md.golden",
+            "docs/spec/workflow-v2.schema.json", "testdata/policy/agent-instruction-paths.json",
+            "testdata/wire/nested/attention_list.json"]
+cases += READ + NOT_READ + ["outside_deleted", "outside_renamed"]
 for case in cases:
     with tempfile.TemporaryDirectory(prefix="fishhawk-verify-change-test-") as tmp:
         root = Path(tmp)
@@ -32,6 +42,11 @@ for case in cases:
                          f'exit {status}\n')
             p.chmod(0o755)
         (root / "frontend/a.ts").write_text("old")
+        shutil.copy2(ROOT / "frontend/outside-inputs.txt", root / "frontend/outside-inputs.txt")
+        wire = root / "testdata/wire/a.json"
+        if case in ["outside_deleted", "outside_renamed"]:
+            wire.parent.mkdir(parents=True)
+            wire.write_text("old")
         env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.com", GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.com", LOG=str(root / "calls"), ENVLOG=str(root / "envlog"))
         env.pop("FISHHAWK_DIFF_BASE", None)
         for name in SCRUBBED:
@@ -45,6 +60,13 @@ for case in cases:
             assert run(["git", "add", "."], root, env=env).returncode == 0
         if case == "backend":
             (root / "backend.go").write_text("change")
+        if case in READ + NOT_READ:
+            (root / case).parent.mkdir(parents=True, exist_ok=True)
+            (root / case).write_text("change")
+        if case == "outside_deleted":
+            wire.unlink()
+        if case == "outside_renamed":
+            wire.rename(root / "moved.json")
         if case == "untracked":
             (root / "frontend/new.ts").write_text("change")
         if case == "deleted":
@@ -62,7 +84,7 @@ for case in cases:
         expected = 9 if case == "frontend_failure" else 73 if case == "verify_refused" else 1 if case == "verify_red" else 0
         assert proc.returncode == expected, (case, proc.returncode, proc.stderr)
         calls = (root / "calls").read_text().splitlines()
-        frontend = case not in ["clean", "backend", "verify_refused", "verify_red"]
+        frontend = case not in ["clean", "backend", "verify_refused", "verify_red", *NOT_READ]
         expected_calls = ["check-frontend "] if frontend else []
         if case != "frontend_failure":
             expected_calls.append("test verify --packages backend/internal/auth")

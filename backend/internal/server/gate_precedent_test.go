@@ -137,7 +137,7 @@ func newGPHarness(n int) *gpHarness {
 }
 
 func (h *gpHarness) compute() *gatePrecedentBlock {
-	return h.s.gatePrecedentFor(context.Background(), h.ru, nil, true)
+	return h.s.gatePrecedentFor(context.Background(), h.ru, nil, true, nil)
 }
 
 // TestGatePrecedentClass_Ladder is the Done-means behavioural test for the
@@ -413,7 +413,7 @@ func TestGatePrecedent_RunBoundIdentityGetsNoBlock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newGPHarness(3)
 			ctx := context.WithValue(context.Background(), ctxKeyIdentity, Identity{Subject: tc.subject})
-			b := h.s.gatePrecedentFor(ctx, h.ru, nil, true)
+			b := h.s.gatePrecedentFor(ctx, h.ru, nil, true, nil)
 			if got := b != nil; got != tc.want {
 				t.Fatalf("block present = %v, want %v (subject %q)", got, tc.want, tc.subject)
 			}

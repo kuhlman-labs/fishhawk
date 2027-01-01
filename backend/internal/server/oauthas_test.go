@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthstore"
 )
@@ -262,6 +263,21 @@ func (f *fakeOAuthStore) AuthenticateAccessToken(_ context.Context, plaintext st
 	return &cp, nil
 }
 
+func (f *fakeOAuthStore) LookupConsentForRefreshToken(_ context.Context, plaintext string) (*oauthstore.AuthorizationCode, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if t, ok := f.refresh[plaintext]; ok {
+		for _, c := range f.codes {
+			if c.ID == t.AuthorizationCodeID {
+				cp := *c
+				cp.PlainText = ""
+				return &cp, nil
+			}
+		}
+	}
+	return nil, oauthstore.ErrNotFound
+}
+
 func (f *fakeOAuthStore) RotateRefreshToken(_ context.Context, plaintext string, verify func(*oauthstore.RefreshToken) error, rotate oauthstore.RotationRequest) (*oauthstore.IssuedGrant, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -438,6 +454,7 @@ func newEnabledOAuthServer(store oauthstore.Repository, fetcher *oauthas.Fetcher
 		OAuthASIssuer:    "https://as.example",
 		OAuthStore:       store,
 		OAuthCIMDFetcher: fetcher,
+		AccountRoles:     fakeAccountRoles{role: account.RoleAdmin},
 	})
 }
 

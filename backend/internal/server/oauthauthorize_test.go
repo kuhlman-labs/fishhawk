@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
@@ -308,6 +309,7 @@ func TestAuthorize_AnonymousRedirectsToForgeSignInCarryingNext(t *testing.T) {
 		OAuthASIssuer:    testIssuer,
 		OAuthStore:       store,
 		OAuthCIMDFetcher: newCIMDFetcher(newCIMD()),
+		AccountRoles:     fakeAccountRoles{role: account.RoleAdmin},
 		GitHubOAuth:      gh,
 	})
 	rr := getAuthorize(srv, authorizeQuery(nil), nil) // anonymous
@@ -369,7 +371,7 @@ func TestAuthorize_ConsentPageNamesClientResourceAndScopes(t *testing.T) {
 	c.ClientName = "My Cool App"
 	store.seedClient(c)
 	repo := newFakeAuthRepo()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	id := signedInIdentity(repo, "github")
 	rr := getAuthorize(srv, authorizeQuery(nil), &id)
 	if rr.Code != http.StatusOK {
@@ -391,7 +393,7 @@ func TestAuthorize_ConsentPageEscapesClientSuppliedMetadata(t *testing.T) {
 	doc := `{"client_id":"` + clientID + `","redirect_uris":["https://client.example/cb"],"token_endpoint_auth_method":"none","client_name":"<script>alert(1)</script>"}`
 	rt.docs[clientID] = doc
 	repo := newFakeAuthRepo()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(rt), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(rt), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	id := signedInIdentity(repo, "github")
 	q := authorizeQuery(map[string]string{"client_id": clientID, "redirect_uri": "https://client.example/cb"})
 	rr := getAuthorize(srv, q, &id)
@@ -442,7 +444,7 @@ func newConsentServer(t *testing.T) (*Server, *fakeOAuthStore, *fakeAuthRepo) {
 	store := newFakeOAuthStore()
 	store.seedClient(storeClient("github", "client-x", []string{"https://app.example/cb"}))
 	repo := newFakeAuthRepo()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	return srv, store, repo
 }
 
@@ -524,7 +526,7 @@ func TestAuthorizeConsent_MintedCodeRecordsResourceScopesSubjectProvider(t *test
 	store := newFakeOAuthStore()
 	store.seedClient(storeClient("github", "client-x", []string{"https://app.example/cb"}))
 	repo := newFakeAuthRepo()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	// A GitLab user: provider must come from auth.User.Provider, NOT the
 	// "github:"-prefixed subject.
 	id := signedInIdentity(repo, "gitlab")
@@ -584,7 +586,7 @@ func TestAuthorize_ClaudeCodeShapedDocumentAuthorizes(t *testing.T) {
 	rt.docs[clientID] = cimdDoc(clientID, []string{"https://claude.example/cb"},
 		[]string{"authorization_code", "refresh_token"}, nil, "") // response_types + scope ABSENT
 	repo := newFakeAuthRepo()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(rt), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(rt), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	id := signedInIdentity(repo, "github")
 	q := authorizeQuery(map[string]string{"client_id": clientID, "redirect_uri": "https://claude.example/cb"})
 	rr := getAuthorize(srv, q, &id)
@@ -612,7 +614,7 @@ func newLoopbackConsentServer(t *testing.T) (*Server, *fakeOAuthStore, Identity)
 	store := newFakeOAuthStore()
 	store.seedClient(storeClient("github", "client-loop", loopbackRedirectURIs))
 	repo := newFakeAuthRepo()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	return srv, store, signedInIdentity(repo, "github")
 }
 
@@ -764,7 +766,7 @@ func TestAuthorize_EnforcesRegisteredScope(t *testing.T) {
 		c.Scope = "read:runs write:runs" // registered
 		store.seedClient(c)
 		repo := newFakeAuthRepo()
-		srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+		srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 		id := signedInIdentity(repo, "github")
 		rr := getAuthorize(srv, authorizeQuery(map[string]string{"scope": "write:runs"}), &id)
 		if rr.Code != http.StatusOK {
@@ -782,7 +784,7 @@ func TestAuthorize_EnforcesRegisteredScope(t *testing.T) {
 		c.Scope = "" // ABSENT
 		store.seedClient(c)
 		repo := newFakeAuthRepo()
-		srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+		srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 		id := signedInIdentity(repo, "github")
 		rr := getAuthorize(srv, authorizeQuery(map[string]string{"scope": "write:runs"}), &id)
 		if rr.Code != http.StatusOK {
@@ -855,7 +857,7 @@ func scopeDefaultServer(t *testing.T, registeredScope string) (*Server, *fakeOAu
 	c.Scope = registeredScope
 	store.seedClient(c)
 	repo := newFakeAuthRepo()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	return srv, store, signedInIdentity(repo, "github")
 }
 
@@ -1118,7 +1120,7 @@ func TestAuthorize_CIMDClientCannotSelfPinWriteDeploy(t *testing.T) {
 		rt := newCIMD()
 		rt.docs[selfPinnedClientID] = cimdDoc(selfPinnedClientID, []string{selfPinnedRedirect}, nil, nil, selfPinned)
 		repo := newFakeAuthRepo()
-		srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(rt), AuthRepo: repo})
+		srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(rt), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 		return srv, store, rt, signedInIdentity(repo, "github")
 	}
 	cimdQuery := func(extra map[string]string) map[string]string {
@@ -1459,7 +1461,7 @@ func TestOAuthAuthorize_ConsentRenderWithoutSessionCookieFailsClosed(t *testing.
 	store := newFakeOAuthStore()
 	store.seedClient(storeClient("github", "client-x", []string{"https://app.example/cb"}))
 	repo := newFakeAuthRepo()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	id := signedInIdentity(repo, "github")
 	req := httptest.NewRequest(http.MethodGet, "/v0/oauth/authorize?"+authorizeQuery(nil), nil)
 	req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, id)) // identity, but no cookie

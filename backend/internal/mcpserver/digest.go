@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
@@ -59,7 +60,10 @@ type DigestOutput struct {
 // SDK's own output validation. Mapping uuid.UUID to a string schema keeps the
 // wire model shared with REST instead of forking a hand-maintained mirror (the
 // #371 drift class).
-func digestOutputSchema() *jsonschema.Schema {
+// All servers share this immutable schema. Finish customization before publication.
+var digestOutputSchema = sync.OnceValue(buildDigestOutputSchema)
+
+func buildDigestOutputSchema() *jsonschema.Schema {
 	s, err := jsonschema.For[DigestOutput](&jsonschema.ForOptions{
 		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
 			reflect.TypeFor[uuid.UUID](): {Type: "string"},

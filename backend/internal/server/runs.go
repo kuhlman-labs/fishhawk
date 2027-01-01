@@ -2455,13 +2455,12 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// hold. Those are the cross-run fields the run-anchored hold notice
 	// carries only by audit_entry reference; the own hold's reason stays.
 	//
-	// Visibility (#6198): the hold is first projected through forViewer with
+	// Visibility (#6198): the hold is projected through forViewer with
 	// the request's rule (requestHoldViewer: could this caller GET the held
 	// ancestor directly). An INHERITED hold from an ancestor the caller cannot
 	// see renders as exactly {"held":true,"inherited":true}; the hold is never
-	// dropped. The run-bound blanking above then applies to the visible copy
-	// only (a no-op on the redacted one, whose MarshalJSON ignores the
-	// fields), so a run-bound reader of a VISIBLE inherited hold still gets
+	// dropped. The run-bound blanking above comes before it, on a copy (the
+	// redacted form, whose MarshalJSON ignores the fields, is the same), so a run-bound reader of a VISIBLE inherited hold still gets
 	// reason "" and held_by "".
 	if !got.State.IsTerminal() {
 		id := IdentityFrom(r.Context())
@@ -2475,20 +2474,28 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 				"run_id", runID.String(), "error", herr.Error())
 			resp.DispatchHoldUnavailable = true
 		} else {
-			hold = hold.forViewer(s.requestHoldViewer(r.Context()), viewer)
+			// Blanked first: text that isn't shown costs no lookup.
 			if hold != nil && isRunBoundSubject(id.Subject) {
+				cp := *hold
+				hold = &cp
 				if hold.Inherited {
 					hold.Reason, hold.HeldBy = "", ""
 				}
 				hold.UntilMerged, hold.UntilMergedUnsatisfiable, hold.UntilMergedSatisfied = nil, nil, false
 				hold.Setter, hold.EvidencePaths, hold.ExpiresAt = nil, nil, nil
 			}
-			resp.DispatchHold = hold
+			resp.DispatchHold = hold.forViewer(s.requestHoldViewer(r.Context()), viewer)
 		}
 		// all_stop (ADR-151 D5, #5710) on the same non-terminal single-run
 		// read, keyed on the run's own account so an untenanted run reports
 		// every partition's binding stop. Best-effort, like dispatch_hold.
 		resp.AllStop, resp.AllStopUnavailable = s.allStopStatusBlock(r.Context(), id, got.AccountID, got.Repo)
+		if resp.AllStop != nil {
+			for i := range resp.AllStop.Stops {
+				st := &resp.AllStop.Stops[i]
+				st.Reason = viewer.projectRunIDs(st.Reason, got.ID)
+			}
+		}
 	}
 	// forge_base_url (E45.46 / #3463) on the single-run read ONLY — the
 	// list endpoint deliberately omits it (no per-row registry read), and
@@ -2589,7 +2596,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			resp.Concerns = fixups.buildRunConcernsPayload(all, claimed)
+			resp.Concerns = fixups.buildRunConcernsPayload(viewer.projectConcerns(got.ID, all, true, false), claimed)
 			runConcerns, concernsRead = all, true
 		}
 	}
@@ -2626,6 +2633,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// spec declares no operator_agent block, on terminal runs, and
 	// best-effort on any evaluation failure.
 	resp.Delegation = s.buildDelegationPayload(r.Context(), got)
+	viewer.projectDelegation(resp.Delegation, got.ID)
 	// slice_depends_on (E48.99 / #2546): the decomposed child's declared
 	// dependency slice indices, resolved from the parent's approved plan — the
 	// same authority the host-dispatch wave-order guard reads. Single-run read
@@ -2653,7 +2661,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	resp.Escalations = s.buildEscalationsPayload(r.Context(), got)
 	// Gate precedent (E75.4 / #3732): single-run read ONLY, best-effort —
 	// nil (omitted) when no human gate is open or the computation degrades.
-	resp.Precedent = s.gatePrecedentFor(r.Context(), got, runConcerns, concernsRead)
+	resp.Precedent = s.gatePrecedentFor(r.Context(), got, runConcerns, concernsRead, viewer)
 	// Divergence question (E75.5 / #3733): single-run read ONLY, best-effort.
 	resp.Divergence = s.openDivergenceFor(r.Context(), got)
 	// Lineage-completion signal (E22.X / #1137): single-run read ONLY,

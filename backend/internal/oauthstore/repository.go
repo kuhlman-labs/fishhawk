@@ -376,6 +376,13 @@ type Repository interface {
 	// the hash, ErrMalformedCredential on a bad string.
 	LookupAuthorizationCode(ctx context.Context, plaintext string) (*AuthorizationCode, error)
 
+	// LookupConsentForRefreshToken is a READ-ONLY load of the authorization
+	// code that a refresh token descends from, whatever the state of either.
+	// It lets the token endpoint check the consenting user BEFORE the rotation
+	// opens its transaction. ErrNotFound and ErrMalformedCredential as in
+	// LookupAuthorizationCode.
+	LookupConsentForRefreshToken(ctx context.Context, plaintext string) (*AuthorizationCode, error)
+
 	// RedeemAuthorizationCode is the transactional single-use seam. Ordering is
 	// a CONTRACT, not an implementation detail:
 	//

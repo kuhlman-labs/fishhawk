@@ -366,6 +366,36 @@ func (q *Queries) GetAuthorizationCodeByHash(ctx context.Context, codeHash strin
 	return i, err
 }
 
+const getAuthorizationCodeForRefreshToken = `-- name: GetAuthorizationCodeForRefreshToken :one
+SELECT c.id, c.code_hash, c.client_id, c.redirect_uri, c.code_challenge, c.code_challenge_method, c.scopes, c.resource, c.subject, c.provider, c.account_id, c.issued_at, c.expires_at, c.consumed_at FROM oauth_authorization_codes c
+  JOIN oauth_refresh_tokens t ON t.authorization_code_id = c.id
+ WHERE t.token_hash = $1
+`
+
+// READ-ONLY: the consent a refresh token descends from, whatever the state of
+// either row. The caller decides on the consent, the rotation on the token.
+func (q *Queries) GetAuthorizationCodeForRefreshToken(ctx context.Context, tokenHash string) (OauthAuthorizationCode, error) {
+	row := q.db.QueryRow(ctx, getAuthorizationCodeForRefreshToken, tokenHash)
+	var i OauthAuthorizationCode
+	err := row.Scan(
+		&i.ID,
+		&i.CodeHash,
+		&i.ClientID,
+		&i.RedirectUri,
+		&i.CodeChallenge,
+		&i.CodeChallengeMethod,
+		&i.Scopes,
+		&i.Resource,
+		&i.Subject,
+		&i.Provider,
+		&i.AccountID,
+		&i.IssuedAt,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+	)
+	return i, err
+}
+
 const getClientByClientID = `-- name: GetClientByClientID :one
 SELECT id, client_id, redirect_uris, grant_types, response_types, token_endpoint_auth_method, client_name, client_uri, logo_uri, scope, account_id, first_seen_at, updated_at FROM oauth_clients
  WHERE client_id = $1

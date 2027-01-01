@@ -15,10 +15,13 @@ untenanted: the identity resolves accountless (the operator view).
 | Mint path | Repository call | `account_id` | Why |
 |---|---|---|---|
 | `POST /v0/tokens`, tenanted caller | `IssueForAccount` | caller's account | the minted bearer must not leave the caller's account |
-| `POST /v0/tokens`, untenanted caller | `Issue` | NULL | operator caller; unchanged |
+| `POST /v0/tokens`, untenanted bearer | `Issue` | NULL | operator caller; unchanged. A browser session needs a workspace |
 | `POST /v0/tokens/login` | `IssueIdentifiedOAuth`, `IssueOAuth` or `IssueRatificationOAuth` | NULL | every device-login path checks operator-repo permission without a bearer account |
 | `fishhawkd token issue` | `Issue` | NULL, by design | operator bootstrap credential; its holder already has database access |
 | first-officer seat attach | `Issue` | NULL at the row | bearerAuth binds a seat identity to its anchor's account at auth time (`resolveFirstOfficerSeat`) |
+
+Who may use each path is in
+[the server's auth topic](../server/docs/auth.md#who-may-create-a-credential-credential_rolego).
 
 - `IssueForAccount` is a REQUIRED `Repository` method, not an optional seam, so
   no wiring gap can turn a tenanted mint into an untenanted one (the

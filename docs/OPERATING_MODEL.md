@@ -45,7 +45,7 @@ The alpha operator handoff requires twelve takeovers under ADR-163 D2. Run and s
 **Who may attach.** Attaching is a captain act, and REST only (no MCP verb or CLI command wraps it on this base).
 
 - The caller needs `write:approvals` and a human identity. An agent caller of any kind is refused before the anchor is even read.
-- While a captain is sitting for the anchor's repository, only that subject may attach; with the captain seat vacant or unreadable, any human holding `write:approvals` may, and the basis is recorded on the attach row.
+- While a captain is sitting for the anchor's repository, only that subject may attach; with the captain seat vacant or unreadable, any human token holding `write:approvals` may, and a browser session only with the workspace's `admin` role; the basis is recorded on the attach row.
 - One seat per anchor. Concurrent attaches converge to the oldest token; a loser is refused.
 
 **Routes** (contract: `docs/api/v0.md` § "First-officer seats"; server behavior: `backend/internal/server/README.md` § "First-officer seat"):
@@ -64,6 +64,7 @@ The alpha operator handoff requires twelve takeovers under ADR-163 D2. Run and s
 |---|---|---|---|
 | `first_officer_attach_requires_human` | 403 | caller is an agent identity | re-issue the call under the captain's human token |
 | `first_officer_attach_not_captain` | 403 | a captain is sitting and the caller is someone else | have the sitting captain attach |
+| `insufficient_role` | 403 | no captain is sitting and the browser session isn't an admin of the workspace | a workspace admin or the sitting captain attaches |
 | `first_officer_anchor_terminal` | 409 | the campaign or run already ended | attach to a live anchor instead |
 | `first_officer_seat_exists` | 409 | an active seat token exists, or a concurrent attach lost | read the existing seat with GET; retire it first to replace it |
 | `first_officer_seat_not_attached` | 404 | retire found no active token for the anchor | nothing to retire; confirm the anchor id with GET |
@@ -311,7 +312,7 @@ Before waiving or rebasing, read `fishhawk_get_gate_view` for `fixup_warning` an
 The MCP runbook's *Merge and acceptance: approve, wait and recover* section and the `fishhawk_merge_run`, `fishhawk_vouch_commit` and `fishhawk_get_gate_view` descriptions carry the repository-agnostic judgement. Five rules apply on this repository (#5213):
 
 1. **Check the gate before every PR approval or reapproval.** Reread `fishhawk_get_gate_view` for `fixup_warning` and `fixup_routes`. Queued or running fix-ups can move the head. Wait for any fix-up to settle, refresh and verify the PR head, then recheck the gate. Apply the full pre-approval checklist to that head, including after acceptance pushes a scenario commit. Only `approval_dismissed` may remain in `merge_readiness.blockers[]`. A non-empty `undetermined[]` is informational. A handler-authorization change also needs this repository's authorization checklist from `docs/agents/change-checklists.md` (the token-impact inventory, the migration and the category registry) answered in the PR body before you approve.
-2. **Push, vouch, CI, approve, merge.** A push restarts CI and can dismiss approval. After vouching, repeat the gate check and wait for green checks at the verified head before approving. Then call `fishhawk_merge_run`. Its initial warning can go stale across retries. Follow `gate_check` even on a clean sample and check the reason for `forge_approval_required` before acting. Use paired server and MCP versions. A legacy server may omit the advice on a yielded promotion.
+2. **Push, vouch, CI, approve, merge.** A push restarts CI and can dismiss approval. After vouching, repeat the gate check and wait for green checks at the verified head before approving. Then call `fishhawk_merge_run`. Its initial warning can go stale across retries. Follow `gate_check` even on a clean sample and check the reason for `forge_approval_required` before acting. Use paired server and MCP versions. A legacy server may omit the advice on a yielded promotion. On the human-led route, an administrator merge that the user permitted follows the skill `human-led-pr` instead.
 3. **Bound each CI wait at about 30 minutes.** Give the wait a timeout and read the check status between calls; a check still pending past the bound is an incident to read, not a reason to watch longer.
 4. **Resolve registration collisions as a union.** Recommended where parallel items collide on a shared registration file: keep both sides, then regenerate the site reference with `scripts/gen-site-reference`. This is a recommendation, not a confirmed rule of the tooling.
 5. **`verified=false` is a halt.** `fishhawk_verify_run` answering `verified=false` stops the merge and is an incident: do not approve over it, and do not retry it as a routine step.

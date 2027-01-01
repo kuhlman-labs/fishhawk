@@ -1444,7 +1444,7 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 func allStopOverMCP(t *testing.T, ts *httptest.Server, bearer string, args map[string]any) json.RawMessage {
 	t.Helper()
 	ctx := t.Context()
-	mcpSrv := mcpserver.NewServer(mcpserver.Config{BackendURL: ts.URL, APIToken: bearer})
+	mcpSrv := newSchemaCachedMCPServer(mcpserver.Config{BackendURL: ts.URL, APIToken: bearer})
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 	ss, err := mcpSrv.Connect(ctx, serverTransport, nil)
 	if err != nil {

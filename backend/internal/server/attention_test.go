@@ -921,6 +921,37 @@ func TestAttention_RepoFilterNarrowsItems(t *testing.T) {
 	}
 }
 
+// TestAttention_AmendmentReasonFiltersRunIDs: a scope request's reason keeps its
+// own run's ID, a visible run's ID and an ID that isn't a run's, and drops the
+// ID of a run the caller can't see.
+func TestAttention_AmendmentReasonFiltersRunIDs(t *testing.T) {
+	own, visible, hidden, missing := attnID(1), attnID(3), attnID(4), attnID(5)
+	for _, tc := range []struct{ name, reason, want string }{
+		{"own run", "for " + own.String(), "for " + own.String()},
+		{"visible run", "after " + visible.String(), "after " + visible.String()},
+		{"hidden run", "after " + hidden.String(), "after " + redactedRunToken},
+		{"no run", "after " + missing.String(), "after " + missing.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAttnFixture()
+			f.runs.seed(own, "alpha/one", run.StateRunning, attnT0, "")
+			f.runs.addStage(own, attnID(2), run.StageTypeImplement, run.StageStateRunning, attnT0)
+			f.runs.seed(visible, "alpha/one", run.StateSucceeded, attnT0, "")
+			f.runs.seed(hidden, "beta/two", run.StateSucceeded, attnT0, "")
+			f.amends.rows[attnID(6)] = &scopeamendment.Amendment{
+				ID: attnID(6), RunID: own, StageID: attnID(2), Status: scopeamendment.StatusPending,
+				Reason: tc.reason, RequestedAt: attnT0,
+			}
+			f.amends.order = append(f.amends.order, attnID(6))
+			s := attnMemberServer(f, newFakeRepoVisibility(map[string]bool{"alpha/one": true}))
+			got := decodeAttention(t, getAttention(t, s, memberIdentity(), ""))
+			if len(got.Items) != 1 || got.Items[0].Context.Reason != tc.want {
+				t.Fatalf("items = %+v, want one with reason %q", got.Items, tc.want)
+			}
+		})
+	}
+}
+
 // TestAttention_AccountFilterNarrowsItems — counterfactual (b): dropping the
 // caller's AccountID from the scan makes account B's run appear.
 func TestAttention_AccountFilterNarrowsItems(t *testing.T) {

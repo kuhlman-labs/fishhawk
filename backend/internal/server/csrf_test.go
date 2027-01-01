@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 )
 
@@ -233,7 +234,7 @@ func newOAuthStackServerWithRepo(t *testing.T) (*Server, *http.Cookie, *fakeAuth
 	if err != nil {
 		t.Fatalf("SignIn: %v", err)
 	}
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 	return srv, &http.Cookie{Name: auth.SessionCookieName, Value: sess.PlainText}, repo
 }
 
