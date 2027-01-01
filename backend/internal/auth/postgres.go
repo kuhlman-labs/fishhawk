@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,13 +12,22 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
 	authdb "github.com/kuhlman-labs/fishhawk/backend/internal/auth/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 type postgresRepo struct {
-	pool *pgxpool.Pool
-	now  func() time.Time
+	pool     *pgxpool.Pool
+	now      func() time.Time
+	issuance *admissionIssuance // nil on the shared repository
+}
+
+type admissionIssuance struct {
+	snapshot admissionSnapshot
+	used     atomic.Bool
+	stored   atomic.Pointer[StoredAdmission]
 }
 
 // NewPostgresRepository wraps a pgxpool.Pool to satisfy Repository.
@@ -29,33 +39,43 @@ func NewPostgresRepository(pool *pgxpool.Pool) Repository {
 	}
 }
 
+// ForAdmission binds a single attempt to the resolver's private selection.
+// The callback can inspect the public IDs, but cannot substitute either one.
+func (r *postgresRepo) ForAdmission(a Admission) (AdmissionIssuer, error) {
+	s := a.snapshot
+	if s == nil || a.AccountID == uuid.Nil || a.GrantID == uuid.Nil ||
+		a.AccountID != s.grant.AccountID || a.GrantID != s.grant.ID ||
+		s.claim.ForgeUserID == nil || *s.claim.ForgeUserID <= 0 {
+		return nil, errors.New("auth: invalid admission snapshot")
+	}
+	issuer := *r
+	issuer.issuance = &admissionIssuance{snapshot: *s}
+	return &issuer, nil
+}
+
+func (r *postgresRepo) StoredAdmission() (StoredAdmission, bool) {
+	if r.issuance != nil {
+		if stored := r.issuance.stored.Load(); stored != nil {
+			return *stored, true
+		}
+	}
+	return StoredAdmission{}, false
+}
+
 func (r *postgresRepo) SignIn(ctx context.Context, provider string, p GitHubProfile, accountID uuid.UUID) (*User, *Session, error) {
+	if issue := r.issuance; issue != nil {
+		if issue.used.Swap(true) {
+			return nil, nil, errors.New("auth: admission issuer already used")
+		}
+		s := issue.snapshot
+		if accountID != s.grant.AccountID || provider != s.claim.Provider ||
+			p.Login != s.claim.MemberRef || p.ID != *s.claim.ForgeUserID ||
+			p.observation != s.observation || p.unsupportedProvider != s.unsupportedProvider {
+			return nil, nil, errors.New("auth: sign-in does not match admission")
+		}
+	}
 	if p.ID == 0 || p.Login == "" {
 		return nil, nil, errors.New("auth: forge profile id + login required")
-	}
-	// Bind only the explicit callback provider. The legacy default below
-	// remains sufficient for sign-in, never for sign-in evidence.
-	o := p.observation
-	var forgeSubject, forgeHost *string
-	var forgeID *int64
-	if o.Valid() && o.Provider == provider && o.Subject == provider+":"+p.Login && o.UserID == p.ID {
-		forgeSubject, forgeHost, forgeID = &o.Subject, &o.Host, &o.UserID
-	}
-	if provider == "" {
-		provider = "github"
-	}
-	q := authdb.New(r.pool)
-
-	userRow, err := q.UpsertUser(ctx, authdb.UpsertUserParams{
-		ID:           uuid.New(),
-		Provider:     provider,
-		GithubUserID: p.ID,
-		GithubLogin:  p.Login,
-		Name:         p.Name,
-		Email:        p.Email,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("auth: upsert user: %w", err)
 	}
 
 	plaintext, err := generatePlaintext()
@@ -66,34 +86,106 @@ func (r *postgresRepo) SignIn(ctx context.Context, provider string, p GitHubProf
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// uuid.Nil maps to a NULL account_id — a session with no gate
-	// binding, which /v0/auth/me refuses with account_unresolved.
-	var boundAccount *uuid.UUID
+	params := authdb.CreateSessionParams{ID: uuid.New(), TokenHash: hash}
 	if accountID != uuid.Nil {
-		boundAccount = &accountID
+		params.AccountID = &accountID
+	}
+	// Only the explicit callback provider can supply 0142 evidence.
+	o, _ := p.grantIdentity(provider)
+	if o.Host != "" {
+		params.ForgeSubject, params.ForgeHost, params.ForgeUserID = &o.Subject, &o.Host, &o.UserID
+	}
+	if provider == "" {
+		provider = "github"
 	}
 
-	now := r.now()
-	sessionRow, err := q.CreateSession(ctx, authdb.CreateSessionParams{
-		ID:                uuid.New(),
-		UserID:            userRow.ID,
-		TokenHash:         hash,
-		SlidingExpiresAt:  pgtype.Timestamptz{Time: now.Add(SessionSlidingTTL), Valid: true},
-		AbsoluteExpiresAt: pgtype.Timestamptz{Time: now.Add(SessionAbsoluteTTL), Valid: true},
-		AccountID:         boundAccount,
-		ForgeSubject:      forgeSubject,
-		ForgeHost:         forgeHost,
-		ForgeUserID:       forgeID,
+	var user authdb.User
+	var session authdb.Session
+	write := func(tx pgx.Tx) error {
+		q := authdb.New(tx)
+		var err error
+		user, err = q.UpsertUser(ctx, authdb.UpsertUserParams{
+			ID: uuid.New(), Provider: provider, GithubUserID: p.ID, GithubLogin: p.Login,
+			Name: p.Name, Email: p.Email,
+		})
+		if err != nil {
+			return fmt.Errorf("auth: upsert user: %w", err)
+		}
+		now := r.now()
+		params.UserID = user.ID
+		params.SlidingExpiresAt = pgtype.Timestamptz{Time: now.Add(SessionSlidingTTL), Valid: true}
+		params.AbsoluteExpiresAt = pgtype.Timestamptz{Time: now.Add(SessionAbsoluteTTL), Valid: true}
+		session, err = q.CreateSession(ctx, params)
+		if err != nil {
+			return fmt.Errorf("auth: create session: %w", err)
+		}
+		return nil
+	}
+
+	if r.issuance == nil {
+		// Direct fixtures may carry an account and observation, never a grant.
+		err = pgx.BeginFunc(ctx, r.pool, write)
+	} else {
+		s := r.issuance.snapshot
+		var receipt StoredAdmission
+		err = account.WithGrantTransaction(ctx, accountdb.New(r.pool), accountID, func(g account.GrantTx) error {
+			grant, err := g.RecheckGrant(ctx, s.grant, s.claim, s.unsupported)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return account.ErrGrantConflict
+			}
+			if err != nil {
+				return fmt.Errorf("auth: recheck admission: %w", err)
+			}
+			if err := write(g.Tx); err != nil {
+				return err
+			}
+			receipt, err = linkAdmission(ctx, g.Queries, grant, params, session)
+			return err
+		})
+		if err == nil {
+			r.issuance.stored.Store(&receipt)
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	sess := rowToSession(session)
+	sess.PlainText = plaintext
+	return rowToUser(user), sess, nil
+}
+
+// linkAdmission checks the stored row against the generated ID and hash,
+// independently of both INSERT RETURNING and the UPDATE command tag.
+func linkAdmission(ctx context.Context, q *accountdb.Queries, grant accountdb.MemberGrant, want authdb.CreateSessionParams, session authdb.Session) (StoredAdmission, error) {
+	n, err := q.LinkSessionGrant(ctx, accountdb.LinkSessionGrantParams{
+		ID: want.ID, UserID: want.UserID, AccountID: grant.AccountID, AdmittedGrantID: grant.ID,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("auth: create session: %w", err)
+		return StoredAdmission{}, fmt.Errorf("auth: link session grant: %w", err)
 	}
+	if n != 1 {
+		return StoredAdmission{}, fmt.Errorf("auth: linked %d sessions, want one", n)
+	}
+	row, err := q.GetSessionAdmission(ctx, accountdb.GetSessionAdmissionParams{
+		ID: want.ID, AccountID: grant.AccountID, TokenHash: want.TokenHash,
+	})
+	if err != nil {
+		return StoredAdmission{}, fmt.Errorf("auth: read session admission: %w", err)
+	}
+	if row.ID != want.ID || row.UserID != want.UserID || row.AccountID != grant.AccountID ||
+		row.AdmittedGrantID == nil || *row.AdmittedGrantID != grant.ID || !row.TokenMatches ||
+		!equalField(row.ForgeSubject, want.ForgeSubject) || !equalField(row.ForgeHost, want.ForgeHost) ||
+		!equalField(row.ForgeUserID, want.ForgeUserID) || row.IssuedAt.InfinityModifier != session.IssuedAt.InfinityModifier ||
+		!row.IssuedAt.Time.Equal(session.IssuedAt.Time) ||
+		row.IssuedAt.InfinityModifier != pgtype.Finite || grant.UpdatedAt.InfinityModifier != pgtype.Finite ||
+		row.IssuedAt.Time.Before(grant.UpdatedAt.Time) {
+		return StoredAdmission{}, errors.New("auth: persisted session does not match admission")
+	}
+	return StoredAdmission{SessionID: row.ID, UserID: row.UserID, AccountID: row.AccountID, GrantID: *row.AdmittedGrantID}, nil
+}
 
-	user := rowToUser(userRow)
-	sess := rowToSession(sessionRow)
-	sess.PlainText = plaintext
-	return user, sess, nil
+func equalField[T comparable](a, b *T) bool {
+	return a == b || a != nil && b != nil && *a == *b
 }
 
 func (r *postgresRepo) Authenticate(ctx context.Context, plaintext string) (*User, *Session, error) {
@@ -206,4 +298,7 @@ func rowToSession(r authdb.Session) *Session {
 }
 
 // Compile-time check.
-var _ Repository = (*postgresRepo)(nil)
+var (
+	_ Repository          = (*postgresRepo)(nil)
+	_ AdmissionRepository = (*postgresRepo)(nil)
+)

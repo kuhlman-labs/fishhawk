@@ -74,7 +74,7 @@ func TestAccessDenied_NoAdmittingAccount(t *testing.T) {
 		t.Fatalf("status = %d, want 200:\n%s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	for _, want := range []string{noAccountText, singleTenantK, inviteRemedy} {
+	for _, want := range []string{noAccountText, singleTenantK, inviteRemedy, "login change", "operator must update the workspace grant"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q:\n%s", want, body)
 		}

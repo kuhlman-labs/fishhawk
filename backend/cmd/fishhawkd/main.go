@@ -7,7 +7,7 @@
 //	fishhawkd migrate down          roll back the most recent migration (dev only)
 //	fishhawkd account create|list   register / inventory tenancy accounts (GitLab authz gate)
 //	fishhawkd installation register|list  register / inventory installations (GitLab authz gate)
-//	fishhawkd member invite|list    invite / inventory account membership grants (first-user bootstrap)
+//	fishhawkd member invite|list|bind|revoke  manage workspace membership grants
 //	fishhawkd oauth client register|list|remove  pre-register / inventory / remove OAuth clients (#2438)
 //	fishhawkd decision-index backfill|check  rebuild / gap-check the derived decision index (#3730)
 //	fishhawkd precedent-tuning --repo R      replay the divergence threshold over recorded decisions (#3733)
@@ -127,8 +127,10 @@ func printUsage(w io.Writer) {
 		"  account list           Inventory registered tenancy accounts.",
 		"  installation register  Register an installation under an account (the GitLab authorization gate).",
 		"  installation list      Inventory registered installations with their owning account_key.",
-		"  member invite          Invite a forge member into an account (the first-user bootstrap; writes an origin='invited' grant).",
-		"  member list            Inventory membership grants with their origin and owning account.",
+		"  member invite          Invite a forge user by verified identity or use --unbound on unsupported forges.",
+		"  member list            List active, revoked and retired grants with IDs and revisions.",
+		"  member bind            Enroll, rename, renew or replace a grant holder.",
+		"  member revoke          Revoke a grant and end matching workspace browser sessions.",
 		"  oauth client register  Pre-register an OAuth client (the operator write path for oauth_clients; #2438).",
 		"  oauth client list      Inventory pre-registered OAuth clients.",
 		"  oauth client remove    Remove a pre-registered OAuth client by client_id.",

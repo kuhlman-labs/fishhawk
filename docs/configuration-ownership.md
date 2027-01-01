@@ -313,6 +313,22 @@ colocated runner host and apply only when the resolved deployment is `local`.
 | `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` | `backend/internal/server/watch_all_stop_bound_flag.go:42` | Server configuration | ADR-151 D5 watch all stop engage expiry bound (flag `--watch-all-stop-max-expiry`, default 24h); a request beyond it is refused, never clamped (Captain D23 A); an empty value is unset |
 | `FISHHAWKD_WEB_DIR` | `backend/cmd/fishhawkd/serve.go:2337` | Server configuration | directory with the built Web UI (flag `--web-dir`) |
 
+### One-shot workspace membership flags (#6656)
+
+Under ADR-161 D1 the deployment's database operator owns these
+`fishhawkd member` inputs (server configuration). They have no new environment
+twins and do not change the environment-only sweep totals.
+
+| Flags | Reader | Purpose |
+|---|---|---|
+| `--provider`, `--account-key`, `--member-ref`, `--grant-id`, `--revision` | `backend/cmd/fishhawkd/member.go` | Workspace filters and exact grant selection |
+| `--role`, `--forge-host`, `--forge-user-id`, `--unbound` | `backend/cmd/fishhawkd/member.go` | Invitation role, independently verified holder or explicit unbound mode |
+| `--new-member-ref`, `--renew`, `--replace`, `--acknowledge-login-only` | `backend/cmd/fishhawkd/member.go` | Rename, renewal, replacement or acknowledgement of removal without proof |
+
+`--db` reuses `FISHHAWKD_DATABASE_URL`. Mirror effective `serve` overrides in
+the existing GitHub API, upload and OAuth endpoint variables or GitLab base URL
+for the [offline commands](deploy/self-hosted.md#managing-workspace-grants).
+
 ## Client configuration
 
 The `--adr-ratify` flag has no environment variable and is outside the environment-name counts.
