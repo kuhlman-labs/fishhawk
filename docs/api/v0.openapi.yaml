@@ -6788,7 +6788,7 @@ components:
             original routing reason (which surfaces on `fixups[].reason`).
         note:
           type: string
-          description: The FULL reviewer prose — deliberately not elided.
+          description: The FULL reviewer prose — deliberately not elided. The id of a run the caller can't read shows as `[redacted run]`.
         new_evidence:
           type: string
           description: |
@@ -19078,6 +19078,10 @@ paths:
         implement passes even if `concerns` is unavailable. Check the gate
         for full routes and dispositions before acting.
 
+        In the text of `concerns`, `delegation`, `precedent` and `all_stop`, the
+        id of a run the caller can't read, or one that can't be checked within the
+        response's 32 lookups, reads `[redacted run]`; other ids stay.
+
         Point read. A non-admin cookie-session caller who does not hold `read`
         on the run's repository at the forge is DENIED 403 `repo_forbidden`
         (ADR-057 Amendment A2 / #2071) rather than filtered — the same rule
@@ -24889,6 +24893,10 @@ paths:
         text is NOT elided, and the MCP tool passes the payload through with
         none of its compaction levers applied. Read-only.
 
+        In review text, the id of a run the caller can't read, or one that
+        can't be checked within the response's 32 lookups, reads
+        `[redacted run]`; other ids stay.
+
         Auth mirrors `listRunAudit`'s read posture: the full reviewer prose
         must not be anonymously readable, so an ordinary caller must hold the
         `read:audit` scope, while a run-bound `mcp:run:<uuid>` token is
@@ -25578,6 +25586,11 @@ paths:
         `awaiting_human`, or any other unfinished campaign with a ready
         human-led item: one whose dependencies are met and that only a person
         can do. One item per campaign; `human_led_refs` names the ready items).
+
+        In review points, scope request reasons, questions and captain
+        requests, the id of a run the caller can't read, or one that can't be
+        checked within the response's 32 lookups, reads `[redacted run]`;
+        other ids stay.
 
         **When a person is next (`review_gate`, #6518).** A gate is parked from
         the moment its work is delivered, so it is NOT listed while an agent or
@@ -38488,6 +38501,10 @@ paths:
         store order (oldest review first), then each child's rows, children
         ordered by `slice_index` ascending (a missing index last), then
         creation time, then id.
+
+        In review text, the id of a run the caller can't read, or one that
+        can't be checked within the response's 32 lookups, reads
+        `[redacted run]`; other ids stay.
 
         Every store read fails CLOSED with `500`, including a SINGLE child's
         concern read (the message names that child): a partial list would

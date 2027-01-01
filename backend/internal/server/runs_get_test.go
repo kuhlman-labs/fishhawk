@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -4501,11 +4502,13 @@ func TestGetRun_DispatchHold(t *testing.T) {
 	// withholds the ancestor's reason and held_by (another run's chain); the
 	// held state and held_run_id stay. Its OWN hold keeps both (same-run).
 	t.Run("run-bound caller", func(t *testing.T) {
+		var loads []uuid.UUID
 		getAs := func(t *testing.T, f *runHoldFixture, id uuid.UUID) runResponse {
 			t.Helper()
 			req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+id.String(), nil)
 			req.SetPathValue("run_id", id.String())
 			req = withIdentity(req, Identity{Subject: "mcp:run:" + id.String(), TokenID: "tok-run", Scopes: []string{"read:runs"}})
+			req = req.WithContext(withLineageViewerProbe(req.Context(), func(id uuid.UUID) { loads = append(loads, id) }))
 			w := httptest.NewRecorder()
 			f.s.handleGetRun(w, req)
 			if w.Code != http.StatusOK {
@@ -4520,8 +4523,11 @@ func TestGetRun_DispatchHold(t *testing.T) {
 		f := newRunHoldFixture(t)
 		p := f.rr.seedRun()
 		c := f.childOf(p.ID)
-		f.aud.seed(t, p.ID, CategoryRunDispatchHoldSet, "parent hold")
+		f.aud.seed(t, p.ID, CategoryRunDispatchHoldSet, "parent hold, see "+attnID(9).String())
 		resp := getAs(t, f, c.ID)
+		if slices.Contains(loads, attnID(9)) {
+			t.Error("the withheld reason cost a lookup")
+		}
 		if h := resp.DispatchHold; h == nil || !h.Inherited || h.HeldRunID != p.ID.String() || h.Reason != "" || h.HeldBy != "" {
 			t.Fatalf("inherited dispatch_hold for a run-bound caller = %+v; want held, held_run_id %s, reason and held_by withheld", h, p.ID)
 		}
