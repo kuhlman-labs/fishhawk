@@ -27,6 +27,9 @@ workflow. Inspect the checkout before assuming a feature is absent or complete.
 - Never clear the Go build cache beside a live build. Use guarded
   `scripts/dev gocache --trim`; set `GOFLAGS=-trimpath` in operator scratch
   worktrees so they share build-cache entries.
+- Write the simplest change that works. Comments say why, not what. State each
+  rule once and link to it. Add no machinery that a plain list or an existing
+  helper covers. Details: [simplicity](docs/agents/contributing.md#keep-it-simple).
 
 ## Build, test, lint
 

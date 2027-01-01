@@ -50,6 +50,27 @@ universal DCO, branch and verification rules.
    checklist), update siblings if scope shifted, and record/close resolved ADRs.
    Use `sync-main` for local post-merge work; it guards live runs/decompositions.
 
+## Keep it simple
+
+These rules never justify dropping a check, a test of a failure case, an error
+message with its remedy, a comment that explains a security decision, or
+anything that a linter, a guide, an ADR, the approved plan or a documented
+contract requires.
+
+- **Comments say why.** Write one only for what the code cannot show: a reason, a
+  limit, a trap. Don't retell the code, the history of the change or the review.
+  Issue and ADR numbers are fine as a pointer, not as a story.
+- **One home for each rule.** State a rule, list or limit in one place and link to
+  it. If two copies are unavoidable, a test compares them.
+- **Smallest mechanism that holds.** Use the existing helper first. Add an
+  interface, option, layer or generator only when this change has a second user
+  for it.
+- **Tests stay readable.** A guard that parses source code is the last resort; a
+  reviewed list with a test for completeness usually does the same.
+- **Docs describe today.** Say what the reader must do or can rely on. Leave out
+  call order and internals that the code already shows.
+- **Stay in scope.** Don't clean up unrelated code on the way; name it in Notes.
+
 ## Tracker
 
 The live conventions are `.fishhawk/work-management.yaml`. Every implementation
