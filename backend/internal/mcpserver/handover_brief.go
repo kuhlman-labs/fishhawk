@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
@@ -39,7 +40,10 @@ type HandoverBriefOutput struct {
 // the value marshals as a string, so every non-empty brief would fail the
 // SDK's own output validation. Mapping uuid.UUID to a string schema keeps the
 // wire model shared with REST — the fishhawk_digest precedent.
-func handoverBriefOutputSchema() *jsonschema.Schema {
+// All servers share this immutable schema. Finish customization before publication.
+var handoverBriefOutputSchema = sync.OnceValue(buildHandoverBriefOutputSchema)
+
+func buildHandoverBriefOutputSchema() *jsonschema.Schema {
 	s, err := jsonschema.For[HandoverBriefOutput](&jsonschema.ForOptions{
 		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
 			reflect.TypeFor[uuid.UUID](): {Type: "string"},
