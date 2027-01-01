@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,14 +14,19 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // Counterfactual record for #3203 (binding approval condition 3 — every
@@ -1613,5 +1619,241 @@ func TestEvaluatePathTriggerRules_MatchesTestSweepPathFindings(t *testing.T) {
 	sortFindings(raw)
 	if !reflect.DeepEqual(full, raw) {
 		t.Errorf("evaluateTestSweep path-trigger output diverged from evaluatePathTriggerRules:\n full = %+v\n raw  = %+v", full, raw)
+	}
+}
+
+// Keep the real Contents client and its request context inside the virtual clock.
+type clearanceListing func(context.Context, string) (string, error)
+
+func (list clearanceListing) RoundTrip(r *http.Request) (*http.Response, error) {
+	_, dir, ok := strings.Cut(r.URL.Path, "/contents/")
+	if !ok {
+		return nil, fmt.Errorf("unexpected request %s", r.URL.Path)
+	}
+	body, err := list(r.Context(), dir)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func (f *watchClearanceRouteFixture) clearanceListings(list clearanceListing) {
+	installation := int64(42)
+	f.subject.InstallationID = &installation
+	f.s.cfg.GitHub = &githubclient.Client{
+		Tokens: &fakeTokenProvider{tok: "ghs_test"},
+		HTTP:   &http.Client{Transport: list},
+	}
+}
+
+type clearanceSweepAudit struct {
+	*overlapClassAuditFake
+	remaining time.Duration
+}
+
+func (a *clearanceSweepAudit) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	end, _ := ctx.Deadline()
+	a.remaining = time.Until(end)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return a.overlapClassAuditFake.AppendChained(ctx, p)
+}
+
+func TestWatchClearanceSweep(t *testing.T) {
+	t.Run("no candidates", func(t *testing.T) {
+		f := newWatchClearanceRoute(t, "", false)
+		f.clearanceListings(func(context.Context, string) (string, error) {
+			t.Fatal("scope-only rules should need no listing")
+			return "", nil
+		})
+		f.s.cfg.WatchSeatRepo = clearanceProbeSeats{get: func(context.Context, string, string) (watchseat.Seat, error) {
+			t.Error("probed seat without any directories to list")
+			return f.seat, nil
+		}}
+		f.s.runTestSweep(t.Context(), f.subject.ID, uuid.New(), scopePlanBody(t, mkScope(gsOpenAPI).Files))
+		if row := lastTestSweepEntry(t, f.au); row.Incomplete || len(row.Findings) != 1 {
+			t.Fatalf("scope-only result %+v", row)
+		}
+	})
+	for _, name := range []string{"first", "last", "already expired", "no seat", "stale captain", "parent cancelled", "ordinary failures"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newWatchClearanceRoute(t, "", false)
+				writer := &clearanceSweepAudit{overlapClassAuditFake: f.oa}
+				f.s.cfg.AuditRepo = writer
+				start := time.Now()
+				parent, cancel := context.WithTimeout(t.Context(), timescale.D(30*time.Second))
+				defer cancel()
+				wantEnd := start.Add(8 * time.Second)
+				wantCalls, wantListed := 1, 0
+				switch name {
+				case "last":
+					time.Sleep(12 * time.Second)
+					wantEnd, wantCalls, wantListed = start.Add(17*time.Second), 2, 1
+				case "already expired":
+					time.Sleep(18 * time.Second)
+					wantCalls = 0
+				case "no seat", "stale captain":
+					if name == "no seat" {
+						f.s.cfg.WatchSeatRepo = watchseat.NewMemoryRepository()
+					} else {
+						f.captain.AssignedSequence++
+					}
+					wantEnd, _ = parent.Deadline()
+					wantCalls, wantListed = 2, 2
+				case "ordinary failures":
+					wantCalls = 2
+				}
+				calls := 0
+				f.clearanceListings(func(ctx context.Context, dir string) (string, error) {
+					calls++
+					end, ok := ctx.Deadline()
+					if !ok || !end.Equal(wantEnd) || calls > wantCalls {
+						t.Fatalf("listing %d (%s) deadline %v, want %d calls by %v", calls, dir, end, wantCalls, wantEnd)
+					}
+					if name == "ordinary failures" {
+						return "", context.DeadlineExceeded
+					}
+					if calls <= wantListed {
+						time.Sleep(time.Second)
+						return `[{"name":"a_test.go","type":"file"}]`, nil
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(timescale.D(10 * time.Second)):
+						t.Fatal("listing outlived cutoff")
+					}
+					if name == "parent cancelled" {
+						cancel()
+					}
+					return "", ctx.Err()
+				})
+				body := decomposedScopePlanBody(t, mkScope("z/b.go").Files, []subPlanScope{
+					{title: "code", files: mkScope("a/a.go").Files},
+					{title: "schema", files: mkScope("docs/api/v0.openapi.yaml").Files},
+				})
+				got := f.s.watchClearanceTestSweep(parent, start, f.subject.ID, uuid.New(), body)
+				if calls != wantCalls {
+					t.Fatalf("calls %d, want %d", calls, wantCalls)
+				}
+				if name == "ordinary failures" || name == "parent cancelled" {
+					if got != nil || countTestSweepEntries(f.au) != 0 || writer.remaining != 0 {
+						t.Fatalf("unexpected timeout result %+v or append (budget %v)", got, writer.remaining)
+					}
+					return
+				}
+				row := lastTestSweepEntry(t, f.au)
+				incomplete := wantListed < 2
+				if !reflect.DeepEqual(got, &row) || row.Incomplete != incomplete || row.ListedDirs != wantListed {
+					t.Fatalf("result %+v, audit %+v, want incomplete=%t listed=%d", got, row, incomplete, wantListed)
+				}
+				if incomplete && writer.remaining != time.Second {
+					t.Errorf("append budget %v, want fresh second", writer.remaining)
+				}
+				if !incomplete && (writer.remaining != time.Until(wantEnd) || bytes.Contains(rawTestSweepPayload(t, f.au), []byte("incomplete"))) {
+					t.Error("unseated append deadline or wire shape changed")
+				}
+				want := []string{"schema/generated_surface"}
+				if wantListed > 0 {
+					want = append([]string{"code/stem_sibling"}, want...)
+				}
+				var findings []string
+				for _, finding := range row.Findings {
+					findings = append(findings, finding.SubPlanTitle+"/"+finding.Rule)
+				}
+				if !reflect.DeepEqual(findings, want) {
+					t.Fatalf("findings %v, want %v", findings, want)
+				}
+			})
+		})
+	}
+}
+
+type clearancePromptCase struct {
+	name                string
+	listed              int
+	incomplete, finding bool
+}
+
+// Both review paths must keep the surface sweep and must never claim an
+// incomplete sweep was clean. Update server/docs/review.md with any change.
+var clearancePromptCases = []clearancePromptCase{
+	{"timeout first", 0, true, false},
+	{"timeout last", 1, true, false},
+	{"partial finding", 1, true, true},
+	{"complete finding", 2, false, true},
+	{"complete clean", 2, false, false},
+}
+
+func (tc clearancePromptCase) check(t *testing.T, reviewer *fakePlanReviewer, count int) {
+	t.Helper()
+	reviewer.mu.Lock()
+	defer reviewer.mu.Unlock()
+	if len(reviewer.calls) != count {
+		t.Fatalf("got %d reviewer calls, want %d", len(reviewer.calls), count)
+	}
+	for _, text := range reviewer.calls {
+		if !strings.Contains(text, "Surface sweep (") {
+			t.Error("lost other gate evidence")
+		}
+		_, section, present := strings.Cut(text, "Test sweep (")
+		if present != (!tc.incomplete || tc.finding) {
+			t.Errorf("Test sweep section present=%t for %+v", present, tc)
+			continue
+		}
+		if !present {
+			continue
+		}
+		// Limit the clean assertion to this block. Other gates can be clean.
+		_, lines, _ := strings.Cut(section, "\n\n")
+		lines, _, _ = strings.Cut(lines, "\n\n")
+		if !strings.Contains(lines, fmt.Sprintf("directories listed: %d", tc.listed)) ||
+			strings.Contains(lines, "findings: none (checked and clean)") != !tc.finding ||
+			strings.Contains(lines, "a/a_test.go") != tc.finding {
+			t.Errorf("wrong review evidence for %+v: %s", tc, lines)
+		}
+	}
+}
+
+func TestWatchClearanceSweepPrompt(t *testing.T) {
+	for _, tc := range clearancePromptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newWatchClearanceRoute(t, "", false)
+				f.subject.WorkflowID, f.subject.WorkflowSpec = "feature_change", specGatingReviewersWithConstraints
+				stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
+				stage.RequiresApproval = true
+				f.reviewer.verdict = &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove}
+				f.clearanceListings(func(ctx context.Context, dir string) (string, error) {
+					if tc.incomplete && (tc.listed == 0 || dir == "b") {
+						select {
+						case <-ctx.Done():
+							return "", ctx.Err()
+						case <-time.After(timescale.D(10 * time.Second)):
+							t.Fatal("missing sweep deadline on signed upload")
+						}
+					}
+					if tc.finding && dir == "a" {
+						return `[{"name":"a_test.go","type":"file"}]`, nil
+					}
+					return "[]", nil
+				})
+				priv, _ := f.signing.issue(t, f.subject.ID)
+				body := scopePlanBody(t, mkScope("a/a.go", "b/b.go").Files)
+				w := shipPlanRequest(t, f.s, f.subject.ID, stage.ID, priv, body, "")
+				if w.Code != http.StatusCreated {
+					t.Fatalf("upload %d: %s", w.Code, w.Body)
+				}
+				row := lastTestSweepEntry(t, f.au)
+				if row.Incomplete != tc.incomplete || row.ListedDirs != tc.listed || (len(row.Findings) > 0) != tc.finding {
+					t.Fatalf("audit %+v, want %+v", row, tc)
+				}
+				tc.check(t, &f.reviewer, 1)
+				if tc.incomplete && !tc.finding && planGateEvidence(nil, nil, &row, nil, nil) != nil {
+					t.Error("empty incomplete sweep alone created gate evidence")
+				}
+			})
+		})
 	}
 }

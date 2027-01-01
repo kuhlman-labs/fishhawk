@@ -238,6 +238,7 @@ const categoryPlanScopeRetry = "plan_scope_retry"
 //   - oversized          → 413
 //   - storage failures   → 500 (category C — runner retries)
 func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	if s.cfg.SigningRepo == nil || s.cfg.ArtifactRepo == nil ||
 		s.cfg.AuditRepo == nil || s.cfg.RunRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "plan_upload_unconfigured",
@@ -604,6 +605,9 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 			"create plan artifact failed", map[string]any{"error": err.Error()})
 		return
 	}
+	// Bind clearance to this upload before a retry or stage settlement can
+	// replace the stage. Use the same post-coercion bytes passed to Create.
+	submittedStage := *stage
 	// From here on every review row names this plan.
 	r = r.WithContext(withReviewedPlan(r.Context(), created.ID.String()))
 
@@ -676,7 +680,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 	// (including when no GitHub client or installation is wired): never
 	// blocks or unwinds the upload. The returned result feeds the
 	// plan-review prompt's gate-evidence section like the gates above.
-	testSweep := s.runTestSweep(r.Context(), runID, stageID, body)
+	testSweep := s.watchClearanceTestSweep(r.Context(), start, runID, stageID, body)
 
 	// Plan-gate warnings advisory (#1684): run plan.Warnings() against the
 	// uploaded plan — notably the multi-slice decomposition with every
@@ -914,6 +918,7 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		// A gating round shutdown stopped decides nothing: no advance, no
 		// plan-ready comment and no fabricated verdict.
 		if planOutcome.interrupted {
+			s.watchClearancePlan(r.Context(), start, runID, &submittedStage, created, body)
 			s.writeReviewRoundInterrupted(w, r, runID, stageID, "plan")
 			return
 		}
@@ -943,6 +948,9 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		s.notifyPlanReadyIfReady(r, runID, stage)
 	}
 
+	// A stored plan gets an answer even on rejection or retry. No review,
+	// stage transition or plan-ready notification waits for this check.
+	s.watchClearancePlan(r.Context(), start, runID, &submittedStage, created, body)
 	s.writeJSON(w, r, http.StatusCreated, planResponse{
 		ID:            created.ID,
 		StageID:       created.StageID,
@@ -2095,10 +2103,15 @@ func planReviewGatingFailureReason(rejected bool, block string) string {
 // synchronous checks return into the prompt-side evidence struct (#963).
 // The server owns the mapping so the prompt package stays free of a
 // policy/server import — the same pattern the trace handler uses to map
-// bundle structs into prompt fields. Returns nil when no gate produced a
-// result (all failed open) so the plan-review prompt stays byte-identical
+// bundle structs into prompt fields. Returns nil when no gate produced
+// usable evidence so the plan-review prompt stays byte-identical
 // to the pre-#963 output.
 func planGateEvidence(precheck *ScopePrecheckPayload, sweep *SurfaceSweepPayload, testSweep *TestSweepPayload, regression *ScopeRegressionPayload, acceptance *AcceptancePrecheckPayload) *prompt.PlanGateEvidence {
+	// Initial and redispatched reviews both render empty findings as
+	// "checked and clean". A timed-out sweep can only report positive findings.
+	if testSweep != nil && testSweep.Incomplete && len(testSweep.Findings) == 0 {
+		testSweep = nil
+	}
 	if precheck == nil && sweep == nil && testSweep == nil && regression == nil && acceptance == nil {
 		return nil
 	}
