@@ -6645,7 +6645,16 @@ func TestGateViewReviewHistoryUnavailable(t *testing.T) {
 		{"operator_commit_vouched", "vouched_sha"}, {"branch_rebased", "new_head_sha"}, {"merge_queue_advanced", "merge_commit_sha"}, {"branch_reset", "reset_to_sha"},
 	}
 	for _, src := range sources {
-		for name, bad := range map[string]string{"read": "", "syntax": "{", "null": "null", "array": "[]", "scalar": "5", "field": `{"` + src.field + `":17}`} {
+		cases := map[string]string{
+			"read": "", "syntax": "{", "null": "null", "array": "[]", "scalar": "5",
+			"field": `{"` + src.field + `":17}`, "null_field": `{"` + src.field + `":null}`,
+		}
+		if src.category == starts {
+			for _, field := range []string{"sha", "tree_sha", "base_sha"} {
+				cases["null_"+field] = `{"reviewed_head":{"status":"recorded","` + field + `":null}}`
+			}
+		}
+		for name, bad := range cases {
 			t.Run(src.category+"/"+name, func(t *testing.T) {
 				s, repo, au, cr := gateViewServer(t)
 				id, stage := seedGateRun(t, repo), attnID(2)
@@ -6718,6 +6727,19 @@ func TestGateViewReviewHistoryUnavailable(t *testing.T) {
 			})
 		}
 	}
+	t.Run("missing and empty fields", func(t *testing.T) {
+		s, repo, au, _ := gateViewServer(t)
+		id := seedGateRun(t, repo)
+		seedHeadEntry(au, id, nil, starts, 1, map[string]any{"reviewed_head": nil})
+		seedHeadEntry(au, id, nil, starts, 2, map[string]any{"head_sha": "", "reviewed_head": map[string]any{"status": "recorded", "sha": ""}})
+		seedHeadEntry(au, id, nil, verdicts, 3, map[string]any{})
+		seedHeadEntry(au, id, nil, verdicts, 4, map[string]any{"head_sha": ""})
+		_, h := readReviewHistory(t, s, id, "")
+		if h["rounds_status"] != "ok" || h["verdicts_status"] != "ok" || h["commits_status"] != "ok" {
+			t.Fatalf("missing or empty SHA made source unavailable: %v", h)
+		}
+		checkReviewJSON(t, h["rounds"].([]any)[0].(map[string]any)["reviewed_head"], `{"status":"head_unknown","unknown_reason":"not_recorded"}`)
+	})
 	t.Run("damaged reviewed head", func(t *testing.T) {
 		s, repo, au, _ := gateViewServer(t)
 		id := seedGateRun(t, repo)
@@ -6798,6 +6820,7 @@ func TestGateViewReviewHistoryCommits(t *testing.T) {
 	seedHeadEntry(au, id, &stage, "implement_reviewed", 39, map[string]any{"review_round_sequence": 10, "verdict": "approve"})
 	start(40, map[string]any{"rerun_of": 10})
 	start(41, map[string]any{"redispatch_of": 40})
+	seedHeadEntry(au, id, &stage, merge, 42, map[string]any{"merge_commit_sha": "same", "new_head_sha": "same"})
 	_, h := readReviewHistory(t, s, id, "")
 	if len(h["rounds"].([]any)) != 3 {
 		t.Fatalf("lost repeats: %v", h)
@@ -6819,10 +6842,11 @@ func TestGateViewReviewHistoryCommits(t *testing.T) {
 		{"sha":"base","kind":"base_merge","initial_publication":false,"records":[{"category":"branch_rebased","sequence":30},{"category":"merge_queue_advanced","sequence":31},{"category":"fixup_pushed","sequence":32}]},
 		{"sha":"tip","kind":"other","initial_publication":false,"records":[{"category":"branch_rebased","sequence":30}]},
 		{"sha":"queue-only","kind":"base_merge","initial_publication":false,"records":[{"category":"merge_queue_advanced","sequence":33}]},
-		{"sha":"head-only","kind":"base_merge","initial_publication":false,"records":[{"category":"branch_rebased","sequence":34}]}
+		{"sha":"head-only","kind":"base_merge","initial_publication":false,"records":[{"category":"branch_rebased","sequence":34}]},
+		{"sha":"same","kind":"base_merge","initial_publication":false,"records":[{"category":"branch_rebased","sequence":42}]}
 	]`)
 	other := attnID(3)
-	seedHeadEntry(au, id, &other, "implement_review_started", 42, map[string]any{})
+	seedHeadEntry(au, id, &other, "implement_review_started", 43, map[string]any{})
 	_, h = readReviewHistory(t, s, id, "")
 	checkReviewJSON(t, h["post_review_commits"], "[]")
 	for _, first := range []string{"pull_request_opened", "child_pushed"} {

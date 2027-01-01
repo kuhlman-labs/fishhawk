@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/google/uuid"
@@ -88,23 +90,46 @@ func (s *Server) gateReviewHistoryFor(ctx context.Context, runID uuid.UUID, shar
 		RoundsStatus: "ok", VerdictsStatus: "ok", CommitsStatus: "ok", ChildrenStatus: "ok",
 		UnavailableSources: []string{},
 	}
+	warn := func(category string, err error) {
+		s.cfg.Logger.Warn("gate-view: review history source unavailable",
+			"run_id", runID.String(), "category", category, "error", err.Error())
+	}
 	read := func(category string) ([]*audit.Entry, bool) {
 		if s.cfg.AuditRepo == nil {
+			warn(category, errors.New("audit repository unavailable"))
 			return nil, false
 		}
+		if category == "implement_reviewed" || category == CategoryFixupPushed {
+			// loadGateViewHistory already logged any read error.
+			rows, ok := shared[category]
+			return rows, ok
+		}
 		rows, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, category)
+		if err != nil {
+			warn(category, err)
+		}
 		return rows, err == nil
 	}
 	starts, ok := read("implement_review_started")
 	if ok {
-		h.Rounds = reviewRounds(starts)
+		var err error
+		h.Rounds, err = reviewRounds(starts)
+		if err != nil {
+			warn("implement_review_started", err)
+		}
 	}
 	if h.Rounds == nil {
 		h.RoundsStatus, h.CommitsStatus = "unavailable", "unavailable"
 		h.UnavailableSources = append(h.UnavailableSources, "implement_review_started")
 	}
 
-	if !h.joinVerdicts(shared) {
+	verdicts, ok := read("implement_reviewed")
+	if ok {
+		if err := h.joinVerdicts(verdicts); err != nil {
+			warn("implement_reviewed", err)
+		}
+	}
+	if h.UnmatchedVerdicts == nil {
 		h.VerdictsStatus = "unavailable"
 		h.UnavailableSources = append(h.UnavailableSources, "implement_reviewed")
 	}
@@ -114,15 +139,14 @@ func (s *Server) gateReviewHistoryFor(ctx context.Context, runID uuid.UUID, shar
 		{CategoryMergeQueueAdvanced, "new_head_sha"}, {CategoryBranchReset, "reset_to_sha"},
 	})
 	for _, src := range sources {
-		var rows []*audit.Entry
-		var ok bool
-		if src.category == CategoryFixupPushed {
-			rows, ok = shared[src.category]
-		} else {
-			rows, ok = read(src.category)
-		}
+		rows, ok := read(src.category)
 		if ok {
-			commits, ok = appendCommitEvents(commits, rows, src.field)
+			var err error
+			commits, err = appendCommitEvents(commits, rows, src.field)
+			if err != nil {
+				warn(src.category, err)
+				ok = false
+			}
 		}
 		if !ok {
 			h.CommitsStatus = "unavailable"
@@ -142,6 +166,7 @@ func (s *Server) gateReviewHistoryFor(ctx context.Context, runID uuid.UUID, shar
 
 	children, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{DecomposedFrom: &runID, Limit: 1})
 	if err != nil {
+		warn("decomposed_children", err)
 		h.ChildrenStatus = "unavailable"
 		h.UnavailableSources = append(h.UnavailableSources, "decomposed_children")
 	} else {
@@ -150,18 +175,35 @@ func (s *Server) gateReviewHistoryFor(ctx context.Context, runID uuid.UUID, shar
 	return h
 }
 
-func reviewRounds(entries []*audit.Entry) []gateReviewRound {
+func reviewRounds(entries []*audit.Entry) ([]gateReviewRound, error) {
 	rounds := make([]gateReviewRound, 0, len(entries))
 	for _, e := range entries {
-		var started *planreview.ReviewStartedPayload
-		if err := json.Unmarshal(e.Payload, &started); err != nil || started == nil {
-			return nil
+		var started planreview.ReviewStartedPayload
+		if err := json.Unmarshal(e.Payload, &started); err != nil {
+			return nil, err
+		}
+		fields, err := reviewObject(e.Payload)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := commitField(fields, "head_sha"); err != nil {
+			return nil, err
 		}
 		head := gateReviewedHead{Status: planreview.ReviewedHeadUnknown, UnknownReason: "not_recorded"}
 		// The outer head_sha is a deduplication key and can differ from the WIP head.
 		if r := started.ReviewedHead; r != nil {
 			if r.Status != planreview.ReviewedHeadRecorded && r.Status != planreview.ReviewedHeadUnknown {
-				return nil
+				return nil, errors.New("invalid reviewed_head status")
+			}
+			nested, _ := fields["reviewed_head"].(map[string]any)
+			if r.SHA, err = commitField(nested, "sha"); err != nil {
+				return nil, err
+			}
+			if r.TreeSHA, err = commitField(nested, "tree_sha"); err != nil {
+				return nil, err
+			}
+			if r.BaseSHA, err = commitField(nested, "base_sha"); err != nil {
+				return nil, err
 			}
 			head = gateReviewedHead{
 				Status: r.Status, UnknownReason: r.UnknownReason, Kind: r.Kind, Origin: r.Origin,
@@ -178,26 +220,30 @@ func reviewRounds(entries []*audit.Entry) []gateReviewRound {
 		})
 	}
 	slices.SortFunc(rounds, func(a, b gateReviewRound) int { return cmp.Compare(a.Sequence, b.Sequence) })
-	return rounds
+	return rounds, nil
 }
 
 // Decode the whole source before attaching any verdicts. A damaged row
 // invalidates both the nested and the unmatched lists.
-func (h *gateReviewHistory) joinVerdicts(shared map[string][]*audit.Entry) bool {
-	entries, verdictsOK := shared["implement_reviewed"]
-	if !verdictsOK {
-		return false
-	}
+func (h *gateReviewHistory) joinVerdicts(entries []*audit.Entry) error {
 	verdicts := make([]gateReviewVerdict, 0, len(entries))
 	for _, e := range entries {
-		var p *planreview.ImplementReviewedPayload
-		if err := json.Unmarshal(e.Payload, &p); err != nil || p == nil {
-			return false
+		var p planreview.ImplementReviewedPayload
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			return err
+		}
+		fields, err := reviewObject(e.Payload)
+		if err != nil {
+			return err
+		}
+		sha, err := commitField(fields, "head_sha")
+		if err != nil {
+			return err
 		}
 		verdicts = append(verdicts, gateReviewVerdict{
 			Sequence: e.Sequence, StageID: e.StageID, ReviewRoundSequence: p.ReviewRoundSequence,
 			ReviewerKind: p.ReviewerKind, ReviewerModel: p.ReviewerModel, Persona: p.Persona,
-			Authority: string(p.Authority), Verdict: string(p.Verdict), Origin: p.Origin, HeadSHA: p.HeadSHA,
+			Authority: string(p.Authority), Verdict: string(p.Verdict), Origin: p.Origin, HeadSHA: sha,
 		})
 	}
 	bySequence := make(map[int64]*gateReviewRound, len(h.Rounds))
@@ -226,7 +272,7 @@ func (h *gateReviewHistory) joinVerdicts(shared map[string][]*audit.Entry) bool 
 		}
 		h.UnmatchedVerdicts = append(h.UnmatchedVerdicts, verdict)
 	}
-	return true
+	return nil
 }
 
 // One merge record may describe both the merge and a different observed tip.
@@ -237,23 +283,23 @@ type reviewCommitEvent struct {
 	kind string
 }
 
-func appendCommitEvents(events []reviewCommitEvent, rows []*audit.Entry, field string) ([]reviewCommitEvent, bool) {
+func appendCommitEvents(events []reviewCommitEvent, rows []*audit.Entry, field string) ([]reviewCommitEvent, error) {
 	for _, e := range rows {
-		var p map[string]any
-		if err := json.Unmarshal(e.Payload, &p); err != nil || p == nil {
-			return nil, false
+		p, err := reviewObject(e.Payload)
+		if err != nil {
+			return nil, err
 		}
-		sha, ok := commitField(p, field)
-		if !ok {
-			return nil, false
+		sha, err := commitField(p, field)
+		if err != nil {
+			return nil, err
 		}
 		record := gateCommitRecord{Category: e.Category, Sequence: e.Sequence}
 		kind := "other"
 		switch e.Category {
 		case CategoryBranchRebased, CategoryMergeQueueAdvanced:
-			merge, valid := commitField(p, "merge_commit_sha")
-			if !valid {
-				return nil, false
+			merge, err := commitField(p, "merge_commit_sha")
+			if err != nil {
+				return nil, err
 			}
 			if e.Category == CategoryBranchRebased && p["already_up_to_date"] == true {
 				continue
@@ -274,15 +320,30 @@ func appendCommitEvents(events []reviewCommitEvent, rows []*audit.Entry, field s
 			events = append(events, reviewCommitEvent{record, sha, kind})
 		}
 	}
-	return events, true
+	return events, nil
+}
+
+// A string field on a typed payload cannot distinguish null from a missing key.
+func reviewObject(payload []byte) (map[string]any, error) {
+	var fields map[string]any
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, errors.New("expected an audit object")
+	}
+	return fields, nil
 }
 
 // Absent and empty fields are commitless. An explicit null or other
 // non-string value is damaged evidence.
-func commitField(p map[string]any, field string) (string, bool) {
+func commitField(p map[string]any, field string) (string, error) {
 	v, exists := p[field]
 	sha, ok := v.(string)
-	return sha, !exists || ok
+	if exists && !ok {
+		return "", fmt.Errorf("%s must be a string", field)
+	}
+	return sha, nil
 }
 
 func groupReviewCommits(events []reviewCommitEvent, cutoff int64) []gateReviewCommit {
