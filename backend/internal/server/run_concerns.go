@@ -208,16 +208,23 @@ func (s *Server) handleListRunConcerns(w http.ResponseWriter, r *http.Request) {
 		IncludeChildren: includeChildren,
 		Items:           []runConcernListItem{},
 	}
-	resp.Items = appendRunConcernItems(resp.Items, rows, stateFilter, nil)
-
+	viewer, openOnly := s.newRunLineageViewer(r.Context()), stateFilter == runConcernsStateOpen
+	var children []*run.Run
 	if includeChildren {
-		children, cerr := s.listAllDecomposedChildren(r.Context(), parent.ID)
+		var cerr error
+		children, cerr = s.listAllDecomposedChildren(r.Context(), parent.ID)
 		if cerr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 				"list decomposition children failed", map[string]any{"error": cerr.Error()})
 			return
 		}
 		sortDecomposedChildren(children)
+		// Before the first text: the children's ids are checked without a lookup.
+		viewer.seed(children)
+	}
+	resp.Items = appendRunConcernItems(resp.Items, viewer.projectConcerns(parent.ID, rows, openOnly, true), stateFilter, nil)
+
+	if includeChildren {
 		summaries := make([]runConcernListChild, 0, len(children))
 		for _, child := range children {
 			childRows, lerr := s.cfg.ConcernRepo.ListByRun(r.Context(), child.ID)
@@ -233,7 +240,7 @@ func (s *Server) handleListRunConcerns(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			before := len(resp.Items)
-			resp.Items = appendRunConcernItems(resp.Items, childRows, stateFilter, child)
+			resp.Items = appendRunConcernItems(resp.Items, viewer.projectConcerns(parent.ID, childRows, openOnly, true), stateFilter, child)
 			summaries = append(summaries, runConcernListChild{
 				RunID:      child.ID.String(),
 				SliceIndex: copyIntPtr(child.SliceIndex),

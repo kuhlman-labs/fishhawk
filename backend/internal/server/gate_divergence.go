@@ -168,7 +168,7 @@ func (s *Server) noteGateDivergence(ctx context.Context, d gateDivergenceDecisio
 			ConcernCategory: category,
 			Severity:        d.Severity,
 			EscalationKeys:  gc.EscalationKeys,
-		}, acct, precedentDefaultLimit)
+		}, acct, precedentDefaultLimit, nil)
 		if qerr != nil {
 			warn("list decision index failed", qerr)
 			return

@@ -1317,12 +1317,18 @@ func (s *Server) handleGetRunGateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	viewer := s.newRunLineageViewer(r.Context())
 	resp := s.buildGateViewForRead(r.Context(), runID, stageKind, rows, runRow)
+	// The lookups go in the order in which a decision needs the texts: the
+	// review points, the precedents, the crew messages and, last, the consults,
+	// which the agent under review writes.
+	viewer.projectGateView(&resp)
 	resp.Captain = s.gateViewCaptainFor(r.Context(), runRow, &resp)
 	// After the concern read, so the concern-gate arm has its signals.
-	resp.Precedent = s.gatePrecedentFor(r.Context(), runRow, rows, true)
+	resp.Precedent = s.gatePrecedentFor(r.Context(), runRow, rows, true, viewer)
 	resp.Divergence = s.openDivergenceFor(r.Context(), runRow)
-	resp.CrewMessages = s.gateViewCrewMessagesFor(r.Context(), runID, &resp)
+	resp.CrewMessages = s.gateViewCrewMessagesFor(r.Context(), runID, &resp, viewer)
+	viewer.projectConsults(resp.Consults, runID)
 	// Merge readiness (#4086) HERE and not in buildGateView: the approval half
 	// costs forge reads, and the attention scan calls buildGateView per run.
 	resp.MergeReadiness = s.gateViewMergeReadinessFor(r.Context(), runRow, &resp)
@@ -1643,7 +1649,7 @@ func (s *Server) gateViewSpecialistJobsFor(ctx context.Context, ru *run.Run, res
 //     response, byte-for-byte);
 //   - the row list or any one message's chain document fails to read -> nil
 //     plus a crew_messages gap: the block is never built from a partial read.
-func (s *Server) gateViewCrewMessagesFor(ctx context.Context, runID uuid.UUID, resp *gateViewResponse) []gateViewCrewMessage {
+func (s *Server) gateViewCrewMessagesFor(ctx context.Context, runID uuid.UUID, resp *gateViewResponse, viewer *runLineageViewer) []gateViewCrewMessage {
 	if strings.HasPrefix(IdentityFrom(ctx).Subject, "mcp:run:") {
 		return nil
 	}
@@ -1661,7 +1667,13 @@ func (s *Server) gateViewCrewMessagesFor(ctx context.Context, runID uuid.UUID, r
 	if err != nil {
 		return gap(err)
 	}
-	var out []gateViewCrewMessage
+	// Every document is read before the first lookup, so that a block which is
+	// given up costs none.
+	type message struct {
+		row crewmessage.Row
+		doc *crewmessage.Message
+	}
+	var open []message
 	for _, row := range rows {
 		if !crewDeliveryTypes[row.MessageType] || row.State != crewmessage.StateOpen ||
 			row.ThreadRootSequence != row.SentSequence {
@@ -1671,6 +1683,18 @@ func (s *Server) gateViewCrewMessagesFor(ctx context.Context, runID uuid.UUID, r
 		if err != nil {
 			return gap(err)
 		}
+		open = append(open, message{row, msg})
+	}
+	var out []gateViewCrewMessage
+	for _, m := range open {
+		row, msg := m.row, m.doc
+		// Before the rendering, which shortens the text and leaves out the
+		// references past its limit.
+		text := crewMessageForPrompt(msg)
+		text.MessageText = viewer.projectRunIDs(text.MessageText, runID)
+		for i := range min(len(text.EvidenceRefs), prompt.MaxCrewMessageEvidenceRefs) {
+			text.EvidenceRefs[i] = viewer.projectRunIDs(text.EvidenceRefs[i], runID)
+		}
 		out = append(out, gateViewCrewMessage{
 			SentSequence:  row.SentSequence,
 			MessageType:   string(row.MessageType),
@@ -1679,7 +1703,7 @@ func (s *Server) gateViewCrewMessagesFor(ctx context.Context, runID uuid.UUID, r
 			Severity:      msg.Payload.Severity,
 			State:         string(row.State),
 			SentAt:        row.SentAt,
-			Rendered:      prompt.RenderCrewMessages([]prompt.CrewMessage{crewMessageForPrompt(msg)}),
+			Rendered:      prompt.RenderCrewMessages([]prompt.CrewMessage{text}),
 		})
 	}
 	return out
@@ -1813,7 +1837,9 @@ func (s *Server) buildGateView(ctx context.Context, runID uuid.UUID, stageKind s
 	return s.buildGateViewForRead(ctx, runID, stageKind, rows, nil)
 }
 
-// The attention scan supplies no run row and pays no advisory reads.
+// The attention scan supplies no run row and pays no advisory reads. The
+// run ids in the texts are still unfiltered and the consults' texts uncut, which
+// the caller does.
 func (s *Server) buildGateViewForRead(ctx context.Context, runID uuid.UUID, stageKind string, rows []*concern.Concern, rn *run.Run) gateViewResponse {
 	resp := gateViewResponse{
 		RunID:                   runID,
@@ -2023,7 +2049,7 @@ func (s *Server) gateViewConsultsForRun(ctx context.Context, runID uuid.UUID, st
 			SenderRole:     string(question.SenderRole),
 			RecipientRole:  string(question.RecipientRole),
 			State:          string(row.State),
-			Question:       gateViewExcerpt(question.Payload.Question),
+			Question:       question.Payload.Question,
 			CitedEntryRefs: []string{},
 			AskedAt:        rt.askedAt.UTC().Format(time.RFC3339),
 		}
@@ -2037,7 +2063,7 @@ func (s *Server) gateViewConsultsForRun(ctx context.Context, runID uuid.UUID, st
 					return gap("resolve crew consult answer failed", aerr)
 				}
 				c.Answered = true
-				c.AnswerSummary = gateViewExcerpt(answer.Payload.Summary)
+				c.AnswerSummary = answer.Payload.Summary
 				for _, ev := range answer.Evidence {
 					c.CitedEntryRefs = append(c.CitedEntryRefs, string(ev.Kind)+":"+ev.Ref)
 				}
