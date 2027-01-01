@@ -1,7 +1,7 @@
 import { Navigate, useParams } from 'react-router';
 import { api } from '@/api/client';
 import { isDeploymentArtifact, type DeploymentOutcome } from '@/api/deployment';
-import { isStandardV1Plan } from '@/api/plan';
+import { loadPlan, selectPlan, type PlanSelection } from '@/api/plan';
 import { isPullRequestArtifact } from '@/api/pull-request';
 import type { Artifact, Stage as StageRow } from '@/api/types';
 import { useAsync } from '@/api/use-async';
@@ -22,6 +22,7 @@ import { AgentLog } from '@/work/agent-log';
 import { GithubChecks } from '@/work/github-checks';
 import { History } from '@/work/history';
 import { evidencePath, workPath } from '@/work/paths';
+import { usePlanWarnings } from '@/work/plan-warnings';
 import { PlanDocument } from '@/work/plan-document';
 import { Rules } from '@/work/rules';
 import { failureSentence, stageName } from '@/work/steps';
@@ -34,7 +35,7 @@ export function Stage() {
   const { runId, stageId } = useParams<{ runId: string; stageId: string }>();
   if (!runId) return <Navigate to="/runs" replace />;
   if (!stageId) return <Navigate to={workPath(runId)} replace />;
-  return <LiveStage key={stageId} runId={runId} stageId={stageId} />;
+  return <LiveStage key={runId + ':' + stageId} runId={runId} stageId={stageId} />;
 }
 
 async function loadStage(runId: string, stageId: string) {
@@ -106,7 +107,7 @@ function LiveStage({ runId, stageId }: { runId: string; stageId: string }) {
           </p>
         </section>
       )}
-      {type === 'plan' && <Plan artifact={newest(artifacts, 'plan')} />}
+      {type === 'plan' && <Plan selection={selectPlan(artifacts, stageId, 'step')} runId={runId} />}
       {type === 'implement' && (
         <>
           <PullRequest artifact={newest(artifacts, 'pull_request')} />
@@ -171,17 +172,19 @@ function Unreadable({ what }: { what: string }) {
   );
 }
 
-function Plan({ artifact }: { artifact?: Artifact }) {
-  if (!artifact) return <p>The agent hasn&apos;t written a plan yet.</p>;
-  return <LoadedPlan key={artifact.id} artifact={artifact} />;
+function Plan({ selection, runId }: { selection: PlanSelection; runId: string }) {
+  if (selection.status === 'empty') return <p>The agent hasn&apos;t written a plan yet.</p>;
+  if (selection.status !== 'selected') return <Unreadable what="this plan" />;
+  return <LoadedPlan key={selection.artifact.id} artifact={selection.artifact} runId={runId} />;
 }
 
-function LoadedPlan({ artifact }: { artifact: Artifact }) {
-  const content = useContent(artifact);
+function LoadedPlan({ artifact, runId }: { artifact: Artifact; runId: string }) {
+  const content = useAsync(() => loadPlan(artifact), [artifact.id]);
+  const warnings = usePlanWarnings(runId, artifact.stage_id, artifact.id);
   if (content.status === 'loading') return <p role="status">Loading the plan…</p>;
   if (content.status === 'error') return <PartFailed what="The plan" error={content.error} />;
-  if (!isStandardV1Plan(content.data)) return <Unreadable what="this plan" />;
-  return <PlanDocument plan={content.data} />;
+  if (!content.data) return <Unreadable what="this plan" />;
+  return <PlanDocument plan={content.data.plan} warnings={warnings} />;
 }
 
 function PullRequest({ artifact }: { artifact?: Artifact }) {
