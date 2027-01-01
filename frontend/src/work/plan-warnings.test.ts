@@ -49,6 +49,13 @@ describe('latest recorded warnings', () => {
       ]);
     },
   );
+  it('uses the newest matching entry on the second page', async () => {
+    pages(
+      { items: [older], next_cursor: 'next' },
+      { items: [row(3, ['Newest']), row(2, ['Middle'])] },
+    );
+    expect(await read()).toEqual({ warnings: ['Newest'], incomplete: false });
+  });
   it('accepts no entries and clears the deadline', async () => {
     vi.useFakeTimers();
     pages({ items: [] });

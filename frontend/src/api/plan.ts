@@ -149,6 +149,10 @@ export function readPlan(content: unknown) {
     return items;
   }
   const line = (item: unknown) => (text(item) ? item : undefined);
+  function optionalLines(value: unknown, section: string) {
+    const strings = list(value, section, (item) => (typeof item === 'string' ? item : undefined));
+    return strings.filter(text);
+  }
   const summary = required(content.summary, 'summary');
   const scope = fields(content.scope, 'files');
   const files = list<ScopeFile>(
@@ -168,7 +172,7 @@ export function readPlan(content: unknown) {
       ? estimate
       : undefined;
   if (estimate !== undefined && lines === undefined) gaps.add('line estimate');
-  const risks = list(content.risks_and_assumptions, 'risks', line);
+  const risks = optionalLines(content.risks_and_assumptions, 'risks');
   const steps = list<ApproachStep>(
     content.approach,
     'steps',
@@ -183,7 +187,7 @@ export function readPlan(content: unknown) {
   const verification = fields(content.verification, 'verification');
   const tests = required(verification.test_strategy, 'tests');
   const rollback = required(verification.rollback_plan, 'rollback');
-  const exclusions = list(verification.out_of_scope, 'exclusions', line);
+  const exclusions = optionalLines(verification.out_of_scope, 'exclusions');
   const removals = list(content.scope_removals, 'scope removals', (item) => {
     if (record(item) && text(item.path) && text(item.reason))
       return { path: item.path, reason: item.reason };
@@ -272,12 +276,11 @@ export function readPlan(content: unknown) {
       ? undefined
       : fields(content.irreducible, 'reason the change cannot be split');
   if (phases && (children || atomic)) gaps.add('conflicting split declarations');
+  const basis = atomic?.atomicity_basis;
+  if (basis !== undefined && typeof basis !== 'string') gaps.add('atomicity basis');
   const irreducible = atomic && {
     rationale: required(atomic.rationale, 'reason the change cannot be split'),
-    basis:
-      atomic.atomicity_basis === undefined
-        ? undefined
-        : required(atomic.atomicity_basis, 'atomicity basis'),
+    basis: line(basis),
   };
   const decision = architecture(content.new_architectural_decision);
   const model = recommendation(content.model_recommendation);

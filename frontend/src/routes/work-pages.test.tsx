@@ -894,12 +894,14 @@ describe('planning step', () => {
     for (const text of [
       /Latest warnings.*another revision/,
       /issue stays open/,
-      /What remains: Index tags/,
+      'What remains, in the agent’s words',
+      '“Index tags.”',
+      /architectural decision proposed by the agent/,
       'Use a cache.',
       'Avoid scans.',
       /Related ADRs: ADR-101/,
       'Child runs (two)',
-      'Child budgets.',
+      'The agent writes, “Child budgets.”',
       'Write.',
       'Read.',
       /writer \(low complexity\)/,
@@ -953,7 +955,7 @@ describe('planning step', () => {
       ),
     });
     expect(await screen.findByText('Proposed issue phases (two)')).toBeVisible();
-    expect(screen.getByText('Separate changes.')).toBeVisible();
+    expect(screen.getByText('The agent writes, “Separate changes.”')).toBeVisible();
     expect(screen.getByText('Expand').nextElementSibling).toHaveTextContent('Contract');
     expect(screen.queryByText(/Child runs/)).toBeNull();
     readOnly();
@@ -973,6 +975,7 @@ describe('planning step', () => {
       [audit]: 500,
     });
     expect(await screen.findByText(/couldn't read all recorded warnings. Reload/)).toBeVisible();
+    expect(screen.getByText('The agent says the change can’t be split')).toBeVisible();
     expect(screen.getByText('Atomic edit.')).toBeVisible();
     expect(screen.getByText(/Approval omits the acceptance step/)).toBeVisible();
     readOnly();
@@ -992,6 +995,17 @@ describe('planning step', () => {
       readOnly();
     },
   );
+  it('reports a blank ID on the newest plan without falling back', async () => {
+    const latest = {
+      ...planArtifact({ summary: 'Missing ID.' }),
+      id: ' ',
+      created_at: '2026-12-24T10:00:01Z',
+    };
+    open(path, { [listing]: list(planArtifact(), latest) });
+    expect(await screen.findByText(/can't show this plan/)).toBeVisible();
+    expect(screen.queryByText(/hasn't written a plan|Index the titles|Missing ID/)).toBeNull();
+    readOnly();
+  });
   it('reserves the empty state for no plan', async () => {
     open(path, { [listing]: list() });
     expect(await screen.findByText(/hasn't written a plan/)).toBeVisible();
@@ -1031,6 +1045,7 @@ describe('planning step', () => {
     });
     expect(await screen.findByText('remaining_scope: stale')).toBeVisible();
     const gap = screen.getByText(/couldn't read the whole plan/);
+    expect(gap).not.toHaveTextContent(/Reload/);
     for (const label of [
       'files',
       'risks',
@@ -1045,7 +1060,7 @@ describe('planning step', () => {
     expect(section('Files').getByText('Unknown')).toBeVisible();
     expect(section('Risks and assumptions').getByText('Unknown')).toBeVisible();
     expect(section('Where it came from').getAllByText('Unknown')).toHaveLength(2);
-    expect(screen.queryByText(/What remains:|The plan names none/)).toBeNull();
+    expect(screen.queryByText(/What remains|The plan names none/)).toBeNull();
     readOnly();
   });
   it('clears old warnings on refresh and ignores late replies for a replaced plan', async () => {

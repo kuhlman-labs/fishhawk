@@ -244,18 +244,19 @@ Rules:
 ### Plan decisions
 
 - Show the agent’s summary and the consequences of the plan being answered above
-  the answers. For partial delivery, say the issue stays open on merge and show
-  what remains. Show any new architectural decision, its rationale and related
-  ADRs.
-- Distinguish child runs from proposed issue phases. Show the count, rationale
-  and ordered titles, or the agent’s reason the change cannot be split. Show
-  recommended implementation models with complexity and rationale, keeping
-  each child’s recommendation beside its title.
+  the answers. For partial delivery, warn that the issue stays open after merge
+  and quote what remains in the agent’s own words. Show any new architectural
+  decision the agent proposes, its rationale and related ADRs.
+- Distinguish child runs from proposed issue phases. Show the count, the agent’s
+  reason for the split and the ordered titles, or the agent’s reason the change
+  cannot be split. Show recommended implementation models with complexity and
+  rationale, keeping each child’s recommendation beside its title.
 - Give exclusions, removed paths with reasons and acceptance checks separate
   counts and one click each. Show each check’s ID, statement, blocking or
   advisory status, expected skip and basis, and any live validation requirement.
   Keep expected skips, live checks and an omitted acceptance step visible even
-  when the lists are closed.
+  when the lists are closed. Show no total for an incomplete list. Keep steps,
+  files, tests and rollback one click away.
 - Label the latest recorded warnings for the step as possibly belonging to
   another revision. Never use them to fill in the plan. Name gaps above the
   answers and wait for the warning read to finish or time out. Withhold answers

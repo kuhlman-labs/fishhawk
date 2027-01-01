@@ -18,7 +18,7 @@ function Model({ model }: { model: NonNullable<DisplayPlan['model']> }) {
 function Split({ split, label }: { split: NonNullable<DisplayPlan['children']>; label: string }) {
   return (
     <Fact label={label}>
-      {split.rationale}
+      {split.rationale && <p>The agent writes, “{split.rationale}”</p>}
       <ol className="list-decimal space-y-2 pl-6">
         {split.parts.map((part, i) => (
           <li key={i}>
@@ -76,20 +76,24 @@ export function PlanEvidence({
     <div className="space-y-4 [overflow-wrap:anywhere] empty:hidden">
       {gaps.size > 0 && (
         <Notice tone="warning">
-          Fishhawk couldn&apos;t read the whole plan. Check {listWords([...gaps])}. Reload the page
-          to try again.
+          Fishhawk couldn&apos;t read the whole plan. Check {listWords([...gaps])}.
         </Notice>
       )}
-      {(plan.partial || decision || children || phases || irreducible || plan.model) && (
-        <dl>
-          {plan.partial && (
-            <Fact label="Partial delivery">
-              The issue stays open on merge.
-              {plan.remaining && <p>What remains: {plan.remaining}</p>}
-            </Fact>
+      {plan.partial && (
+        <Notice tone="warning">
+          <p>Partial delivery. The issue stays open after merge.</p>
+          {plan.remaining && (
+            <>
+              <p>What remains, in the agent’s words</p>
+              <blockquote className="whitespace-pre-wrap">“{plan.remaining}”</blockquote>
+            </>
           )}
+        </Notice>
+      )}
+      {(decision || children || phases || irreducible || plan.model) && (
+        <dl>
           {decision && (
-            <Fact label="New architectural decision">
+            <Fact label="New architectural decision proposed by the agent">
               <p>{decision.decision}</p>
               <p>{decision.rationale}</p>
               {decision.adrs.length > 0 && <p>Related ADRs: {decision.adrs.join(', ')}</p>}
@@ -108,7 +112,7 @@ export function PlanEvidence({
             />
           )}
           {irreducible && (
-            <Fact label="Why the change can’t be split">
+            <Fact label="The agent says the change can’t be split">
               <p>{irreducible.rationale}</p>
               {irreducible.basis}
             </Fact>

@@ -710,7 +710,7 @@ it.each(['approve', 'reject'])('decides the displayed revision on %s', async (de
     detail ? ['/v0/artifacts/selected'] : [],
   );
   beforeAnswers('The selected revision.');
-  beforeAnswers(/What remains: Ship the reader/);
+  beforeAnswers('“Ship the reader.”');
   beforeAnswers('Other revision warning.');
   expect(screen.queryByText(/Queue synopsis|The old revision|Unsupported revision/)).toBeNull();
   if (decision === 'reject') type('Condition or change', 'Revise this.');
@@ -756,15 +756,21 @@ describe('Evidence precedes answers', () => {
       ],
     });
     await decisionReady();
+    const warning = screen.getByText(/issue stays open after merge/).closest('[role="alert"]');
+    expect(warning, 'Check frontend/STYLE_GUIDE.md and frontend/README.md').toHaveTextContent(
+      '“<em>Still needed</em>”',
+    );
     for (const text of [
       'Add the queue endpoint.',
-      /issue stays open on merge/,
-      /What remains: <em>Still needed<\/em>/,
+      /issue stays open after merge/,
+      'What remains, in the agent’s words',
+      '“<em>Still needed</em>”',
+      /architectural decision proposed by the agent/,
       'Move the boundary.',
       'Keep one writer.',
       /Related ADRs: ADR-055, ADR-068/,
       'Child runs (two)',
-      'Fits in child budgets.',
+      'The agent writes, “Fits in child budgets.”',
       'Build the index.',
       'Use the index.',
       /fast-model \(medium complexity\). Few branches/,
@@ -799,8 +805,9 @@ describe('Evidence precedes answers', () => {
     });
     await decisionReady();
     for (const text of [
+      /architectural decision proposed by the agent/,
       'Proposed issue phases (two)',
-      'Ship in order.',
+      'The agent writes, “Ship in order.”',
       'Expand',
       'Contract',
       'Move the boundary.',
@@ -843,7 +850,7 @@ describe('Evidence precedes answers', () => {
     });
     await decisionReady();
     for (const text of [
-      'Why the change can’t be split',
+      'The agent says the change can’t be split',
       'Must build together.',
       'One compiler unit.',
       /expects acceptance checks to be skipped/,
@@ -886,6 +893,29 @@ describe('Evidence precedes answers', () => {
     press('Approve with this condition');
     await onQueue();
     expect(sent().comment).toBe('Only my condition.');
+  });
+  it.each([
+    [
+      'expected skip',
+      { skip_expected: true, expectation_basis: 'Fixture.' },
+      /expects acceptance checks to be skipped/,
+      /Some checks need live validation/,
+    ],
+    [
+      'live validation',
+      { requires_live_validation: true },
+      /Some checks need live validation/,
+      /expects acceptance checks to be skipped/,
+    ],
+  ] as const)('shows only the notice for %s', async (_, flags, shown, absent) => {
+    const verification = {
+      ...planContent().verification,
+      acceptance_criteria: [{ ...check, ...flags }],
+    };
+    open(itemOf('plan_gate'), { artifacts: [planArtifact(planContent({ verification }))] });
+    await decisionReady();
+    beforeAnswers(shown);
+    expect(screen.queryByText(absent)).toBeNull();
   });
   it('explains an explicitly omitted acceptance step', async () => {
     open(itemOf('plan_gate'), {
@@ -984,6 +1014,10 @@ describe('Unreadable plan', () => {
       'issue phases',
       { split_proposal: { rationale: 'Many files.', phases: [{ title: 'First' }, null] } },
     ],
+    [
+      'issue phases',
+      { split_proposal: { rationale: ' ', phases: [{ title: 'First' }, { title: 'Second' }] } },
+    ],
     ['reason the change cannot be split', { irreducible: null }],
     ['scope removals', { scope_removals: [{}] }],
     [
@@ -1005,7 +1039,7 @@ describe('Unreadable plan', () => {
     expect(await screen.findByText('partial: stale warning')).toBeVisible();
     expect(screen.getByText(/couldn't read the whole plan/)).toHaveTextContent('Check ' + gap);
     expect(
-      screen.queryByText(/The old revision|What remains: stale|None. The plan names/),
+      screen.queryByText(/The old revision|What remains|The agent writes, “”|None. The plan names/),
     ).toBeNull();
     if (gap === 'files') expect(screen.getByText('File count unknown')).toBeVisible();
     if (gap === 'child runs' || gap === 'issue phases')

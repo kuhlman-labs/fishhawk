@@ -7,16 +7,53 @@ import type { AttentionList } from '@/api/types';
 import { list, serve } from '@/test-api';
 import { PlanDecision } from './plan';
 
-type Node = { $ref?: string; items?: Node; properties?: Record<string, Node> };
+type Node = {
+  $ref?: string;
+  items?: Node;
+  properties?: Record<string, Node>;
+  [key: string]: unknown;
+};
 const schema = JSON.parse(
   readFileSync(resolve(__dirname, '../../../docs/spec/plan-standard-v1.schema.json'), 'utf8'),
 ) as Node & { $defs: Record<string, Node> };
+
+// Definitions are visited at their references. The remaining keywords carry data, not schemas.
+const nonBranches = new Set([
+  '$defs',
+  '$schema',
+  '$id',
+  'title',
+  'description',
+  'type',
+  'required',
+  'enum',
+  'const',
+  'minLength',
+  'maxLength',
+  'minItems',
+  'minimum',
+  'format',
+  'pattern',
+  'default',
+  'x-coerce-principal',
+  'x-coerce-defaults',
+  'x-intended-required',
+]);
 
 // Follow references at every use site. A shared definition can have a different
 // display contract under a phase, a child run and the parent plan.
 function paths(root: typeof schema) {
   const found = new Set<string>();
   function walk(node: Node, prefix: string) {
+    for (const [key, value] of Object.entries(node)) {
+      if (nonBranches.has(key) || ['$ref', 'items', 'properties'].includes(key)) continue;
+      if (key === 'additionalProperties' && typeof value === 'boolean') continue;
+      if (['allOf', 'anyOf', 'oneOf'].includes(key)) {
+        for (const branch of value as Node[]) walk(branch, prefix);
+      } else if (['if', 'then', 'else'].includes(key)) {
+        walk(value as Node, prefix);
+      } else throw new Error('Unsupported schema keyword: ' + key);
+    }
     if (node.$ref) {
       if (!node.$ref.startsWith('#/$defs/')) throw new Error('Unexpected reference at ' + prefix);
       walk(root.$defs[node.$ref.slice('#/$defs/'.length)], prefix);
@@ -85,7 +122,7 @@ const phases = {
   'split_proposal.phases[].title': 'Contract schema.',
 };
 const atomic = {
-  irreducible: 'Why the change can’t be split',
+  irreducible: 'The agent says the change can’t be split',
   'irreducible.rationale': 'Compiles together.',
   'irreducible.atomicity_basis': 'Shared receiver type.',
   'verification.acceptance_surface': 'Approval omits the acceptance step.',
@@ -226,6 +263,18 @@ afterEach(() => {
 
 describe('every plan field is accounted for', () => {
   it('matches the canonical schema exactly', () => account(schema));
+  it.each(['allOf', 'anyOf', 'oneOf', 'if', 'then', 'else'])(
+    'rejects a field declared only inside %s',
+    (keyword) => {
+      const branch = { properties: { branch_only: {} } };
+      const value = keyword.endsWith('Of') ? [branch] : branch;
+      expect(() => account({ ...schema, [keyword]: value })).toThrow('branch_only');
+    },
+  );
+  it.each(['not', 'additionalProperties'])('rejects an unsupported sub-schema in %s', (key) => {
+    const copy = { ...schema, [key]: { properties: { hidden: {} } } };
+    expect(() => account(copy)).toThrow('Unsupported schema keyword: ' + key);
+  });
   it('names a reference outside the local definitions', () => {
     const copy = structuredClone(schema);
     copy.properties!.scope = { $ref: 'other.json' };

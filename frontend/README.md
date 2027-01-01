@@ -210,10 +210,11 @@ Neither inbox kind offers controls on that route. The queue holds no forms.
 - **Read consequences from that artifact.** Show partial delivery and remaining
   work, architectural decisions, splits or reasons against splitting, model
   recommendations and known gaps in checking before the answers. Exclusions,
-  removed paths and acceptance checks each have a counted disclosure. An
-  unreadable deciding field blocks answers. The latest recorded step warnings
-  may concern another revision. Wait for them or the read deadline and report
-  gaps in warnings or model advice without blocking a readable plan.
+  removed paths and acceptance checks each have a disclosure with a count
+  only when the list is complete. Ignore blank risks, exclusions and optional
+  atomicity basis text. An unreadable deciding field blocks answers. The latest
+  recorded step warnings may concern another revision. Wait for them or the read
+  deadline and report gaps in warnings or model advice without blocking a readable plan.
   `src/decisions/plan-fields.test.tsx` accounts for each schema field on this
   screen, including deliberate omissions.
 - **Report what the server did.** An approval that leaves the plan waiting says

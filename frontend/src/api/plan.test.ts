@@ -133,6 +133,31 @@ describe('Unreadable plan', () => {
       }),
     ).toMatchObject({ canAnswer: true, lines: 0, risks: [] });
   });
+  it('treats a blank atomicity basis as absent', () => {
+    const read = readPlan({ ...plan, irreducible: { rationale: 'Atomic.', atomicity_basis: '' } })!;
+    expect(read.irreducible?.basis).toBeUndefined();
+    expect(read.gaps.size).toBe(0);
+    expect(read.canAnswer).toBe(true);
+  });
+  it('displays the atomicity basis it checked', () => {
+    const basis = vi.fn().mockReturnValueOnce('One build.').mockReturnValue('Second read.');
+    const irreducible = {
+      rationale: 'Atomic.',
+      get atomicity_basis() {
+        return basis();
+      },
+    };
+    expect(readPlan({ ...plan, irreducible })?.irreducible?.basis).toBe('One build.');
+  });
+  it.each([
+    ['risks', { risks_and_assumptions: [' ', 'Slow.'] }, 'Slow.'],
+    ['exclusions', { verification: { ...verification, out_of_scope: ['Later.', '\t'] } }, 'Later.'],
+  ] as const)('omits blank %s without a gap', (field, over, kept) => {
+    const read = readPlan({ ...plan, ...over })!;
+    expect(read[field]).toEqual([kept]);
+    expect(read.gaps.size).toBe(0);
+    expect(read.canAnswer).toBe(true);
+  });
   it('keeps good files, risks and steps without trusting broken provenance', () => {
     const read = readPlan({
       ...plan,
@@ -184,6 +209,7 @@ describe('Incomplete declarations', () => {
       { split_proposal: split, decomposition: { rationale: 'time', sub_plans: split.phases } },
     ],
     ['reason the change cannot be split', { irreducible: null }],
+    ['reason the change cannot be split', { irreducible: { rationale: ' ' } }],
     ['atomicity basis', { irreducible: { rationale: 'atomic', atomicity_basis: 4 } }],
     ['scope removals', { scope_removals: [{ path: 'a', reason: '' }] }],
     ['scope removals', { scope_removals: [{ path: '', reason: 'b' }] }],
