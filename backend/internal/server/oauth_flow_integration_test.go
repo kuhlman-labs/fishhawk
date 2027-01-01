@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthstore"
@@ -58,14 +59,14 @@ func TestOAuthFlow_EndToEnd_AuthorizeConsentTokenRefresh(t *testing.T) {
 	repo.mu.Lock()
 	repo.users[uid.String()] = &auth.User{ID: uid.String(), Provider: "github", GitHubLogin: "octocat"}
 	repo.mu.Unlock()
-	// Untenanted identity (empty AccountID -> NULL account_id, no accounts FK).
-	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString()}
+	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString(), AccountID: flowAccount(t, pool)}
 
 	_, gh := stubGitHubOAuthServer(t)
 	srv := New(Config{
 		OAuthASIssuer:    testIssuer,
 		OAuthStore:       store,
 		OAuthCIMDFetcher: newCIMDFetcher(newCIMD()),
+		AccountRoles:     fakeAccountRoles{role: account.RoleAdmin},
 		AuthRepo:         repo,
 		GitHubOAuth:      gh,
 	})
@@ -156,8 +157,8 @@ func TestOAuthFlow_CodeIsSingleUse(t *testing.T) {
 	repo.mu.Lock()
 	repo.users[uid.String()] = &auth.User{ID: uid.String(), Provider: "github", GitHubLogin: "octocat"}
 	repo.mu.Unlock()
-	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString()}
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString(), AccountID: flowAccount(t, pool)}
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 
 	code := redirectQuery(t, postConsent(srv, consentForm(nil), &id)).Get("code")
 	first := decodeToken(t, postToken(srv, codeExchangeForm(code), nil))
@@ -211,8 +212,8 @@ func TestOAuthFlow_LoopbackEphemeralPortEndToEnd(t *testing.T) {
 	repo.mu.Lock()
 	repo.users[uid.String()] = &auth.User{ID: uid.String(), Provider: "github", GitHubLogin: "octocat"}
 	repo.mu.Unlock()
-	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString()}
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo})
+	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString(), AccountID: flowAccount(t, pool)}
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(newCIMD()), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 
 	// Consent approve from the ephemeral port -> 302 to THAT port.
 	consentRR := postConsent(srv, consentForm(loopbackOverrides(nil)), &id)
@@ -289,10 +290,10 @@ func TestOAuthFlow_LimiterLivePreservesHappyPathThenThrottlesCIMD(t *testing.T) 
 	repo.mu.Lock()
 	repo.users[uid.String()] = &auth.User{ID: uid.String(), Provider: "github", GitHubLogin: "octocat"}
 	repo.mu.Unlock()
-	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString()}
+	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString(), AccountID: flowAccount(t, pool)}
 
 	rt := newCIMD()
-	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(rt), AuthRepo: repo})
+	srv := New(Config{OAuthASIssuer: testIssuer, OAuthStore: store, OAuthCIMDFetcher: newCIMDFetcher(rt), AuthRepo: repo, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}})
 
 	// Happy path (store-resolved client, never throttled): consent -> token.
 	code := redirectQuery(t, postConsent(srv, consentForm(nil), &id)).Get("code")
@@ -368,13 +369,14 @@ func TestOAuthFlow_ScopeOmittedClientOnboardsEndToEnd(t *testing.T) {
 	repo.mu.Lock()
 	repo.users[uid.String()] = &auth.User{ID: uid.String(), Provider: "github", GitHubLogin: "octocat"}
 	repo.mu.Unlock()
-	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString()}
+	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString(), AccountID: flowAccount(t, pool)}
 
 	_, gh := stubGitHubOAuthServer(t)
 	srv := New(Config{
 		OAuthASIssuer:    testIssuer,
 		OAuthStore:       store,
 		OAuthCIMDFetcher: newCIMDFetcher(newCIMD()),
+		AccountRoles:     fakeAccountRoles{role: account.RoleAdmin},
 		AuthRepo:         repo,
 		GitHubOAuth:      gh,
 	})
@@ -461,12 +463,13 @@ func oauthFlowScopeServer(t *testing.T, registeredScope string) (*Server, oauths
 	repo.mu.Lock()
 	repo.users[uid.String()] = &auth.User{ID: uid.String(), Provider: "github", GitHubLogin: "octocat"}
 	repo.mu.Unlock()
-	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString()}
+	id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString(), AccountID: flowAccount(t, pool)}
 	_, gh := stubGitHubOAuthServer(t)
 	srv := New(Config{
 		OAuthASIssuer:    testIssuer,
 		OAuthStore:       store,
 		OAuthCIMDFetcher: newCIMDFetcher(newCIMD()),
+		AccountRoles:     fakeAccountRoles{role: account.RoleAdmin},
 		AuthRepo:         repo,
 		GitHubOAuth:      gh,
 	})
@@ -589,12 +592,13 @@ func TestOAuthFlow_CIMDSelfPinnedWriteDeployNeverReachesAToken(t *testing.T) {
 		repo.mu.Lock()
 		repo.users[uid.String()] = &auth.User{ID: uid.String(), Provider: "github", GitHubLogin: "octocat"}
 		repo.mu.Unlock()
-		id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString()}
+		id := Identity{Subject: "github:octocat", UserID: uid.String(), SessionID: uuid.NewString(), AccountID: flowAccount(t, pool)}
 		_, gh := stubGitHubOAuthServer(t)
 		srv := New(Config{
 			OAuthASIssuer:    testIssuer,
 			OAuthStore:       store,
 			OAuthCIMDFetcher: newCIMDFetcher(rt),
+			AccountRoles:     fakeAccountRoles{role: account.RoleAdmin},
 			AuthRepo:         repo,
 			GitHubOAuth:      gh,
 		})
@@ -703,6 +707,7 @@ func TestOAuthFlow_GitLabEndToEnd_SubjectAndProvider(t *testing.T) {
 		OAuthASIssuer:    testIssuer,
 		OAuthStore:       store,
 		OAuthCIMDFetcher: newCIMDFetcher(newCIMD()),
+		AccountRoles:     fakeAccountRoles{role: account.RoleAdmin},
 		AuthRepo:         repo,
 		GitLabOAuth:      testGitLabOAuth(), // the SOLE configured browser leg
 	})
@@ -720,7 +725,7 @@ func TestOAuthFlow_GitLabEndToEnd_SubjectAndProvider(t *testing.T) {
 	// Resolve the session identity through the REAL middleware.
 	sessions := stubSessionAuth{
 		user: glUser,
-		sess: &auth.Session{ID: uuid.NewString(), UserID: uid.String()},
+		sess: &auth.Session{ID: uuid.NewString(), UserID: uid.String(), AccountID: flowAccount(t, pool)},
 	}
 	var id Identity
 	capture := srv.bearerAuth(nil, nil, sessions)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -749,4 +754,14 @@ func TestOAuthFlow_GitLabEndToEnd_SubjectAndProvider(t *testing.T) {
 	if at.Subject != "gitlab:alice" || at.Provider != "gitlab" {
 		t.Errorf("access token subject/provider = %q/%q, want gitlab:alice/gitlab", at.Subject, at.Provider)
 	}
+}
+
+// flowAccount inserts the workspace that the consenting session belongs to.
+func flowAccount(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	id := uuid.NewString()
+	if _, err := pool.Exec(context.Background(), `INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, id, "flow-"+id); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	return id
 }

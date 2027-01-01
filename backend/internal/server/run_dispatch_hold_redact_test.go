@@ -375,6 +375,7 @@ func TestRunDispatchHoldRedaction_VerbSetOwnHoldFull(t *testing.T) {
 // countingRoles counts role resolutions (one per repoFilterFor call that
 // reaches the role lookup).
 type countingRoles struct {
+	AccountRoles
 	mu    sync.Mutex
 	calls int
 	role  string

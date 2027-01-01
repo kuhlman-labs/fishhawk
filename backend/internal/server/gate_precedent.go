@@ -250,7 +250,7 @@ type precedentSurfacedDegraded struct {
 // The run's OWN account scopes the read (the captain block's partition rule):
 // precedent for a run's gate comes from that run's tenant, and an untenanted
 // run reads only untenanted rows (ListFilter.AccountScoped).
-func (s *Server) gatePrecedentFor(ctx context.Context, ru *run.Run, concerns []*concern.Concern, concernsKnown bool) *gatePrecedentBlock {
+func (s *Server) gatePrecedentFor(ctx context.Context, ru *run.Run, concerns []*concern.Concern, concernsKnown bool, viewer *runLineageViewer) *gatePrecedentBlock {
 	if ru == nil || s.cfg.PrecedentIndex == nil || s.cfg.RunRepo == nil {
 		return nil
 	}
@@ -317,7 +317,8 @@ func (s *Server) gatePrecedentFor(ctx context.Context, ru *run.Run, concerns []*
 	if pctx.Repo == "" {
 		pctx.Repo = ru.Repo
 	}
-	res, err := s.runPrecedentQuery(ctx, pctx, acct, gatePrecedentMaxItems)
+	project := func(text string) string { return viewer.projectRunIDs(text, ru.ID) }
+	res, err := s.runPrecedentQuery(ctx, pctx, acct, gatePrecedentMaxItems, project)
 	if err != nil {
 		warn("list decision index failed", err)
 		return nil
@@ -350,7 +351,20 @@ func (s *Server) gatePrecedentFor(ctx context.Context, ru *run.Run, concerns []*
 		},
 	}
 	s.recordPrecedentSurfaced(ctx, ru.ID, gate.GateStageID, block)
+	block.projectText(project)
 	return block
+}
+
+// projectText puts the block's other free text through project, in place. A merge
+// verdict's outcome is free text, and the summary repeats one.
+func (b *gatePrecedentBlock) projectText(project func(string) string) {
+	for i := range b.Items {
+		it := &b.Items[i]
+		for _, t := range []*string{&it.Outcome, &it.ConcernCategory, &it.Severity, &it.MatchedKeys.ConcernCategory, &it.MatchedKeys.Severity} {
+			*t = project(*t)
+		}
+	}
+	b.Summary.ModalOutcome = project(b.Summary.ModalOutcome)
 }
 
 // recordPrecedentSurfaced appends ONE precedent_surfaced entry for block unless

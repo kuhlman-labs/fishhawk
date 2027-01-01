@@ -247,7 +247,7 @@ func TestUpkeepInflightPG_ApprovedAdvisoryReachesAffectedRunOnce(t *testing.T) {
 		t.Fatalf("review delivery = %d messages, want 1", len(delivery.Messages))
 	}
 	requireOnlyInsideEnvelope(t, prompt.RenderCrewMessages(delivery.Messages), "GO-2024-2687")
-	if gv := f.s.gateViewCrewMessagesFor(ctx, a, &gateViewResponse{}); len(gv) != 1 || gv[0].SenderRole != "security" {
+	if gv := f.s.gateViewCrewMessagesFor(ctx, a, &gateViewResponse{}, nil); len(gv) != 1 || gv[0].SenderRole != "security" {
 		t.Fatalf("gate view crew block = %+v, want the one security finding", gv)
 	}
 	open, err := concern.NewPostgresRepository(f.pool).ListOpenByRun(ctx, a)

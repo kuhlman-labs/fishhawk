@@ -1964,14 +1964,62 @@ owner revoke the old ID with `DELETE /v0/tokens/{token_id}` and run
 provider. Keep the new ID and provider file path. Replacing a local entry
 does not revoke it on the server. See [inventory and rollback](../../apitoken/README.md#inventory-and-rotation).
 
+### Who may create a credential (`credential_role.go`)
+
+A credential carries scopes but no role, so the role is read when the
+credential is created. `TestCredentialCreators` lists every function that
+creates a stored credential with its rule, and fails on a new one without a
+rule. It works on names and sees a method passed as a value only from a
+configured store (`s.cfg.X.Issue`).
+
+- **Browser session** (`requireCredentialRole`): the `admin` role in the
+  session's workspace, read at the request (`Store.MemberRole`). It applies to
+  `POST /v0/tokens`, the OAuth consent page and approval, and a first-officer
+  seat while no captain sits (`requireSeatRole`; if the captain record can't be
+  read, a session without the role gets 503, because it may be the captain's).
+  `403 insufficient_role` names the operator's
+  commands for a server without an admin. `403 account_unresolved` without a
+  workspace, `503 service_unavailable` on a failed read.
+- **Token endpoint** (`consentStillAdmin`): code exchange and refresh need the
+  consenting user's entry to be an active admin entry that hasn't changed
+  since the consent (`Store.AdminSince`), the same freshness rule as for
+  sessions. Any change, including binding the entry to a forge account, means
+  that the user connects the client again. The answer is applied in the
+  store's `verify` callback, so a refusal consumes nothing and a replayed
+  credential still ends its lineage. A failed read is `503
+  temporarily_unavailable`, unless the store itself finds the credential
+  invalid, expired or already used (`consentOutage`).
+- **Device login** (`requireLoginRole`), in both modes and in addition to the
+  permission on the operator repository: the token has no workspace, so every
+  entry of this person must be an active admin entry
+  (`Store.LoginMayCreateToken`). Without any entry, only the repository
+  permission counts. A failed read is 503. `403 insufficient_role` names the
+  operator's command but not the entry or the reason. The details:
+  - A bound entry belongs to its host and number, also after a rename or
+    retirement. An unbound entry belongs to its login, in any letter case; one
+    that isn't spelled exactly like the login admits nobody, as at sign-in. It
+    refuses, unless the same workspace has an entry bound to this person.
+  - An unbound entry that took over the login of a retired bound one refuses,
+    because a login name can change hands and a number can't. The browser
+    gives such an entry member access only. Binding the entry, or
+    `fishhawkd token issue`, is the way out.
+  - An entry bound on another host with the same number or login refuses,
+    until the same workspace has an active admin entry bound to this person on
+    the current host. So a move of the forge doesn't void earlier revocations.
+  - Without a verified number, any bound entry of that provider refuses.
+- **Bearer tokens** are bounded by their own scopes, below.
+
+Tests: `credential_role_test.go` and `account/credentials_test.go`, both on
+real Postgres.
+
 ### `POST /v0/tokens` mint ceiling
 
 `handleCreateToken` (#4503) mints for the caller's OWN subject and refuses, in
 order and each before anything is issued (no token row, no `api_token_issued`
 audit row): `401 auth_required` (anonymous) → `403
 first_officer_cannot_mint_tokens` (seat) → `403 run_bound_cannot_mint_tokens`
-(any `mcp:run:` subject) → `403 scope_escalation_refused` (a requested scope
-outside the ceiling; `details.excess_scopes` names every excess scope,
+(any `mcp:run:` subject) → the role check above, for a browser session → `403
+scope_escalation_refused` (a requested scope outside the ceiling; `details.excess_scopes` names every excess scope,
 de-duplicated, request order; `details.ceiling` names the ceiling applied).
 
 - **Ceiling.** A bearer (`Identity.TokenID` set: `fhk_`, `fho_`, a clamped
@@ -1995,8 +2043,7 @@ de-duplicated, request order; `details.ceiling` names the ceiling applied).
   bearer's row or a cookie session's resolved account) mints through
   `apitoken.Repository.IssueForAccount`, so the row's `account_id` is the
   caller's account and the minted bearer resolves to that account's view;
-  an untenanted caller (operator token, accountless session) mints through
-  `Issue`, an untenanted row. A repository failure on the tenanted path is
+  an untenanted operator token mints through `Issue`, an untenanted row. A repository failure on the tenanted path is
   `500 internal_error` with no row. Both device login modes and
   `fishhawkd token issue` stay untenanted by design. The posture and a
   read-only inventory query for pre-existing untenanted rows are in

@@ -82,6 +82,14 @@ jobs:
               - '.github/workflows/**'
             ts:
               - 'frontend/**'
+              # The files in frontend/outside-inputs.txt, which its checks read.
+              # test-ci-workflows.py compares the two lists.
+              - '.editorconfig'
+              - '.gitignore'
+              - 'backend/internal/audit/categories.go'
+              - 'backend/internal/captainrequest/testdata/render/*.txt.golden'
+              - 'docs/spec/plan-standard-v1.schema.json'
+              - 'testdata/wire/*.json'
               - '.github/workflows/ci.yml'
             openapi:
               - 'docs/api/**'
