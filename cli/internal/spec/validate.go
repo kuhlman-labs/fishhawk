@@ -3,11 +3,14 @@ package spec
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 )
 
 // validateAgentVersions is the CLI's semantic sweep beyond JSON Schema — the
@@ -54,6 +57,8 @@ import (
 //     `_teardown` / `_ready` provisioner suffix, a `provision` block's argv,
 //     budgets, keys, 4 KiB size cap and single egress target host, and one
 //     target across every acceptance stage of a workflow.
+//   - replay on acceptance stages only, with a representable count and a
+//     positive total duration that fits time.Duration.
 //
 // It operates on the yaml.v3-decoded map[string]any / []any tree (never
 // structs — this package carries no typed decode; the stage-reference
@@ -118,6 +123,7 @@ func validateAgentVersions(raw any) error {
 			checkStagePermissions(st, base, wfName, &errs)
 			checkStageConcurrencyGroups(st, base, &errs)
 			checkStageTarget(st, base, wfName, &errs)
+			checkStageReplay(st, base, &errs)
 		}
 		checkAcceptanceTargetsAgree(stages, wfName, &errs)
 	}
@@ -127,6 +133,54 @@ func validateAgentVersions(raw any) error {
 		return &ValidationError{Errors: errs}
 	}
 	return nil
+}
+
+// checkStageReplay mirrors the backend's pre-decode count check and
+// per-stage semantic checks on the resolved, schema-validated document.
+func checkStageReplay(stage map[string]any, base string, errs *[]ValidationErrorEntry) {
+	replay, ok := stage["replay"].(map[string]any)
+	if !ok {
+		return
+	}
+	ptr := base + "/replay"
+	if count, ok := replay["max_scenarios"]; ok {
+		// Match the backend's JSON round trip, including 1.0 and exact uint64s.
+		b, err := json.Marshal(count)
+		if _, parseErr := strconv.Atoi(string(b)); err != nil || parseErr != nil {
+			*errs = append(*errs, ValidationErrorEntry{
+				Path:    ptr + "/max_scenarios",
+				Message: "replay.max_scenarios must be an integer from 0 through 9223372036854775807",
+			})
+			return
+		}
+	}
+	if stage["type"] != "acceptance" {
+		*errs = append(*errs, ValidationErrorEntry{Path: ptr, Message: replayStageMessage})
+		return
+	}
+	if cap, ok := replay["time_cap"].(string); ok && !validReplayTimeCap(cap) {
+		*errs = append(*errs, ValidationErrorEntry{Path: ptr + "/time_cap", Message: replayTimeMessage})
+	}
+}
+
+const replayStageMessage = "replay is valid only on an acceptance stage"
+const replayTimeMessage = "replay.time_cap must total 1 through 9223372036854775807 nanoseconds"
+
+// The schema already requires unsigned number/unit pairs. Check each
+// addition because parsing the whole string can wrap to a positive total.
+func validReplayTimeCap(value string) bool {
+	var total time.Duration
+	for value != "" {
+		unit := strings.TrimLeft(value, "0123456789")
+		rest := strings.TrimLeftFunc(unit, unicode.IsLetter)
+		part, err := time.ParseDuration(value[:len(value)-len(rest)])
+		if err != nil || part > math.MaxInt64-total {
+			return false
+		}
+		total += part
+		value = rest
+	}
+	return total > 0
 }
 
 // checkExecutorAgentVersion validates a stage's executor.agent_version range.

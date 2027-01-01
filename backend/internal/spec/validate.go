@@ -4,9 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"path"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/agentpaths"
 )
@@ -80,6 +83,8 @@ import (
 //     an agent reviewer; and every declared entry is selected by some stage.
 //     Rule order and the selection contract: review_conventions.go. v2-only in
 //     practice — no v0/v1 schema declares either key.
+//   - replay on acceptance stages only, with a positive total duration
+//     that fits time.Duration. ParseBytes checks the count before decode.
 //   - post-deploy acceptance binding (E35.1 / #1598, ADR-053): an input
 //     consuming the `deployment` artifact is valid only on an acceptance
 //     stage; its from_stage must name a deploy stage; that deploy stage's
@@ -680,6 +685,15 @@ func validateWorkflow(s *Spec, name string, wf *Workflow, major int) error {
 			return err
 		}
 
+		if stage.Replay != nil {
+			if stage.Type != StageTypeAcceptance {
+				return &ValidationError{Path: stagePath(i, "/replay"), Message: replayStageMessage}
+			}
+			if cap := stage.Replay.TimeCap; cap != nil && !validReplayTimeCap(*cap) {
+				return &ValidationError{Path: stagePath(i, "/replay/time_cap"), Message: replayTimeMessage}
+			}
+		}
+
 		// Approver role refs must resolve. Version-agnostic in code but
 		// unreachable for major >= 2: a v2 gate can never carry Approvers
 		// (the v2removed sweep rejects the raw `approvers` key upstream), so
@@ -699,6 +713,26 @@ func validateWorkflow(s *Spec, name string, wf *Workflow, major int) error {
 		}
 	}
 	return validateAcceptanceTargetsAgree(name, wf.Stages, stagePath)
+}
+
+const replayStageMessage = "replay is valid only on an acceptance stage"
+const replayTimeMessage = "replay.time_cap must total 1 through 9223372036854775807 nanoseconds"
+
+// The schema already requires unsigned number/unit pairs. Check each
+// addition because parsing the whole string can wrap to a positive total.
+func validReplayTimeCap(value string) bool {
+	var total time.Duration
+	for value != "" {
+		unit := strings.TrimLeft(value, "0123456789")
+		rest := strings.TrimLeftFunc(unit, unicode.IsLetter)
+		part, err := time.ParseDuration(value[:len(value)-len(rest)])
+		if err != nil || part > math.MaxInt64-total {
+			return false
+		}
+		total += part
+		value = rest
+	}
+	return total > 0
 }
 
 // The acceptance target rules (ADR-086 decision 4 / #3796). Byte-identical

@@ -77,6 +77,7 @@ Chains resolve transitively (`c` extends `b` extends `a`), and a deriving workfl
 | `executor` | key-wise, **except** the branch rule below |
 | `gate_container` | key-wise, **except** the source rule: a deriving stage naming a source **replaces** the base stage's source — see [Gate container](#gate-container-gate_container) |
 | `target` | taken **WHOLE** from the deriving stage — never blended — see [Acceptance target](#acceptance-target-target) |
+| `replay` | merges by member on matching stage IDs under `extends` — see [Acceptance replay](#acceptance-replay-replay) |
 
 **Arrays replace, they never concatenate.** This is a governance rule, not a convenience: a `reviewers.agents` or `approvals` list that accumulated entries by inheritance would give a stage an approver or a reviewer **its author did not write**. Declaring one agent reviewer where the base declared two resolves to exactly one — the deriving one.
 
@@ -474,6 +475,7 @@ stages:
     concurrency: {...}        # optional; dispatch concurrency group or group set (host-dispatched agent stages)
     gate_container: {...}     # optional; the image this stage's gates run in (overrides the workflow's)
     target: {...}             # optional; acceptance only: the registered provisioner or spec-declared provision argv that brings the target up
+    replay: {...}             # optional advisory regression corpus settings for acceptance stages only
 ```
 
 Stage `id` is unique within the workflow and is what `inputs[].from_stage` and `needs` reference. `type` is the closed five-token enum below. `executor` names who runs the stage and is required on the **resolved** document — a stage may omit it and inherit one from a `defaults` block or an `extends` base.
@@ -547,6 +549,7 @@ General reading: an `acceptance` stage emits a **verdict** with evidence. It add
 - **Constraints:** the pre-flight deploy kinds are not valid here.
 - **`egress`:** the egress allowance below. On an acceptance stage it is **enforced** today by the runner's default-deny proxy; the same block is declarable on any other agent stage as a declaration only (see [Permissions](#permissions-network--write--shell)).
 - **`target`:** acceptance-only — declares how the acceptance target is brought up: exactly one of an operator-registered provisioner name (or `none` for an externally managed target) and a spec-declared `provision` argv (see [Acceptance target](#acceptance-target-target)).
+- **`replay`** sets the stage's advisory scenario count and total prompt time budget (see [Acceptance replay](#acceptance-replay-replay)).
 
 #### `egress.target_hosts`
 
@@ -569,6 +572,62 @@ The `egress` block (ADR-050; generalized E53.5 / #2228) declares the **target-in
 - On an **acceptance** stage these entries are the **single customer-controlled slot** of the acceptance agent's default-deny egress allow-list, and they are **enforced** today: the runner adds the model API endpoint and the Fishhawk backend itself (neither declarable here), the acceptance invocation is forced through the runner-embedded egress proxy, destinations outside the composed allow-list are refused `403`, hostname resolutions are DNS-pinned against rebinding, and a public hostname resolving into loopback or private space is refused outright.
 - On **any other** agent stage (v2 loosened the acceptance-only binding) an `egress` block — equivalently the `permissions.network` spelling below — is **declaration-only**: surfaced and audited but **not enforced until E51 (#2133)**. Below major 2 the block stays acceptance-stage-only.
 - The first acceptance-stage `target_hosts` entry is also rendered into the acceptance prompt's target-instance section in full URL form — a schemeless `host:port` gains an `http://` prefix. That prefix applies to the **prompt seam only**; the allow-list itself keeps the verbatim `host:port` grammar. A spec with no `egress` block renders an explicit not-declared line.
+
+#### Acceptance replay (`replay`)
+
+```yaml
+- id: taste
+  type: acceptance
+  executor: {agent: claude-code}
+  replay:
+    max_scenarios: 2
+    time_cap: 1m30s
+```
+
+Each acceptance stage can request how many prior regression scenarios to
+sample and how much time to spend on them in total. The time budget is an
+instruction in the prompt. It does not change the stage timeout or guarantee
+that the agent will finish replay within the budget.
+
+| Field | Ownership and effect | Accepted declaration | Deprecated runner fallback | Default |
+|---|---|---|---|---|
+| `replay.max_scenarios` | **Repository demand** (ADR-161 D1), **advisory** (D6) | Integer from 0 through 9223372036854775807 on shipped 64-bit targets. A served 0 disables replay and leaves the ordinary criteria in place. | `FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS` (nonnegative integer, including 0) | 25 scenarios |
+| `replay.time_cap` | **Repository demand** (ADR-161 D1), **advisory** (D6) | Unsigned duration segments matching `^([0-9]+(ns\|us\|ms\|s\|m\|h))+$`, totaling 1 through 9223372036854775807 ns | `FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS` (1 through 9223372036 whole seconds) | 600 seconds |
+
+A declared `0s` is refused because a replay time budget must be positive.
+Use `max_scenarios: 0` to disable replay. Host seconds of `0` select the
+default because the legacy variable treats nonpositive seconds as unset.
+The runner also ignores malformed, padded and out-of-range host values.
+An invalid known declaration received by the runner fails the stage.
+
+**Inheritance.** Only an acceptance stage may declare `replay`. There is no
+root, workflow or `defaults` setting. Under `extends`, stages with the same
+`id` merge `replay` by member. Either member can be overridden, and neither
+can be unset with `null`. A block still empty after inheritance is refused
+at the stage's `/replay` path. With the example above as the base,
+`replay: {}` keeps both 2 and `1m30s`, while `replay: {max_scenarios: 0}`
+keeps `1m30s`.
+Different acceptance stages can declare different caps even though their
+`target` declarations must agree.
+
+**Serving and sources.** Both prompt routes return only the matched stage's
+resolved declarations in `acceptance_replay`, preserving the duration spelling.
+The runner appends the corpus after fetching the prompt, so the preview
+alone cannot show the final section or which sources the runner used.
+Each field resolves independently, even with replay disabled or no readable
+corpus. The runner reports a served declaration as `spec` at level `stage`
+(including inherited values), otherwise a usable host value as `host_fallback`,
+otherwise `default`.
+
+A source of `host_fallback` or `default` can also mean the server could not
+serve a declaration. For an unreadable snapshot, missing workflow, failed
+stage-list read or unmatched stage, the server warns with the run ID, stage
+ID and reason and omits `acceptance_replay` from an otherwise successful
+response. It never borrows a sibling's settings. **Even a declared count of
+0 can go unserved.** Replay then uses the host value or default and can run.
+Older runners can ignore these advisory fields without a capability check.
+Their missing source reports appear as `unreported`. Source reports describe
+resolution only and do not establish that a scenario ran.
 
 #### Acceptance target (`target`)
 
@@ -1373,7 +1432,7 @@ budget:
 A cap on one stage execution, distinct from the workflow-level [`budgets`](#periodic-budgets-budgets) which govern aggregate USD spend across runs.
 
 - **`limit_usd`** is the **primary** cost lever and is **not required**. A budget declaring only `max_tokens`, only `limit_usd`, only `max_runtime`, any combination, or nothing at all is valid: ADR-067 ratified unifying the units, not mandating a cost model. It is **enforced per stage at spec major 2 and above** (#2328): on each raw trace upload the backend sums this stage's recorded cost (`cost_recorded` ledger entries, deduped by bundle content hash) and compares it against the ceiling. A breach with `enforcement: blocking` **halts (cancels) the run** and records a `stage_budget_exceeded` audit entry; with `enforcement: advisory` it records the same entry and the run proceeds. A stage with no `limit_usd` (or a `limit_usd` of 0, which the schema forbids) is never enforced, and v0/v1 documents cannot declare `limit_usd` at all, so legacy specs never enforce a stage ceiling.
-- **`max_runtime`** is the same duration form as every other v2 duration — the identical pattern (`^([0-9]+(ns|us|ms|s|m|h))+$`) as `policy.max_stage_runtime`, `executor.timeout` and `executor.verify.timeout`, parsed by the same code path. The pattern is a strict subset of what Go's duration parser accepts (which also takes fractional and signed forms), matching the convention of those three fields rather than the parser's full grammar. Sub-minute caps such as `90s` are expressible. **Declared but not enforced** (#2328): under the cache-aware four-bucket token sum (#1349) the shipped preset numbers are off by roughly two orders of magnitude, so the runtime cap is calibration-pending, not enforcement-pending.
+- **`max_runtime`** is the same duration form as every other v2 duration — the identical pattern (`^([0-9]+(ns|us|ms|s|m|h))+$`) as `policy.max_stage_runtime`, `executor.timeout`, `executor.verify.timeout` and `replay.time_cap`. Replay additionally requires a positive total that fits in a Go duration. The pattern is a strict subset of what Go's duration parser accepts (which also takes fractional and signed forms), so authors use whole numbers for each segment. Sub-minute caps such as `30s` are expressible. **Declared but not enforced** (#2328): under the cache-aware four-bucket token sum (#1349) the shipped preset numbers are off by roughly two orders of magnitude, so the runtime cap is calibration-pending, not enforcement-pending.
 - **`max_tokens`** is an optional secondary lever. **Declared but not enforced** (#2328), for the same calibration reason as `max_runtime`; `limit_usd` is the enforced ceiling.
 - **`enforcement`** — `advisory` (the default) records a `stage_budget_exceeded` audit entry on an overrun and lets the run proceed; `blocking` additionally cancels the run. Enforcement is evaluated only for the `limit_usd` ceiling on a spec major ≥ 2, and only on the raw trace-upload variant (the redacted variant of the same bundle is not re-evaluated). This repo's own workflows declare `enforcement: advisory` on every agent stage.
 
@@ -1996,7 +2055,7 @@ chain evidence and #5944 remain separate work.
 | `executor.agent_version` | space-separated comparator range | agent branch only; malformed ranges rejected by the validator |
 | `executor.reasoning_effort` | `low` \| `medium` \| `high` \| `xhigh` \| `max` | agent branch only; claude-code and antigravity `--effort`, codex `-c model_reasoning_effort=` |
 | `executor.agent_self_retry` | `true` \| `false` (default `false`) | agent branch only |
-| `executor.timeout`, `executor.verify.timeout`, `policy.max_stage_runtime`, `budget.max_runtime` | `^([0-9]+(ns\|us\|ms\|s\|m\|h))+$` | one duration grammar throughout v2 |
+| `executor.timeout`, `executor.verify.timeout`, `policy.max_stage_runtime`, `budget.max_runtime`, `replay.time_cap` | `^([0-9]+(ns\|us\|ms\|s\|m\|h))+$` | one duration grammar throughout v2 |
 | `executor.verify.max_iterations` | integer `>= 0` (default `0`) | `0` = single-shot gate |
 | `executor.verify.scoped_prepass` | `auto` \| `always` \| `never` | advisory; absent = the deprecated `FISHHAWK_GATE_SCOPED_PREPASS` host fallback, else `auto` |
 | `executor.delegate.target` | `github_actions` \| `webhook` | `workflow_ref` (+ optional `git_ref`), or `url` (+ optional `secret_env`, `secret_header` \| `secret_field`) |
@@ -2059,6 +2118,7 @@ The schema enforces structure. Layers above it enforce what JSON Schema cannot e
 - A `deploy` stage uses `executor.delegate`; no other stage type may.
 - The `deployment` artifact and the three pre-flight constraint kinds are deploy-only; the `acceptance` artifact and the `egress` block are acceptance-only.
 - A stage's `target` is acceptance-only, declares exactly one of `provisioner` and `provision`, its `provisioner` may not end in `_teardown` or `_ready`, and every acceptance stage of a workflow declares the same `target`, `stage_environment` and the whole `provision` block included. A `target.provision` block has a non-empty `argv` of non-empty strings, an optional non-empty `teardown_argv` of the same shape, budgets of 1–86400 seconds and at most 4096 bytes of argv in total, and its stage resolves exactly one egress target host. A `target.stage_environment: true` stage does not name `none`, resolves exactly one egress target host `localhost:<port>` or `127.0.0.1:<port>`, and declares no `{group: preview-target, scope: host}` entry (see [Acceptance target](#acceptance-target-target)).
+- A stage's `replay` is acceptance-only. The count must fit an integer and the positive total time must fit a Go duration (see [Acceptance replay](#acceptance-replay-replay)).
 - A post-hoc diff constraint requires the `pull_request` artifact; `diff_coverage` and `agent_instruction_paths` additionally require stage type `implement`, and each `agent_instruction_paths.writable` entry must be a canonical, `..`-free agent-instruction path (see [`agent_instruction_paths`](#agent_instruction_paths)).
 - A `deployment` **input** is valid only on an `acceptance` stage, its `from_stage` must name a `deploy` stage whose `allowed_environments` does not include `production`, and the consuming stage must declare an egress allowance (see [Post-deploy acceptance](#post-deploy-acceptance-acceptance-after-deploy)).
 - `mode: auto` requires that class's own `when`; `min_severity` is `fixup`-only; an extension class may not be `auto`; a non-delegable backlog-grooming class (`ordering`, `dedup`, `scoping`, `milestone`) may not be `auto`.
@@ -2072,7 +2132,7 @@ The schema enforces structure. Layers above it enforce what JSON Schema cannot e
 - After schema validation the backend and CLI reject an unrepresentable or out-of-range `forge_checks.wait` at `/forge_checks/wait` before the semantic sweeps. Declaration eligibility does not gate admission.
 - `verdict_transfer` carries **no** rule here, deliberately: an empty, incomplete or malformed declaration still validates, and the merge-candidate classifier refuses transfer for it instead (see [Verdict transfer](#verdict-transfer-verdict_transfer)), so a bad declaration never blocks a repository's unrelated runs.
 
-`fishhawk validate` (the CLI) validates in two tiers. It reports schema errors, the removed-form messages, the reuse-resolution rejections, the `forge_checks.wait` bounds, the workflow/stage semantic sweeps (agent_version, reviewers.authority, applies_to, schedule, escalations, review_conventions, reviewer_personas, the acceptance `target` rules), and — since E52.13 / #2323 — **stage-reference resolution**: duplicate stage ids, the `needs:` shorthand, and `inputs[].from_stage` referent/ordering, reported at the identical paths the backend uses. What remains backend-only is the stage-BINDING class: the ADR-038 type/executor/constraint bindings, the plan `schema: standard_v1` rule, the produces-artifact bindings (deployment / acceptance / grooming_report / upkeep_report / comms_report and the E52.7 post-hoc-constraint↔pull_request rule), the `agent_instruction_paths` implement-only and `writable`-entry rules (E80.12 / #3942), the post-deploy acceptance `deployment`-input bindings (E35.1 / #1598), and the `max_autonomy` no-op check that needs the autonomy resolver the CLI deliberately does not carry — these surface server-side at run creation.
+`fishhawk validate` (the CLI) validates in two tiers. It reports schema errors, the removed-form messages, the reuse-resolution rejections, the `forge_checks.wait` bounds, the workflow/stage semantic sweeps (agent_version, reviewers.authority, applies_to, schedule, escalations, review_conventions, reviewer_personas, the acceptance `target` and `replay` rules), and — since E52.13 / #2323 — **stage-reference resolution**: duplicate stage ids, the `needs:` shorthand, and `inputs[].from_stage` referent/ordering, reported at the identical paths the backend uses. What remains backend-only is the stage-BINDING class: the ADR-038 type/executor/constraint bindings, the plan `schema: standard_v1` rule, the produces-artifact bindings (deployment / acceptance / grooming_report / upkeep_report / comms_report and the E52.7 post-hoc-constraint↔pull_request rule), the `agent_instruction_paths` implement-only and `writable`-entry rules (E80.12 / #3942), the post-deploy acceptance `deployment`-input bindings (E35.1 / #1598), and the `max_autonomy` no-op check that needs the autonomy resolver the CLI deliberately does not carry — these surface server-side at run creation.
 
 ## Version routing
 

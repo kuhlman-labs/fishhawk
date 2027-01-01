@@ -275,6 +275,9 @@ func ParseBytes(data []byte) (*Spec, error) {
 	if !validForgeWait(raw) {
 		return nil, &SchemaError{Path: "/forge_checks/wait", Message: forgeWaitMessage}
 	}
+	if err := checkReplayCounts(raw); err != nil {
+		return nil, err
+	}
 
 	// Normalize workflow-v2's reshaped surfaces (E52.6 / #2218) into the
 	// v0/v1 representation the typed struct and every consumer expect: a
@@ -337,6 +340,32 @@ func ParseBytes(data []byte) (*Spec, error) {
 		return nil, err
 	}
 	return &spec, nil
+}
+
+// checkReplayCounts bounds schema-valid integers before strict int decode.
+// Use the same JSON spelling as the round trip above. This normalizes 1.0
+// to 1 without rounding large YAML integers through float64.
+func checkReplayCounts(raw any) error {
+	root, _ := raw.(map[string]any)
+	workflows, _ := root["workflows"].(map[string]any)
+	for _, name := range sortedKeys(workflows) {
+		wf, _ := workflows[name].(map[string]any)
+		stages, _ := wf["stages"].([]any)
+		for i, item := range stages {
+			stage, _ := item.(map[string]any)
+			replay, _ := stage["replay"].(map[string]any)
+			if count, ok := replay["max_scenarios"]; ok {
+				b, err := json.Marshal(count)
+				if _, parseErr := strconv.Atoi(string(b)); err != nil || parseErr != nil {
+					return &SchemaError{
+						Path:    fmt.Sprintf("/workflows/%s/stages/%d/replay/max_scenarios", name, i),
+						Message: "replay.max_scenarios must be an integer from 0 through 9223372036854775807",
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // schemaErrorFrom collapses a jsonschema.ValidationError tree to the

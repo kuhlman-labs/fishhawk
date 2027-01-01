@@ -1,14 +1,17 @@
 package spec
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -875,5 +878,111 @@ workflows:
 	wantOverride := map[string]any{"provisioner": "none"}
 	if got := acceptanceTarget("overrides"); !reflect.DeepEqual(got, wantOverride) {
 		t.Errorf("overrides acceptance target = %#v, want exactly %#v (no provision key blended in)", got, wantOverride)
+	}
+}
+
+// Capture the source directory at init, including under -trimpath.
+var replaySpecDir, replaySpecDirErr = os.Getwd()
+
+type replayLeaves struct {
+	MaxScenarios *int    `json:"max_scenarios" yaml:"max_scenarios"`
+	TimeCap      *string `json:"time_cap" yaml:"time_cap"`
+}
+
+type replayCase struct {
+	Name, YAML, Expect, Path, Message, Member, Keyword string
+	Resolved                                           map[string][]*replayLeaves
+}
+
+func replayCases(t *testing.T) []replayCase {
+	t.Helper()
+	if replaySpecDirErr != nil {
+		t.Fatal(replaySpecDirErr)
+	}
+	data, err := os.ReadFile(filepath.Join(replaySpecDir, "../../../testdata/wire/acceptance_replay_validation.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct{ Cases []replayCase }
+	if err := json.Unmarshal(data, &corpus); err != nil || len(corpus.Cases) == 0 {
+		t.Fatalf("invalid replay cases: %v", err)
+	}
+	return corpus.Cases
+}
+
+// Isolate each schema keyword from typed decoding and semantic checks.
+// Each of these complete workflows varies only the replay declaration.
+func TestReplaySchema(t *testing.T) {
+	for _, tc := range replayCases(t) {
+		if tc.Keyword == "" && tc.Name != "zero" {
+			continue
+		}
+		t.Run(tc.Name, func(t *testing.T) {
+			var raw any
+			if err := yaml.Unmarshal([]byte(tc.YAML), &raw); err != nil {
+				t.Fatal(err)
+			}
+			err := compiledSchemas[2].Validate(raw)
+			if tc.Expect == "ACCEPT" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var leaf *jsonschema.ValidationError
+			if !errors.As(err, &leaf) {
+				t.Fatalf("schema = %v, want %s at %s", err, tc.Keyword, tc.Path)
+			}
+			for len(leaf.Causes) == 1 {
+				leaf = leaf.Causes[0]
+			}
+			if "/"+joinPointer(leaf.InstanceLocation) != tc.Path || joinPointer(leaf.ErrorKind.KeywordPath()) != tc.Keyword {
+				t.Fatalf("got %v, want %s at %s", err, tc.Keyword, tc.Path)
+			}
+		})
+	}
+}
+
+func TestValidateBytes_AcceptanceReplay(t *testing.T) {
+	for _, tc := range replayCases(t) {
+		t.Run(tc.Name, func(t *testing.T) {
+			doc := []byte(tc.YAML)
+			err := ValidateBytes(doc)
+			if tc.Expect == "REJECT" {
+				if err == nil {
+					t.Fatalf("ValidateBytes accepted, want rejection at %s", tc.Path)
+				}
+				entries := validationEntries(t, err)
+				if len(entries) != 1 || entries[0].Path != tc.Path ||
+					(tc.Message != "" && entries[0].Message != tc.Message) || !strings.Contains(entries[0].Message, tc.Member) {
+					t.Fatalf("got %+v, want %s message %q member %q", entries, tc.Path, tc.Message, tc.Member)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := ResolveReuse(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var resolved struct {
+				Workflows map[string]struct {
+					Stages []struct{ Replay *replayLeaves }
+				}
+			}
+			if err := yaml.Unmarshal(out, &resolved); err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string][]*replayLeaves)
+			for name, wf := range resolved.Workflows {
+				for _, stage := range wf.Stages {
+					got[name] = append(got[name], stage.Replay)
+				}
+			}
+			if !reflect.DeepEqual(got, tc.Resolved) {
+				t.Fatalf("unexpected replay values after ResolveReuse:\n%s", out)
+			}
+		})
 	}
 }

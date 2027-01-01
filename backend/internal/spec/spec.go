@@ -988,6 +988,15 @@ type Stage struct {
 	// acceptance stage (Validate). REQUIRED for the schema-permitted key to
 	// survive ParseBytes' DisallowUnknownFields decode.
 	Target *StageTarget `json:"target,omitempty" yaml:"target,omitempty"`
+	// Replay holds this acceptance stage's resolved advisory declarations.
+	Replay *StageReplay `json:"replay,omitempty" yaml:"replay,omitempty"`
+}
+
+// StageReplay preserves explicit zero and the author's duration spelling.
+// Nil members leave resolution to the runner.
+type StageReplay struct {
+	MaxScenarios *int    `json:"max_scenarios,omitempty" yaml:"max_scenarios,omitempty"`
+	TimeCap      *string `json:"time_cap,omitempty" yaml:"time_cap,omitempty"`
 }
 
 // StageTarget is an acceptance stage's target declaration (ADR-086 decision
