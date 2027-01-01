@@ -265,18 +265,48 @@ repository is an immutable attach fact).
 `TestPostgresRepository_RetireIsNotStarvedByOverlappingActs` proves the
 bound for both verbs.
 
-The grant verbs (#5714, #5715) commit their acts under it. This item has no
-production caller. `MemoryRepository.WithLiveSeat` gives the same exclusion
-with a nil `pgx.Tx`.
+The grant verbs and the advisory answer below commit under this gate.
+`MemoryRepository.WithLiveSeat` gives the same exclusion with a nil `pgx.Tx`.
 
-## `WithLiveSeatClearance`: the watch clearance lock (E5717.1, #6036)
+### Advisory answers under the live seat (#6188)
 
-`WithLiveSeatClearance(account, seatID, repository, fn)` is `WithLiveSeat`
-under one advisory lock per (account, repository). The watch clearance
-(`backend/internal/server/watch_clearance_commit.go`) re-reads peer holds,
-decides and commits a dispatch hold or its release inside it. Two clearances
-in one repository therefore cannot interleave and both commit reciprocal
-holds. The trigger lands in phase 2 (#6037); until then nothing calls it.
+After ordinary stage and page work, `plan_submitted` and
+`scope_amendment_pending` use a read-only probe for a live seat in the
+run's exact repository and account. The captain subject and assignment
+sequence must still match. The probe never retires a seat. The server
+reconfirms the seat id, generation, binding and captain before recording.
+An expired probe gets one bounded confirmation to report `unknown/check_timeout`.
+An unconfirmed or lost seat produces neither answer nor notice. Neither
+watch status overlap nor these checks require `verification_jobs`.
+
+`WithLiveSeat` protects the hold read and `watch_clearance_answered` append
+on one transaction. The shared gate and seat row precede subject and ancestor
+locks in UUID order. All run locks share two seconds from entry to
+`WithLiveSeat`, ending at least 100 ms before the row deadline. From callback
+entry through commit, `ClearanceFnBudget` (5 s) or the row deadline applies,
+whichever comes first. No repository session lock is taken. Retirement can
+wait for this transaction but does not wait for delivery.
+
+The watch seat and authorized operators can read this INTERNAL row on the run.
+Run-bound readers cannot. The answer records exact-account ids and counts,
+never paths. Two runs with no account share a partition. An account-bound
+run counts a code peer without an account anonymously. The captain notice
+uses the subject's partition. If the answer write fails, the notice cites
+only the run and warns of a possible repeat. See `server/docs/crew.md` for
+triage and `TestWatchClearanceVisibilityPG` for the read boundaries.
+
+The check is advisory. The captain or a watch granted `hold_dispatch` can
+set a hold explicitly with `fishhawk_hold_dispatch`. A recommendation can
+arrive after the next stage starts. A hold then stops only later stages.
+ADR-151 D4’s automatic `until_merged` hold for confirmed overlap with the
+`hold_dispatch` grant follows in #6632.
+
+## `WithLiveSeatClearance`: dormant hold and release path (#6036)
+
+`WithLiveSeatClearance(account, seatID, repository, fn)` wraps `WithLiveSeat`
+in one advisory lock per (account, repository). The dormant act path in
+`server/watch_clearance_commit.go` re-reads peer holds and serializes changes
+to prevent two concurrent reciprocal holds. Neither advisory trigger uses it.
 
 - **ADR-108 shape.** The lock is a `pglock.WithSessionLock` session lock on
   the pool's ONE `pglock.BudgetFor(pool)` budget, taken in
@@ -336,10 +366,3 @@ callers on a production-sized pool: each commits or is refused within the
 stated bound, connections stay within the pglock budget, and an unrelated
 query completes), `_PglockHoldersShareTheBudget` (pglock holders beside
 clearance callers), and `TestMemoryWithLiveSeatClearance_Serializes`.
-
-**The clearance row.** The clearance records `watch_clearance_answered`
-(INTERNAL). The row carries exact-account run ids and per-run path counts
-only: no path strings, and untenanted peers as a count. It is withheld from
-run-bound readers, but unlike the scope-overlap set it stays readable on the
-seat's own run audit read (ADR-151 D4). The server's
-`TestWatchClearanceAnswered_SeatReadableNoPathsNoUntenanted` pins this.
