@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,6 +40,8 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/stagepin"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 )
 
@@ -7534,5 +7537,311 @@ func TestShipPlan_TerminalStageHashLookupError_500(t *testing.T) {
 	}
 	if len(ar.all) != 0 || len(au.appended) != 0 {
 		t.Errorf("expected zero side effects; artifacts=%d audits=%d", len(ar.all), len(au.appended))
+	}
+}
+
+func (f *watchClearanceRouteFixture) clearanceUpload(t *testing.T, stage *run.Stage, body []byte) func() *httptest.ResponseRecorder {
+	t.Helper()
+	priv, _ := f.signing.issue(t, f.subject.ID)
+	sig := hex.EncodeToString(ed25519.Sign(priv, signing.ComputeMessage(body)))
+	path := fmt.Sprintf("/v0/runs/%s/plan?stage_id=%s", f.subject.ID, stage.ID)
+	return func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+f.token)
+		req.Header.Set("X-Fishhawk-Signature", sig)
+		w := httptest.NewRecorder()
+		f.s.Handler().ServeHTTP(w, req)
+		return w
+	}
+}
+
+func (f *watchClearanceRouteFixture) clearanceResponse(t *testing.T, w *httptest.ResponseRecorder, stageID uuid.UUID) planResponse {
+	t.Helper()
+	var response planResponse
+	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &response) != nil ||
+		response.Idempotent || response.StageID != stageID || response.SchemaVersion != "standard_v1" ||
+		strings.Contains(w.Body.String(), "clearance") {
+		t.Fatalf("stored plan response %d %s", w.Code, w.Body)
+	}
+	stored, err := f.art.Get(t.Context(), response.ID)
+	if err != nil || stored.StageID != stageID || response.ContentHash != sha256Hex(stored.Content) {
+		t.Fatalf("response %+v does not name stored plan: %v", response, err)
+	}
+	return response
+}
+
+// The notification runs after settlement and before clearance. Return a
+// different plan on a later lookup, and change the stage object the notifier
+// received, to distinguish the original event from either later view.
+type clearanceReplacedPlan struct {
+	pageClassRecorder
+	replace func(*run.Stage)
+}
+
+func (n *clearanceReplacedPlan) NotifyPlanReady(_ context.Context, _ uuid.UUID, stage *run.Stage, _ *plan.Plan) error {
+	n.replace(stage)
+	return nil
+}
+
+func TestWatchClearanceRoutes_Plan(t *testing.T) {
+	t.Run("replacement after storage", func(t *testing.T) {
+		f := newWatchClearanceRoute(t, "", false)
+		stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
+		stage.RequiresApproval = true
+		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("p/submitted.go"))
+		f.s.issueNotifier = &clearanceReplacedPlan{replace: func(settled *run.Stage) {
+			seedBudgetPlanArtifact(t, f.art, settled.ID, overlapPlan("p/later.go"))
+			settled.Type = run.StageTypeImplement
+		}}
+		post := f.clearanceUpload(t, stage, scopePlanBody(t, mkScope("p/submitted.go").Files))
+		f.clearanceResponse(t, post(), stage.ID)
+		a := f.answer(t, stage.ID, "", "hold_recommended", "no_grant")
+		if stage.Type != run.StageTypeImplement || !slices.Equal(a.LiveTargets, []uuid.UUID{peer.ID}) {
+			t.Fatalf("replacement did not distinguish the stored event: stage %s, targets %v", stage.Type, a.LiveTargets)
+		}
+	})
+	for _, name := range []string{"no seat", "no grant", "grant", "count only", "answer failed", "notice failed", "lost after sweep"} {
+		t.Run(name, func(t *testing.T) {
+			account := ""
+			if name == "count only" {
+				account = uuid.NewString()
+			}
+			f := newWatchClearanceRoute(t, account, name == "grant")
+			f.subject.WorkflowID, f.subject.WorkflowSpec = "feature_change", specGatingReviewersWithConstraints
+			f.reviewer.verdict = &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove}
+			ready := &planReadyRecorder{}
+			f.s.issueNotifier = ready
+			first := f.rr.seedStage(f.subject.ID, 0, run.StageStateSucceeded)
+			seedBudgetPlanArtifact(t, f.art, first.ID, overlapPlan("other.go"))
+			stage := f.rr.seedStage(f.subject.ID, 1, run.StageStateRunning)
+			stage.RequiresApproval = true
+			peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("p/shared.go"))
+			// A bare string becomes an object at Create. Reading the signed
+			// bytes instead, or selecting the earlier stage, loses the match.
+			body, err := json.Marshal(planfixture.Valid(func(p map[string]any) {
+				p["scope"] = map[string]any{"files": []string{"p/shared.go"}}
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "no seat":
+				f.s.cfg.WatchSeatRepo = watchseat.NewMemoryRepository()
+			case "answer failed":
+				f.au.appendErrCategory = CategoryWatchClearanceAnswered
+			case "notice failed":
+				f.sender.fail = true
+			case "lost after sweep":
+				f.clearanceListings(func(context.Context, string) (string, error) {
+					f.captain.AssignedSequence++
+					return "[]", nil
+				})
+			}
+			post := f.clearanceUpload(t, stage, body)
+			resp := f.clearanceResponse(t, post(), stage.ID)
+			if resp.ContentHash == sha256Hex(body) || stage.State != run.StageStateAwaitingApproval ||
+				ready.planReady != 1 || len(f.reviewer.calls) != 1 || f.work.jobs.Load() != 0 || f.work.slots.Load() != 0 ||
+				countAuditCategory(f.au, "plan_reviewed") != 1 || countAuditCategory(f.au, planScopeOverlapCategory) != 1 {
+				t.Fatalf("hash %s state %s ready %d reviews %d jobs %d slots %d overlap %d", resp.ContentHash,
+					stage.State, ready.planReady, len(f.reviewer.calls), f.work.jobs.Load(), f.work.slots.Load(), countAuditCategory(f.au, planScopeOverlapCategory))
+			}
+			switch name {
+			case "no seat", "lost after sweep":
+				if name == "lost after sweep" {
+					lastTestSweepEntry(t, f.au)
+				}
+				if countAuditCategory(f.au, CategoryWatchClearanceAnswered)+len(f.au.globalAppended) != 0 {
+					t.Fatal("clearance without a current seat")
+				}
+			case "answer failed":
+				if countAuditCategory(f.au, CategoryWatchClearanceAnswered) != 0 {
+					t.Fatal("unexpected audit reference")
+				}
+				f.notice(t, "hold_recommended", 0)
+			case "count only":
+				a := f.answer(t, stage.ID, "", "hold_withheld", "untenanted_peer_only")
+				if a.UntenantedPeers != 1 || len(a.LiveTargets)+len(a.CodeOverlaps) != 0 ||
+					strings.Contains(string(f.au.globalAppended[0].Payload), peer.ID.String()) {
+					t.Fatalf("count-only peer disclosed: %+v", a)
+				}
+			default:
+				reason := "no_grant"
+				if name == "grant" {
+					reason = "automatic_holds_unavailable"
+				}
+				a := f.answer(t, stage.ID, "", "hold_recommended", reason)
+				if !slices.Equal(a.LiveTargets, []uuid.UUID{peer.ID}) ||
+					!slices.Equal(a.CodeOverlaps, []watchClearanceOverlapCount{{RunID: peer.ID, PathCount: 2}}) {
+					t.Fatalf("second-stage overlap %+v", a)
+				}
+				if name == "notice failed" && len(f.au.globalAppended) != 0 {
+					t.Fatal("failed notice persisted")
+				}
+			}
+		})
+	}
+	for _, name := range []string{"sibling", "wrong stage", "refused", "storage error"} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchClearanceRoute(t, "", false)
+			stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
+			stage.RequiresApproval = true
+			body, status := validPlanBytes(t), http.StatusCreated
+			switch name {
+			case "sibling":
+				body = validClarificationBytes(t)
+			case "wrong stage":
+				stage.Type = run.StageTypeImplement
+			case "refused":
+				body, status = invalidPlanBytes(), http.StatusBadRequest
+			case "storage error":
+				f.art.createErr, status = errors.New("failed create"), http.StatusInternalServerError
+			}
+			w := f.clearanceUpload(t, stage, body)()
+			if w.Code != status || countAuditCategory(f.au, CategoryWatchClearanceAnswered)+len(f.au.globalAppended) != 0 {
+				t.Fatalf("unexpected status or clearance on %s: %d %s", name, w.Code, w.Body)
+			}
+		})
+	}
+}
+
+// The ordinary overlap check also lists runs. Block only the clearance scan
+// under its own deadline, so moving the hook before review fails at the scan.
+type clearancePlanRuns struct {
+	*clearanceRouteRuns
+	scan func(context.Context)
+}
+
+func (r *clearancePlanRuns) ListRuns(ctx context.Context, filter run.ListRunsFilter) ([]*run.Run, error) {
+	if _, bounded := ctx.Deadline(); bounded && r.scan != nil {
+		scan := r.scan
+		r.scan = nil
+		scan(ctx)
+		return nil, ctx.Err()
+	}
+	return r.clearanceRouteRuns.ListRuns(ctx, filter)
+}
+
+func (f *watchClearanceRouteFixture) clearancePlanViews(t *testing.T, peer *run.Run) {
+	t.Helper()
+	w := f.request(t.Context(), http.MethodGet, "/audit", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "plan_generated") ||
+		strings.Contains(w.Body.String(), CategoryWatchClearanceAnswered) || strings.Contains(w.Body.String(), peer.ID.String()) {
+		t.Fatalf("run-bound audit %d %s", w.Code, w.Body)
+	}
+	c := watchComposer{s: f.s, ctx: t.Context(), repo: f.subject.Repo, seat: true,
+		runs: map[uuid.UUID]*run.Run{}, stages: map[uuid.UUID][]*run.Stage{}}
+	sec := c.watchClearanceStatusOverlap([]*run.Run{f.subject, peer}, false, nil)
+	if len(sec.Unknown) != 0 || len(sec.Pairs) != 1 || sec.Pairs[0].Class != watchClearanceStatusClassCode {
+		t.Fatalf("watch status lost ordinary overlap: %+v", sec)
+	}
+}
+
+func TestWatchClearancePlanOrder(t *testing.T) {
+	for _, name := range []string{"approval", "gateless", "rejected", "stored retry", "interrupted"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newWatchClearanceRoute(t, "", false)
+				f.subject.WorkflowID, f.subject.WorkflowSpec = "feature_change", specGatingReviewersWithConstraints
+				stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
+				stage.RequiresApproval = name != "gateless"
+				ready := &planReadyRecorder{}
+				f.s.issueNotifier = ready
+				f.reviewer.verdict = &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove}
+				files := mkScope("p/shared.go").Files
+				peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("p/shared.go"))
+				wantStage, wantReady, wantReviews := run.StageStateAwaitingApproval, 1, 1
+				var next *run.Stage
+				switch name {
+				case "approval":
+					// Use part of the handler budget before the clearance hook.
+					f.clearanceListings(func(context.Context, string) (string, error) {
+						time.Sleep(3 * time.Second)
+						return "[]", nil
+					})
+				case "gateless":
+					wantStage = run.StageStateSucceeded
+					next = f.rr.seedStage(f.subject.ID, 1, run.StageStatePending)
+					next.Type = run.StageTypeImplement
+					f.s.cfg.Orchestrator = &orchestrator.Orchestrator{Runs: f.rr}
+				case "rejected":
+					wantStage, wantReady = run.StageStateFailed, 0
+					f.reviewer.verdict = &planreview.ReviewVerdict{Verdict: planreview.VerdictReject, FreeForm: "no"}
+				case "stored retry":
+					wantStage, wantReady, wantReviews = run.StageStateDispatched, 0, 0
+					files = mkScope("p/shared.go", gsOpenAPI).Files
+					f.s.cfg.Orchestrator = &orchestrator.Orchestrator{Runs: f.rr}
+				case "interrupted":
+					wantStage, wantReady, wantReviews = run.StageStateRunning, 0, 0
+					f.s.cfg.PlanReviewers = singleReviewerSet{&scriptedReviewer{steps: []reviewStep{
+						func(ctx context.Context) (*planreview.ReviewVerdict, string, error) {
+							f.s.reviewers.closeAndCancel()
+							<-ctx.Done()
+							return nil, "", ctx.Err()
+						},
+					}}}
+				}
+				post := f.clearanceUpload(t, stage, scopePlanBody(t, files))
+				start := time.Now()
+				runs := &clearancePlanRuns{clearanceRouteRuns: &clearanceRouteRuns{overlapRunRepo: f.rr}}
+				f.s.cfg.RunRepo = runs
+				runs.scan = func(ctx context.Context) {
+					if stage.State != wantStage || ready.planReady != wantReady || countAuditCategory(f.au, "plan_reviewed") != wantReviews ||
+						countAuditCategory(f.au, CategoryWatchClearanceAnswered)+len(f.au.globalAppended) != 0 {
+						t.Fatalf("at scan: stage %s, ready %d, reviews %d", stage.State, ready.planReady, countAuditCategory(f.au, "plan_reviewed"))
+					}
+					if next != nil && next.State != run.StageStateDispatched {
+						t.Fatalf("next stage %s, want dispatched before scan", next.State)
+					}
+					if name == "stored retry" && countAuditCategory(f.au, categoryPlanGeneratedSurfaceRetry) != 1 {
+						t.Fatal("retry not recorded before scan")
+					}
+					if name == "interrupted" && countAuditCategory(f.au, "plan_review_started") != 1 {
+						t.Fatal("missing interrupted round")
+					}
+					if name == "approval" {
+						f.clearancePlanViews(t, peer)
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(timescale.D(25 * time.Second)):
+						t.Fatal("clearance scan did not time out")
+					}
+				}
+				w := post()
+				if runs.scan != nil || time.Since(start) != 20600*time.Millisecond {
+					t.Fatalf("scan missing or wrong deadline: elapsed %s, upload %d %s", time.Since(start), w.Code, w.Body)
+				}
+				f.answer(t, stage.ID, "", "unknown", "check_timeout")
+				if stage.State != wantStage || ready.planReady != wantReady {
+					t.Fatalf("after scan: stage %s ready %d", stage.State, ready.planReady)
+				}
+				if name == "interrupted" {
+					assertInterrupted(t, w, http.StatusServiceUnavailable)
+					assertInterrupted(t, post(), http.StatusServiceUnavailable)
+					// The next process sees the same interrupted upload as a
+					// conflict. Neither replay can start another check.
+					cfg := f.s.cfg
+					cfg.ProcessStart = time.Now().Add(time.Second)
+					captainRead := f.s.watchCaptainRead
+					f.s = New(cfg)
+					f.s.watchCaptainRead = captainRead
+					assertInterrupted(t, post(), http.StatusConflict)
+					f.answer(t, stage.ID, "", "unknown", "check_timeout")
+					return
+				}
+				response := f.clearanceResponse(t, w, stage.ID)
+				if name == "approval" {
+					f.clearancePlanViews(t, peer)
+					var replay planResponse
+					w = post()
+					response.Idempotent = true
+					if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &replay) != nil || replay != response || len(f.reviewer.calls) != 1 {
+						t.Fatalf("unexpected replay %d %s", w.Code, w.Body)
+					}
+					f.answer(t, stage.ID, "", "unknown", "check_timeout")
+				}
+			})
+		})
 	}
 }

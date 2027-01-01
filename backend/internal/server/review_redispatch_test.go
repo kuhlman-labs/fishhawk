@@ -1533,3 +1533,31 @@ func TestParentScopeProvenance_Replay(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchClearanceRedispatchPrompt(t *testing.T) {
+	for _, tc := range clearancePromptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRedispatchFixture(t, redispatchFixtureOpts{})
+			f.seedPlanArtifact(t, validPlanBytes(t), "plan-hash", true)
+			id := f.planStage.ID
+			f.appendAt(t, id, beforeBoot, categoryPlanSurfaceSweep, SurfaceSweepPayload{ScannedFiles: 2})
+			// Seed the wire shape independently. Historical rows omit incomplete.
+			row := map[string]any{"listed_dirs": tc.listed, "scanned_files": 2, "findings": []any{}}
+			if tc.incomplete {
+				row["incomplete"] = true
+			}
+			if tc.finding {
+				row["findings"] = []any{map[string]any{
+					"rule": "stem_sibling", "trigger_path": "a/a.go", "missing_tests": []string{"a/a_test.go"},
+				}}
+			}
+			f.appendAt(t, id, beforeBoot, categoryPlanTestSweep, row)
+			seq := f.appendAt(t, id, beforeBoot, "plan_review_started", advisoryPlanStarted())
+			if reason := f.s.redispatchPlanRound(t.Context(), f.runRow.ID, seq); reason != "" {
+				t.Fatalf("redispatch failed: %s", reason)
+			}
+			f.s.waitBackgroundReviews()
+			tc.check(t, f.reviewer, 2)
+		})
+	}
+}
