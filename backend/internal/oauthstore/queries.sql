@@ -209,6 +209,13 @@ RETURNING *;
 SELECT * FROM oauth_refresh_tokens
  WHERE token_hash = $1;
 
+-- name: GetAuthorizationCodeForRefreshToken :one
+-- READ-ONLY: the consent a refresh token descends from, whatever the state of
+-- either row. The caller decides on the consent, the rotation on the token.
+SELECT c.* FROM oauth_authorization_codes c
+  JOIN oauth_refresh_tokens t ON t.authorization_code_id = c.id
+ WHERE t.token_hash = $1;
+
 -- name: LockRefreshTokenByHash :one
 -- The in-transaction load for RotateRefreshToken. Holding this lock is what
 -- keeps the reuse-detection sweep atomic with the classification that triggers

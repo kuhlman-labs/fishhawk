@@ -524,8 +524,11 @@ rather than being hand-fed a token. It walks RFC 9728 / RFC 8414 discovery:
    (`authorization_endpoint`, `token_endpoint`, `code_challenge_methods_
    supported: ["S256"]`, …).
 4. **Authorize** (`GET /v0/oauth/authorize`, authorization-code + PKCE) →
-   consent → an authorization code.
+   consent → an authorization code. The signed-in user needs the `admin` role in
+   their workspace.
 5. **Token** (`POST /v0/oauth/token`) → an audience-bound `fho_` access token.
+   Exchange and refresh check that role again
+   ([who can create credentials](deploy/self-hosted.md#who-can-create-credentials)).
 6. **Authenticated `POST /mcp`** with `Authorization: Bearer fho_…` → the tool
    surface.
 

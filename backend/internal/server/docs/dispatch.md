@@ -435,7 +435,7 @@ same tick its predecessor integrates.
     rejects in `reason` / `decision_reason` with `[redacted run]` (the
     recovery reasons embed the parent id); watch status
     `pending_amendments` and the campaign pending-amendments read (and so
-    campaign status) project `reason` the same way (D108 R3). That text
+    campaign status) project the reason the same way (D108 R3). That text
     projection is BOUNDED: more than 8 distinct foreign uuids in one text
     redact them all unread, a response spends at most 32 memo-miss reads on
     text (ONE viewer per response: watch status shares its viewer across the
@@ -448,6 +448,29 @@ same tick its predecessor integrates.
     host-dispatch hold guard, watch status, campaign status), so a visible
     root reads the same everywhere; `campaign:<campaign id>` is verbatim and
     never looked up (D108 R1).
+  - Review points (the gate view, `GET /v0/runs/{run_id}/concerns`, the run's
+    `concerns` block and the attention queue), the attention queue's scope
+    request reasons and parked questions, and the gate view's crew messages and
+    consults go through `projectRunIDs`. It decides per id: only the id of an
+    existing run the viewer rejects reads `[redacted run]`, and the ids of
+    stages, review points and anything else that names no run stay. An
+    unreadable id, or one past the 32 memo-miss reads of the response, is
+    replaced too; the first one past the limit is logged. Settled points and
+    items that the response leaves out cost no lookup, nor does a field that it
+    doesn't show. The part of a shown text that is cut off does. The lookups go
+    in the order in which a person needs the texts: in the gate view the open
+    points, their history, the waive proposals, the settled points, the
+    precedents, the crew messages and the consults; in the queue the commands of
+    the requests shown, the reviewers' text, the rest of the requests and the
+    other texts. The rule: what a person, an agent or a reviewer
+    writes for people goes through the filter, also a reviewer's `severity`,
+    `category`, `settled_ref` and `resolution`. The queue's captain
+    requests and the literals of unmet assertions, the gate view's and the run's
+    precedent excerpts, and the run's `all_stop` and delegation reasons go
+    through it too, and so do a precedent's outcome and its copy in the summary,
+    because a merge verdict is free text.
+    `TestRunIDsInReviewText_EveryField` counts the unfiltered text fields of
+    these four reads, so a new one needs a decision there.
   - Audit read-time projection (`run_lineage_audit_redact.go`): the non-chain
     `GET /v0/runs/{run_id}/audit` and every `GET /v0/audit` page (the MCP
     `recent_audit` read) rewrite response copies, never stored rows.

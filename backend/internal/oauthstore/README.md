@@ -189,6 +189,9 @@ failed check, so it is explicitly foreclosed by the interface shape:
 - `LookupAuthorizationCode` is a **read-only** load. It never touches
   `consumed_at`, so #2391 can validate `client_id`, `redirect_uri`, PKCE and
   resource and render a typed `oauthas` error **without burning the grant**.
+- `LookupConsentForRefreshToken` is the read-only counterpart for a refresh: it
+  returns the authorization code the token descends from, also for a consumed
+  or revoked token. The server uses it to check the consenting user's role.
 - `RedeemAuthorizationCode(ctx, plaintext, verify, redeem)` is the transactional
   seam, with an ordering **contract**: one transaction → `SELECT … FOR UPDATE` →
   refuse consumed (`ErrCodeConsumed`) → refuse expired (`ErrExpired`) → call

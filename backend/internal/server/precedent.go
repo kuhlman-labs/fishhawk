@@ -257,7 +257,7 @@ func (s *Server) handleGetPrecedent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.runPrecedentQuery(ctx, pctx, acct, limit)
+	res, err := s.runPrecedentQuery(ctx, pctx, acct, limit, nil)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"list decision index failed", map[string]any{"error": err.Error()})
@@ -307,8 +307,9 @@ type precedentQueryResult struct {
 // ONE derivation on purpose: a second copy of the candidate window or of the
 // account-scoped filter would let the gate block and the full query disagree
 // about what precedent exists. The only error is the index List failure;
-// every other shortfall is a named degradation.
-func (s *Server) runPrecedentQuery(ctx context.Context, pctx precedent.Context, acct *uuid.UUID, limit int) (precedentQueryResult, error) {
+// every other shortfall is a named degradation. project, which only the gate
+// block passes, filters the run ids in the excerpts.
+func (s *Server) runPrecedentQuery(ctx context.Context, pctx precedent.Context, acct *uuid.UUID, limit int, project func(string) string) (precedentQueryResult, error) {
 	rows, err := s.cfg.PrecedentIndex.List(ctx, decisionindex.ListFilter{
 		Repo:          pctx.Repo,
 		DecisionClass: pctx.DecisionClass,
@@ -346,7 +347,7 @@ func (s *Server) runPrecedentQuery(ctx context.Context, pctx precedent.Context, 
 			Detail: "no indexed decision of this class exists for this repository yet",
 		})
 	}
-	res.Items, res.Degraded = s.attachReasonExcerpts(ctx, items, res.Degraded)
+	res.Items, res.Degraded = s.attachReasonExcerpts(ctx, items, res.Degraded, project)
 	return res, nil
 }
 
@@ -399,7 +400,7 @@ func parseGateRef(rawRun, rawStage string, acct *uuid.UUID) (decisionindex.GateR
 // — a nil audit repository, a failed read, a missing entry, a missing payload
 // key, or a non-string value. It never fabricates an excerpt and never fails the
 // request.
-func (s *Server) attachReasonExcerpts(ctx context.Context, items []precedent.Item, degraded []precedentDegraded) ([]precedent.Item, []precedentDegraded) {
+func (s *Server) attachReasonExcerpts(ctx context.Context, items []precedent.Item, degraded []precedentDegraded, project func(string) string) ([]precedent.Item, []precedentDegraded) {
 	if len(items) == 0 {
 		return items, degraded
 	}
@@ -464,6 +465,11 @@ func (s *Server) attachReasonExcerpts(ctx context.Context, items []precedent.Ite
 				Detail:         fmt.Sprintf("entry %d carries no string %q key", it.ReasonSequence, it.ReasonKey),
 			})
 			continue
+		}
+		// Before the cut, which could leave half an id. The cited run's own id is
+		// checked like any other: a caller may see the decision and not that run.
+		if project != nil {
+			excerpt = project(excerpt)
 		}
 		it.ReasonExcerpt = capExcerpt(excerpt, precedentReasonExcerptCap)
 	}

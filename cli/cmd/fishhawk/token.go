@@ -205,6 +205,8 @@ func tokenLogin(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "Device login prints a short user code and a verification URL, waits")
 		_, _ = fmt.Fprintln(stderr, "for you to authorize in the browser, then hands the resulting access token to")
 		_, _ = fmt.Fprintln(stderr, "the backend for verification. By default you get the operator scopes.")
+		_, _ = fmt.Fprintln(stderr, "You need the minimum permission on the operator repository, and the admin role")
+		_, _ = fmt.Fprintln(stderr, "in every workspace you have an entry in. --oauth needs the admin role in yours.")
 		_, _ = fmt.Fprintln(stderr, "This token is saved in the local credential store")
 		_, _ = fmt.Fprintln(stderr, "(see `fishhawk token list`) and used automatically when --token / FISHHAWK_TOKEN")
 		_, _ = fmt.Fprintln(stderr, "is empty.")
@@ -728,7 +730,7 @@ func mintToken(ctx context.Context, backend string, timeout time.Duration, req t
 
 	dedicated := slices.Contains(req.Scopes, ratificationScope)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (dedicated && resp.StatusCode != http.StatusCreated) {
-		return nil, mintResponseError(resp)
+		return nil, mintResponseError(resp, dedicated)
 	}
 	var out tokenLoginResponse
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -751,7 +753,7 @@ func mintToken(ctx context.Context, backend string, timeout time.Duration, req t
 // Keep #1753's useful distinctions with closed codes and local remedies.
 var forgeRefusal = regexp.MustCompile(`^forge_refused_[3-5][0-9]{2}$`)
 
-func mintResponseError(resp *http.Response) error {
+func mintResponseError(resp *http.Response, dedicated bool) error {
 	status := fmt.Sprintf("mint token: HTTP %d", resp.StatusCode)
 	var env apiErrorEnvelope
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -768,6 +770,15 @@ func mintResponseError(resp *http.Response) error {
 		remedy = "ask the operator to check the permitted scopes"
 	case "insufficient_permission":
 		remedy = "check your permission on the operator repository"
+	case "insufficient_role":
+		remedy = "this login can't create a token on this server; ask a workspace admin to check your access, " +
+			"or the person who runs the server to run `fishhawkd token issue`"
+		if dedicated {
+			remedy = "this login can't create an adr:ratify credential on this server; ask a workspace admin, " +
+				"or the person who runs the server, to check and correct your access, then log in again"
+		}
+	case "service_unavailable":
+		remedy = "the server could not check your access; retry shortly"
 	case "tokens_unconfigured":
 		remedy = "ask the operator to check the forge URL, device client and token configuration"
 	case "internal_error":

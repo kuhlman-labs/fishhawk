@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -73,6 +74,7 @@ func newTenancyMintFixture(t *testing.T) *tenancyMintFixture {
 	f.s = New(Config{
 		Addr:                  "127.0.0.1:0",
 		APITokenRepo:          f.repo,
+		AccountRoles:          fakeAccountRoles{role: account.RoleAdmin},
 		RunRepo:               runs,
 		OperatorDefaultScopes: []string{"read:runs"},
 	})
@@ -200,9 +202,9 @@ func TestCreateToken_TenantedCookieMintStampsAccount(t *testing.T) {
 	}
 }
 
-// TestCreateToken_UntenantedMintStaysUntenanted: an untenanted caller (an
-// operator bearer, or an accountless cookie session) still mints an
-// untenanted token whose run list keeps the operator view (runB included).
+// TestCreateToken_UntenantedMintStaysUntenanted: an untenanted operator
+// bearer still mints an untenanted token whose run list keeps the operator
+// view (runB included). A browser session without a workspace mints nothing.
 // With the stamp made unconditional the untenanted mint reaches
 // IssueForAccount with an empty account id and is refused (500).
 func TestCreateToken_UntenantedMintStaysUntenanted(t *testing.T) {
@@ -227,10 +229,15 @@ func TestCreateToken_UntenantedMintStaysUntenanted(t *testing.T) {
 
 	t.Run("cookie", func(t *testing.T) {
 		f := newTenancyMintFixture(t)
-		assertUntenanted(t, f, mintAs(t, f.s, Identity{
+		w := mintAs(t, f.s, Identity{
 			Subject:   "github:operator",
 			UserID:    uuid.NewString(),
 			SessionID: "sess-operator",
-		}, []string{"read:runs"}))
+		}, []string{"read:runs"})
+		assertMintRefused(t, w, "account_unresolved")
+		var rows int
+		if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM api_tokens WHERE subject = 'github:operator'`).Scan(&rows); err != nil || rows != 0 {
+			t.Errorf("token rows = %d, err %v, want none", rows, err)
+		}
 	})
 }

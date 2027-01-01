@@ -222,6 +222,9 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.requireCredentialRole(w, r) {
+		return
+	}
 	s.renderConsent(w, r, req, resolved)
 }
 
@@ -256,6 +259,10 @@ func (s *Server) handleOAuthConsent(w http.ResponseWriter, r *http.Request) {
 			Code:        oauthas.ErrCodeAccessDenied,
 			Description: "the user denied the authorization request",
 		})
+		return
+	}
+
+	if !s.requireCredentialRole(w, r) {
 		return
 	}
 

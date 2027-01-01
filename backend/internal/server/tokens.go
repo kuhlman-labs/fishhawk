@@ -302,6 +302,10 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.requireLoginRole(w, r, subject, owner, ratify) {
+		return
+	}
+
 	var tok *apitoken.Token
 	if ratify {
 		tok, err = dedicated.IssueRatificationOAuth(r.Context(), owner)
@@ -506,12 +510,15 @@ func toTokenResponse(t *apitoken.Token) apiTokenResponse {
 // handleCreateToken implements POST /v0/tokens. Mints a new token
 // for the authenticated user and returns the plaintext exactly once.
 //
-// AUTH (#4503): four refusals, in order, each before anything is issued
+// AUTH (#4503): these refusals, in order, each before anything is issued
 // (so no token row and no api_token_issued audit row results):
 //
 //   - 401 auth_required for an anonymous caller;
 //   - 403 first_officer_cannot_mint_tokens for a first-officer seat;
 //   - 403 run_bound_cannot_mint_tokens for a run-bound (mcp:run:) subject;
+//   - 403 insufficient_role (or account_unresolved) for a browser session
+//     without the admin role, 503 when the role cannot be read
+//     (requireCredentialRole);
 //   - 403 scope_escalation_refused when any requested scope lies outside
 //     the caller's scope CEILING; details.excess_scopes names every excess
 //     scope, de-duplicated, in request order.
@@ -560,6 +567,10 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	if isRunBoundSubject(id.Subject) {
 		s.writeError(w, r, http.StatusForbidden, "run_bound_cannot_mint_tokens",
 			"a run-bound agent token cannot mint API tokens", nil)
+		return
+	}
+
+	if !s.requireCredentialRole(w, r) {
 		return
 	}
 
