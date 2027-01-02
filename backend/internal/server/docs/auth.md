@@ -912,7 +912,7 @@ leave the 503 branch unreachable.
 | 5 | listener host is not loopback | `403 mcp_route_loopback_only` (ADR-033) |
 | 6 | `MCPSelfURL` is set but is not a loopback base URL | `503 mcp_route_misconfigured` (names the bearer-forwarding risk) |
 | 7 | no bearer identity on the request | `401 authentication_required` |
-| 8 | lifted off loopback for OAuth, bare `fhk_`/`fhm_` token (no validated audience) | `401 authentication_required` (byte-identical challenge) |
+| 8 | lifted off loopback for OAuth, or the request came through a proxy: bare `fhk_`/`fhm_` token (no validated audience) | `401 authentication_required` (byte-identical challenge) |
 | 9 | **POST only** — JSON-RPC batch body | `403 mcp_batch_not_supported` |
 | 10 | **POST only** — body unclassifiable (unreadable, or no non-whitespace byte) | `400 mcp_request_unreadable` (`details.reason` = `read_error` \| `no_content`) |
 | 11 | **POST only** — `Mcp-Protocol-Version` absent or `< 2026-07-28` | `403 mcp_standard_headers_required` |
@@ -1061,7 +1061,7 @@ builder for the `/mcp` `401`: it sets `WWW-Authenticate` from
 `oauthChallengeHeader(s.oauthAS.prmURL)` — the RFC 9728 §5.1 `resource_metadata`
 form when the AS is enabled, the realm-only form otherwise — then writes ONE
 fixed envelope. All three refusal paths (no Authorization header, unknown bearer,
-off-loopback bare token) produce a BYTE-IDENTICAL status, header and body; giving
+off-loopback or proxied bare token) produce a BYTE-IDENTICAL status, header and body; giving
 the bare-token case a distinct message would make a valid bare token
 distinguishable from an invalid one, the token-validity leak `handleMCP`'s
 indistinguishability property forbids. `oauthChallengeHeader` FAILS CLOSED on an
@@ -1089,6 +1089,15 @@ the loopback the selfURL dials). `verifyMCPListenerLoopback` skips the loopback
 assertion off-host but STILL fails closed if the lift carries an empty
 `challengeResource` — a lift with no audience to enforce would serve the
 bare-bearer surface off-host, so `Start` refuses the whole listener.
+
+**Requests through a proxy on a loopback listener (ADR-189 D7).** On a loopback
+listener, `handleMCP` applies the same OAuth-only rule to each request that
+carries a header a reverse proxy adds (`forwardedRequest`: `X-Forwarded-*`,
+`Forwarded`, `Via`, `X-Real-Ip`). A bare `fhk_`/`fhm_` token gets the same `401`
+there; direct requests keep accepting it. Without an enabled AS, `/mcp` can't be
+used through such a proxy. A proxy or tunnel that adds no such header is
+indistinguishable from a local program: it must require OAuth itself or not
+expose `/mcp`.
 
 **selfURL asymmetry in the lifted posture (CONDITION 5).** Unlike the unlifted
 route — whose self URL is ALWAYS a resolved loopback IP literal — a bind-derived
@@ -1225,7 +1234,7 @@ the shipped `FISHHAWKD_ADDR` default `:8080` draws the 403 until it is set to
 ### Auth, CSRF, and privilege parity
 
 The route requires a BEARER identity — non-anonymous AND carrying a `TokenID`.
-Both `fhk_` and `fhm_` are accepted with no special-casing. A cookie session is
+On a direct request to a loopback listener, `fhk_` and `fhm_` are accepted alike. A cookie session is
 refused `401`, and that refusal is what makes the `csrfExemptPath` entry for
 `/mcp` safe: a browser cookie session can never reach the tool surface, so
 exempting the path cannot open a browser-driven CSRF path onto it.

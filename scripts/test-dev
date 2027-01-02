@@ -14154,6 +14154,7 @@ _w_mcp_case() {  # <label> <code> <body> <remedy>
 }
 _w_mcp_case "W21a /mcp 403 mcp_route_loopback_only" 403 '{"error":{"code":"mcp_route_loopback_only","message":"x"}}' "403 mcp_route_loopback_only: fishhawkd serves /mcp only on a loopback listener; set FISHHAWKD_ADDR=127.0.0.1:8080"
 _w_mcp_case "W21b /mcp 403 mcp_standard_headers_required" 403 '{"error":{"code":"mcp_standard_headers_required","message":"x"}}' "403 mcp_standard_headers_required: the daemon did not accept MCP protocol 2026-07-28"
+_w_mcp_case "W21e /mcp 401 authentication_required" 401 '{"error":{"code":"authentication_required","message":"x"}}' "401 authentication_required: a seat token works on /mcp only on a direct connection to a fishhawkd that listens on a loopback address; use --backend-url http://127.0.0.1:<port>, not a proxy"
 _w_mcp_case "W21c /mcp HTTP 500" 500 '{"error":{"code":"internal_error","message":"x"}}' "POST /mcp initialize answered HTTP 500 internal_error"
 
 # --- W22 shell/JSON-safe helper arguments (C6) ------------------------------------

@@ -16761,6 +16761,22 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    MCPUnauthorized:
+      description: |
+        No bearer identity (missing, unknown, or — in the lifted
+        off-loopback posture or on a request that came through a proxy —
+        a bare non-OAuth token). Carries the
+        `WWW-Authenticate: Bearer` challenge with `resource_metadata` when
+        the AS is enabled. Missing and unknown credentials are
+        indistinguishable (#2391).
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            example: Bearer realm="fishhawk", resource_metadata="https://fishhawk.example.com/.well-known/oauth-protected-resource/mcp"
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     BadRequest:
       description: Request body or query parameters were invalid.
       content:
@@ -16965,7 +16981,8 @@ paths:
         address is unparseable, or an embedder-supplied self URL is not
         loopback → `503 mcp_route_misconfigured`; the daemon listens on a
         non-loopback address → `403 mcp_route_loopback_only` (ADR-033); no
-        bearer identity → `401 authentication_required`. A cookie session is
+        bearer identity, or a static token where OAuth is required →
+        `401 authentication_required`. A cookie session is
         NOT accepted — the route is bearer-only, which is what makes its CSRF
         exemption safe.
 
@@ -17009,7 +17026,9 @@ paths:
         daemon binds a non-loopback address AND the OAuth AS is enabled, the
         ADR-033 loopback refusal is LIFTED and the route accepts ONLY an
         audience-validated `fho_` identity — a bare `fhk_`/`fhm_` token is
-        refused off-host with the same `401` challenge.
+        refused off-host with the same `401` challenge. On a loopback
+        listener the same holds for each request that came through a proxy
+        (ADR-189 D7).
       security:
         - bearerToken: []
       tags: [mcp]
@@ -17051,21 +17070,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
-        '401':
-          description: |
-            No bearer identity (missing, unknown, or — in the lifted
-            off-loopback posture — a bare non-OAuth token). Carries the
-            `WWW-Authenticate: Bearer` challenge with `resource_metadata` when
-            the AS is enabled. Missing and unknown credentials are
-            indistinguishable (#2391).
-          headers:
-            WWW-Authenticate:
-              schema:
-                type: string
-                example: Bearer realm="fishhawk", resource_metadata="https://fishhawk.example.com/.well-known/oauth-protected-resource/mcp"
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/MCPUnauthorized' }
         '403':
           description: |
             `mcp_route_loopback_only` — the daemon listens off-host and the
@@ -17100,7 +17105,7 @@ paths:
         - bearerToken: []
       tags: [mcp]
       responses:
-        '401': { $ref: '#/components/responses/Unauthorized' }
+        '401': { $ref: '#/components/responses/MCPUnauthorized' }
         '403': { $ref: '#/components/responses/MCPLoopbackOnly' }
         '404': { $ref: '#/components/responses/MCPRouteDisabled' }
         '405':
@@ -17139,7 +17144,7 @@ paths:
               schema:
                 type: string
                 example: POST
-        '401': { $ref: '#/components/responses/Unauthorized' }
+        '401': { $ref: '#/components/responses/MCPUnauthorized' }
         '403': { $ref: '#/components/responses/MCPLoopbackOnly' }
         '404': { $ref: '#/components/responses/MCPRouteDisabled' }
         '503': { $ref: '#/components/responses/MCPRouteMisconfigured' }
