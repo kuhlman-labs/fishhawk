@@ -3,6 +3,7 @@ package concern_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	concerndb "github.com/kuhlman-labs/fishhawk/backend/internal/concern/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
@@ -1686,5 +1688,234 @@ func TestApplyLabel_RefusesInvalid(t *testing.T) {
 	}
 	if _, err := h.repo.ApplyLabel(ctx, uuid.New(), concern.Label{Judgement: concern.JudgementDefect, ActorKind: "user"}); !errors.Is(err, concern.ErrNotFound) {
 		t.Errorf("unknown labelled id: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPostgres_ListSucceededServerChecks(t *testing.T) {
+	ctx := t.Context()
+	pool := pgtest.NewPool(t)
+	runs, checks, events := run.NewPostgresRepository(pool), concern.NewPostgresRepository(pool), audit.NewPostgresRepository(pool)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := uuid.New(), uuid.New()
+	exec("INSERT INTO accounts (id, account_key) VALUES ($1,'a'),($2,'b')", a, b)
+	const repo = "acme/app"
+	type fixture struct{ runID, stageID uuid.UUID }
+	seed := func(account *uuid.UUID, repository, pr string) fixture {
+		t.Helper()
+		ru, err := runs.CreateRun(ctx, run.CreateRunParams{Repo: repository, WorkflowID: "feature_change", WorkflowSHA: "abc", TriggerSource: run.TriggerCLI})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := runs.CreateStage(ctx, run.CreateStageParams{RunID: ru.ID, Sequence: 1, Type: run.StageTypeImplement, ExecutorKind: run.ExecutorAgent, ExecutorRef: "agent"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec("UPDATE runs SET account_id=$2, state='succeeded', pull_request_url=$3 WHERE id=$1", ru.ID, account, pr)
+		return fixture{ru.ID, st.ID}
+	}
+	record := func(f fixture, category string) {
+		t.Helper()
+		_, err := events.AppendChained(ctx, audit.ChainAppendParams{RunID: f.runID, Timestamp: time.Now().UTC(), Category: category, Payload: []byte("{}")})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Give excluded rows and the foreign account precedence over every
+	// eligible local row, so applying LIMIT before filtering loses results.
+	want := map[uuid.UUID]string{}
+	add := func(f fixture, name string, eligible bool) uuid.UUID {
+		t.Helper()
+		rows, err := checks.InsertRaised(ctx, concern.InsertRaisedParams{
+			RunID: f.runID, StageID: f.stageID, StageKind: concern.StageKindImplement, OriginReviewSequence: 1,
+			Provenance: "server_check", Concerns: []concern.RaisedConcern{{Severity: "high", Note: name, Category: "security", NewEvidence: "file:12"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := rows[0].ID
+		if eligible {
+			want[id] = name
+		} else {
+			exec("UPDATE review_concerns SET created_at='2000-01-01' WHERE id=$1", id)
+		}
+		return id
+	}
+	list := func(account string, limit int32) []concern.SucceededServerCheck {
+		t.Helper()
+		rows, err := checks.ListSucceededServerChecks(ctx, account, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	membership := func(account string) map[uuid.UUID]string {
+		t.Helper()
+		got := map[uuid.UUID]string{}
+		for _, row := range list(account, 500) {
+			if _, ok := got[row.Concern.ID]; ok {
+				t.Errorf("duplicate %s", row.Concern.Note)
+			}
+			got[row.Concern.ID] = row.Concern.Note
+		}
+		return got
+	}
+	older := seed(&a, repo, "pr/1")
+	retry := seed(&a, repo, "pr/2")
+	exec(`UPDATE runs SET issue_context='{"title":"Fix uploads"}', trigger_ref='#7' WHERE id=$1`, older.runID)
+	exec("UPDATE runs SET parent_run_id=$1, trigger_ref='#7' WHERE id=$2", older.runID, retry.runID)
+	add(retry, "retry", true)
+	// Insert in reverse id order within the tie.
+	first := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	second := uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	for _, id := range []uuid.UUID{second, first} {
+		state := "addressed_pending"
+		if id == first {
+			state = "reopened"
+		}
+		old := add(older, state, true)
+		exec("UPDATE review_concerns SET id=$2,state=$3,severity='medium',created_at='2001-01-01' WHERE id=$1", old, id, state)
+		delete(want, old)
+		want[id] = state
+	}
+	child := seed(&a, repo, "child")
+	exec("UPDATE runs SET decomposed_from=$2 WHERE id=$1", child.runID, older.runID)
+	source := add(child, "decomposed child", false)
+	t.Run("decomposed child", func(t *testing.T) {
+		if _, ok := membership(a.String())[source]; ok {
+			t.Error("included decomposed child")
+		}
+	})
+	exec("UPDATE review_concerns SET rolled_up_from=$2 WHERE id=$1", add(older, "parent copy", true), source)
+	nullID := add(seed(nil, repo, "legacy"), "legacy", true)
+	foreign := add(seed(&b, repo, "pr/1"), "foreign", false)
+
+	for _, name := range []string{"closed", "closed-then-reopened", "verdict"} {
+		f := seed(&a, repo, name)
+		id := add(f, name, true)
+		if name == "verdict" {
+			record(f, "merge_verdict_recorded")
+		} else {
+			record(f, "pr_closed_without_merge")
+		}
+		t.Run(name, func(t *testing.T) {
+			if membership(a.String())[id] != name {
+				t.Errorf("missing %s", name)
+			}
+			// Reopening a succeeded run writes no new event.
+			if name == "closed-then-reopened" && membership(a.String())[id] != name {
+				t.Error("missing after reopen")
+			}
+		})
+	}
+	for _, name := range []string{"pending", "running", "failed", "cancelled", "NULL URL", "empty URL", "reviewer", "first_officer", "addressed", "waived", "superseded", "deferred", "addressed_by_condition"} {
+		f := seed(&a, repo, name)
+		id := add(f, name, false)
+		switch name {
+		case "pending", "running", "failed", "cancelled":
+			exec("UPDATE runs SET state=$2 WHERE id=$1", f.runID, name)
+		case "NULL URL":
+			exec("UPDATE runs SET pull_request_url=NULL WHERE id=$1", f.runID)
+		case "empty URL":
+			exec("UPDATE runs SET pull_request_url='' WHERE id=$1", f.runID)
+		case "reviewer":
+			exec("UPDATE review_concerns SET provenance='' WHERE id=$1", id)
+		case "first_officer":
+			exec("UPDATE review_concerns SET provenance=$2 WHERE id=$1", id, name)
+		default:
+			exec("UPDATE review_concerns SET state=$2 WHERE id=$1", id, name)
+		}
+		t.Run(name, func(t *testing.T) {
+			if _, ok := membership(a.String())[id]; ok {
+				t.Errorf("included %s", name)
+			}
+		})
+	}
+	for _, category := range []string{"pr_merged", "post_merge_observed", "merge_observation_recorded"} {
+		own := seed(&a, repo, category)
+		ownID := add(own, "own "+category, false)
+		record(own, category)
+		candidate, peer := seed(&a, repo, "pair/"+category), seed(&a, repo, "pair/"+category)
+		left, right := add(candidate, "candidate "+category, false), add(peer, "peer "+category, false)
+		before := membership(a.String())
+		if before[left] == "" || before[right] == "" {
+			t.Errorf("%s: missing unmerged pair", category)
+		}
+		record(peer, category)
+		t.Run(category, func(t *testing.T) {
+			got := membership(a.String())
+			for _, id := range []uuid.UUID{ownID, left, right} {
+				if got[id] != "" {
+					t.Errorf("included merged %s", got[id])
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name                 string
+		account, peerAccount *uuid.UUID
+		peerRepo, peerURL    string
+		visible              bool
+	}{
+		{"noncandidate", &a, &a, repo, "noncandidate", false},
+		{"both NULL", nil, nil, repo, "both NULL", false},
+		{"other account", &a, &b, repo, "other account", true},
+		{"NULL peer", &a, nil, repo, "NULL peer", true},
+		{"NULL candidate", nil, &a, repo, "NULL candidate", true},
+		{"other repo", &a, &a, "acme/lib", "other repo", true},
+		{"other URL", &a, &a, repo, "different", true},
+	} {
+		add(seed(tc.account, repo, tc.name), tc.name, tc.visible)
+		peer := seed(tc.peerAccount, tc.peerRepo, tc.peerURL)
+		exec("UPDATE runs SET state='failed' WHERE id=$1", peer.runID)
+		record(peer, "pr_merged")
+	}
+	for _, f := range []fixture{seed(&a, repo, "shared"), seed(&a, repo, "shared")} {
+		add(f, "unmerged pair", true)
+	}
+	got := membership(a.String())
+	if !maps.Equal(got, want) {
+		for id, name := range got {
+			if want[id] != name {
+				t.Errorf("unexpected %s (%s)", name, id)
+			}
+		}
+		for id, name := range want {
+			if got[id] != name {
+				t.Errorf("missing %s (%s)", name, id)
+			}
+		}
+	}
+	if got[nullID] == "" || got[foreign] != "" {
+		t.Errorf("account A read: NULL=%q B=%q", got[nullID], got[foreign])
+	}
+	want[foreign] = "foreign"
+	if all := membership(""); !maps.Equal(all, want) {
+		t.Errorf("unrestricted read = %v, want %v", all, want)
+	}
+	if rows, err := checks.ListSucceededServerChecks(ctx, "bad-account", 500); err == nil || len(rows) != 0 {
+		t.Errorf("malformed account: %d rows, err=%v", len(rows), err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if rows, err := checks.ListSucceededServerChecks(cancelled, a.String(), 500); !errors.Is(err, context.Canceled) || len(rows) != 0 {
+		t.Errorf("cancelled read: %d rows, err=%v", len(rows), err)
+	}
+	prefix := list(a.String(), 2)
+	if len(prefix) != 2 || prefix[0].Concern.ID != first || prefix[1].Concern.ID != second {
+		t.Fatalf("oldest prefix = %+v, want first and second", prefix)
+	}
+	row := prefix[0]
+	if row.Repo != repo || row.IssueTitle != "Fix uploads" || row.TriggerRef != "#7" || row.Concern.RunID != older.runID || row.Concern.StageID != older.stageID || row.Concern.Severity != "medium" || row.Concern.NewEvidence != "file:12" || row.Concern.State != "reopened" {
+		t.Errorf("projection = %+v %+v", row, row.Concern)
+	}
+	for _, r := range list(a.String(), 500) {
+		if r.Concern.ID == nullID && (r.IssueTitle != "" || r.TriggerRef != "") {
+			t.Errorf("missing title/ref = %+v", r)
+		}
 	}
 }

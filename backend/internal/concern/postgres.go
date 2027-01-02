@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	concerndb "github.com/kuhlman-labs/fishhawk/backend/internal/concern/db"
 )
 
@@ -109,6 +110,32 @@ func (r *postgresRepo) ListOpenByRun(ctx context.Context, runID uuid.UUID) ([]*C
 		return nil, fmt.Errorf("concern: list open by run: %w", err)
 	}
 	return rowsToConcerns(rows), nil
+}
+
+func (r *postgresRepo) ListSucceededServerChecks(ctx context.Context, accountID string, limit int32) ([]SucceededServerCheck, error) {
+	params := concerndb.ListSucceededServerChecksParams{
+		MergeCategories: audit.MergeEvidenceCategories(),
+		RowLimit:        limit,
+	}
+	if accountID != "" {
+		id, err := uuid.Parse(accountID)
+		if err != nil {
+			return nil, fmt.Errorf("concern: invalid account id: %w", err)
+		}
+		params.AccountID = &id
+	}
+	rows, err := concerndb.New(r.pool).ListSucceededServerChecks(ctx, params)
+	if err != nil {
+		return nil, fmt.Errorf("concern: list succeeded server checks: %w", err)
+	}
+	out := make([]SucceededServerCheck, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, SucceededServerCheck{
+			Concern: rowToConcern(row.ReviewConcern),
+			Repo:    row.Repo, IssueTitle: row.IssueTitle, TriggerRef: row.TriggerRef,
+		})
+	}
+	return out, nil
 }
 
 func (r *postgresRepo) MarkAddressedPending(ctx context.Context, ids []uuid.UUID, reason string) error {

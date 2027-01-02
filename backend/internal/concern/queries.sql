@@ -148,3 +148,26 @@ UPDATE review_concerns AS src SET outcome = 'carried'
 -- of the given runs still open or superseded with no outcome recorded. Touches
 -- outcome only; a recorded outcome is never overwritten.
 UPDATE review_concerns SET outcome = 'open_at_merge' WHERE run_id = ANY(sqlc.arg(run_ids)::uuid[]) AND outcome = '' AND state IN ('raised', 'addressed_pending', 'reopened', 'superseded');
+
+-- name: ListSucceededServerChecks :many
+-- Keep the open states in sync with State.IsOpen. Merge evidence can
+-- belong to another attempt on the same pull request.
+SELECT sqlc.embed(c), r.repo,
+       COALESCE(r.issue_context->>'title', '')::text AS issue_title,
+       COALESCE(r.trigger_ref, '')::text AS trigger_ref
+  FROM review_concerns c JOIN runs r ON c.run_id = r.id
+ WHERE c.provenance = 'server_check'
+   AND c.state IN ('raised', 'addressed_pending', 'reopened')
+   AND r.state = 'succeeded'
+   AND COALESCE(r.pull_request_url, '') <> ''
+   AND r.decomposed_from IS NULL
+   AND (sqlc.narg('account_id')::uuid IS NULL OR r.account_id = sqlc.narg('account_id') OR r.account_id IS NULL)
+   AND NOT EXISTS (
+       SELECT 1 FROM runs peer JOIN audit_entries a ON a.run_id = peer.id
+        WHERE peer.account_id IS NOT DISTINCT FROM r.account_id
+          AND peer.repo = r.repo
+          AND peer.pull_request_url = r.pull_request_url
+          AND a.category = ANY(sqlc.arg('merge_categories')::text[])
+   )
+ ORDER BY c.created_at, c.id
+ LIMIT sqlc.arg('row_limit');
