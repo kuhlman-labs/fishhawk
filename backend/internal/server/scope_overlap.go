@@ -756,6 +756,14 @@ var errClearanceTriggerClosed = errors.New("clearance amendment denied or lapsed
 // normalization. The trigger supplies identity only. Even its paths and status
 // come from the snapshot, which may already show approval.
 func clearanceAmendmentEntries(runID uuid.UUID, items []*scopeamendment.Amendment, trigger *scopeamendment.Amendment) ([]scopeamendment.PathEntry, error) {
+	// A closed request cancels the check even if an earlier row is malformed.
+	if trigger != nil {
+		for _, a := range items {
+			if a != nil && a.ID == trigger.ID && (a.Status == scopeamendment.StatusDenied || a.Status == scopeamendment.StatusLapsed) {
+				return nil, errClearanceTriggerClosed
+			}
+		}
+	}
 	found := trigger == nil
 	var out []scopeamendment.PathEntry
 	for _, a := range items {
@@ -764,9 +772,6 @@ func clearanceAmendmentEntries(runID uuid.UUID, items []*scopeamendment.Amendmen
 		}
 		switch a.Status {
 		case scopeamendment.StatusDenied, scopeamendment.StatusLapsed:
-			if trigger != nil && a.ID == trigger.ID {
-				return nil, errClearanceTriggerClosed
-			}
 			continue
 		case scopeamendment.StatusPending:
 			if trigger == nil {
@@ -898,7 +903,7 @@ func (s *Server) clearanceChildAmendments(ctx context.Context, runRow *run.Run) 
 	}
 }
 
-// clearancePlanFiles returns nil for an unusable top-level or sub-plan scope.
+// clearancePlanFiles returns nil for an unusable top-level or declared sub-plan scope.
 // Otherwise it returns the full declared scope (top-level, then every
 // sub_plan) with every sub_plan's entries folded into ONE path index, so a
 // path declared create or modify anywhere reads as code for the sibling fold.
@@ -919,6 +924,9 @@ func clearancePlanFiles(p *plan.Plan) []scopeFile {
 	}
 	for i := range p.Decomposition.SubPlans {
 		scope := p.Decomposition.SubPlans[i].Scope
+		if scope == nil {
+			continue
+		}
 		if !clearanceValidScope(scope) {
 			return nil
 		}

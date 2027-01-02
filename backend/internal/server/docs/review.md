@@ -752,7 +752,9 @@ confirms the seat. Reviews, gate decisions, stage advancement and the
 plan-ready notice run first where applicable. A stored but unaccepted plan
 qualifies only on server-side gating rejection, automatic retry or interrupted
 review (before the unchanged 409/503). An overtaken upload, a 409
-`stage_terminal` or a 500 after storage skips the check. A missing answer
+`stage_terminal` or a 500 after storage skips the check. If the server cannot
+read the stage after the last write, it logs a warning and checks the
+submitted plan anyway. A missing answer
 means not checked, never clear. A recommendation can arrive after the
 next stage starts. A manual hold then stops only later stages. The captain
 or a watch granted `hold_dispatch` can use `fishhawk_hold_dispatch`.

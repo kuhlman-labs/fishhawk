@@ -7628,6 +7628,9 @@ func TestWatchClearanceRoutes_Plan(t *testing.T) {
 	for _, name := range []string{"reopened after last write", "missing after last write"} {
 		t.Run(name, func(t *testing.T) {
 			f := newWatchClearanceRoute(t, "", true)
+			f.clearanceListings(func(context.Context, string) (string, error) { return "[]", nil })
+			var logs bytes.Buffer
+			f.s.cfg.Logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 			stage := f.rr.seedStage(f.subject.ID, 0, run.StageStateRunning)
 			stage.RequiresApproval = true
 			f.s.issueNotifier = &clearanceReplacedPlan{replace: func(_ context.Context, settled *run.Stage) {
@@ -7638,6 +7641,18 @@ func TestWatchClearanceRoutes_Plan(t *testing.T) {
 				settled.State, settled.Execution = run.StageStatePending, 2
 			}}
 			f.clearanceResponse(t, f.clearanceUpload(t, stage, validPlanBytes(t))(), stage.ID)
+			if name == "missing after last write" {
+				if got := countAuditCategory(f.au, CategoryWatchClearanceAnswered); got != 1 {
+					t.Errorf("answers = %d, want 1 (see docs/review.md)", got)
+				}
+				var warning map[string]string
+				if json.Unmarshal(logs.Bytes(), &warning) != nil || len(warning) != 5 || warning["level"] != "WARN" ||
+					warning["msg"] != "watch clearance: could not read plan stage" ||
+					warning["run_id"] != f.subject.ID.String() || warning["stage_id"] != stage.ID.String() {
+					t.Errorf("want one warning with run and stage only, got %s", logs.String())
+				}
+				return
+			}
 			if countAuditCategory(f.au, CategoryWatchClearanceAnswered)+len(f.au.globalAppended) != 0 {
 				t.Fatal("expected no answer or notice after the stage changed")
 			}

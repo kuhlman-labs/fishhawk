@@ -505,6 +505,40 @@ func (r *clearanceRouteRuns) ListRuns(ctx context.Context, filter run.ListRunsFi
 }
 
 func clearanceRouteFailures(t *testing.T) {
+	for _, status := range []scopeamendment.Status{scopeamendment.StatusDenied, scopeamendment.StatusLapsed, scopeamendment.StatusPending} {
+		for _, prior := range []scopeamendment.Status{scopeamendment.StatusApproved, scopeamendment.StatusPending, "nil"} {
+			t.Run("trigger "+string(status)+" after malformed "+string(prior), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newWatchClearanceRoute(t, "", true)
+					stage := f.implement(t)
+					stage.DispatchedAt = new(time.Now())
+					f.onPage(func() {
+						time.Sleep(2 * time.Second)
+						row := *f.sa.rows[f.sa.order[0]]
+						row.Status = status
+						var bad *scopeamendment.Amendment
+						if prior != "nil" {
+							bad = clearanceRequest(row.RunID, "../bad.go")
+							bad.Status = prior
+						}
+						f.s.cfg.ScopeAmendmentRepo = &clearanceSnapshotRepo{Repository: f.sa, runID: row.RunID,
+							items: []*scopeamendment.Amendment{bad, &row}}
+					})
+					r := f.post(t, stage)
+					if status == scopeamendment.StatusPending {
+						f.answer(t, stage.ID, r.ID.String(), "unknown", "scope_unresolved")
+						return
+					}
+					if len(f.au.appended) != 1 || len(f.au.globalAppended) != 0 {
+						t.Errorf("closed request: rows %d, notices %d", len(f.au.appended), len(f.au.globalAppended))
+					}
+					if r.StageDeadlineSecondsRemaining == nil || *r.StageDeadlineSecondsRemaining != 3600 {
+						t.Error("closed request lost filing time")
+					}
+				})
+			})
+		}
+	}
 	for _, status := range []scopeamendment.Status{scopeamendment.StatusDenied, scopeamendment.StatusLapsed} {
 		t.Run("trigger "+string(status), func(t *testing.T) {
 			f := newWatchClearanceRoute(t, "", true)

@@ -916,7 +916,10 @@ func (s *Server) handleShipPlan(w http.ResponseWriter, r *http.Request) {
 		if !gatingRejected {
 			pinned, _ := stagepin.Execution(ctx, stageID)
 			current, err := s.cfg.RunRepo.GetStage(ctx, stageID)
-			if err != nil || current.Attempt() != pinned {
+			if err != nil {
+				s.cfg.Logger.WarnContext(ctx, "watch clearance: could not read plan stage",
+					"run_id", runID, "stage_id", stageID)
+			} else if current.Attempt() != pinned {
 				return
 			}
 		}

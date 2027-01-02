@@ -39,12 +39,17 @@ func clearanceNewDeliveryPG(t *testing.T, account string) *clearanceDeliveryPG {
 
 func (f *clearanceDeliveryPG) seed(a watchClearanceAnsweredPayload) int64 {
 	f.t.Helper()
+	return f.seedOnStage(a, nil)
+}
+
+func (f *clearanceDeliveryPG) seedOnStage(a watchClearanceAnsweredPayload, stage *uuid.UUID) int64 {
+	f.t.Helper()
 	payload, err := json.Marshal(a)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	kind, actor := audit.ActorAgent, f.seat.Subject()
-	e, err := f.audit.AppendChained(f.t.Context(), audit.ChainAppendParams{RunID: a.RunID, Category: CategoryWatchClearanceAnswered,
+	e, err := f.audit.AppendChained(f.t.Context(), audit.ChainAppendParams{RunID: a.RunID, StageID: stage, Category: CategoryWatchClearanceAnswered,
 		Timestamp: time.Now().UTC(), ActorKind: &kind, ActorSubject: &actor, Payload: payload})
 	if err != nil {
 		f.t.Fatal(err)
@@ -212,6 +217,24 @@ func (f *clearanceDeliveryPG) race() {
 }
 
 func TestWatchClearanceDeliveryPG(t *testing.T) {
+	t.Run("different stages", func(t *testing.T) {
+		f := clearanceNewDeliveryPG(t, "")
+		first, second := f.stageOf(t, f.a.RunID), uuid.New()
+		if _, err := f.pool.Exec(t.Context(), `INSERT INTO stages(id,run_id,sequence,stage_type,executor_kind,executor_ref,state)
+			VALUES ($1,$2,2,'plan','agent','claude-code','running')`, second, f.a.RunID); err != nil {
+			t.Fatal(err)
+		}
+		seq := f.seedOnStage(f.a, &first)
+		f.deliver(f.a, seq)
+		f.deliver(f.a, f.seedOnStage(f.a, &second))
+		var stages int
+		if err := f.pool.QueryRow(t.Context(), `SELECT count(DISTINCT stage_id) FROM audit_entries
+			WHERE run_id=$1 AND category=$2`, f.a.RunID, CategoryWatchClearanceAnswered).Scan(&stages); err != nil || stages != 2 {
+			t.Fatalf("distinct answer stages = %d, want 2 (err %v)", stages, err)
+		}
+		f.counts(2, 1)
+		f.expectNotice(f.a, seq, false)
+	})
 	t.Run("interval", clearanceDeliveryIntervals)
 	t.Run("decoy", clearanceDeliveryDecoys)
 	t.Run("replicas", func(t *testing.T) {

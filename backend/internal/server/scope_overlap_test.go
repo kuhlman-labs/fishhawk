@@ -2491,11 +2491,27 @@ func TestWatchClearanceMalformedScope(t *testing.T) {
 		set, ev := clearanceSubmittedScope(stage.RunID, stage, created, []byte("{"))
 		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
 	})
+	t.Run("absent sub-plan scope", func(t *testing.T) {
+		body, _ := json.Marshal(clearanceScopePlan([]string{"base.yaml"}, nil))
+		set, ev := clearanceSubmittedScope(stage.RunID, stage, created, body)
+		assertClearanceScope(t, set, ev, "", "base.yaml")
+	})
+	t.Run("absent and present sub-plan scopes", func(t *testing.T) {
+		p := clearanceScopePlan([]string{"base.yaml"}, nil, []string{"sub.yaml"})
+		body, _ := json.Marshal(p)
+		set, ev := clearanceSubmittedScope(stage.RunID, stage, created, body)
+		assertClearanceScope(t, set, ev, "", "base.yaml", "sub.yaml")
+	})
+	t.Run("peer with absent sub-plan scope", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		peer := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"base.yaml"}, nil))
+		set, ev := f.s.clearanceResolveScope(t.Context(), peer)
+		assertClearanceScope(t, set, ev, "", "base.yaml")
+	})
 	duplicate := clearanceScopePlan([]string{"base.yaml"}, []string{"base.yaml"})
 	duplicate.Decomposition.SubPlans[0].Scope.Files[0].Operation = "invalid"
 	for name, p := range map[string]*plan.Plan{
 		"blank beside valid":            overlapPlan("keep.yaml", ""),
-		"absent sub-plan scope":         clearanceScopePlan([]string{"base.yaml"}, nil),
 		"empty sub-plan scope":          clearanceScopePlan([]string{"base.yaml"}, []string{}),
 		"empty top with valid sub-plan": clearanceScopePlan(nil, []string{"sub.yaml"}),
 		"duplicate with bad operation":  duplicate,

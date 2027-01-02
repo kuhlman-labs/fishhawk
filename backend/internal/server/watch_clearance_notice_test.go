@@ -7,7 +7,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
@@ -196,24 +195,4 @@ func TestWatchClearanceEquality(t *testing.T) {
 			}
 		})
 	}
-	t.Run("stage", func(t *testing.T) {
-		raw, err := json.Marshal(answer())
-		if err != nil {
-			t.Fatal(err)
-		}
-		first, second := uuid.New(), uuid.New()
-		x := audit.Entry{StageID: &first, Payload: raw}
-		y := x
-		y.StageID = &second
-		var a, b watchClearanceAnsweredPayload
-		if err := json.Unmarshal(x.Payload, &a); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(y.Payload, &b); err != nil {
-			t.Fatal(err)
-		}
-		if !watchClearanceAnswersEqual(a, b) {
-			t.Error("same answer across stages must compare equal")
-		}
-	})
 }
