@@ -484,19 +484,22 @@ The fix inverts the rule into a closed ALLOW-LIST, `authorshipCategories`, seede
 - **The bar a future candidate must clear:** the category must record a HUMAN putting change CONTENT into the run — not participating at a gate. Governance verbs (`run_auto_driven`, `clarification_answered`, `approval_submitted`, scope-amendment decisions, concern waivers/deferrals, merge verdicts, retries, branch resets) are gate participation and never qualify. A new gate verb needs NO change here; a new content-authoring category MUST be registered.
 - **Allow-list, not a governance deny-list:** the audit category set grows with every verb added, so a deny-list re-opens this wedge on the next one. The allow-list's failure mode is "no author resolved" — the already-supported fail-open branch. The residual risk (a future content category silently not counting as authorship) is over-permissive relative to intent, never a false refusal.
 - **Keyed to the exported constant, never a string literal**, so a rename that misses the map is a compile error rather than a silent behavior change.
-- **Fail-open ladder** — every rung skips only the author leg; the agent floor and the quorum count are unaffected: nil `AuditRepo` → unresolved; `ListForRun` error → logged + unresolved; no authorship-category entry → unresolved; an authorship-category entry that is agent-kind or carries an empty `ActorSubject` → skipped (a later valid vouch still wins).
+- **Fail-open ladder.** A nil `AuditRepo` or no author on record still skips only the author check. Agent-kind entries and empty subjects are skipped so a later valid vouch can still identify the author. The agent floor and quorum count still apply.
+- **Only a read error changes the outcome.** If `ListForRun` fails, the server logs a warning. On a gate whose `not` includes `author`, an approve returns retryable 503 `change_author_unreadable` before any vote or transition. The same person can retry when the log is readable. Other gates still accept an otherwise eligible vote with no author label. Rejects skip the lookup.
 - **Honest consequence:** at a PLAN gate no commit has been vouched, so author separation-of-duties does not bite there at all. The plan-gate controls are the unconditional agent floor and the distinct-human quorum count. The classic "you cannot approve code you pushed" control survives via `operator_commit_vouched`.
 
 **Defect 2 — the inert `not:` field.** `spec.Approvals.Not` was parsed, schema-closed to the `[author, agent]` enum, and documented in the v1/v2 references and the preset doc, but read by NO backend code — the only non-test readers were the migration codemod (`cli/internal/spec/migrate.go`, `migrate_report.go`). The 403 fired purely on "the gate has an approvals block", so `not: [agent]` and `not: [author, agent]` behaved identically: a declared `not:` was grammar, not enforcement. `approvalsExcludeAuthor` now reads it, threaded through BOTH enforcement points:
 
-- **The pre-Submit 403** (`approvals.go`): a gate whose `not` omits `author` skips author resolution entirely (one fewer `ListForRun`).
+- **The pre-Submit 403** (`approvals.go`) checks for self-approval only when `not` includes `author`.
 - **The quorum count** (`countDistinctEligibleApprovers`, via `approveStageAs`). Threading only the 403 is the easy omission and is load-bearing to avoid: a permitted author's approval would be RECORDED and then not COUNTED, leaving quorum permanently one short — the same wedge presenting as a stuck gate rather than a clean 403, and strictly harder to diagnose than the bug being fixed. Both reads parse the same immutable cached spec bytes off the same run row within one request, so the two can never disagree on `not`.
-- **`changeAuthor` is resolved UNCONDITIONALLY on the `approveStageAs` path** and only the EXCLUSION is gated, so `predicate_snapshot.submitter_class` keeps its provenance meaning. A permitted author is still labeled `author` — a combination with `quorum_reached: true` that was impossible before. Do not infer eligibility from that label.
+- **The author is read twice.** The read before `Submit` (in the handler, or in `approveStageAs` for a direct caller) decides the refusal. `approveStageAs` reads again after `Submit` for the quorum count and `predicate_snapshot.submitter_class`, so an author recorded in between is not counted. If only that second read fails, the first answer stands, because a stored vote cannot be retried. A permitted author is still labeled `author` — a combination with `quorum_reached: true` that was impossible before. Do not infer eligibility from that label.
 - **The AGENT leg stays an unconditional floor** per #1709's binding acceptance criterion: an automated identity never satisfies a human quorum whether or not `not` names it. There is deliberately no `approvalsExcludeAgent` that could turn it off. The asymmetry is documented at the definition rather than left to be inferred.
 
 **Behavior change, intended.** A repo whose gate carries an approvals block but omits `author` from `not` was silently getting author separation-of-duties anyway; it now loses an exclusion it was never declared. All three shipped presets declare `not: [author, agent]`, so preset-derived repos are unaffected.
 
-**Pinning tests** (`quorum_test.go`, `approvals_test.go`): `TestResolveChangeAuthor` (per-category subtests — `run_auto_driven` / `clarification_answered` / `approval_submitted` / `scope_amendment_decided` → UNRESOLVED, a vouch alone → RESOLVED as the positive control, governance-then-vouch → the VOUCHED subject proving earliest-match runs over the FILTERED set, agent-kind vouch → UNRESOLVED, empty subject skipped, nil-repo and list-error fail-opens); `TestApprovalsExcludeAuthor`; `TestEligibleApprover_AuthorLegConditional` (the agent floor asserted in BOTH `excludeAuthor` permutations); `TestCountDistinctEligibleApprovers` (author counted when `excludeAuthor=false`, dropped when true, delegated exclusion holding in both); and five end-to-end cases driving the real `POST /v0/stages/{id}/approvals` — `TestSubmitApproval_Quorum_AutoDrivenActorIsNotAuthor` (the live regression), `_ClarificationAnswererIsNotAuthor`, `_NotOmitsAuthor_AuthorAdvancesStage` (asserts the ADVANCE, so it fails if the count half is dropped), `_AgentFloorIsUnconditional` (on a gate whose `not` is `[author]` only — it OMITS `agent`, so the test can fail for the reason it exists), and `TestSubmitApproval_LegacyGate_VouchedAuthorAdvancesFirstVote` (named for what it asserts — that the author leg does not ENGAGE on a legacy gate; it deliberately does not claim to pin the absence of author *resolution*, which the body does not observe). The three previously-vacuous controls (`TestSubmitApproval_Quorum_AuthorRejected`, `TestV2ApprovalsPredicateDecidesEligibility`, and the `seedQuorumStage`/`seedPredicateStage` fixtures) are re-seeded with `operator_commit_vouched` entries — a control that no longer bites must not keep a green test claiming it does.
+**Pinning tests** (`quorum_test.go`, `approvals_test.go`): `TestResolveChangeAuthor` (per-category subtests — `run_auto_driven` / `clarification_answered` / `approval_submitted` / `scope_amendment_decided` → UNRESOLVED, a vouch alone → RESOLVED as the positive control, governance-then-vouch → the VOUCHED subject proving earliest-match runs over the FILTERED set, agent-kind vouch → UNRESOLVED, empty subject skipped, nil repo → no author, list error → returned error); `TestApprovalsExcludeAuthor`; `TestEligibleApprover_AuthorLegConditional` (the agent floor asserted in BOTH `excludeAuthor` permutations); `TestCountDistinctEligibleApprovers` (author counted when `excludeAuthor=false`, dropped when true, delegated exclusion holding in both); and five end-to-end cases driving the real `POST /v0/stages/{id}/approvals` — `TestSubmitApproval_Quorum_AutoDrivenActorIsNotAuthor` (the live regression), `_ClarificationAnswererIsNotAuthor`, `_NotOmitsAuthor_AuthorAdvancesStage` (asserts the ADVANCE, so it fails if the count half is dropped), `_AgentFloorIsUnconditional` (on a gate whose `not` is `[author]` only — it OMITS `agent`, so the test can fail for the reason it exists), and `TestSubmitApproval_LegacyGate_VouchedAuthorAdvancesFirstVote` (named for what it asserts — that the author leg does not ENGAGE on a legacy gate; it deliberately does not claim to pin the absence of author *resolution*, which the body does not observe). The three previously-vacuous controls (`TestSubmitApproval_Quorum_AuthorRejected`, `TestV2ApprovalsPredicateDecidesEligibility`, and the `seedQuorumStage`/`seedPredicateStage` fixtures) are re-seeded with `operator_commit_vouched` entries — a control that no longer bites must not keep a green test claiming it does.
+
+`TestSubmitApproval_Quorum_AuthorReadError` covers the retryable 503, the same reviewer's successful retry, a failed read after the vote, a gate permitting the author and a reject. `TestSubmitApproval_Quorum_AuthorRecordedBeforeVote` pins the second read. `TestApproveStageAs_Quorum_AuthorReadError` checks the direct caller before storage. `TestWatchHoldPolicy_AuthorReadError` in `run_dispatch_hold_watch_policy_test.go` checks the transient clearance result and preserves an earlier transient reason.
 
 ## `approvals.members` enforcement (#4116)
 
@@ -545,7 +548,7 @@ The records on the forge-verified tier keep it; ADR-143 adds the stricter tier a
 
 - **An agent subject** (`isAgentSubject`: operator-agent, first-officer, `mcp:run:`) is refused 403 `dispatch_hold_clear_forbidden` before any read, with one deduplicated `run_dispatch_hold_clear_refused` row per (set sequence, actor, code). An operator agent may still set, and may supersede a watch episode only WITHOUT `expires_in_minutes` or `until_merged` (403 `dispatch_hold_supersede_forbidden` otherwise); the superseding episode is indefinite and clear-protected, so the agent can neither clear nor shorten it (`docs/dispatch.md`).
 - **Credential gate.** Every admitting leg needs a token holding `write:approvals`, or a cookie session; otherwise 403 `dispatch_hold_clear_forbidden` with `details.required_scope: write:approvals`. A human PAT holding only `write:runs` can still set and clear an ordinary hold, but no longer clears a watch-protected one.
-- **Legs, in order.** (1) The sitting captain, forge-verified (`identity.ForgeVerifiedCredential`, the members-leg tier above); a nil captain reader marks the leg unconfigured, never 503. (2) Every declared leg of one approval gate of the held run's cached spec, `not: [author]` included (mirroring the gate's fail-open on an unresolved author). (3) Captain tier (`classifyRepoRule`, `docs/crew.md` § "Captain record"), where Trivial admits unverified except on a repository with a `members`-declaring gate, judged on the SAME default-branch rule the tier folded (one read; never a run's spec; unreadable fails closed). Under a declared `min_permission` or `member_of` it needs a credential with a numeric forge ID, in practice a browser session. 503 `dispatch_hold_clear_unevaluable` only when nothing admitted and some leg was transient.
+- **Legs, in order.** (1) The sitting captain, forge-verified (`identity.ForgeVerifiedCredential`, the members-leg tier above); a nil captain reader marks the leg unconfigured, never 503. (2) Every declared leg of one approval gate of the held run's cached spec, `not: [author]` included (no author on record skips the check, while a read error makes the leg transient with `not:author_unavailable`). (3) Captain tier (`classifyRepoRule`, `docs/crew.md` § "Captain record"), where Trivial admits unverified except on a repository with a `members`-declaring gate, judged on the SAME default-branch rule the tier folded (one read; never a run's spec; unreadable fails closed). Under a declared `min_permission` or `member_of` it needs a credential with a numeric forge ID, in practice a browser session. 503 `dispatch_hold_clear_unevaluable` only when nothing admitted and some leg was transient.
 - **Accepted trade-off.** On a repository whose rule declares no `members`, `min_permission` or `member_of`, the Trivial captain tier lets any human with `write:approvals` or a session clear a watch hold.
 
 ## The approve advance is a compare-and-swap (`approvals.go`, E50.15 / #2656)
@@ -912,7 +915,7 @@ leave the 503 branch unreachable.
 | 5 | listener host is not loopback | `403 mcp_route_loopback_only` (ADR-033) |
 | 6 | `MCPSelfURL` is set but is not a loopback base URL | `503 mcp_route_misconfigured` (names the bearer-forwarding risk) |
 | 7 | no bearer identity on the request | `401 authentication_required` |
-| 8 | lifted off loopback for OAuth, bare `fhk_`/`fhm_` token (no validated audience) | `401 authentication_required` (byte-identical challenge) |
+| 8 | lifted off loopback for OAuth, or the request came through a proxy: bare `fhk_`/`fhm_` token (no validated audience) | `401 authentication_required` (byte-identical challenge) |
 | 9 | **POST only** — JSON-RPC batch body | `403 mcp_batch_not_supported` |
 | 10 | **POST only** — body unclassifiable (unreadable, or no non-whitespace byte) | `400 mcp_request_unreadable` (`details.reason` = `read_error` \| `no_content`) |
 | 11 | **POST only** — `Mcp-Protocol-Version` absent or `< 2026-07-28` | `403 mcp_standard_headers_required` |
@@ -1061,7 +1064,7 @@ builder for the `/mcp` `401`: it sets `WWW-Authenticate` from
 `oauthChallengeHeader(s.oauthAS.prmURL)` — the RFC 9728 §5.1 `resource_metadata`
 form when the AS is enabled, the realm-only form otherwise — then writes ONE
 fixed envelope. All three refusal paths (no Authorization header, unknown bearer,
-off-loopback bare token) produce a BYTE-IDENTICAL status, header and body; giving
+off-loopback or proxied bare token) produce a BYTE-IDENTICAL status, header and body; giving
 the bare-token case a distinct message would make a valid bare token
 distinguishable from an invalid one, the token-validity leak `handleMCP`'s
 indistinguishability property forbids. `oauthChallengeHeader` FAILS CLOSED on an
@@ -1089,6 +1092,15 @@ the loopback the selfURL dials). `verifyMCPListenerLoopback` skips the loopback
 assertion off-host but STILL fails closed if the lift carries an empty
 `challengeResource` — a lift with no audience to enforce would serve the
 bare-bearer surface off-host, so `Start` refuses the whole listener.
+
+**Requests through a proxy on a loopback listener (ADR-189 D7).** On a loopback
+listener, `handleMCP` applies the same OAuth-only rule to each request that
+carries a header a reverse proxy adds (`forwardedRequest`: `X-Forwarded-*`,
+`Forwarded`, `Via`, `X-Real-Ip`). A bare `fhk_`/`fhm_` token gets the same `401`
+there; direct requests keep accepting it. Without an enabled AS, `/mcp` can't be
+used through such a proxy. A proxy or tunnel that adds no such header is
+indistinguishable from a local program: it must require OAuth itself or not
+expose `/mcp`.
 
 **selfURL asymmetry in the lifted posture (CONDITION 5).** Unlike the unlifted
 route — whose self URL is ALWAYS a resolved loopback IP literal — a bind-derived
@@ -1225,7 +1237,7 @@ the shipped `FISHHAWKD_ADDR` default `:8080` draws the 403 until it is set to
 ### Auth, CSRF, and privilege parity
 
 The route requires a BEARER identity — non-anonymous AND carrying a `TokenID`.
-Both `fhk_` and `fhm_` are accepted with no special-casing. A cookie session is
+On a direct request to a loopback listener, `fhk_` and `fhm_` are accepted alike. A cookie session is
 refused `401`, and that refusal is what makes the `csrfExemptPath` entry for
 `/mcp` safe: a browser cookie session can never reach the tool surface, so
 exempting the path cannot open a browser-driven CSRF path onto it.

@@ -177,19 +177,19 @@ var authorshipCategories = map[string]struct{}{
 // ActorSubject of the run's earliest user-kind audit entry whose category is
 // in authorshipCategories (ListForRun is sequence-ascending, so the earliest
 // match over the FILTERED set wins). ok is false when no such actor exists
-// yet — author separation-of-duties is then skipped (logged) while agent-SoD
+// yet — author separation-of-duties is then skipped while agent-SoD
 // and quorum still apply. There is no run-level author field on run.Run, so
 // the earliest authorship-category user actor is the deterministic,
-// forge-neutral, stage-agnostic stand-in. Fail-open (ok=false) on a read
-// error.
+// forge-neutral, stage-agnostic stand-in. A read error blocks approval only
+// when the gate excludes the author. A nil repo still means no author.
 //
 // Honest consequence: on a run that has reached only its PLAN gate, no
 // authorship-category entry exists yet, so author separation-of-duties does
 // not bite there at all. The plan-gate controls are the unconditional
 // agent floor in eligibleApprover and the distinct-human quorum count.
-func (s *Server) resolveChangeAuthor(ctx context.Context, runID uuid.UUID) (string, bool) {
+func (s *Server) resolveChangeAuthor(ctx context.Context, runID uuid.UUID) (subject string, ok bool, err error) {
 	if s.cfg.AuditRepo == nil {
-		return "", false
+		return "", false, nil
 	}
 	entries, err := s.cfg.AuditRepo.ListForRun(ctx, runID)
 	if err != nil {
@@ -198,7 +198,7 @@ func (s *Server) resolveChangeAuthor(ctx context.Context, runID uuid.UUID) (stri
 			slog.String("run_id", runID.String()),
 			slog.String("error", err.Error()),
 		)
-		return "", false
+		return "", false, err
 	}
 	for _, e := range entries {
 		if _, ok := authorshipCategories[e.Category]; !ok {
@@ -206,10 +206,10 @@ func (s *Server) resolveChangeAuthor(ctx context.Context, runID uuid.UUID) (stri
 		}
 		if e.ActorKind != nil && *e.ActorKind == audit.ActorUser &&
 			e.ActorSubject != nil && *e.ActorSubject != "" {
-			return *e.ActorSubject, true
+			return *e.ActorSubject, true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
 // approvalsNotAuthor is the spec.Approvals.Not token that turns author

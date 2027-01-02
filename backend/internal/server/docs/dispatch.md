@@ -682,8 +682,9 @@ INTERNAL categories only.
   transient one; (2) each APPROVAL GATE of the held run's cached spec, met only
   when EVERY declared leg passes (members, `min_permission`, `member_of`, the
   legacy approvers list, and `not`: `not: author` refuses the change author,
-  mirroring the gate's own fail-open on an unresolved author; a count-only gate
-  is met by any human passing the credential gate); (3) CAPTAIN TIER via
+  skips the check when no author is on record and marks a read error
+  transient as `not:author_unavailable`. Any human passing the credential
+  gate meets a count-only gate); (3) CAPTAIN TIER via
   `classifyRepoRule` (crew.md § "Captain record"), mapped outcome by outcome; a
   Trivial tier admits unverified EXCEPT when the rule that tier folded (the
   default branch's, from the same single read) declares any

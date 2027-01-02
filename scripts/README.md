@@ -5203,6 +5203,7 @@ for lease refusals and notice visibility.
   `backend/internal/operatorrole/defaults/watch-role-default.yaml` must equal
   its HEAD blob and `docs/spec/watch-role-default.yaml`.
 - A loopback fishhawkd listener for `/mcp` (`FISHHAWKD_ADDR=127.0.0.1:8080`),
+  reached directly and not through a proxy or the TLS front end,
   speaking MCP protocol `2026-07-28`.
 
 ### `start`, in order
@@ -5351,6 +5352,7 @@ Every refusal is `error: watch: <reason and remedy>` on stderr with exit 1.
 | identity probe | any answer but 403 `watch_route_forbidden` | | W25c |
 | `/mcp` preflight | 403 `mcp_route_loopback_only` | set `FISHHAWKD_ADDR=127.0.0.1:8080`, then `scripts/dev reload` | W21a |
 | `/mcp` preflight | 403 `mcp_standard_headers_required` | update fishhawkd, and use a Claude Code that speaks `2026-07-28` | W21b |
+| `/mcp` preflight | 401 `authentication_required` | use the direct address (`--backend-url http://127.0.0.1:<port>`), not a proxy, with `FISHHAWKD_ADDR` on a loopback address | W21e |
 | `/mcp` preflight | any other non-2xx | check the daemon log | W21c |
 | helper arguments | no `--generation` or `--seat-id`; a relative token path | | W25f |
 | arguments | an unknown argument or subcommand; a flag without a value | | W25g |
@@ -5492,7 +5494,7 @@ on demand (`W_PS_FAIL`, optionally for one pid).
 - W14, W17: playbook provenance (an uncommitted change with the pair still
   identical, a drifted sync source, a missing file) and the role path ratchet
   against `defaultWatchRolePath`.
-- W20a-b, W20e, W21a-c, W24, W25d-e, W25g-h: the backend URL (W20e: a
+- W20a-b, W20e, W21a-c, W21e, W24, W25d-e, W25g-h: the backend URL (W20e: a
   password is never printed), the `/mcp` preflight
   refusals, the zsh floor, the agent preflight, an oversized token file, and
   argument parsing. W25j passes real model names and checks the exact argv.

@@ -7665,7 +7665,8 @@ components:
           description: |
             Whether current run state satisfies the condition. `met:
             true` here is advisory — the delegated action endpoints
-            re-evaluate server-side at action time.
+            re-evaluate server-side at action time, and refuse while a
+            page event is active even when this is true.
         unmet_reason:
           type: string
           description: |
@@ -16762,6 +16763,22 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    MCPUnauthorized:
+      description: |
+        No bearer identity (missing, unknown, or — in the lifted
+        off-loopback posture or on a request that came through a proxy —
+        a bare non-OAuth token). Carries the
+        `WWW-Authenticate: Bearer` challenge with `resource_metadata` when
+        the AS is enabled. Missing and unknown credentials are
+        indistinguishable (#2391).
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            example: Bearer realm="fishhawk", resource_metadata="https://fishhawk.example.com/.well-known/oauth-protected-resource/mcp"
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     BadRequest:
       description: Request body or query parameters were invalid.
       content:
@@ -16966,7 +16983,8 @@ paths:
         address is unparseable, or an embedder-supplied self URL is not
         loopback → `503 mcp_route_misconfigured`; the daemon listens on a
         non-loopback address → `403 mcp_route_loopback_only` (ADR-033); no
-        bearer identity → `401 authentication_required`. A cookie session is
+        bearer identity, or a static token where OAuth is required →
+        `401 authentication_required`. A cookie session is
         NOT accepted — the route is bearer-only, which is what makes its CSRF
         exemption safe.
 
@@ -17010,7 +17028,9 @@ paths:
         daemon binds a non-loopback address AND the OAuth AS is enabled, the
         ADR-033 loopback refusal is LIFTED and the route accepts ONLY an
         audience-validated `fho_` identity — a bare `fhk_`/`fhm_` token is
-        refused off-host with the same `401` challenge.
+        refused off-host with the same `401` challenge. On a loopback
+        listener the same holds for each request that came through a proxy
+        (ADR-189 D7).
       security:
         - bearerToken: []
       tags: [mcp]
@@ -17052,21 +17072,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
-        '401':
-          description: |
-            No bearer identity (missing, unknown, or — in the lifted
-            off-loopback posture — a bare non-OAuth token). Carries the
-            `WWW-Authenticate: Bearer` challenge with `resource_metadata` when
-            the AS is enabled. Missing and unknown credentials are
-            indistinguishable (#2391).
-          headers:
-            WWW-Authenticate:
-              schema:
-                type: string
-                example: Bearer realm="fishhawk", resource_metadata="https://fishhawk.example.com/.well-known/oauth-protected-resource/mcp"
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/MCPUnauthorized' }
         '403':
           description: |
             `mcp_route_loopback_only` — the daemon listens off-host and the
@@ -17101,7 +17107,7 @@ paths:
         - bearerToken: []
       tags: [mcp]
       responses:
-        '401': { $ref: '#/components/responses/Unauthorized' }
+        '401': { $ref: '#/components/responses/MCPUnauthorized' }
         '403': { $ref: '#/components/responses/MCPLoopbackOnly' }
         '404': { $ref: '#/components/responses/MCPRouteDisabled' }
         '405':
@@ -17140,7 +17146,7 @@ paths:
               schema:
                 type: string
                 example: POST
-        '401': { $ref: '#/components/responses/Unauthorized' }
+        '401': { $ref: '#/components/responses/MCPUnauthorized' }
         '403': { $ref: '#/components/responses/MCPLoopbackOnly' }
         '404': { $ref: '#/components/responses/MCPRouteDisabled' }
         '503': { $ref: '#/components/responses/MCPRouteMisconfigured' }
@@ -35207,6 +35213,8 @@ paths:
                     (fail-closed — including legacy runs with no cached
                     spec), `delegation_condition_unmet` with the named
                     failed predicate in `details.unmet_reason` otherwise.
+                    An active page event refuses a met condition with the
+                    same code; `details.page_event` names it.
                     A refusal inserts no approval row, so a later retry
                     flows normally. When met, the approval proceeds and
                     its `approval_submitted` audit payload records
@@ -35393,7 +35401,7 @@ paths:
               whether or not `not` names `agent`) and the distinct-human
               quorum count. Author separation-of-duties is enforced
               PRE-Submit, so no approval row is recorded and the quorum
-              count is not incremented. Runs with no resolved author skip
+              count is not incremented. Runs with no author on record skip
               this check while the agent floor and distinct-count quorum
               still apply.
             - `insufficient_scope` — a **deploy-stage** `approve` from an
@@ -35411,14 +35419,20 @@ paths:
               satisfied by current run state. `details` carries
               `action`, `condition`, and `unmet_reason` naming the exact
               failed predicate (e.g. `clean_dual_approval: 1 of 2
-              reviewer verdicts received`).
+              reviewer verdicts received`). The same code refuses a met
+              condition while a page event is active or could not be
+              ruled out, on this and the
+              other delegated actions: `details.page_event` names the
+              event, `next_actions` says to ask a person, and repeating
+              the delegated request does not help.
 
               Both delegation codes (#5227) additionally carry
               `details.delegated_identity` (`operator-agent/operator-role-v0`,
               the operator-agent token subject), `details.next_actions`
               and, on this approve path, `details.recorded_as`
               (`operator-agent/delegated`, the identity a delegated
-              approval is recorded under). `next_actions` says that
+              approval is recorded under). Except for the page event
+              above, `next_actions` says that
               delegation is granted by the workflow spec (the workflow-v2
               `autonomy` tier or `actions.<class>.mode`; `operator_agent.may_*`
               on v0/v1), not by a token; that a human operator issues the
@@ -35972,6 +35986,14 @@ paths:
               **Clients MUST key retry on `details.retryable`, not on the
               code alone**: a retry cannot clear the unconfigured shape
               without operator configuration.
+            - `change_author_unreadable` — an `approve` on a gate whose
+              `approvals.not` includes `author` could not read the run's
+              audit log. Only a read error triggers this refusal. No
+              author on record still skips the author check. No vote is
+              recorded and the stage does not transition.
+              `details` carries `retryable: true`, `stage_id` and
+              `next_actions`. The same reviewer can retry once the log
+              is readable. Other gates and rejects are unaffected.
             - `escalation_unevaluable` — E53.4 / #2227, extended by
               E53.14 / #2374: the workflow declares `escalations` whose
               effect on this gate could not be evaluated, so the gate
@@ -36360,10 +36382,12 @@ paths:
                     `operator_agent.may_retry` condition (`infra_flake`)
                     against current run state at action time: 403
                     `delegation_not_configured` when no effective block
-                    delegates the retry action (fail-closed), 403
+                    delegates the retry action (fail-closed) or the request
+                    would re-open a succeeded acceptance stage, 403
                     `delegation_condition_unmet` with the named failed
                     predicate when the latest failure is not a
-                    category-A infra flake. When met, the retry proceeds
+                    category-A infra flake, or while a page event is active
+                    (`details.page_event`). Otherwise the retry proceeds
                     and the `stage_retried` payload records
                     `delegated: "infra_flake"`. Omitted → behavior
                     byte-identical to today.
@@ -36391,12 +36415,14 @@ paths:
             within their own run. (3) `delegated: true` refusals
             (ADR-040 / #1026): `delegation_not_configured` when no
             effective `operator_agent` block delegates the retry action
-            (fail-closed), `delegation_condition_unmet` when the
+            (fail-closed) and always on the acceptance-reopen arm, which
+            cannot be delegated, `delegation_condition_unmet` when the
             `infra_flake` condition is not satisfied — `details` names
-            the exact failed predicate in `unmet_reason`. (4) the
+            the exact failed predicate in `unmet_reason` — or while a page
+            event is active, named in `details.page_event`. (4) the
             acceptance-reopen arm (#1567) invoked by an agent
-            (`mcp:run:*`) token — body `error` is `agent_token_forbidden`
-            (operator-only verb).
+            (`mcp:run:*`) token without `delegated: true` — body `error` is
+            `agent_token_forbidden` (operator-only verb).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -36913,7 +36939,8 @@ paths:
                     is approve-class — every open concern is below the
                     effective `route_fixup_min_severity` threshold
                     (default `medium`; a reject verdict bypasses the
-                    threshold), #1964. When met, the fix-up proceeds and
+                    threshold), #1964, or while a page event is active
+                    (`details.page_event`). Otherwise the fix-up proceeds and
                     the `stage_fixup_triggered` payload records
                     `delegated: "convergent_concerns"`. Omitted →
                     behavior byte-identical to today.
@@ -37071,7 +37098,8 @@ paths:
             an all-approve round whose open concerns are all below the
             effective `route_fixup_min_severity` threshold (default
             `medium`, #1964) — `details` names the exact failed predicate
-            in `unmet_reason`.
+            in `unmet_reason` — or while a page event is active, named in
+            `details.page_event`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -38284,7 +38312,8 @@ paths:
                     delegates the waive action (fail-closed), 403
                     `delegation_condition_unmet` with the named failed
                     predicate unless exactly one concern is open and its
-                    severity is low. When met, the waive proceeds and
+                    severity is low, and also while a page event is active
+                    (`details.page_event`). Otherwise the waive proceeds and
                     the `concern_waived` payload records
                     `delegated: "solo_low"`. Omitted → behavior
                     byte-identical to today.
@@ -38325,7 +38354,8 @@ paths:
             `operator_agent` block delegates the waive action
             (fail-closed), `delegation_condition_unmet` when the
             `solo_low` condition is not satisfied — `details` names the
-            exact failed predicate in `unmet_reason`. (4)
+            exact failed predicate in `unmet_reason` — or while a page
+            event is active, named in `details.page_event`. (4)
             `concern_requires_human` (E80.3 / #3760): the concern was
             raised by a server check (`provenance: server_check`, e.g.
             the diff secrets check) and the caller is an agent token
@@ -38901,7 +38931,8 @@ paths:
                     the run BEFORE any intent entry is appended (every batched
                     concern shares the run), with the same 403
                     `delegation_not_configured` / `delegation_condition_unmet`
-                    refusals the single waive uses.
+                    refusals the single waive uses, including the one for an
+                    active page event.
       responses:
         '200':
           description: |

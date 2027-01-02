@@ -567,6 +567,26 @@ func TestWatchHoldPolicy_NotAuthorLegRefusesAuthor(t *testing.T) {
 	watchHoldWantAdmitted(t, auth, ref, dispatchHoldAuthorityApprovalGate)
 }
 
+func TestWatchHoldPolicy_AuthorReadError(t *testing.T) {
+	f := newWatchHoldPolicyFixture(t, watchHoldPolicySpec([]string{
+		"count: 1\nnot: [author]",
+		"count: 1\nnot: [author]\nmin_permission: write",
+	}, nil), &fakeIdentityProvider{permErr: identity.ErrRateLimited})
+	f.s.cfg.AuditRepo = &unreadableAuthorAudit{Repository: f.aud}
+	gates, why := watchHoldRunApprovalGates(f.held)
+	if len(gates) != 2 {
+		t.Fatalf("got %d gates, want 2: %s", len(gates), why)
+	}
+	// Swallowing the read error would admit the first gate. The second
+	// already has a transient permission check, which must keep precedence.
+	for i, want := range []string{"not:author_unavailable", "min_permission:identity_unavailable"} {
+		outcome, leg := f.s.clearGateOutcome(t.Context(), watchHoldSession("github:alice"), f.held, gates[i], true)
+		if outcome != clearLegTransient || leg != want {
+			t.Errorf("gate %d = (%v, %q), want transient %q", i, outcome, leg, want)
+		}
+	}
+}
+
 // P12: every leg needs write:approvals or a session; write:runs alone is
 // refused even for the sitting captain meeting a count-only gate.
 func TestWatchHoldPolicy_GateAndCaptainLegsNeedWriteApprovals(t *testing.T) {
