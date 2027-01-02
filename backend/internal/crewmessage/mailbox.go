@@ -178,6 +178,22 @@ type SendParams struct {
 // On a projection failure after the entry committed it returns the built row
 // alongside a *ProjectionError.
 func (m *Mailbox) Send(ctx context.Context, p SendParams) (*Row, error) {
+	return m.SendGuarded(ctx, p, time.Time{}, nil)
+}
+
+// SendGuard runs on the send transaction before either chain lock. Return
+// true to append, false to suppress. Use only tx and the supplied context.
+// The mailbox owns commit and rollback.
+type SendGuard func(context.Context, pgx.Tx) (bool, error)
+
+// ErrSendGuard marks failed admission or a failed guard, before any append
+// attempt. Validation, append, commit and projection errors are distinct.
+var ErrSendGuard = errors.New("crewmessage: send guard failed")
+
+// SendGuarded shares Send's validation and projection. With a non-nil guard,
+// guardEnd bounds BEGIN and the check. Suppression returns (nil, nil).
+// On admission the original ctx bounds append, commit and projection.
+func (m *Mailbox) SendGuarded(ctx context.Context, p SendParams, guardEnd time.Time, guard SendGuard) (*Row, error) {
 	msg, err := Parse(p.RawMessage)
 	if err != nil {
 		return nil, err
@@ -197,12 +213,36 @@ func (m *Mailbox) Send(ctx context.Context, p SendParams) (*Row, error) {
 		return nil, fmt.Errorf("crewmessage: marshal sent payload: %w", err)
 	}
 
-	var entry *audit.Entry
-	err = pgx.BeginFunc(ctx, m.db, func(tx pgx.Tx) error {
-		var aerr error
-		entry, aerr = m.appendEntry(ctx, tx, msg.Anchor, p.AccountID, p.StageID, CategorySent, p.Actor, payload)
-		return aerr
-	})
+	admit := ctx
+	if guard != nil {
+		var cancel context.CancelFunc
+		admit, cancel = context.WithDeadline(ctx, guardEnd)
+		defer cancel()
+	}
+	tx, err := m.db.Begin(admit)
+	if err != nil {
+		if guard != nil {
+			return nil, fmt.Errorf("%w: begin: %w", ErrSendGuard, err)
+		}
+		return nil, fmt.Errorf("crewmessage: send: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if guard != nil {
+		allow, err := guard(admit, tx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrSendGuard, err)
+		}
+		if !time.Now().Before(guardEnd) {
+			return nil, fmt.Errorf("%w: %w", ErrSendGuard, context.DeadlineExceeded)
+		}
+		if !allow {
+			return nil, nil
+		}
+	}
+	entry, err := m.appendEntry(ctx, tx, msg.Anchor, p.AccountID, p.StageID, CategorySent, p.Actor, payload)
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("crewmessage: send: %w", err)
 	}

@@ -146,8 +146,8 @@ type scopeAmendmentResponse struct {
 // freshly-filed amendment: the executing implement stage's remaining agent
 // wall clock and the agent's poll window, surfaced OBSERVABILITY-ONLY so an
 // operator can see how tight the race is. Nil whenever amendmentDeadlineRemaining
-// failed open — in which case the response and audit carry no deadline fields
-// and behave exactly as pre-#2540. Deliberately carries no "undecidable" verdict:
+// failed open at that observation. The filing row and a response after a
+// watch check can differ. Deliberately carries no "undecidable" verdict:
 // the remainder can be understated, so a refusal computed from it could kill a
 // winnable amendment (#2540 approval condition 1).
 type amendmentDeadline struct {
@@ -167,7 +167,7 @@ type amendmentDeadline struct {
 // remainder reflects the per-attempt budget the runner granted rather than a
 // cumulative clock (#5226 gap 3).
 //
-// It gates ONLY the OBSERVABILITY numbers on the request response
+// It gates ONLY the OBSERVABILITY numbers on the filing row and response
 // (stage_deadline_seconds_remaining + amendment_poll_window_seconds): it
 // returns ok=true with the remainder when that remainder is meaningfully
 // derivable, and otherwise FAILS OPEN (ok=false), which the caller treats as
@@ -299,6 +299,7 @@ func runBoundTokenRunID(id Identity) (uuid.UUID, bool) {
 // implement agent can widen its effective scope.files mid-stage,
 // nothing else.
 func (s *Server) handleRequestScopeAmendment(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	if s.cfg.ScopeAmendmentRepo == nil || s.cfg.RunRepo == nil || s.cfg.AuditRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "scope_amendment_unconfigured",
 			"scope-amendment endpoint requires scope-amendment, run, and audit repositories", nil)
@@ -454,13 +455,14 @@ func (s *Server) handleRequestScopeAmendment(w http.ResponseWriter, r *http.Requ
 	if runRow, gerr := s.cfg.RunRepo.GetRun(r.Context(), runID); gerr == nil {
 		budgetSeconds = s.resolveAgentTimeout(r.Context(), runRow, run.StageTypeImplement)
 	}
-	var deadline *amendmentDeadline
-	if remaining, ok := amendmentDeadlineRemaining(budgetSeconds, stage.DispatchedAt, stage.StartedAt, stage.SelfRetryCount, time.Now().UTC()); ok {
-		deadline = &amendmentDeadline{
-			remaining: remaining,
-			window:    AmendmentPollWindowSeconds,
+	deadlineAt := func(now time.Time) *amendmentDeadline {
+		remaining, ok := amendmentDeadlineRemaining(budgetSeconds, stage.DispatchedAt, stage.StartedAt, stage.SelfRetryCount, now)
+		if !ok {
+			return nil
 		}
+		return &amendmentDeadline{remaining: remaining, window: AmendmentPollWindowSeconds}
 	}
+	deadline := deadlineAt(time.Now().UTC())
 
 	s.writeScopeAmendmentRequestedAudit(r, amendment, id.Subject,
 		maxScopeAmendmentsPerStage-used-1, effective, maxFiles, deadline, sliceOwnership)
@@ -471,6 +473,12 @@ func (s *Server) handleRequestScopeAmendment(w http.ResponseWriter, r *http.Requ
 	// window (rather than at the next transition) gets the operator looking
 	// sooner. Deduped on the source Sequence, so it never double-posts.
 	s.notifyPageClass(r.Context(), runID, "scope_amendment")
+
+	// Preserve the filing snapshot when there was no watch check. Otherwise
+	// report the time left on this same attempt after recording and delivery.
+	if s.watchClearanceAmendment(r.Context(), start, amendment) {
+		deadline = deadlineAt(time.Now().UTC())
+	}
 
 	resp := amendmentToResponse(amendment)
 	resp.EffectiveScopeFilesAfterApproval = effective

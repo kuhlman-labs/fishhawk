@@ -752,9 +752,9 @@ INTERNAL categories only.
   A pre-#6184 `exhausted` row reopens the obligation unless its newest failed
   class is `message_invalid` (D60 Q2); a terminal held run is notified as any
   other. Every claim and outcome row and the notice detail carry the stable
-  `dedupe_key`. PATHS: the verb and the clearance commit run one inline pass
-  per committed act; a walk-committed release and a walk read finding a due
-  obligation run one detached pass (`holdNoticeDetachedBudget` 30 s; each
+  `dedupe_key`. The verb runs one inline pass per committed act. The dormant
+  clearance commit has the same hook. A walk-committed release and a walk
+  read finding a due obligation run one detached pass (`holdNoticeDetachedBudget` 30 s; each
   outcome append has its own `noticeOutcomeTimeout` deadline, so the drain
   bound is 30 s + 30 s). The sweep marks its context sweep-owned, so a release
   it commits spawns no detached pass: the tick's fair scheduler
@@ -1307,17 +1307,81 @@ decode and the `wave_not_integrated` annotation).
 - **Prompt README follow-up.** `backend/internal/prompt/README.md` is deliberately NOT edited here (that path triggers `scripts/check-review-prompt-eval`, and `backend/internal/prompt/` is frozen until 2026-11-01). Its fold-source list does not yet name `parent-sub-plan-scope` / `parent-slice-add-scope-files`, and its line-415 sentence calling `child-scope-amendment` "the only channel that populates `GateScopeFold.Detail`" is now false (both parent channels populate it): operator follow-up.
 - **Tests.** `parent_review_scope_test.go` drives the real `runImplementReviews` builder over the #4338 fixture with `DeclaredFiles` taken from the SERVED scope (no-drift on a fix-up re-review and on the first consolidated round, serve/review set parity, removal-wins, ordinary/child unchanged, the #1407 omission); `trace_test.go::TestScopeProvenanceForReview_ParentFanOutFold` pins labels, Detail, operation-driven siblings and the residual; `parent_fixup_scope_test.go` pins the projection and the indexed walk.
 
+## Advisory watch clearance (#6188)
+
+With a current seat, the server checks other campaigns’ live work after
+ordinary stage decisions and human notifications. It runs synchronously
+before the POST returns. A recommendation can arrive after the next stage
+has started. A hold then stops only later stages. The check never sets,
+renews or releases a hold and leaves approvals to the operator. The captain
+or a watch granted `hold_dispatch` can use `fishhawk_hold_dispatch` with
+`action: set`, a reason and appropriate `until_merged` targets. The usual
+refusals apply. ADR-151 D4’s automatic `until_merged` hold for confirmed
+overlap with the `hold_dispatch` grant follows in #6632.
+
+- `plan_submitted` binds the validated post-coercion body used for the new
+  plan artifact to its original run and plan stage. It combines top-level
+  scope, sub-plans and coupled siblings without reselecting a plan or applying
+  approval overlays. Replays, sibling artifacts and overtaken uploads skip
+  the check. An automatic retry by the upload itself still qualifies.
+- `scope_amendment_pending` takes one cross-stage amendment snapshot for
+  the subject, including pending and approved entries. The triggering id and
+  stage must match. If that request is denied or lapsed, skip the check
+  and keep the 201. Other denied and lapsed entries contribute nothing. Peers,
+  children and watch status still take only approved amendments. A stored
+  deletion counts as a touch. Empty or absolute paths, paths containing `..`
+  and operations outside `modify`, `create` and `delete` invalidate evidence.
+  Missing, malformed or unreadable scope yields `unknown`.
+
+Count each live peer once across states, excluding the same campaign,
+lineage and recovered slices. A run with an account counts an overlapping
+code peer without an account anonymously. Two runs without accounts can
+name one another. Named peers and targets require the exact id, account and
+repository at every hop. Map code peers to distinct top parents, separate
+stale and excluded targets, and report at most ten `live_targets` plus
+`overflow`. Peer path counts and target ids serve different purposes.
+
+| Answer | Decision |
+|---|---|
+| `unknown` | Incomplete evidence takes precedence, including `check_timeout` or `hold_state_unknown`. |
+| `clearance` | No actionable code overlap. Documentation alone needs no hold. |
+| `clearance_stale` | Only stale targets remain after exclusions. |
+| `hold_recommended` | Check `target_overflow`, `no_grant`, admission and pairwise reciprocity (`reciprocal_hold_present`) in order. Even an admissible set yields `automatic_holds_unavailable`. |
+| `hold_withheld` | `untenanted_peer_only`, `seat_unverifiable` and `hotfix_lineage` require the captain. The captain can set a hold by hand. A watch cannot hold a hotfix lineage. An effective hold can yield `already_held`. |
+
+If `WithLiveSeat` cannot confirm the seat, skip both answer and notice.
+A missing answer means not checked, never clear. Once confirmed, lock
+the subject and ancestors in UUID order, verify membership and links
+again, and read effective holds on that transaction.
+An active own or ancestor hold overrides clear, stale and recommendable
+results. Hotfixes bypass only watch-set holds. An own `until_merged` episode
+permits `hold_recommended/satisfied_hold_new_overlap` only with positive merge
+evidence for every old target, a new live target and no binding ancestor.
+Closure or cancellation alone proves nothing. The old episode stays intact.
+`reciprocal_hold_present` takes precedence over `satisfied_hold_new_overlap`.
+The other run already waits for this one. A hold here would make both wait.
+
+**Time limits.** Both routes target 25 seconds. The finish deadline is the
+later of handler entry + 23 seconds and check entry + 4.5 seconds. Slow
+earlier work can exceed the target. Reads end 2.4 seconds before finish and
+the answer transaction ends 1.2 seconds before finish. The run locks share
+two seconds from `WithLiveSeat` admission start, ending at least 100 ms
+before the row deadline. The callback through commit has at most five seconds
+and cannot extend the row deadline. Only the stored event can outlive client
+cancellation. See `crew.md` for notice delivery and `review.md` for the
+independent test sweep and amendment response clock.
+
 ## Watch clearance effective scope (`scope_overlap.go::clearanceResolveScope`, [#6192](https://github.com/kuhlman-labs/fishhawk/issues/6192))
 
-- **What.** `clearanceResolveScope` is the strict effective scope both watch-clearance consumers read: the clearance's pair classification (`watch_overlap.go::watchClearancePairs`, for the subject and every peer) and the watch-status `cross_campaign_overlap` section (`watch_status_overlap.go`, over the confined reader: `endpoints.md` § "Cross-campaign overlap"). It is a read-only COPY of the implement stage's scope composition above over the run's whole lifetime. Contract (coordinator D77): the resolver may report a lifetime superset of served scope; it is never narrower. Where it cannot mirror implement exactly it returns unknown evidence, never a narrower set (D75). An unknown run is never clear and never in a pair, and a superset-only path (resolved, but not served on the current dispatch) still pairs, never clears.
+- **What.** `clearanceResolveScope` supplies approved-amendment scope for each peer (`watch_overlap.go::watchClearancePairs`) and the watch-status `cross_campaign_overlap` section (`watch_status_overlap.go`, over the confined reader: `endpoints.md` § "Cross-campaign overlap"). It is a read-only COPY of the implement stage's scope composition above over the run's whole lifetime. Contract (coordinator D77): the resolver may report a lifetime superset of served scope; it is never narrower. Where it cannot mirror implement exactly it returns unknown evidence, never a narrower set (D75). An unknown run is never clear and never in a pair, and a superset-only path (resolved, but not served on the current dispatch) still pairs, never clears.
 - **Composition, in order.**
   1. Plan: `clearanceLoadApprovedPlanForRun`, the `ParentRunID` walk, each hop admitted by `clearanceInheritedRun` (below).
   2. Approval channels: ONE strict `approval_submitted` read (`clearanceLoadApprovalScope`, newest first; each channel takes the first `approve` entry carrying it whose stage is verified as the plan stage, the per-channel rule of the `loadApproval*` readers). A channel the run leaves empty falls back to its parent (`DecomposedFrom`, else `ParentRunID`), read only after `clearanceInheritedRun` admits it: `add_scope_files` and `remove_scope_files` for every run, `add_scope_files_to_slice` and `move_scope_files_to_slice` only for a slice child (`DecomposedFrom` and `SliceIndex` set), as the `resolveApproval*` walks do.
   3. Base: a decomposed child under implement's narrowing predicate (`DecomposedFrom` and either `SliceIndex` or a decomposed plan) takes its slice (`clearanceSliceFiles`: the moved-away paths are dropped BEFORE the slice's coupled `*_test.go` fold, as `resolveDecomposedScopeFiles` does). Any other run takes the full plan union, top-level plus every sub_plan: a deliberate superset covering the recovery-child and decomposed-parent fix-up shapes.
   4. Pre: the base plus the flat add, the slice's grant, the paths the slice gained by a move and, for a fan-out parent, every slice's grant (ascending numeric key, #4338).
   5. Removal: `remove_scope_files` is subtracted under `subtractScopePaths`' would-empty guard, judged on the amendment-free set implement's guard sees: a slice child's pre, and for every other run the plan's top-level scope plus the flat add (`prompt.go`'s `approval-remove-scope-files` subtraction, which every non-slice pass runs, including those that skip `decomposedParentFixupScope`: a merge-candidate verify, a conflict resolution and the `split_proposal` backstop). A removal that would empty that set keeps every path.
-  6. Lifetime re-folds, AFTER the subtraction (a fix-up serves an amended path the gate removed, through `effectiveFixupScope` and the runner's `refreshScopeAmendments`): every stage's APPROVED amendments (`clearanceRunAmendments`), the union of every `stage_fixup_triggered` `allow_create` on the run's own chain (`clearanceLoadFixupAllowCreate`) and, for a fan-out parent, every child's APPROVED amendments (`clearanceChildAmendments`, the strict twin of `childApprovedAmendmentEntries`).
-  7. The final coupled `*_test.go` sibling fold (#1214). It is operation-insensitive: a path any channel declares create or modify derives its sibling even when another channel declared it delete or rename (a sub_plan delete plus a flat add, a stage-1 delete plus a stage-2 modify, an amendment re-fold); an own amendment counts as modify because the fix-up re-folds it through `foldScopePaths`.
+  6. Lifetime re-folds, AFTER the subtraction (a fix-up serves an amended path the gate removed, through `effectiveFixupScope` and the runner's `refreshScopeAmendments`): every stage's approved amendments (plus pending for the triggering subject only, `clearanceRunAmendments`), the union of every `stage_fixup_triggered` `allow_create` on the run's own chain (`clearanceLoadFixupAllowCreate`) and, for a fan-out parent, every child's APPROVED amendments (`clearanceChildAmendments`, the strict twin of `childApprovedAmendmentEntries`).
+  7. The final coupled `*_test.go` sibling fold (#1214). It is operation-insensitive: a path any channel declares create or modify derives its sibling even when another channel declared it delete (a sub_plan delete plus a flat add, a stage-1 delete plus a stage-2 modify, an amendment re-fold); an own amendment counts as modify because the fix-up re-folds it through `foldScopePaths`.
 - **Superset argument.** For every implement stage, served = guard(base + adds + that stage's amendments) plus the fix-up folds. Every base is inside the full union or the slice; the resolver's guard fires whenever implement's does (a stage's amendments only make implement's guard fire less); and every amendment, `allow_create` path and child amendment is folded after the subtraction. So each served set is inside the resolved one. The lifetime widenings (the full-plan union for a non-slice run, every stage's amendments, every `allow_create` entry, a fan-out parent's grants and child amendments, the final sibling fold) mean more code pairs: a run planning `foo.go` now pairs with one planning `foo_test.go`.
 - **Visibility.** Every inherited or child read goes through `clearanceInheritedRun(origin, id)`, judged against the ORIGIN run on every hop and for every child: `GetRun`, then refuse a nil row, a row `overlapSameTenant` rejects, or a row in another repository (`errClearanceScopeUnresolved`), so a foreign parent's stages, plan and approval and a foreign child's amendments are never read. `overlapSameTenant` admits an untenanted row, so an untenanted parent in the same repository IS read (D75 item 11): the widening is conservative for clearance. This is not the watch seat's rule: on a seat's watch-status read the confined reader's `GetRun` applies `accountVisible`, an EXACT account match for a seat, and refuses an untenanted parent before `clearanceInheritedRun` is reached. A `GetRun` error is returned wrapped (`scope_read_failed`, or `scope_unresolved` when it wraps the confined reader's refusal).
 - **Unknown shapes.** Evidence is `""` on success, else one value and no set:

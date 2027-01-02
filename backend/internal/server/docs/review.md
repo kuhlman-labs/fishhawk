@@ -696,7 +696,7 @@ Evaluates the uploaded plan's `scope.files` against the run's implement-stage pa
 
 ## Plan-gate test sweep (#942)
 
-`test_sweep.go::runTestSweep` — called from `handleShipPlan` (`plan.go`) immediately after `runSurfaceSweep` and before `runPlanReviews`.
+`handleShipPlan` calls `watchClearanceTestSweep` in `test_sweep.go` after `runSurfaceSweep` and before review. Direct `runTestSweep` callers retain the original timing only without a current seat.
 
 Generalizes the surface sweep's static registry to the class #942 names: a plan changing behavior whose tests live in an EXISTING `*_test.go` not listed in `scope.files`, which the runner then scope_drift-excludes (silently dropping the test edit, #885) or reconciles late (#862/#876).
 
@@ -721,12 +721,45 @@ Overlapping declared+default conventions are deduped (candidate-set per producti
 Bounds and degradation:
 
 - Bounded at `testSweepMaxDirs` (20) distinct directories per upload, counted AFTER candidate expansion so parallel-tree candidate directories (`tests/`, `spec/`) are included (the rest WARN-skipped).
-- Each listing failure fails open per-call, and an all-listings-failed sweep writes NO entry (never-checked, not falsely clean).
-- Writes a `plan_test_sweep` audit entry (payload `TestSweepPayload{findings, scanned_files, listed_dirs}`, `findings` an empty array not null) even on a clean sweep, and additionally fails open with no entry when `cfg.GitHub` is nil or the run's `installation_id` is nil (non-GitHub triggers / unwired deployments).
+- Ordinary listing errors skip that directory. If every attempted listing
+  fails, no row is written. A missing GitHub client or installation still
+  skips the sweep.
+- For eligible listings, a separate 200 ms probe checks for a current seat.
+  Without one, the request deadline stands. With one, the entire loop ends
+  at the earlier of eight seconds from listing start or 17 seconds from
+  handler entry. Parent cancellation and the directory count cap do not
+  set `incomplete`.
+- The `plan_test_sweep` row carries `findings` (an array), `scanned_files`
+  and `listed_dirs`. At the time cutoff, append with a fresh one-second
+  budget under the request, adding `incomplete: true` even if zero listings
+  succeeded. Keep the actual successful count, partial results, scope-only
+  and slice findings. The generated-surface refusal still runs independently.
+- `planGateEvidence` omits an empty incomplete sweep before checking for
+  other evidence, both on initial review and on redispatch. This prevents a
+  false “checked and clean” even if some listings succeeded. Findings survive.
+  Complete and legacy rows without the flag keep their original rendering.
+  Check the audit row for the flag. Neither `fishhawk_get_plan` nor the
+  prompt with findings displays it (#6636).
 
-The returned payload threads into the plan-review prompt's gate-evidence section as a reviewer-judged ADVISORY (not an automatic high-severity concern: judge whether the changed behavior's tests or shared harness live in the flagged files — if so the plan must scope them or the runner will scope_drift-exclude the edits).
+Reviewers judge whether the flagged files contain tests or a shared harness
+for the changed behavior. If so, scope them in the plan to avoid losing edits
+to `scope_drift`. The findings alone do not create high-severity concerns.
 
 MCP surface: `fishhawk_get_plan` adds `test_sweep` (`TestSweep{findings[], scanned_files, listed_dirs}`) decoded from the **newest** `plan_test_sweep` entry (`loadTestSweep` in `tools.go`). Each finding carries the optional `generator` field (#3203). The persisted payload bytes are pinned by `testdata/plan_test_sweep_wire.json`, which `TestShipPlan_TestSweep_GeneratedSurface_EndToEnd` asserts the server wrote and `backend/internal/mcpserver/tools_test.go` reads back through the real MCP wire types — one file, two readers, so a json-tag rename on either side reddens the pair.
+
+**Clearance order (#6188).** The later `plan_submitted` check independently
+confirms the seat. Reviews, gate decisions, stage advancement and the
+plan-ready notice run first where applicable. A stored but unaccepted plan
+qualifies only on server-side gating rejection, automatic retry or interrupted
+review (before the unchanged 409/503). An overtaken upload, a 409
+`stage_terminal` or a 500 after storage skips the check. If the server cannot
+read the stage after the last write, it logs a warning and checks the
+submitted plan anyway. A missing answer
+means not checked, never clear. A recommendation can arrive after the
+next stage starts. A manual hold then stops only later stages. The captain
+or a watch granted `hold_dispatch` can use `fishhawk_hold_dispatch`.
+ADR-151 D4’s automatic `until_merged` hold for confirmed overlap with the
+`hold_dispatch` grant follows in #6632.
 
 ## Routed-concern NOT-ATTEMPTED pre-review signal (#2896)
 
@@ -1428,10 +1461,17 @@ Gives `backend/internal/plan/validate.go::Warnings(p *Plan) []string` (unit-test
 
 ### Mid-stage scope-amendment deadline observability (`scope_amendment.go`, #2540)
 
-A scope amendment filed near the agent wall clock is **undecidable by construction**: the implement agent's ~15-minute wait-poll window can outlive the stage's remaining agent runtime, so the stage is SIGKILLed while the agent is still polling and a correctly-approved amendment is lost with the whole pass. `handleRequestScopeAmendment` derives the executing implement stage's **remaining agent wall clock** — the spec-resolved `agent_timeout_seconds` (`resolveAgentTimeout`, the same budget the runner enforces) minus the **current attempt's** elapsed time, measured from the per-attempt `dispatched_at` (migration 0072 re-stamps it on every transition into `dispatched`, so a re-dispatched fix-up pass or retry reports its own remainder, #5226) and falling back to the cumulative `started_at` only on a legacy row with no dispatch clock — via the pure `amendmentDeadlineRemaining`, and when it can, surfaces it OBSERVABILITY-ONLY on the created row's REQUEST response + `scope_amendment_requested` audit as `stage_deadline_seconds_remaining` + `amendment_poll_window_seconds` (`AmendmentPollWindowSeconds`, 900), so an operator can **see** whether a race against the deadline is already lost. The row is always **created** and `pending` — a late decision plus `fishhawk_retry_stage` still folds the paths, and the runner's `detectUndecidedScopeAmendments` still names them on the failure path.
+A scope amendment filed near the agent wall clock is **undecidable by construction**: the implement agent's ~15-minute wait-poll window can outlive the stage's remaining agent runtime, so the stage is SIGKILLed while the agent is still polling and a correctly-approved amendment is lost with the whole pass. `handleRequestScopeAmendment` derives the executing implement stage's **remaining agent wall clock** — the spec-resolved `agent_timeout_seconds` (`resolveAgentTimeout`, the same budget the runner enforces) minus the **current attempt's** elapsed time, measured from the per-attempt `dispatched_at` (migration 0072 re-stamps it on every transition into `dispatched`, so a re-dispatched fix-up pass or retry reports its own remainder, #5226) and falling back to the cumulative `started_at` only on a legacy row with no dispatch clock — via the pure `amendmentDeadlineRemaining`, and reports each derivable snapshot on the request response or `scope_amendment_requested` audit as `stage_deadline_seconds_remaining` + `amendment_poll_window_seconds` (`AmendmentPollWindowSeconds`, 900), so an operator can **see** whether a race against the deadline is already lost. The row is always **created** and `pending` — a late decision plus `fishhawk_retry_stage` still folds the paths, and the runner's `detectUndecidedScopeAmendments` still names them on the failure path.
 
+- **Two observation times (#6188).** The requested audit keeps filing-time
+  seconds. Page the operator first, then check `scope_amendment_pending`
+  unless the triggering request has been denied or has lapsed.
+  Only if the check ran, recompute the response against the same budget,
+  dispatch, start and retry count with a fresh UTC time. Without a live seat
+  the response keeps the filing snapshot. Each observation independently
+  omits both numbers on uncertainty or exhaustion. The poll window stays 900 s.
 - **There is DELIBERATELY no refusal (#2540 approval condition 1).** An earlier design emitted an `undecidable_before_deadline` flag that told the agent to skip its wait-poll; it was struck because the remainder is uncertain in the **pessimistic** direction (the anchor clock precedes the real agent clock, a stale `dispatched_at` or a verify-fix relaunch inside one dispatch keeps an older anchor, and on the legacy `started_at` fallback an operator retry can leave a cumulative `started_at`), so a computed "too short" can be a false positive — and refusing a WINNABLE amendment, killing a stage that would have succeeded, is strictly worse than the bug it guarded against (which merely loses an already-unwinnable amendment). The numbers are **displayed, never acted on**; no wire/audit/prompt signal tells the agent to abandon a wait.
-- **`amendmentDeadlineRemaining` still gates whether the numbers are shown, failing open in four named modes** (a misfire now costs at most a hidden number, never a killed amendment): **(a)** `budgetSeconds <= 0` (unresolvable spec budget — `resolveAgentTimeout` is fail-open); **(b)** `dispatchedAt == nil && startedAt == nil` (no clock at all); **(c)** `remaining <= 0` (elapsed exceeds the whole budget — a live agent posting proves the deadline has not literally passed, so this is a bad derivation, not a passed deadline); **(d)** `dispatchedAt == nil && selfRetryCount > 0` (the legacy `started_at` fallback only: `stages.started_at` is `COALESCE`'d and never overwritten, so a re-spawned stage with no dispatch clock has a cumulative elapsed and an understated remainder; a self-retried stage WITH a `dispatched_at` is not (d), because the retry re-entered `dispatched` and re-stamped it; an operator `fishhawk_retry_stage` that does not bump `SelfRetryCount` leaves the same cumulative `started_at`, indistinguishable from a first run — precisely why no refusal is built on the remainder). A stale `dispatched_at` is not detected: migration 0072 never clears it, so a stage reaching running without re-entering `dispatched` (the retained `awaiting_scope_decision → running` edge) or a self-retried stage resolved while still `pending` keeps the previous attempt's clock, (d) does not fire, and the result is an understated remainder or a (c) omission, never a refusal. Each mode is pinned by a row of `TestRequestScopeAmendment_DeadlineFailOpen` asserting both numbers absent (struct AND raw-body key) and the audit key set exactly `{amendment_id, paths, reason, remaining_budget}`; `TestRequestScopeAmendment_TightRemainderNeverRefuses` pins that even a tight remainder surfaces the numbers without any refusal signal. `TestRequestScopeAmendment_FixupPassReportsPerAttemptDeadline` pins the per-attempt anchor (a fix-up pass whose cumulative `started_at` predates the whole budget still reports ~budget−30s, equal on the response and the audit), and `TestRequestScopeAmendment_SelfRetriedStageReportsPerAttemptDeadline` pins the (d) narrowing (a self-retried stage with a fresh `dispatched_at` shows its remainder).
+- **`amendmentDeadlineRemaining` still gates whether the numbers are shown, failing open in four named modes** (a misfire now costs at most a hidden number, never a killed amendment): **(a)** `budgetSeconds <= 0` (unresolvable spec budget — `resolveAgentTimeout` is fail-open); **(b)** `dispatchedAt == nil && startedAt == nil` (no clock at all); **(c)** `remaining <= 0` (elapsed exceeds the whole budget — a live agent posting proves the deadline has not literally passed, so this is a bad derivation, not a passed deadline); **(d)** `dispatchedAt == nil && selfRetryCount > 0` (the legacy `started_at` fallback only: `stages.started_at` is `COALESCE`'d and never overwritten, so a re-spawned stage with no dispatch clock has a cumulative elapsed and an understated remainder; a self-retried stage WITH a `dispatched_at` is not (d), because the retry re-entered `dispatched` and re-stamped it; an operator `fishhawk_retry_stage` that does not bump `SelfRetryCount` leaves the same cumulative `started_at`, indistinguishable from a first run — precisely why no refusal is built on the remainder). A stale `dispatched_at` is not detected: migration 0072 never clears it, so a stage reaching running without re-entering `dispatched` (the retained `awaiting_scope_decision → running` edge) or a self-retried stage resolved while still `pending` keeps the previous attempt's clock, (d) does not fire, and the result is an understated remainder or a (c) omission, never a refusal. Each mode is pinned by a row of `TestRequestScopeAmendment_DeadlineFailOpen` asserting both numbers absent (struct AND raw-body key) and the audit key set exactly `{amendment_id, paths, reason, remaining_budget}`; `TestRequestScopeAmendment_TightRemainderNeverRefuses` pins that even a tight remainder surfaces the numbers without any refusal signal. `TestRequestScopeAmendment_FixupPassReportsPerAttemptDeadline` pins the per-attempt anchor (a fix-up pass whose cumulative `started_at` predates the whole budget still reports ~budget−30s at each observation), and `TestRequestScopeAmendment_SelfRetriedStageReportsPerAttemptDeadline` pins the (d) narrowing (a self-retried stage with a fresh `dispatched_at` shows its remainder).
 - **`AmendmentPollWindowSeconds` (900) is one of four copies of the window** (this constant, the prompt's ~15-minute text, `mcpserver`'s `amendmentPollWindowMinutes`, and the `mcpserver`/`scopeamendment` READMEs). It is now an OBSERVABILITY figure on every surface. The server↔mcpserver copies are pinned equal by a cross-package test (`backend/internal/mcpserver/stage_wait_test.go`), so a desync reddens rather than silently showing an operator two different windows.
 
 ### Scope-cap override is conditional within a run (#2415)
