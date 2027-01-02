@@ -177,6 +177,7 @@ work. `useLive` checks both every 30 seconds while the tab is visible.
   Hide the total while either check is incomplete.
 - **Shared wire fixtures.** Now tests read `attention_list.json`,
   `attention_list_mixed.json` and `captain_request_list.json` in `testdata/wire/`.
+  The gate view client test reads `gate_view.json` from the same directory.
 
 `/runs` and `/campaigns` are the two lists under "All work"
 (`src/routes/all-work.tsx`). Published GitHub comments link to `/runs/...` and

@@ -1538,3 +1538,44 @@ func TestAttention_InboxContract(t *testing.T) {
 	validate("bearer", mixed, true)
 	reject(bearer, "open_blocks", nil)
 }
+
+type childProbeRepo struct {
+	run.Repository
+	probes []run.ListRunsFilter
+	err    error
+}
+
+func (r *childProbeRepo) ListRuns(ctx context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
+	if f.DecomposedFrom != nil {
+		r.probes = append(r.probes, f)
+		if r.err != nil {
+			return nil, r.err
+		}
+	}
+	return r.Repository.ListRuns(ctx, f)
+}
+
+func TestAttention_NoReviewHistoryReads(t *testing.T) {
+	f := newAttnFixture()
+	f.seedConcernRun(attnID(1), attnID(2), attnID(3), "acme/app", attnT0)
+	cfg := f.config()
+	au := &readCountingAuditFake{auditFake: f.audit, reads: map[string]int{}}
+	repo := &childProbeRepo{Repository: f.runs}
+	cfg.AuditRepo, cfg.RunRepo = au, repo
+	got := decodeAttention(t, getAttention(t, New(cfg), attnReader(""), ""))
+	if len(got.Items) != 1 || got.Items[0].Kind != attentionKindPagedConcern {
+		t.Fatalf("items = %+v, want the parked concern", got.Items)
+	}
+	want := map[string]int{}
+	for _, category := range strings.Fields(`
+		concern_relitigation_suppressed concern_resolution_vetoed concern_resolved_with_evidence
+		crew_message_sent demand_sources_recorded diff_secrets_detected fixup_no_changes
+		fixup_pushed gate_isolation_recorded implement_review_diff_truncated implement_reviewed
+		live_validation_walk_intent live_validation_walk_linked plan_reviewed review_head_mismatch
+		stage_fixup_recovered stage_fixup_superseded stage_fixup_triggered stage_merge_candidate_verify_triggered`) {
+		want[category] = 1
+	}
+	if !maps.Equal(au.reads, want) || len(repo.probes) != 0 {
+		t.Errorf("attention audit reads %v, want %v and no child probes, got %v", au.reads, want, repo.probes)
+	}
+}

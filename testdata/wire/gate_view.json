@@ -1,0 +1,168 @@
+{
+  "run_id": "00000000-0000-4000-8000-000000000001",
+  "open": [],
+  "settled": [],
+  "suppressed_relitigations": [
+    {
+      "settled_ref": "concern-abc",
+      "settled_state": "waived",
+      "severity": "medium",
+      "category": "style",
+      "note": "Already settled",
+      "reviewer_model": "first",
+      "origin_review_sequence": 25
+    }
+  ],
+  "review_history": {
+    "rounds_status": "ok",
+    "verdicts_status": "ok",
+    "commits_status": "ok",
+    "children_status": "ok",
+    "unavailable_sources": [],
+    "rounds": [
+      {
+        "sequence": 10,
+        "stage_id": "00000000-0000-4000-8000-000000000002",
+        "round_origin": "trace",
+        "reviewed_head": {
+          "status": "recorded",
+          "kind": "wip_tree",
+          "origin": "trace",
+          "sha": "wip",
+          "tree_sha": "tree",
+          "change_id": "change",
+          "diff_mode": "full",
+          "patch_rendered": true,
+          "truncated": true,
+          "inventory_best_effort": true,
+          "changed_file_count": 4,
+          "full_file_count": 2,
+          "partial_files": [
+            "partial.go"
+          ],
+          "omitted_files": [
+            "omitted.go"
+          ]
+        },
+        "fixup_only": false,
+        "verdicts": [
+          {
+            "sequence": 25,
+            "stage_id": "00000000-0000-4000-8000-000000000002",
+            "review_round_sequence": 10,
+            "reviewer_model": "first",
+            "verdict": "approve"
+          },
+          {
+            "sequence": 29,
+            "stage_id": "00000000-0000-4000-8000-000000000002",
+            "review_round_sequence": 10,
+            "reviewer_kind": "agent",
+            "reviewer_model": "second",
+            "persona": "security",
+            "authority": "advisory",
+            "verdict": "reject",
+            "head_sha": "wip"
+          }
+        ]
+      },
+      {
+        "sequence": 20,
+        "stage_id": "00000000-0000-4000-8000-000000000002",
+        "round_origin": "consolidated",
+        "reviewed_head": {
+          "status": "recorded",
+          "kind": "compare_head",
+          "origin": "consolidated",
+          "sha": "compare",
+          "base_sha": "base",
+          "diff_mode": "full",
+          "patch_rendered": false,
+          "truncated": false,
+          "inventory_best_effort": false,
+          "changed_file_count": 2,
+          "full_file_count": 0,
+          "partial_files": [],
+          "omitted_files": [
+            "z.go",
+            "a.go"
+          ]
+        },
+        "fixup_only": false,
+        "verdicts": [
+          {
+            "sequence": 26,
+            "stage_id": "00000000-0000-4000-8000-000000000002",
+            "review_round_sequence": 20,
+            "reviewer_model": "first",
+            "verdict": "approve"
+          }
+        ]
+      }
+    ],
+    "unmatched_verdicts": [
+      {
+        "sequence": 31,
+        "stage_id": "00000000-0000-4000-8000-000000000002",
+        "verdict": "approve",
+        "origin": "supplemental",
+        "head_sha": "extra",
+        "reason": "missing_round_sequence"
+      }
+    ],
+    "post_review_commits": [
+      {
+        "sha": "published",
+        "kind": "pr_opened",
+        "initial_publication": true,
+        "records": [
+          {
+            "category": "pull_request_opened",
+            "sequence": 23
+          },
+          {
+            "category": "operator_commit_vouched",
+            "sequence": 24
+          }
+        ]
+      },
+      {
+        "sha": "fix",
+        "kind": "fixup",
+        "initial_publication": false,
+        "records": [
+          {
+            "category": "fixup_pushed",
+            "sequence": 27
+          }
+        ]
+      }
+    ],
+    "has_children": false
+  },
+  "history_incomplete": false,
+  "review_head_mismatch": {
+    "stage_id": "00000000-0000-4000-8000-000000000002",
+    "reviewed_tree_sha": "reviewed-tree",
+    "pushed_tree_sha": "pushed-tree",
+    "review_round_sequence": 20,
+    "reviewed_head_sha": "compare",
+    "pushed_head_sha": "published"
+  },
+  "consults": [],
+  "merge_candidate_verdict": {
+    "transfer_mode": "off",
+    "head_sha": "fix",
+    "state": "not_required",
+    "shadow": [],
+    "false_transfers": []
+  },
+  "scope_overlap": {
+    "run_id": "00000000-0000-4000-8000-000000000001",
+    "self_scope_resolved": false,
+    "overlaps": [],
+    "scanned_runs": 0,
+    "unscoped_runs": 0,
+    "truncated": false
+  }
+}

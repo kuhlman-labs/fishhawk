@@ -123,8 +123,8 @@ var textFieldDecisions = map[string]map[string]string{
 	},
 	"gate view": {
 		"diagnostics of the runner about its host":                                "gate_isolation:14",
-		"the server writes it: ids, kinds, states, names and its own sentences":   "fixup_warning:1 fixup_routes:3 stage_kind:1 open:20 settled:9 suppressed_relitigations:2 history_gaps:1 live_validation:2 review_head_mismatch:5 captain:3 divergence:10 merge_readiness:8 specialist_jobs:4 slice_reviews_lost:6 demand_sources:5",
-		"paths, commits and messages of the forge or the merge checks":            "review_diff_truncated:2 diff_secrets_suppressed:9 merge_candidate_queue:25 merge_queue_ejection:12 merge_candidate_verdict:18 fan_in_conflict:7 scope_overlap:10 merge_candidate_staleness:7",
+		"the server writes it: ids, kinds, states, names and its own sentences":   "fixup_warning:1 fixup_routes:3 stage_kind:1 open:20 settled:9 suppressed_relitigations:2 history_gaps:1 live_validation:2 review_head_mismatch:5 captain:3 divergence:10 merge_readiness:8 specialist_jobs:4 slice_reviews_lost:6 demand_sources:5 review_history:6 review_history.rounds[].verdicts:7 review_history.unmatched_verdicts:7",
+		"paths, commits and messages of the forge or the merge checks":            "review_diff_truncated:2 diff_secrets_suppressed:9 merge_candidate_queue:25 merge_queue_ejection:12 merge_candidate_verdict:18 fan_in_conflict:7 scope_overlap:10 merge_candidate_staleness:7 review_history.rounds[].reviewed_head:11 review_history.post_review_commits:3 review_history.rounds[].verdicts[].head_sha:1 review_history.unmatched_verdicts[].head_sha:1",
 		"filtered before it is shortened, see TestGateView_CrewTextFiltersRunIDs": "crew_messages:6",
 		"filtered before it is shortened, see TestRunIDsInReviewText_OtherBlocks": "precedent.items[].reason_excerpt:1",
 		"ids, commits, keys and fixed values of a decision or a consult":          "precedent:28 consults:6",

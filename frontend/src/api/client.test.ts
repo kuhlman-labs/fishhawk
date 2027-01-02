@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   api,
@@ -413,6 +415,65 @@ describe('api.listRunAudit since_sequence anchor (#1715)', () => {
 describe('api.getRunGateView (#1715)', () => {
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
+
+  it('reads the recorded gate view and legacy responses', async () => {
+    const fetchMock = mockFetch();
+    const read = (body: string) => {
+      fetchMock.mockResolvedValueOnce(
+        new Response(body, { headers: { 'Content-Type': 'application/json' } }),
+      );
+      return api.getRunGateView('00000000-0000-4000-8000-000000000001');
+    };
+    const raw = readFileSync(resolve(__dirname, '../../../testdata/wire/gate_view.json'), 'utf8');
+    const view = await read(raw);
+    expect(view).toStrictEqual(JSON.parse(raw));
+    expect(view.suppressed_relitigations[0].settled_ref).toBe('concern-abc');
+    expect(view.review_head_mismatch?.review_round_sequence).toBe(20);
+    const history = view.review_history;
+    expect(history?.rounds_status).toBe('ok');
+    expect(history?.verdicts_status).toBe('ok');
+    expect(history?.commits_status).toBe('ok');
+    expect(history?.children_status).toBe('ok');
+    expect(history?.has_children).toBe(false);
+    expect(history?.unavailable_sources).toEqual([]);
+    const round = history?.rounds?.[0];
+    expect(round?.sequence).toBe(10);
+    expect(round?.reviewed_head.sha).toBe('wip');
+    expect(round?.reviewed_head.full_file_count).toBe(2);
+    expect(round?.reviewed_head.partial_files).toEqual(['partial.go']);
+    expect(round?.reviewed_head.omitted_files).toEqual(['omitted.go']);
+    expect(round?.verdicts?.[1].review_round_sequence).toBe(10);
+    expect(round?.verdicts?.[1].reviewer_model).toBe('second');
+    expect(history?.unmatched_verdicts?.[0].head_sha).toBe('extra');
+    expect(history?.post_review_commits?.[0].records).toEqual([
+      { category: 'pull_request_opened', sequence: 23 },
+      { category: 'operator_commit_vouched', sequence: 24 },
+    ]);
+    const unavailable = {
+      rounds_status: 'unavailable',
+      verdicts_status: 'ok',
+      commits_status: 'unavailable',
+      children_status: 'unavailable',
+      unavailable_sources: ['implement_review_started', 'decomposed_children'],
+      unmatched_verdicts: [],
+    };
+    const partial = await read(JSON.stringify({ ...view, review_history: unavailable }));
+    expect(partial.review_history).toStrictEqual(unavailable);
+    const legacy = { run_id: view.run_id, open: [], settled: [], history_incomplete: false };
+    expect(await read(JSON.stringify(legacy))).toStrictEqual({
+      ...legacy,
+      suppressed_relitigations: [],
+    });
+    expect(
+      await read(
+        JSON.stringify({ ...legacy, suppressed_relitigations: null, review_history: null }),
+      ),
+    ).toStrictEqual({
+      ...legacy,
+      suppressed_relitigations: [],
+      review_history: null,
+    });
+  });
 
   it('hits /v0/runs/{id}/gate-view with a GET and no query string by default', async () => {
     const fetchMock = mockFetch();

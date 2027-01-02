@@ -35,13 +35,11 @@ import (
 // payloads (fix-up routing claims + re-review confirmations), the settled
 // ledger, and the run's suppressed relitigations.
 //
-// History is reconstructed from audit payloads because concern.StateReason
+// Concern history is reconstructed from audit payloads because concern.StateReason
 // is OVERWRITTEN on every transition (MarkAddressedPending writes the
 // routing reason, then applyConcernResolutions overwrites it with the
-// re-review note) — there is no stored per-round history. Degradation is
-// VISIBLE, never silent: when the audit reads are unavailable the concerns
-// are returned intact with HistoryIncomplete=true and HistoryGaps naming
-// each unreadable category.
+// re-review note). Failed concern joins set HistoryIncomplete and name
+// their sources in HistoryGaps. ReviewHistory reports its own read status.
 type gateViewResponse struct {
 	fixupReadView
 	RunID uuid.UUID `json:"run_id"`
@@ -51,6 +49,7 @@ type gateViewResponse struct {
 	Open                    []gateViewConcern           `json:"open"`
 	Settled                 []gateViewSettledConcern    `json:"settled"`
 	SuppressedRelitigations []gateViewSuppressedRelitig `json:"suppressed_relitigations"`
+	ReviewHistory           *gateReviewHistory          `json:"review_history,omitempty"`
 	// HistoryIncomplete is true when one or more audit-derived history joins
 	// could not be built (AuditRepo unconfigured, or a per-category read
 	// error). The concerns themselves are always intact — only the fixups[]
@@ -1842,12 +1841,11 @@ func (s *Server) buildGateView(ctx context.Context, runID uuid.UUID, stageKind s
 // the caller does.
 func (s *Server) buildGateViewForRead(ctx context.Context, runID uuid.UUID, stageKind string, rows []*concern.Concern, rn *run.Run) gateViewResponse {
 	resp := gateViewResponse{
-		RunID:                   runID,
-		StageKind:               stageKind,
-		Open:                    []gateViewConcern{},
-		Settled:                 []gateViewSettledConcern{},
-		SuppressedRelitigations: []gateViewSuppressedRelitig{},
-		Consults:                []gateViewConsult{},
+		RunID:     runID,
+		StageKind: stageKind,
+		Open:      []gateViewConcern{},
+		Settled:   []gateViewSettledConcern{},
+		Consults:  []gateViewConsult{},
 	}
 
 	// Fetch the audit history, category by category, so a single-category read
@@ -1907,7 +1905,10 @@ func (s *Server) buildGateViewForRead(ctx context.Context, runID uuid.UUID, stag
 		resp.Settled = append(resp.Settled, settled)
 	}
 
-	resp.SuppressedRelitigations = history.suppressed
+	resp.SuppressedRelitigations = nonNilSlice(history.suppressed)
+	if rn != nil && !isRunBoundSubject(IdentityFrom(ctx).Subject) {
+		resp.ReviewHistory = s.gateReviewHistoryFor(ctx, runID, history.byCategory)
+	}
 	// Live-validation walk surface (#2045): same best-effort single-read as the
 	// run-status surface, so the gate view answers "is a live-validation walk
 	// still pending at this gate" in the one call. Omitted (nil) when the run
