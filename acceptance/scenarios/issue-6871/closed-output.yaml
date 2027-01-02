@@ -1,0 +1,13 @@
+id: scenario:issue-6871/closed-output
+statement: A one-line reader can close the CLI's stdout quietly in bare and watch modes. An unwritable regular file stops the command with a diagnostic on stderr and exit 1.
+verify_hint: Take the first line of a large localhost overview through a pipe on macOS or Linux. Inspect the reader's stdout, the producer's stderr and termination on a broken write. Compare CLI exit status and stderr when stdout is a temporary regular file opened read-only. Check that watch does not poll again.
+steps: From the designated read-only candidate root (tested e2ae05aa3) export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd cli && go build -o "$D/fishhawk" ./cmd/fishhawk). Use "$D/fishhawk" as fishhawk with an empty temporary HOME, TZ=America/New_York and idle open stdin. Set FISHHAWK_BACKEND_URL=http://localhost:8090 without credentials. For bare and --watch read one stdout line then close, capture producer status and stderr. Repeat with the read end closed before launch and with stdout an existing file opened O_RDONLY. Fill a pipe to EAGAIN, restore blocking mode, keep read end open and unread, start --watch with its write end, send SIGINT after 600ms and bound wait to 2s.
+assertions:
+    expected: Quiet normal or SIGPIPE closure, read-only file diagnostic with exit 1, blocked watch write terminates on SIGINT.
+    observed_at_record: One-line reader got the sign-in warning. Bare exited normally with status 3, watch ended by SIGPIPE on its next write, both stderr empty. Preclosed pipes gave SIGPIPE immediately. Both read-only file cases exited 1 with cannot write overview to stdout. Full unread pipe plus SIGINT ended by signal 2 within 2s.
+origin:
+    issue: 6871
+    pr: 6895
+    run_id: f043890a-cdef-48e9-9f1f-fc53ba24ba4a
+    head_sha: e2ae05aa330d61d410c57e6f8db6e54d7ee3b0e9
+    recorded_at: 2027-01-02T15:52:09Z

@@ -1,0 +1,13 @@
+id: scenario:issue-6871/plain-output
+statement: Redirected watch stdout consists of plain blocks without questions, prompts or terminal controls. Status labels remain visible with NO_COLOR and the CLI never waits for input.
+verify_hint: Compare terminal and redirected CLI stdout with NO_COLOR set and unset and stdin open without data. Check absence of control sequences, blank lines between long blocks and one short line or JSON object per refresh.
+steps: From the designated read-only candidate root (tested e2ae05aa3) export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd cli && go build -o "$D/fishhawk" ./cmd/fishhawk). Use "$D/fishhawk" as fishhawk with an empty temporary HOME, TZ=America/New_York and idle open stdin. Set FISHHAWK_BACKEND_URL=http://localhost:8090 without token. Run --watch alone, with --short and with --json under a pipe and a pseudo-terminal, each with NO_COLOR unset then 1. Drain continuously for two results, normalize PTY CRLF, check controls, framing and labels then send SIGINT.
+assertions:
+    expected: No prompts or control sequences, blank-separated blocks or one short line or JSON object per round, with or without NO_COLOR.
+    observed_at_record: Pipe and drained PTY showed two plain rounds, visible sign-in and shipment status, blank line between long blocks and two short or JSON lines. No stdin data needed, no ANSI or prompt. SIGINT during wait returned 3.
+origin:
+    issue: 6871
+    pr: 6895
+    run_id: f043890a-cdef-48e9-9f1f-fc53ba24ba4a
+    head_sha: e2ae05aa330d61d410c57e6f8db6e54d7ee3b0e9
+    recorded_at: 2027-01-02T15:52:09Z

@@ -184,3 +184,8 @@ func Commands() []Command {
 			Flags: withCommon("from", "to", "repo", "run", "limit", "csv", "out")},
 	}
 }
+
+// Root describes the overview separately from named dispatch.
+func Root() Command {
+	return Command{Synopsis: "Show decisions, work to check, stalled work, progress and recent merges.", Flags: withCommon("short", "json", "watch", "repo")}
+}

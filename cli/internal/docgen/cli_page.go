@@ -58,6 +58,15 @@ func applyVocabulary(s string) (string, []string) {
 // RenderCLI renders the CLI reference from the cmdinfo inventory.
 func RenderCLI() string {
 	var b strings.Builder
+	root := cmdinfo.Root()
+	b.WriteString("### Overview\n\n" + root.Synopsis + "\n\n")
+	var flags []string
+	for _, f := range root.Flags {
+		flags = append(flags, codeSpan("--"+f))
+	}
+	b.WriteString("Flags: " + strings.Join(flags, ", ") + "\n\n")
+	b.WriteString(overviewReference)
+	b.WriteString("\n### Named commands\n\n")
 	b.WriteString("| Command | Arguments | Synopsis |\n")
 	b.WriteString("|---|---|---|\n")
 	for _, c := range cmdinfo.Commands() {
@@ -105,3 +114,75 @@ func generateCLIPage() (string, error) {
 	b.WriteString(RenderCLI())
 	return b.String(), nil
 }
+
+const overviewReference = "Bare `fishhawk` used to print usage on stderr and exit 2. It now reads the\n" +
+	"network and writes an overview to stdout, which may include sensitive titles.\n" +
+	"Use `fishhawk help` or `fishhawk --help` for offline help. The overview never\n" +
+	"prompts. It uses the usual token flag, environment, stored sign-in or anonymous\n" +
+	"development access.\n" +
+	"\n" +
+	"Each check reads decisions and work concurrently. The root `--timeout` defaults\n" +
+	"to 10s. Named commands using the common flags default to 60s. A stored sign-in\n" +
+	"refresh can take a separate 30s first, for up to about 40s of network wait by\n" +
+	"default. A positive `--timeout` changes only the concurrent reads.\n" +
+	"\n" +
+	"`fishhawk --repo acme/app` filters both lists and recent merges by exact,\n" +
+	"case-sensitive repository name. Without it you see all visible repositories,\n" +
+	"regardless of Git origin. The server limits each read globally to 500 attention\n" +
+	"entries and 200 work entries. Filtering happens afterward. A cut, damaged row,\n" +
+	"missing source or escalation that cannot be assigned under the filter can\n" +
+	"leave a partial answer even for an empty repository.\n" +
+	"\n" +
+	"The first line counts decisions, including crew escalations, separately from\n" +
+	"work **to check**. Only an exact repository and run ID match removes work from\n" +
+	"that second group. For split work, a child decision and a parent waiting for a\n" +
+	"person can describe the same wait. Never add those counts. Failed, quiet and\n" +
+	"unknown work each have a count. Moving includes starting. Waiting and work\n" +
+	"that has yet to start are separate. Shipped counts merges in the past 24 hours.\n" +
+	"\n" +
+	"Captain requests show the kind, repository, ID, wait from `raised_at` and any\n" +
+	"positive `open_blocks` count. Read the full request with `fishhawk inbox`.\n" +
+	"Clarifications show the quoted run title and “the planner has questions”.\n" +
+	"Request text, questions, suggested answers and crew prose stay out of every\n" +
+	"format. A damaged request gets a placeholder and contributes no confirmed need.\n" +
+	"\n" +
+	"A partial answer keeps readable rows, marks counts as known so far and gives\n" +
+	"a remedy on stdout. Check `FISHHAWK_BACKEND_URL` or start `fishhawkd` if\n" +
+	"unreachable. Retry a timeout with a longer `--timeout`. For a rejected sign-in,\n" +
+	"use `fishhawk token login`. A cut or unavailable inbox can be checked with\n" +
+	"`fishhawk inbox`. An unreported captain inbox keeps returning 3 on every check\n" +
+	"until visibility changes. Use a captain sign-in with `read:audit` or ask an\n" +
+	"administrator to enable the inbox.\n" +
+	"\n" +
+	"`fishhawk --short` prints one line, for example\n" +
+	"`Nothing needs you. Seven pieces of work are moving. Checked 14:05.`\n" +
+	"Text times use local HH:MM with the date on other days.\n" +
+	"`fishhawk --json` prints one object per line. Choose one of these formats\n" +
+	"or omit both for the full text.\n" +
+	"\n" +
+	"| JSON field | Meaning |\n" +
+	"|---|---|\n" +
+	"| `complete`, `summary` | Boolean result and the short line as a string. |\n" +
+	"| `checked_at`, `last_complete_at` | RFC3339 observation time and last complete check in this process, or null before success. |\n" +
+	"| `repo`, `next` | Repository filter and suggested read command, each a string or null. |\n" +
+	"| `gaps` | Array of objects with `source`, `reason` and `remedy` strings, for example `captain_inbox` with `not_reported`. |\n" +
+	"| `needs_you`, `to_check`, `not_moving` | Ordered arrays of known rows with labels, available identifiers and times. Empty arrays can accompany gaps. A request can have `\"label\":\"DECISION\"`, `\"repo\":\"acme/app\"`, `\"id\":\"D7\"`, RFC3339 `since`, a positive integer `open_blocks` and `\"pointer\":\"fishhawk inbox\"`. Crew ages use integer `age_seconds`. |\n" +
+	"| Row `title` | External issue and run titles are not checked by Fishhawk. This string removes controls, format characters and line and paragraph separators. Text quotes it on one line and escapes quotes and backslashes. Titles never supply command arguments. |\n" +
+	"| `moving`, `waiting` | Objects or null when unread. Moving has integer `total`, `starting` and a `steps` map of counts. Waiting counts `waiting` and `not_started`. |\n" +
+	"| `shipped_24h` | Integer count or null when unread. |\n" +
+	"\n" +
+	"`fishhawk --watch` checks immediately and waits 30s after each result, including\n" +
+	"partial answers. It appends blocks separated by a blank line, or one short or\n" +
+	"JSON line per check. It resolves credentials each time and never replays old\n" +
+	"rows. SIGINT or SIGTERM during reads or the wait returns the last emitted\n" +
+	"status, initially 3. Normal signal handling applies during refresh and output.\n" +
+	"Ctrl-C there usually gives shell status 130. A closed pipe can end with SIGPIPE.\n" +
+	"\n" +
+	"Root exit codes\n" +
+	"\n" +
+	"- `0` complete, even with decisions or stalled work\n" +
+	"- `1` output failure\n" +
+	"- `2` usage error\n" +
+	"- `3` incomplete answer\n" +
+	"\n" +
+	"For `fishhawk run watch` only, `3` means `amendment_pending` and `4` means timeout.\n"
