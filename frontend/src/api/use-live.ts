@@ -12,7 +12,7 @@ export interface Live<T> {
 export const TIMEOUT_MS = 20_000;
 
 /** Fails when nothing arrives in time, so a request that hangs can't stop the checks. */
-function inTime<T>(answer: Promise<T>): Promise<T> {
+export function inTime<T>(answer: Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(
       () => reject(new Error('Fishhawk took too long to answer.')),

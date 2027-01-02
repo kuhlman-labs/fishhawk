@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { gateFixtures } from '../test-api';
 import {
   api,
   ApiClientError,
@@ -415,6 +416,28 @@ describe('api.listRunAudit since_sequence anchor (#1715)', () => {
 describe('api.getRunGateView (#1715)', () => {
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
+
+  it('reads optional gate facts', async () => {
+    const reply = {
+      run_id: 'run',
+      history_incomplete: false,
+      ...gateFixtures.concerns,
+      ...gateFixtures.checks,
+      ...gateFixtures.cut,
+    };
+    mockFetch().mockResolvedValueOnce(new Response(JSON.stringify(reply)));
+    const view = await api.getRunGateView('run');
+    expect(view).toStrictEqual({ ...reply, suppressed_relitigations: [] });
+    expect(view.open[0].severity_clamped_from).toBe('high');
+    expect(view.open[0].quote_unverified).toBe(true);
+    expect(view.open[0].fixups?.[0].outcome).toBe('superseded');
+    expect(view.open[0].resolutions?.[0].sequence).toBe(29);
+    expect(view.settled[0].severity_clamped_from).toBe('medium');
+    expect(view.settled[0].quote_unverified).toBe(true);
+    expect(view.live_validation?.pending_criteria_count).toBe(2);
+    expect(view.gate_isolation?.worst_class).toBe('container');
+    expect(view.diff_secrets_suppressed?.suppressed_hit_count).toBe(3);
+  });
 
   it('reads the recorded gate view and legacy responses', async () => {
     const fetchMock = mockFetch();
