@@ -685,24 +685,18 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 		effectiveClaimsConcernIDs = expandedClaims
 	}
 
-	// Author separation-of-duties (E39.4 / #1709, corrected by #2358): the
-	// change author may not approve their own change when the stage's gate
-	// declares `not:` INCLUDING "author" AND the run carries a human-
-	// authorship signal (an authorship-category audit row — today only
-	// operator_commit_vouched). Operator GATE PARTICIPATION —
-	// run_auto_driven, clarification_answered, approval_submitted,
-	// scope-amendment decisions, concern waivers — resolves no author, so
-	// none of them wedges the approver out of their own gate. A gate whose
-	// `not:` omits "author" skips author resolution entirely (one fewer
-	// ListForRun on this path). PRE-Submit like the sibling gates so a
-	// refused approval inserts no row and the quorum count is not
-	// incremented. A legacy Approvers / no-approvals gate skips this
-	// entirely (byte-identical to today). Fail-open on an unresolved author
-	// or an unreadable spec: author-SoD is skipped while agent-SoD and
-	// quorum still apply.
+	// Check author separation before the other predicates (#2358). No author
+	// on record skips this rule. A failed read must leave the vote retryable.
+	var checkedAuthor *string
 	if decision == approval.DecisionApprove {
-		if approvals, aerr := s.fetchApprovalsForStage(r.Context(), stage); aerr == nil && approvals != nil && approvalsExcludeAuthor(approvals) {
-			if author, ok := s.resolveChangeAuthor(r.Context(), stage.RunID); ok && author == subject {
+		if approvals, err := s.fetchApprovalsForStage(r.Context(), stage); err == nil && approvalsExcludeAuthor(approvals) {
+			author, ok, err := s.resolveChangeAuthor(r.Context(), stage.RunID)
+			if err != nil {
+				s.writeChangeAuthorUnreadable(w, r, stageID, err)
+				return
+			}
+			checkedAuthor = &author
+			if ok && author == subject {
 				s.writeError(w, r, http.StatusForbidden, "approver_is_change_author",
 					"the change author cannot approve their own change on a quorum gate",
 					map[string]any{"stage_id": stageID.String(), "subject": subject})
@@ -1070,9 +1064,15 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 		PlanModel:                 req.PlanModel,
 		ReviewModel:               req.ReviewModel,
 		PredicateResolution:       predicateRes,
+		CheckedAuthor:             checkedAuthor,
 		PlanArtifactID:            planArtifactID,
 	})
 	if err != nil {
+		var unreadable *changeAuthorUnreadableError
+		if errors.As(err, &unreadable) {
+			s.writeChangeAuthorUnreadable(w, r, stageID, unreadable.cause)
+			return
+		}
 		var changed *approval.PlanChangedError
 		if errors.As(err, &changed) {
 			ref := planChangedRefusal(stageID, changed.Expected, changed.Newest)
@@ -1166,6 +1166,21 @@ type approveActionError struct {
 
 func (e *approveActionError) Error() string { return e.err.Error() }
 func (e *approveActionError) Unwrap() error { return e.err }
+
+type changeAuthorUnreadableError struct{ cause error }
+
+func (*changeAuthorUnreadableError) Error() string { return "could not read the change author" }
+
+func (s *Server) writeChangeAuthorUnreadable(w http.ResponseWriter, r *http.Request, stageID uuid.UUID, cause error) {
+	s.writeError(w, r, http.StatusServiceUnavailable, "change_author_unreadable",
+		"The change author could not be checked. This request recorded no vote. Try again.",
+		map[string]any{
+			"stage_id":       stageID.String(),
+			"retryable":      true,
+			"next_actions":   []string{"Retry the approval. If it still fails, check access to the run's audit log."},
+			internalCauseKey: cause.Error(),
+		})
+}
 
 // gateActionScopeError is returned by the extracted gate-action service
 // methods (approveStageAs / fixupStageAs / retryStageAs) when the acting
@@ -1268,6 +1283,9 @@ type approveActionParams struct {
 	// nil (its snapshot records only the required values). Threaded into the
 	// quorum-path predicate_snapshot's resolved fields.
 	PredicateResolution *predicateResolution
+	// CheckedAuthor is the author the handler read for its own check, empty
+	// when none is on record. Nil means the check is still due.
+	CheckedAuthor *string
 }
 
 // approveActionResult is approveStageAs's success outcome: either the
@@ -1356,6 +1374,24 @@ func (s *Server) approveStageAs(ctx context.Context, id Identity, p approveActio
 		// Approving a deploy starts it, so the vote is recorded only when it may start.
 		submit.Admit = func(ctx context.Context, tx pgx.Tx) error { return run.AdmitStart(ctx, tx, p.Stage.ID) }
 	}
+	// Resolve the author before Submit. A failure after insertion would
+	// strand the vote because a retry is a duplicate. Keep fetchErr for the
+	// post-Submit escalation check (#2374), distinct from a legacy nil block.
+	var approvals *spec.Approvals
+	var fetchErr error
+	var changeAuthor string
+	if p.Decision == approval.DecisionApprove {
+		approvals, fetchErr = s.fetchApprovalsForStage(ctx, p.Stage)
+		if p.CheckedAuthor != nil {
+			changeAuthor = *p.CheckedAuthor
+		} else if approvalsExcludeAuthor(approvals) {
+			author, _, err := s.resolveChangeAuthor(ctx, p.Stage.RunID)
+			if err != nil {
+				return nil, &changeAuthorUnreadableError{cause: err}
+			}
+			changeAuthor = author
+		}
+	}
 	res, err := s.cfg.ApprovalRepo.Submit(ctx, submit)
 	if err != nil {
 		return nil, err
@@ -1367,27 +1403,6 @@ func (s *Server) approveStageAs(ctx context.Context, id Identity, p approveActio
 	// produces.
 	if !res.Inserted {
 		return &approveActionResult{Duplicate: res.Approval}, nil
-	}
-
-	// Quorum evaluation (E39.4 / #1709): only an APPROVE against a gate
-	// carrying a forge-neutral approvals block engages distinct-approver
-	// quorum. Every other path — a reject, or a legacy Approvers /
-	// no-approvals gate — keeps today's first-vote-advances semantics. The
-	// fetch fails open to the legacy path on any spec-read error, matching
-	// checkApproverAuthorization's best-effort posture — EXCEPT when an
-	// escalation is firing, which the nil branch below refuses (#2374). The
-	// error is CAPTURED rather than discarded because a nil block alone
-	// conflates two different situations, and only one of them is safe to
-	// advance on.
-	var approvals *spec.Approvals
-	var fetchErr error
-	if p.Decision == approval.DecisionApprove {
-		a, ferr := s.fetchApprovalsForStage(ctx, p.Stage)
-		if ferr != nil {
-			fetchErr = ferr
-		} else {
-			approvals = a
-		}
 	}
 
 	// Channel is recorded on every approval row (ADR-055 additive
@@ -1443,15 +1458,15 @@ func (s *Server) approveStageAs(ctx context.Context, id Identity, p approveActio
 		return out.recorded(res.Approval, onBehalfOf), err
 	}
 
-	// Quorum path. Resolve the change author UNCONDITIONALLY (fail-open:
-	// unresolved when no authorship-category actor exists yet) — it feeds
-	// submitterClass, which is provenance for predicate_snapshot and must
-	// keep labeling a resolved author "author" even on a gate that permits
-	// them. Only the EXCLUSION is gated on the gate's `not:` (#2358). Then
-	// classify this submitter: a delegated / agent-kind submission is
-	// recorded but never counts toward the human quorum, and its channel is
-	// forced to "delegated".
-	changeAuthor, _ := s.resolveChangeAuthor(ctx, p.Stage.RunID)
+	// Read the author again: one can be recorded between the check and the
+	// vote. If this read fails the checked answer stands, because the stored
+	// vote could not be retried. Gates that allow the author need it only for
+	// submitter_class.
+	if author, _, err := s.resolveChangeAuthor(ctx, p.Stage.RunID); err == nil {
+		changeAuthor = author
+	}
+	// A delegated or agent-kind vote is recorded but never counts toward
+	// the human quorum.
 	submitterAgent := actorKindForSubject(res.Approval.ApproverSubject) == audit.ActorAgent
 	delegated := submitterAgent || p.DelegatedRule != ""
 	if delegated {
@@ -5715,6 +5730,13 @@ var delegationRefusalNextActions = []string{
 	"Without delegation, take the action without delegated:true under a human credential.",
 }
 
+// delegationPageNextActions replaces them while a page event is active: no
+// spec change or token helps then.
+var delegationPageNextActions = []string{
+	"Ask a person to decide. Do not repeat the request with delegated:true while the event is active.",
+	"The person takes the action without delegated:true under their own credential.",
+}
+
 // delegationRefusalDetails adds the #5227 guidance keys to a delegation_*
 // 403's details: delegated_identity (the operator-agent token subject),
 // next_actions, and — on the approve path, where a delegated approval is
@@ -5744,7 +5766,9 @@ func delegationRefusalDetails(action string, details map[string]any) map[string]
 // repository wiring all refuse with 403 delegation_not_configured;
 // a configured knob whose condition is unmet refuses with 403
 // delegation_condition_unmet, details naming the exact failed
-// predicate. Repository read failures are 500 internal_error — still a
+// predicate. A met condition with an active page event refuses with the
+// same code and names the event in details.page_event: such an event always
+// reaches the human. Repository read failures are 500 internal_error — still a
 // refusal, reported honestly. Every delegation_* 403 also carries the
 // delegationRefusalDetails guidance keys (#5227): delegated_identity,
 // next_actions and, on the approve path, recorded_as. Returns the met
@@ -5822,6 +5846,25 @@ func (s *Server) checkDelegation(w http.ResponseWriter, r *http.Request, runID u
 					"condition":    string(d.Condition),
 					"unmet_reason": d.UnmetReason,
 				}))
+			return "", false
+		}
+		open, err := s.cfg.ConcernRepo.ListOpenByRun(r.Context(), runID)
+		if err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+				"list open concerns for delegation page check failed", map[string]any{"action": action, "error": err.Error()})
+			return "", false
+		}
+		if event := s.activePageEvent(r.Context(), runRow, &wf, res, open); event != "" {
+			details := delegationRefusalDetails(action, map[string]any{
+				"action":    action,
+				"condition": string(d.Condition),
+				// The detector also reports an event it could not rule out.
+				"unmet_reason": event + " is active or could not be ruled out, so a human must decide.",
+				"page_event":   event,
+			})
+			details["next_actions"] = delegationPageNextActions
+			s.writeError(w, r, http.StatusForbidden, "delegation_condition_unmet",
+				"an active page event requires a human decision", details)
 			return "", false
 		}
 		return string(d.Condition), true

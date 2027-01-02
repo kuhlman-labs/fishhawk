@@ -1471,6 +1471,21 @@ func TestRetryStage_AcceptanceReopen_AgentTokenForbidden(t *testing.T) {
 	}
 }
 
+func TestRetryStage_AcceptanceReopen_DelegatedRefused(t *testing.T) {
+	s, repo, au := reopenRetryServer(t)
+	stage := seedSucceededAcceptanceStage(repo, run.StateRunning)
+
+	w := postRetryBody(t, s, stage.ID, `{"delegated":true}`)
+
+	body := decodeErrorEnvelope(t, w)
+	if w.Code != http.StatusForbidden || body.Code != "delegation_not_configured" || !strings.Contains(body.Message, "cannot be delegated") {
+		t.Fatalf("status = %d, want the 403 of the re-open itself:\n%s", w.Code, w.Body.String())
+	}
+	if stage.State != run.StageStateSucceeded || len(au.appended) != 0 {
+		t.Fatalf("refusal changed something: stage %s, audit %+v", stage.State, au.appended)
+	}
+}
+
 // b4: an audit ListForRunByCategory error → 500, no transition (fail closed on
 // unknown evidence state — never reopen when we can't prove the stage is
 // outcome-less).

@@ -22,6 +22,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/delegation"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/drive"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
@@ -5568,6 +5569,70 @@ func TestSubmitApproval_Delegated_EndToEnd(t *testing.T) {
 	}
 }
 
+func assertDelegationPageRefusal(t *testing.T, w *httptest.ResponseRecorder, action, condition, event string) {
+	t.Helper()
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403:\n%s", w.Code, w.Body.String())
+	}
+	body := decodeErrorEnvelope(t, w)
+	reason, _ := body.Details["unmet_reason"].(string)
+	if body.Code != "delegation_condition_unmet" || body.Details["action"] != action ||
+		body.Details["condition"] != condition || body.Details["page_event"] != event ||
+		!strings.Contains(reason, event) || !strings.Contains(reason, "a human must decide") {
+		t.Fatalf("error = %+v, want %s (%s) refused for %s", body, action, condition, event)
+	}
+	actions, _ := body.Details["next_actions"].([]any)
+	if len(actions) == 0 || !strings.Contains(fmt.Sprint(actions[0]), "Ask a person to decide") {
+		t.Fatalf("next_actions = %v, want the page-event steps", actions)
+	}
+}
+
+func TestSubmitApproval_Delegated_CrewEscalation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		escalated bool
+		human     bool
+	}{
+		{"open", true, false},
+		{"none", false, false},
+		{"human", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, repo, au, _, ar := newDelegatedApprovalServer(t)
+			runID, stage := startDriveE2ERun(t, s, repo, map[string]any{
+				"repo": "x/y", "workflow_id": "feature_change", "workflow_sha": "abc",
+				"trigger_source": "cli", "workflow_spec": delegationSpecYAML,
+			})
+			// Both reviewers approved, so without the page check the vote would be recorded.
+			seedTwoApproveVerdicts(t, au, runID)
+			if tc.escalated {
+				seedCrewChainEntry(t, au, runID, 4, crewmessage.CategorySent, map[string]any{
+					"message": map[string]any{"type": "escalation"},
+				})
+			}
+			if tc.human {
+				w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+				if w.Code != http.StatusOK || delegatedAuditRule(t, au, "approval_submitted") != "" {
+					t.Fatalf("want human approval, got %d: %s", w.Code, w.Body.String())
+				}
+				return
+			}
+			w := submitApproval(t, s, stage.ID, `{"decision":"approve","delegated":true}`)
+			if !tc.escalated {
+				assertDelegatedApprovalAdmitted(t, w, repo, au, stage)
+				return
+			}
+			assertDelegationPageRefusal(t, w, "approve", "clean_dual_approval", "crew_escalation")
+			if rows, err := ar.ListForStage(context.Background(), stage.ID); err != nil || len(rows) != 0 {
+				t.Fatalf("approval rows = %d, err = %v, want no vote", len(rows), err)
+			}
+			if stage.State != run.StageStateAwaitingApproval || countAudit(au, "approval_submitted") != 0 {
+				t.Fatal("refused approval changed the gate or recorded a vote")
+			}
+		})
+	}
+}
+
 // delegatedQuorumSpecYAML carries BOTH a delegation contract (v2 autonomy +
 // `approve: {mode: auto, when: clean_dual_approval}`, so a delegated:true
 // submission passes checkDelegation) AND a forge-neutral approvals block
@@ -7495,6 +7560,172 @@ func TestSubmitApproval_Quorum_AuthorRejected(t *testing.T) {
 	}
 }
 
+// Restrict the outage to the author lookup. Other ListForRun callers
+// (including delegatedApproverSubjects) must still see the seeded history.
+// The first readable author lookups succeed.
+type unreadableAuthorAudit struct {
+	audit.Repository
+	readable int
+}
+
+func (a *unreadableAuthorAudit) ListForRun(ctx context.Context, id uuid.UUID) ([]*audit.Entry, error) {
+	if pc, _, _, ok := runtime.Caller(1); ok && strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".resolveChangeAuthor") {
+		if a.readable == 0 {
+			return nil, context.DeadlineExceeded
+		}
+		a.readable--
+	}
+	return a.Repository.ListForRun(ctx, id)
+}
+
+// firstGateReadFailRepo fails the first run read for the gate's approvals block.
+type firstGateReadFailRepo struct {
+	*approvalRunRepo
+	failed bool
+}
+
+func (r *firstGateReadFailRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if pc, _, _, ok := runtime.Caller(1); ok && !r.failed && strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".fetchApprovalsForStage") {
+		r.failed = true
+		return nil, context.DeadlineExceeded
+	}
+	return r.approvalRunRepo.GetRun(ctx, id)
+}
+
+// vouchOnSubmitRepo records a change author just before the vote is stored.
+type vouchOnSubmitRepo struct {
+	approval.Repository
+	vouch func()
+}
+
+func (r vouchOnSubmitRepo) Submit(ctx context.Context, p approval.SubmitParams) (*approval.SubmitResult, error) {
+	r.vouch()
+	return r.Repository.Submit(ctx, p)
+}
+
+func TestSubmitApproval_Quorum_AuthorRecordedBeforeVote(t *testing.T) {
+	s, ar, rr, au := newApprovalServer(t)
+	stage := seedQuorumStage(rr, au, 1, "")
+	s.cfg.ApprovalRepo = vouchOnSubmitRepo{ar, func() {
+		au.seedRunEntries(stage.RunID, vouchEntry("github:alice"))
+	}}
+	w := submitApprovalAs(t, s, stage.ID, "github:alice", `{"decision":"approve"}`)
+	if snap := lastPredicateSnapshot(t, au); snap.CountEligible != 0 || snap.QuorumReached || stage.State != run.StageStateAwaitingApproval {
+		t.Fatalf("author's own vote counted: status %d, stage %s, %+v", w.Code, stage.State, snap)
+	}
+}
+
+func TestSubmitApproval_Quorum_AuthorReadError(t *testing.T) {
+	const reviewer = "github:reviewer"
+	const approve = `{"decision":"approve"}`
+
+	// Each control starts with the same failed approval. Without the author
+	// check it would advance the gate and consume the reviewer's vote.
+	refused := func(t *testing.T) (*Server, *approvalRunRepo, *approvalAuditFake, *run.Stage) {
+		t.Helper()
+		s, ar, rr, au, idp := newApprovalServerWithIdentity(t,
+			&fakeIdentityProvider{perm: identity.PermissionAdmin, member: true})
+		stage := seedQuorumStage(rr, au, 1, "github:author")
+		s.cfg.AuditRepo = &unreadableAuthorAudit{Repository: au}
+		w := submitApprovalAs(t, s, stage.ID, reviewer, approve)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503: %s", w.Code, w.Body.String())
+		}
+		body := decodeErrorEnvelope(t, w)
+		actions, _ := body.Details["next_actions"].([]any)
+		if body.Code != "change_author_unreadable" || body.Details["retryable"] != true ||
+			body.Details["stage_id"] != stage.ID.String() || len(actions) == 0 ||
+			strings.Contains(w.Body.String(), context.DeadlineExceeded.Error()) {
+			t.Fatalf("want retryable change_author_unreadable with redacted cause, got %s", w.Body.String())
+		}
+		assertNoApprovalRecorded(t, ar, au)
+		if idp.permCalls != 0 || idp.memberCalls != 0 {
+			t.Fatal("author check must refuse before forge predicates run")
+		}
+		if stage.State != run.StageStateAwaitingApproval || len(rr.transitions) != 0 {
+			t.Fatalf("refusal changed stage: %s, transitions %+v", stage.State, rr.transitions)
+		}
+		return s, rr, au, stage
+	}
+
+	t.Run("same reviewer retries after recovery", func(t *testing.T) {
+		s, _, au, stage := refused(t)
+		s.cfg.AuditRepo = au
+		w := submitApprovalAs(t, s, stage.ID, reviewer, approve)
+		if w.Code != http.StatusOK || stage.State != run.StageStateSucceeded {
+			t.Fatalf("retry: status %d, stage %s: %s", w.Code, stage.State, w.Body.String())
+		}
+		if snap := lastPredicateSnapshot(t, au); snap.CountEligible != 1 || !snap.QuorumReached {
+			t.Fatalf("retry did not count: %+v", snap)
+		}
+	})
+
+	t.Run("only the count's read fails", func(t *testing.T) {
+		s, _, rr, au := newApprovalServer(t)
+		stage := seedQuorumStage(rr, au, 1, "github:author")
+		s.cfg.AuditRepo = &unreadableAuthorAudit{Repository: au, readable: 1}
+		w := submitApprovalAs(t, s, stage.ID, reviewer, approve)
+		if w.Code != http.StatusOK || stage.State != run.StageStateSucceeded {
+			t.Fatalf("approve: status %d, stage %s: %s", w.Code, stage.State, w.Body.String())
+		}
+	})
+
+	t.Run("the first answer stands when the count's read fails", func(t *testing.T) {
+		s, _, rr, au := newApprovalServer(t)
+		stage := seedQuorumStage(rr, au, 2, "")
+		if w := submitApprovalAs(t, s, stage.ID, "github:alice", approve); w.Code != http.StatusOK {
+			t.Fatalf("first approve: %d: %s", w.Code, w.Body.String())
+		}
+		au.seedRunEntries(stage.RunID, vouchEntry("github:alice"))
+		s.cfg.AuditRepo = &unreadableAuthorAudit{Repository: au, readable: 1}
+		if w := submitApprovalAs(t, s, stage.ID, reviewer, approve); w.Code != http.StatusOK {
+			t.Fatalf("second approve: %d: %s", w.Code, w.Body.String())
+		}
+		if snap := lastPredicateSnapshot(t, au); snap.CountEligible != 1 || snap.QuorumReached || stage.State != run.StageStateAwaitingApproval {
+			t.Fatalf("author's vote counted: stage %s, %+v", stage.State, snap)
+		}
+	})
+
+	t.Run("handler could not read the gate", func(t *testing.T) {
+		s, ar, rr, au := newApprovalServer(t)
+		stage := seedQuorumStage(rr, au, 1, "github:author")
+		gate := &firstGateReadFailRepo{approvalRunRepo: rr}
+		s.cfg.RunRepo = gate
+		s.cfg.AuditRepo = &unreadableAuthorAudit{Repository: au}
+		w := submitApprovalAs(t, s, stage.ID, reviewer, approve)
+		if w.Code != http.StatusServiceUnavailable || decodeErrorEnvelope(t, w).Code != "change_author_unreadable" {
+			t.Fatalf("status = %d, want 503 change_author_unreadable: %s", w.Code, w.Body.String())
+		}
+		if !gate.failed {
+			t.Fatal("the handler's gate read never failed; the test would not reach the service check")
+		}
+		assertNoApprovalRecorded(t, ar, au)
+	})
+
+	t.Run("gate allows author", func(t *testing.T) {
+		s, rr, au, _ := refused(t)
+		stage := seedQuorumStageSpec(rr, au, quorumApprovalsSpecNot(1, "[agent]"), vouchEntry(reviewer))
+		w := submitApprovalAs(t, s, stage.ID, reviewer, approve)
+		if w.Code != http.StatusOK || stage.State != run.StageStateSucceeded {
+			t.Fatalf("approve: status %d, stage %s: %s", w.Code, stage.State, w.Body.String())
+		}
+		if snap := lastPredicateSnapshot(t, au); snap.SubmitterClass != "eligible" || !snap.QuorumReached {
+			t.Fatalf("want counted vote with unknown authorship: %+v", snap)
+		}
+	})
+
+	t.Run("reject during outage", func(t *testing.T) {
+		s, _, au, stage := refused(t)
+		w := submitApprovalAs(t, s, stage.ID, reviewer, `{"decision":"reject"}`)
+		if w.Code != http.StatusOK || stage.State != run.StageStateFailed {
+			t.Fatalf("reject: status %d, stage %s: %s", w.Code, stage.State, w.Body.String())
+		}
+		if got := approvalPayloadFor(t, au, reviewer)["decision"]; got != "reject" {
+			t.Errorf("audited decision = %v, want reject", got)
+		}
+	})
+}
+
 // TestSubmitApproval_Quorum_AutoDrivenActorIsNotAuthor is the LIVE regression
 // from #2358 (run e288e92b, audit sequence 48558): the run's only user-kind
 // audit row is fishhawk_drive_run's mechanical record-before-dispatch
@@ -7564,8 +7795,8 @@ func TestSubmitApproval_Quorum_NotOmitsAuthor_AuthorAdvancesStage(t *testing.T) 
 
 	// Sanity: the author IS resolved here, so the permit below is a real
 	// permit rather than an unresolved-author fall-through.
-	if got, ok := s.resolveChangeAuthor(context.Background(), stage.RunID); !ok || got != author {
-		t.Fatalf("resolveChangeAuthor = (%q, %v), want (%s, true)", got, ok, author)
+	if got, ok, err := s.resolveChangeAuthor(t.Context(), stage.RunID); err != nil || !ok || got != author {
+		t.Fatalf("resolveChangeAuthor = (%q, %v, %v), want (%s, true, nil)", got, ok, err, author)
 	}
 
 	w := submitApprovalAs(t, s, stage.ID, author, `{"decision":"approve"}`)
