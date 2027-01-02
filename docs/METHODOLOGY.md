@@ -136,7 +136,8 @@ page that is not a `page_human_on` event at all:
 A **crew escalation pages at EVERY tier, `low` included, from OUTSIDE
 `page_human_on` entirely** (E77.6 / #3740). When a crew disagreement is sent
 as an `escalation`, or a thread's reject-and-reply round bound is exhausted,
-the captain is paged and the auto-driver refuses the gate — and it does so
+the captain is paged, the auto-driver refuses the gate and a direct
+`delegated: true` request is refused too — and it does so
 whatever the resolved matrix contains, because the refusal is keyed to the
 server-package `PageEventCrewEscalation` token rather than to a configured
 event list. The distinction is structural, not stylistic: the `low` tier

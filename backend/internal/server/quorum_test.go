@@ -454,8 +454,12 @@ func vouchEntry(subject string) *audit.Entry {
 }
 
 func TestResolveChangeAuthor(t *testing.T) {
-	newServer := func(f *resolveChangeAuthorFake) *Server {
-		return New(Config{AuditRepo: f})
+	check := func(t *testing.T, repo audit.Repository, want string, wantErr error) {
+		t.Helper()
+		got, ok, err := New(Config{AuditRepo: repo}).resolveChangeAuthor(t.Context(), uuid.New())
+		if got != want || ok != (want != "") || !errors.Is(err, wantErr) {
+			t.Errorf("resolveChangeAuthor = (%q, %v, %v), want (%q, %v, %v)", got, ok, err, want, want != "", wantErr)
+		}
 	}
 
 	t.Run("earliest authorship-category user actor wins", func(t *testing.T) {
@@ -464,20 +468,14 @@ func TestResolveChangeAuthor(t *testing.T) {
 			vouchEntry("github:human"),
 			vouchEntry("github:other"),
 		}}
-		got, ok := newServer(f).resolveChangeAuthor(context.Background(), uuid.New())
-		if !ok || got != "github:human" {
-			t.Errorf("resolveChangeAuthor = (%q, %v), want (github:human, true)", got, ok)
-		}
+		check(t, f, "github:human", nil)
 	})
 
 	// The positive control. Without it every negative case below would pass
 	// vacuously — an allow-list that matched nothing would look identical.
 	t.Run("operator_commit_vouched alone → RESOLVED", func(t *testing.T) {
 		f := &resolveChangeAuthorFake{entries: []*audit.Entry{vouchEntry("github:op")}}
-		got, ok := newServer(f).resolveChangeAuthor(context.Background(), uuid.New())
-		if !ok || got != "github:op" {
-			t.Errorf("resolveChangeAuthor = (%q, %v), want (github:op, true)", got, ok)
-		}
+		check(t, f, "github:op", nil)
 	})
 
 	// The governance categories: each is operator GATE PARTICIPATION, not
@@ -500,9 +498,7 @@ func TestResolveChangeAuthor(t *testing.T) {
 			f := &resolveChangeAuthorFake{entries: []*audit.Entry{
 				categoryUserEntry(g.category, "github:operator"),
 			}}
-			if got, ok := newServer(f).resolveChangeAuthor(context.Background(), uuid.New()); ok {
-				t.Errorf("resolveChangeAuthor = (%q, true), want unresolved for %s", got, g.category)
-			}
+			check(t, f, "", nil)
 		})
 	}
 
@@ -513,10 +509,7 @@ func TestResolveChangeAuthor(t *testing.T) {
 			categoryUserEntry("run_auto_driven", "github:operator"),
 			vouchEntry("github:pusher"),
 		}}
-		got, ok := newServer(f).resolveChangeAuthor(context.Background(), uuid.New())
-		if !ok || got != "github:pusher" {
-			t.Errorf("resolveChangeAuthor = (%q, %v), want (github:pusher, true)", got, ok)
-		}
+		check(t, f, "github:pusher", nil)
 	})
 
 	// The ActorUser leg survives the category leg.
@@ -524,38 +517,27 @@ func TestResolveChangeAuthor(t *testing.T) {
 		e := agentEntry("op:agent")
 		e.Category = CategoryOperatorCommitVouched
 		f := &resolveChangeAuthorFake{entries: []*audit.Entry{e}}
-		if got, ok := newServer(f).resolveChangeAuthor(context.Background(), uuid.New()); ok {
-			t.Errorf("resolveChangeAuthor = (%q, true), want unresolved (agent-kind vouch)", got)
-		}
+		check(t, f, "", nil)
 	})
 
 	t.Run("empty ActorSubject skipped, later vouch wins", func(t *testing.T) {
 		blank := vouchEntry("")
 		f := &resolveChangeAuthorFake{entries: []*audit.Entry{blank, vouchEntry("github:real")}}
-		got, ok := newServer(f).resolveChangeAuthor(context.Background(), uuid.New())
-		if !ok || got != "github:real" {
-			t.Errorf("resolveChangeAuthor = (%q, %v), want (github:real, true)", got, ok)
-		}
+		check(t, f, "github:real", nil)
 	})
 
 	t.Run("no user-kind actor → not found", func(t *testing.T) {
 		f := &resolveChangeAuthorFake{entries: []*audit.Entry{agentEntry("op:agent")}}
-		if _, ok := newServer(f).resolveChangeAuthor(context.Background(), uuid.New()); ok {
-			t.Errorf("resolveChangeAuthor ok = true, want false (no user actor)")
-		}
+		check(t, f, "", nil)
 	})
 
-	t.Run("nil audit repo → fail-open not found", func(t *testing.T) {
-		if _, ok := New(Config{}).resolveChangeAuthor(context.Background(), uuid.New()); ok {
-			t.Errorf("resolveChangeAuthor ok = true with nil AuditRepo, want false")
-		}
+	t.Run("nil audit repo → not found", func(t *testing.T) {
+		check(t, nil, "", nil)
 	})
 
-	t.Run("list error → fail-open not found", func(t *testing.T) {
+	t.Run("list error", func(t *testing.T) {
 		f := &resolveChangeAuthorFake{listErr: context.DeadlineExceeded}
-		if _, ok := newServer(f).resolveChangeAuthor(context.Background(), uuid.New()); ok {
-			t.Errorf("resolveChangeAuthor ok = true on list error, want false")
-		}
+		check(t, f, "", f.listErr)
 	})
 }
 
@@ -1095,6 +1077,29 @@ func lastPredicateSnapshot(t *testing.T, au *approvalAuditFake) predicateSnapsho
 	}
 	t.Fatalf("no approval_submitted audit entry captured")
 	return predicateSnapshot{}
+}
+
+func TestApproveStageAs_Quorum_AuthorReadError(t *testing.T) {
+	s, ar, rr, au := newApprovalServer(t)
+	stage := seedQuorumRunStageV2(t, rr, 1, run.StageStateAwaitingApproval)
+	s.cfg.AuditRepo = &unreadableAuthorAudit{Repository: au}
+	id := eligibleApproverIdentity(operatorrole.CampaignActorSubject)
+	p := approveActionParams{Stage: stage, Decision: approval.DecisionApprove, DelegatedRule: "clean_dual_approval"}
+
+	// Even an uncounted campaign vote would occupy its slot on retry.
+	_, err := s.approveStageAs(t.Context(), id, p)
+	var unreadable *changeAuthorUnreadableError
+	if !errors.As(err, &unreadable) {
+		t.Fatalf("approveStageAs error = %v, want *changeAuthorUnreadableError", err)
+	}
+	assertNoApprovalRecorded(t, ar, au)
+
+	// The refusal left the slot free, so the retry is recorded.
+	s.cfg.AuditRepo = au
+	retry, err := s.approveStageAs(t.Context(), id, p)
+	if err != nil || retry.Recorded == nil || retry.Duplicate != nil {
+		t.Fatalf("retry = %+v, %v, want a recorded vote", retry, err)
+	}
 }
 
 // TestApproveStageAs_Quorum_TwoApproversAdvanceOnce is the liveness / no-stall

@@ -158,6 +158,17 @@ func (s *Server) handleRetryStage(w http.ResponseWriter, r *http.Request) {
 	// operator-only reopen arm handles recovery on settled acceptance stages
 	// before the ordinary failed-stage retry path.
 	if stage.Type == run.StageTypeAcceptance && stage.State == run.StageStateSucceeded {
+		// No delegation condition covers this arm: infra_flake describes a
+		// failed stage.
+		if reqBody.Delegated {
+			details := delegationRefusalDetails(delegation.ActionRetry, map[string]any{
+				"action": delegation.ActionRetry, "stage_id": stage.ID.String(),
+			})
+			details["next_actions"] = []string{"Ask a person to decide. The person sends the retry without delegated:true under their own credential."}
+			s.writeError(w, r, http.StatusForbidden, "delegation_not_configured",
+				"re-opening a succeeded acceptance stage cannot be delegated", details)
+			return
+		}
 		s.retryAcceptanceOutcomeUnknown(w, r, id, stage)
 		return
 	}

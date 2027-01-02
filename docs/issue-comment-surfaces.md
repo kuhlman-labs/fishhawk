@@ -948,7 +948,7 @@ Notes:
   as a machine-verified finding. Listed here only so a future reader grepping
   the audit categories doesn't mistake it for a comment surface.
 - The plan-gate test-sweep audit kind — `plan_test_sweep` (#942), written by
-  the plan upload handler (`server/test_sweep.go::runTestSweep`) immediately
+  the plan upload handler (`server/test_sweep.go::watchClearanceTestSweep`) immediately
   after `plan_surface_sweep` and before plan review — is an **internal,
   advisory audit kind, not an issue-comment surface**. Nothing in
   `issuecomment` posts it to the issue thread. It consults the repository
@@ -963,18 +963,17 @@ Notes:
   source whose DERIVED files are absent from scope.files — a generated site
   Reference region or an embedded schema/preset/fixture mirror — and is the
   one rule whose `missing_tests` are not test files. Payload
-  `{findings, scanned_files, listed_dirs}`; each finding carries the
+  `{findings, scanned_files, listed_dirs, incomplete?}`. Each finding carries the
   optional `generator` field naming the command that rewrites those derived
   files (`scripts/gen-site-reference` or `scripts/sync-schemas`), omitted on
   the three test-file rules.
-  Advisory + fail-open (nil GitHub client, nil installation, every listing
-  failing → no entry, never a block) and written even on a clean sweep
-  (empty `findings`) so a reader can distinguish "checked and clean" from
-  "never checked". Read back by the MCP surface (`fishhawk_get_plan`
-  `test_sweep`, newest entry wins) and rendered into the plan-review
-  prompt's gate-evidence section as a reviewer-judged advisory. Listed here
-  only so a future reader grepping the audit categories doesn't mistake it
-  for a comment surface.
+  A missing GitHub client or installation and ordinary failure of every
+  listing skip the row. With a current watch seat, a listing timeout at
+  the earlier of 8 seconds of listing or 17 seconds from upload entry
+  records `incomplete: true` even with zero successful listings (#6188).
+  Initial review and redispatch retain findings but omit an empty incomplete
+  sweep. Only a complete empty sweep reports clean. Check the audit row for
+  the flag, which `fishhawk_get_plan` omits (#6636).
 - The plan-gate generated-surface REFUSAL audit kind —
   `plan_generated_surface_retry` (#3437), written by the plan upload handler
   (`server/generated_surface_gate.go::tryGeneratedSurfaceRetry`) when it
@@ -2337,28 +2336,29 @@ Notes:
     Withheld from run-bound readers: it names other runs.
   All four are interim ADR-106 registrations that take the mandatory
   run-bound flag with #4599. Read them through `GET /v0/runs/{id}/audit`.
-- The watch clearance answer row `watch_clearance_answered` (E5717.1 /
-  #6036; category constant, payload and builder in
-  `server/watch_clearance_audit.go`) is an **INTERNAL,
-  deliberately-not-a-surface** row: no Notifier method, NOT in
-  `activityCategories`, nothing in `issuecomment` renders or posts it. It is
-  the durable record of what the watch clearance answered for one trigger
-  (`plan_submitted` or `scope_amendment_pending`) on the subject run's chain.
-  It lands dark: phase 2 (#6037) is its first writer, after the locked commit
-  returns. PAYLOAD `{run_id, trigger, amendment_id?, outcome, reason?,
-  evidence[], code_overlaps[], docs_only_overlaps[], excluded_targets[],
-  stale_targets[], untenanted_peers, overflow, clearance_id?,
-  hold_sequence?, overlap_key?, seat_generation}`: each overlap is `{run_id,
-  path_count}`, never the shared paths; `evidence` holds only closed tokens;
-  an untenanted peer of a tenanted subject is a count, never an id. `outcome`
-  is `clearance`, `unknown`, `hold_recommended`, `hold_withheld` or
-  `clearance_stale`, or `hold_set` / `hold_released` after a committed act.
-  Withheld from run-bound (`mcp:run:`) readers (it names other runs);
-  readable by the watch seat and operators. An interim ADR-106 registration
-  that takes the mandatory run-bound flag with #4599. The hold the clearance
-  sets is the existing `run_dispatch_hold_set` row (marked `initiated_by:
-  clearance_trigger`), and its operator notices are the existing hold notices
-  (crew messages), so the clearance adds no issue comment.
+- The **INTERNAL** `watch_clearance_answered` row (#6036, #6188) records
+  `plan_submitted` or `scope_amendment_pending` on the subject run after
+  ordinary stage and page work. An overtaken upload, a denied or lapsed
+  triggering amendment or failure to confirm the seat before recording
+  produces neither answer nor notice. A missing answer means not checked,
+  never clear. Neither the answer nor the captain's repository
+  notice (`crew_message_sent` on the global chain) creates an issue comment
+  or an `activityCategories` entry. The watch seat and authorized operators
+  can read the answer. It is withheld from run-bound readers (interim
+  ADR-106, #4599), as is the run-less notice.
+  `watchClearanceAnsweredFrom` records run id, trigger, optional amendment id,
+  seat generation, outcome, reason, closed evidence, `code_overlaps` and
+  `docs_only_overlaps` as `{run_id, path_count}`, `live_targets`,
+  `excluded_targets`, `stale_targets`, `untenanted_peers` and `overflow`.
+  No paths or act fields appear. Two runs without accounts can name each
+  other. For a run with an account, a code peer without one counts anonymously.
+  Outcomes are `clearance`, `clearance_stale`, `unknown`, `hold_recommended`
+  and `hold_withheld`. Live targets remain visible on `seat_unverifiable`
+  and `hotfix_lineage`. Both need the captain. A reciprocal hold takes
+  precedence over a satisfied hold with new overlap. See
+  `server/docs/crew.md` for captain triage and marked repeats.
+  Holds are manual. ADR-151 D4’s automatic `until_merged`
+  hold for confirmed overlap with the `hold_dispatch` grant follows in #6632.
 - The `until_merged` operator page —
   `run_dispatch_hold_until_merged_unsatisfiable` (#4762) — is a
   **system-actor audit kind on the HELD run's chain that is PINGS-ONLY: no
@@ -2575,7 +2575,10 @@ Notes:
   key set byte-identical)
   when the implement agent files a mid-stage scope amendment request, and the
   decided entry (user actor, payload `{amendment_id, decision, reason,
-  decided_by}`) when the operator approves or denies it. The requested entry doubles as the operator's `fishhawk_await_audit`
+  decided_by}`) when the operator approves or denies it. The audit keeps
+  filing-time seconds. Only a watch check that ran refreshes the response
+  remainder against the same attempt (#6188). The requested entry doubles
+  as the operator's `fishhawk_await_audit`
   anchor (#977); delivery to the agent is poll-based (the agent polls the GET
   endpoint), so no comment surface is involved. Listed here only so a future reader
   grepping the audit categories doesn't mistake them for comment surfaces.
