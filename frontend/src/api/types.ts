@@ -668,15 +668,15 @@ export interface CaptainInbox {
  * GateViewDispute / GateViewSuppressedRelitigation schemas in
  * docs/api/v0.openapi.yaml (GET /v0/runs/{run_id}/gate-view). The
  * run-narrative verdicts section (#1715) joins reviewer verdicts to this
- * concern lifecycle ledger. live_validation / review_diff_truncated /
- * review_head_mismatch are not mirrored: no SPA surface reads them yet.
+ * concern lifecycle ledger. The direct read also supplies review history
+ * and optional checks. Missing checks do not establish success.
  */
 export type GateViewStageKind = 'plan' | 'implement';
 
 export interface GateViewFixup {
   sequence: number;
   reason?: string;
-  outcome: 'pushed' | 'no_changes' | 'recovered' | 'pending';
+  outcome: 'pushed' | 'no_changes' | 'recovered' | 'superseded' | 'pending';
   apply_path?: string;
   head_sha?: string;
 }
@@ -706,6 +706,8 @@ export interface GateViewConcern {
   round?: number;
   origin_review_sequence: number;
   reviewer_model?: string;
+  severity_clamped_from?: string;
+  quote_unverified?: boolean;
   severity: string;
   category: string;
   state: string;
@@ -729,6 +731,8 @@ export interface GateViewSettledConcern {
   id: string;
   stage_kind: GateViewStageKind;
   state: string;
+  severity_clamped_from?: string;
+  quote_unverified?: boolean;
   severity: string;
   category: string;
   reviewer_model?: string;
@@ -825,6 +829,17 @@ export interface GateView {
   settled: GateViewSettledConcern[];
   suppressed_relitigations: GateViewSuppressedRelitigation[];
   review_history?: GateReviewHistory | null;
+  live_validation?: {
+    pending_criteria_count: number;
+    walk_ref?: string;
+    filing_failed: boolean;
+    filing_incomplete?: boolean;
+  };
+  gate_isolation?: {
+    path: string;
+    worst_class: string;
+  };
+  diff_secrets_suppressed?: { suppressed_hit_count: number };
   review_head_mismatch?: {
     stage_id: string;
     reviewed_tree_sha: string;
