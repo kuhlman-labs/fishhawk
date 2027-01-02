@@ -1,12 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { Link, MemoryRouter } from 'react-router';
 import { App } from '@/App';
 import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '@/api/client';
 import type { AttentionItem, AttentionList } from '@/api/types';
 import { DECISION_VERBS, isDrivePlaneVerb } from '@/attention/decision-verbs';
+import { gateFixtures } from '@/test-api';
 import { waitedFor } from '@/lib/words';
 import { WorkLink } from './parts';
 
@@ -32,7 +33,13 @@ type Reply = { status: number; body: unknown } | 'network-error';
 
 function open(
   list: Partial<AttentionList> | Reply,
-  { itemId = request.id, reply = { status: 200, body: {} } as Reply } = {},
+  {
+    itemId = request.id,
+    reply = { status: 200, body: {} } as Reply,
+    stage = { status: 200, body: { state: 'awaiting_approval' } } as Reply | Promise<Reply>,
+    gate = { status: 503, body: {} } as Reply | Response | Promise<Reply>,
+    next = undefined as AttentionItem | undefined,
+  } = {},
 ) {
   const send = (r: Reply) => {
     if (r === 'network-error') throw new TypeError('Failed to fetch');
@@ -45,6 +52,12 @@ function open(
     const url = String(input);
     if (url === '/v0/auth/me') return send({ status: 200, body: { github_login: 'sample' } });
     if (init?.method === 'POST') return send(reply);
+    if (url.startsWith('/v0/stages/')) return send(await stage);
+    if (url.endsWith('/gate-view')) {
+      if (next && url === `/v0/runs/${next.run_id}/gate-view`)
+        return send({ status: 200, body: { ...wire, run_id: next.run_id } });
+      return gate instanceof Response ? gate : send(await gate);
+    }
     if (url === '/v0/work') return send({ status: 200, body: NO_WORK });
     if (list === 'network-error' || 'status' in list) return send(list as Reply);
     return send({
@@ -55,6 +68,7 @@ function open(
   vi.stubGlobal('fetch', fetchMock);
   render(
     <MemoryRouter initialEntries={[`/decisions/${itemId}`]}>
+      {next && <Link to={`/decisions/${next.id}`}>Next item</Link>}
       <App />
     </MemoryRouter>,
   );
@@ -78,7 +92,10 @@ const verbs = () => [...document.querySelectorAll('[data-decision-verb]')];
 const allow = () => screen.findByRole('button', { name: 'Allow this file' });
 
 beforeEach(() => vi.unstubAllGlobals());
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe('pathless inbox items', () => {
   const mixed = JSON.parse(
@@ -279,3 +296,327 @@ describe('waitedFor', () => {
     ['not a date', null],
   ])('%s', (iso, expected) => expect(waitedFor(iso, now)).toBe(expected));
 });
+
+const wire = JSON.parse(
+  readFileSync(resolve(__dirname, '../../../testdata/wire/gate_view.json'), 'utf8'),
+);
+const change = structuredClone(golden.items.find((i) => i.kind === 'review_gate')!);
+change.context.answered_on = 'fishhawk';
+change.context.stage_kind = 'implement';
+const concern = golden.items.find((i) => i.kind === 'paged_concern')!;
+const split = golden.items.find((i) => i.kind === 'split_verdict')!;
+const suggestion = golden.items.find((i) => i.context.waive_proposal)!;
+const loading =
+  'Loading what reviewers read. The answers appear after that, or after 20 seconds at the latest.';
+const approve = { name: 'Approve change' };
+const gateFor = (item: AttentionItem, over = {}) => ({
+  status: 200,
+  body: { ...wire, run_id: item.run_id, ...over },
+});
+const show = (
+  item: AttentionItem,
+  gate: Reply | Response | Promise<Reply>,
+  stage?: Reply | Promise<Reply>,
+) => open({ items: [item] }, { itemId: item.id, gate, stage });
+const paths = (mock: ReturnType<typeof open>['fetchMock']) =>
+  mock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('gate-view'));
+
+describe('review evidence on a decision', () => {
+  it('waits for review evidence while the local stage is ready', async () => {
+    const held = Promise.withResolvers<Reply>();
+    const stage = Promise.withResolvers<Reply>();
+    const { fetchMock, posts } = show(change, held.promise, stage.promise);
+    const url = `/v0/stages/${change.stage_id}`;
+    await waitFor(() => expect(fetchMock.mock.calls.map(([path]) => path)).toContain(url));
+    await act(async () =>
+      stage.resolve({ status: 200, body: { id: change.stage_id, state: 'awaiting_approval' } }),
+    );
+    expect(screen.queryByRole('button', approve)).toBeNull();
+    const heading = screen.getByRole('heading', { name: 'Approve this change?' });
+    expect(heading).toBeVisible();
+    expect(screen.getByText('The change is for ‘Review gate run’.')).toBeVisible();
+    const link = screen.getByRole('link', { name: 'Open it on GitHub' });
+    link.focus();
+    expect(screen.getByText(loading)).toBeVisible();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(paths(fetchMock)).toEqual([`/v0/runs/${change.run_id}/gate-view`]);
+    expect(posts()).toHaveLength(0);
+    await act(async () => held.resolve(gateFor(change)));
+    expect(screen.getByRole('button', approve)).toBeEnabled();
+    expect(screen.queryByText(loading)).toBeNull();
+    expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
+    expect(link).toHaveFocus();
+    expect(screen.getByText(/The pushed version differed/)).toBeVisible();
+    expect(posts()).toHaveLength(0);
+  });
+
+  it('shows the review while the local stage is still loading', async () => {
+    const stage = Promise.withResolvers<Reply>();
+    const { posts } = show(change, gateFor(change), stage.promise);
+    expect(await screen.findByText('Reviewers')).toBeVisible();
+    expect(screen.getByText('Loading the change…')).toBeVisible();
+    expect(screen.queryByRole('button', approve)).toBeNull();
+    await act(async () => stage.resolve({ status: 200, body: { state: 'awaiting_approval' } }));
+    expect(screen.getByRole('button', approve)).toBeEnabled();
+    expect(posts()).toEqual([]);
+  });
+
+  it('waits exactly 20 seconds and ignores the late reply', async () => {
+    vi.useFakeTimers();
+    const held = Promise.withResolvers<Reply>();
+    const { posts } = show(change, held.promise);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(() => vi.advanceTimersByTimeAsync(19999));
+    expect(screen.getByText(loading)).toBeVisible();
+    expect(verbs()).toEqual([]);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByRole('button', approve)).toBeEnabled();
+    expect(screen.getByText(/couldn't read review evidence/)).toHaveTextContent(
+      'Reload the page to try again.',
+    );
+    await act(async () => held.resolve(gateFor(change)));
+    expect(screen.queryByText(/The pushed version differed/)).toBeNull();
+    expect(posts()).toEqual([]);
+  });
+
+  it.each([concern, split, suggestion, golden.items.find((i) => i.kind === 'review_gate')!])(
+    'keeps loaded details readable without answers or handoff while waiting on $id',
+    async (item) => {
+      const held = Promise.withResolvers<Reply>();
+      const { posts } = show(item, held.promise);
+      expect(await screen.findByText(loading)).toBeVisible();
+      if (item.context.note) expect(screen.getByText(item.context.note)).toBeVisible();
+      if (item.context.confirmation_note)
+        expect(screen.getByText(item.context.confirmation_note)).toBeVisible();
+      if (item.context.waive_proposal)
+        expect(screen.getByText(/The matched string is the documented placeholder/)).toBeVisible();
+      expect(document.querySelector('button,textarea,select')).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Open the pull request' })).toBeNull();
+      await act(async () => held.resolve('network-error'));
+      expect(screen.getByText(/couldn't read review evidence/)).toBeVisible();
+      if (item.kind === 'review_gate')
+        expect(screen.getByRole('link', { name: 'Open the pull request' })).toBeVisible();
+      else
+        expect(
+          screen.getByRole('button', {
+            name: item.context.waive_proposal ? 'Accept suggestion' : 'Waive concern',
+          }),
+        ).toBeDisabled();
+      expect(posts()).toEqual([]);
+    },
+  );
+
+  it('ignores a late previous-item response', async () => {
+    const held = Promise.withResolvers<Reply>();
+    const { fetchMock } = open(
+      { items: [change, concern] },
+      { itemId: change.id, gate: held.promise, next: concern },
+    );
+    await screen.findByText(loading);
+    fireEvent.click(screen.getByText('Next item'));
+    await screen.findByRole('button', { name: 'Waive concern' });
+    await act(async () => held.resolve(gateFor(change, gateFixtures.problems)));
+    expect(paths(fetchMock)).toEqual(
+      [change, concern].map((i) => `/v0/runs/${i.run_id}/gate-view`),
+    );
+    expect(screen.queryByText(/fallback isolation/)).toBeNull();
+    expect(screen.getByText(concern.context.note!)).toBeVisible();
+    expect(screen.queryByRole('button', approve)).toBeNull();
+  });
+
+  it.each([
+    ['503', { status: 503, body: { error: 'gate_view_unconfigured' } }],
+    ['network', 'network-error'],
+    ['invalid JSON', new Response('not json')],
+    ['foreign run', gateFor(change, { run_id: 'other' })],
+    ['absent run in reply', gateFor(change, { run_id: undefined })],
+  ] as const)('allows a local answer after %s with a gap and remedy', async (_, gate) => {
+    const { posts } = show(change, gate);
+    expect(await screen.findByRole('button', approve)).toBeEnabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      "Fishhawk couldn't read review evidence. Reload the page to try again.",
+    );
+    expect(
+      screen.queryByText(/partial.go|gate_view_unconfigured|not json|failed to fetch/i),
+    ).toBeNull();
+    expect(screen.getByText('Review results are unknown.')).toBeVisible();
+    expect(posts()).toHaveLength(0);
+  });
+
+  it('keeps a concern answerable with a named gap when only its run ID is missing', async () => {
+    const { posts, fetchMock } = show({ ...concern, run_id: undefined }, 'network-error');
+    expect(await screen.findByText(/couldn't read the run ID/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Waive concern' })).toBeDisabled();
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'defect' } });
+    fireEvent.change(screen.getByLabelText('What did you check?'), {
+      target: { value: 'Ran locally.' },
+    });
+    expect(screen.getByRole('button', { name: 'Waive concern' })).toBeEnabled();
+    expect(screen.queryByText('See all the evidence')).toBeNull();
+    expect(paths(fetchMock)).toEqual([]);
+    expect(posts()).toEqual([]);
+  });
+
+  it.each([
+    [{ ...change, run_id: undefined }, /which step/],
+    [{ ...change, stage_id: undefined }, /which step/],
+    [{ ...concern, concern_id: undefined }, /which concern/],
+  ] as const)('requires the target ID for $kind', async (item, reason) => {
+    const { posts } = show(item, gateFor(item));
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(verbs()).toEqual([]);
+    expect(posts()).toEqual([]);
+  });
+  it.each([
+    [{ status: 503, body: {} }, /didn't load/],
+    [{ status: 200, body: { state: 'succeeded' } }, /no longer waiting/],
+    [{ status: 200, body: null }, /didn't load/],
+  ] as const)('keeps answers closed after stage reply %j', async (stage, reason) => {
+    const { posts } = show(change, gateFor(change), stage);
+    expect(await screen.findByText(reason)).toBeVisible();
+    await screen.findByText('Reviewers');
+    expect(verbs()).toEqual([]);
+    expect(posts()).toEqual([]);
+  });
+  it.each(['deploy_approval', 'plan_gate'])('does not read the gate for %s', async (kind) => {
+    const item = golden.items.find((i) => i.kind === kind)!;
+    const { fetchMock } = show(item, gateFor(item), { status: 503, body: {} });
+    await screen.findByText("This can't be answered here");
+    expect(paths(fetchMock)).toEqual([]);
+  });
+});
+
+describe.each([change, concern, split, suggestion])(
+  'facts before answering $kind ($id)',
+  (item) => {
+    const row = { ...gateFixtures.concerns.open[0], id: item.concern_id ?? 'open-1' };
+    const base = { ...gateFixtures.checks, open: [row] };
+    const answer =
+      item === change
+        ? 'Approve change'
+        : item === suggestion
+          ? 'Accept suggestion'
+          : 'Waive concern';
+    it('keeps the question, evidence, four facts, answers and one Evidence link in order', async () => {
+      const { fetchMock, posts } = show(item, gateFor(item, { ...base, ...gateFixtures.cut }));
+      const button = await screen.findByRole('button', { name: answer });
+      const page = button.closest('article')!;
+      const ui = within(page);
+      const heading = ui.getByRole('heading', { level: 1 });
+      expect(heading.textContent).toBe(
+        item === change
+          ? 'Approve this change?'
+          : (item === split ? 'Reviewers disagree. ' : '') +
+              `Waive this ${item.context.severity}-severity concern?`,
+      );
+      const context = ui.getByText(
+        item === change
+          ? `The change is for ‘${item.title}’.`
+          : `${item === suggestion ? 'An automatic check' : 'A reviewer'} raised it about ‘${item.title}’.`,
+      );
+      const evidence =
+        item === change
+          ? ui.getByRole('link', { name: 'Open it on GitHub' })
+          : ui.getByRole('region', { name: 'The concern' });
+      const terms = ui.getAllByRole('term');
+      expect(terms.map((t) => t.textContent)).toEqual([
+        ...(item === change
+          ? ['Biggest risk', 'Not checked', 'Reviewers']
+          : item === split
+            ? ["Says it's fixed", "Says it isn't", 'Not checked']
+            : ['About', 'New evidence', 'Not checked']),
+        'Recorded changes',
+      ]);
+      if (item === change) expect(terms[0].nextSibling).toHaveTextContent(row.note);
+      else {
+        expect(evidence).toHaveTextContent(item.context.note!);
+        expect(page).toHaveTextContent(item.context.category!);
+        expect(page.textContent?.split(row.new_evidence)).toHaveLength(2);
+      }
+      const link = ui.getByRole('link', { name: 'See all the evidence' });
+      expect(link).toHaveAttribute('href', `/runs/${item.run_id}/evidence`);
+      expect(ui.getAllByRole('link')).toHaveLength(item === change ? 2 : 1);
+      const order = [
+        heading,
+        context,
+        evidence,
+        ui.getByText(/The pushed version differed/),
+        ...terms,
+        ui.getByText('Fishhawk recorded one fix-up after that review.'),
+        ...(item === suggestion ? [ui.getByText('An agent suggests waiving it')] : []),
+        button,
+        link,
+      ];
+      for (const [i, el] of order.entries()) {
+        expect(el).toBeVisible();
+        if (i)
+          expect(
+            order[i - 1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING,
+          ).toBeTruthy();
+      }
+      expect(page).not.toHaveTextContent(
+        /is finished|no concern is open|Live checks pending|Latest isolation path|Suppressed secret matches|claude-opus|second \(security\)|fix-up was pushed/i,
+      );
+      expect(ui.getAllByText('partial.go')).toHaveLength(1);
+      expect(ui.getAllByText('omitted.go')).toHaveLength(1);
+      expect(ui.getAllByText(/In round one, at least two files/)).toHaveLength(1);
+      expect(ui.getAllByText(/In round two, two files/)).toHaveLength(1);
+      expect(page.querySelector('details details')).toBeNull();
+      expect(paths(fetchMock)).toEqual([`/v0/runs/${item.run_id}/gate-view`]);
+      expect(posts()).toEqual([]);
+    });
+    it.each([
+      ['normal checks', {}, ''],
+      [
+        'filing failed',
+        { live_validation: gateFixtures.problems.live_validation },
+        'Fishhawk couldn’t file the live checks.',
+      ],
+      [
+        'incomplete filing',
+        { live_validation: { ...base.live_validation, filing_incomplete: true } },
+        'Filing the live checks is incomplete.',
+      ],
+      [
+        'fallback',
+        { gate_isolation: gateFixtures.problems.gate_isolation },
+        'A check ran with fallback isolation.',
+      ],
+      [
+        'refused',
+        { gate_isolation: { path: 'container', worst_class: 'refused' } },
+        'Fishhawk refused to run a check without isolation.',
+      ],
+      [
+        'suppression gap',
+        {
+          history_incomplete: true,
+          history_gaps: ['diff_secrets_suppressed', 'diff_secrets_suppressed'],
+        },
+        "Fishhawk couldn't read the count of suppressed secret matches. Reload the page to try again.",
+      ],
+      [
+        'failed fix-up',
+        { open: [{ ...row, fixups: [{ sequence: 42, outcome: 'recovered' }] }] },
+        'A fix-up failed or made no changes. The concern is still open.',
+      ],
+    ] as const)('only names the problem for %s', async (name, over, message) => {
+      show(item, gateFor(item, { ...base, ...over }));
+      const button = await screen.findByRole('button', { name: answer });
+      const page = button.closest('article')!;
+      expect(page).not.toHaveTextContent(
+        /Live checks pending|Latest isolation path|Suppressed secret matches:|#14300/,
+      );
+      const alerts = within(page).queryAllByRole('alert');
+      expect(alerts).toHaveLength(message ? 1 : 0);
+      if (message) {
+        expect(alerts[0].lastElementChild?.textContent).toBe(
+          message + (name === 'suppression gap' ? '' : ' Check the record before deciding.'),
+        );
+        expect(
+          alerts[0].compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+      }
+    });
+  },
+);

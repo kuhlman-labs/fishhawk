@@ -8,6 +8,7 @@ import { App } from '@/App';
 import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '@/api/client';
 import type { AttentionItem, AttentionItemKind, AttentionList, Stage } from '@/api/types';
 import { DECISION_VERBS, isDrivePlaneVerb } from '@/attention/decision-verbs';
+import { gateFixtures } from '@/test-api';
 import { latestVerdicts } from './latest-verdicts';
 
 /*
@@ -17,6 +18,9 @@ import { latestVerdicts } from './latest-verdicts';
 const golden = JSON.parse(
   readFileSync(resolve(__dirname, '../../../testdata/wire/attention_list.json'), 'utf8'),
 ) as AttentionList;
+const gateWire = JSON.parse(
+  readFileSync(resolve(__dirname, '../../../testdata/wire/gate_view.json'), 'utf8'),
+);
 const itemOf = (kind: AttentionItemKind) =>
   structuredClone(golden.items.find((i) => i.kind === kind)!);
 const proposed = () =>
@@ -82,6 +86,7 @@ function open(
     detail = { status: 404 } as Reply,
     audit = { status: 200, body: { items: [] } } as Reply | Promise<Reply>,
     gate = undefined as Promise<void> | undefined,
+    view = { ...gateWire, run_id: item.run_id } as unknown,
     degraded = [] as unknown[],
     captain_inbox = undefined as AttentionList['captain_inbox'],
   } = {},
@@ -101,6 +106,7 @@ function open(
     }
     if (url === '/v0/auth/me') return send({ status: 200, body: { github_login: 'sample' } });
     if (url === '/v0/work') return send({ status: 200, body: NO_WORK });
+    if (url === `/v0/runs/${item.run_id}/gate-view`) return send({ status: 200, body: view });
     if (url.endsWith('/artifacts')) return send(artifactList);
     if (url.startsWith('/v0/artifacts/')) return send(detail);
     if (url.includes('/audit?')) return send(await audit);
@@ -174,7 +180,7 @@ describe('every decision screen', () => {
 describe('concern', () => {
   async function judged(item: AttentionItem, options = {}) {
     const opened = open(item, options);
-    await title();
+    await screen.findByLabelText('What is it?');
     type('What is it?', 'no_defect');
     type('What did you check?', '  Ran the case by hand.  ');
     return opened;
@@ -182,7 +188,7 @@ describe('concern', () => {
 
   it('offers the seven human judgements and never "unlabelled"', async () => {
     open(itemOf('split_verdict'));
-    await title();
+    await screen.findByLabelText('What is it?');
     const options = within(screen.getByLabelText('What is it?')).getAllByRole('option');
     expect(options.map((o) => (o as HTMLOptionElement).value)).toEqual([
       '',
@@ -198,7 +204,7 @@ describe('concern', () => {
 
   it('needs both a judgement and what was checked', async () => {
     const { posts } = open(itemOf('split_verdict'));
-    await title();
+    await screen.findByLabelText('What is it?');
     const off = () => {
       expect(button('Waive concern')).toBeDisabled();
       expect(button('Defer to a follow-up')).toBeDisabled();
@@ -318,6 +324,17 @@ describe('concern', () => {
     expect(verbs()).toEqual([]);
   });
 
+  it('keeps a missing explanation and missing opposition explicit', async () => {
+    const item = itemOf('split_verdict');
+    item.context = {};
+    open(item);
+    await screen.findByText('Not checked');
+    expect(screen.getByRole('region', { name: 'The concern' })).toHaveTextContent(
+      'No explanation was recorded.',
+    );
+    expect(screen.getByText("Says it isn't").nextSibling).toHaveTextContent('No reason recorded.');
+    expect(screen.queryByText('New evidence')).toBeNull();
+  });
   it('shows both sides when reviewers disagree', async () => {
     const item = itemOf('split_verdict');
     item.context.confirmation_note = 'Fixed in the last commit.';
@@ -330,13 +347,13 @@ describe('concern', () => {
 
   it("says who may answer an automatic check's concern, and only then", async () => {
     open(proposed());
-    await title();
+    await screen.findByLabelText('What is it?');
     expect(screen.getByText(/only a person signed in here can waive/i)).toBeInTheDocument();
   });
 
   it('shows no such notice or suggestion for a reviewer concern', async () => {
     open(itemOf('split_verdict'));
-    await title();
+    await screen.findByLabelText('What is it?');
     expect(screen.queryByText(/only a person signed in here/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Suggested waive' })).not.toBeInTheDocument();
   });
@@ -351,9 +368,17 @@ describe("an agent's suggested waive", () => {
     const markup = '<img src=x onerror=alert(1)><b>bold</b>';
     p.evidence = markup;
     open(item);
-    await title();
+    await screen.findByLabelText(CHECKED);
     const region = screen.getByRole('region', { name: 'Suggested waive' });
     expect(region).toHaveTextContent('The agent wrote this. Check it before you accept it.');
+    expect(region.querySelector('dl')).toBeNull();
+    const details = within(region).getByText('Who suggested this and which check it covers');
+    expect(details.closest('details')?.open).toBe(false);
+    expect(within(region).getByText(p.proposed_by)).not.toBeVisible();
+    expect(within(region).getByText(/A real cost that we accept/)).toBeVisible();
+    expect(within(region).getByText(/The matched string/)).toBeVisible();
+    fireEvent.click(details);
+    expect(within(region).getByText(p.proposed_by)).toBeVisible();
     for (const text of [p.reason, p.tradeoff_cost!, p.proposed_by, p.check_key, markup]) {
       expect(region).toHaveTextContent(text);
     }
@@ -365,7 +390,7 @@ describe("an agent's suggested waive", () => {
     const item = proposed();
     const p = item.context.waive_proposal!;
     const { posts, sent } = open(item);
-    await title();
+    await screen.findByLabelText(CHECKED);
     expect(button('Accept suggestion')).toBeDisabled();
     expect(button('Reject suggestion')).toBeDisabled();
     expect(screen.getByLabelText(CHECKED)).toHaveValue('');
@@ -384,7 +409,7 @@ describe("an agent's suggested waive", () => {
   it('leaves the concern open after a rejection', async () => {
     const item = proposed();
     const { posts, sent } = open(item);
-    await title();
+    await screen.findByLabelText(CHECKED);
     type(CHECKED, 'The token is live.');
     press('Reject suggestion');
     expect(await screen.findByText(/the concern is still open/i)).toBeInTheDocument();
@@ -399,7 +424,7 @@ describe("an agent's suggested waive", () => {
 
   it('is withdrawn when the code has moved on, leaving the ordinary answers', async () => {
     open(proposed(), { reply: { status: 409, body: { error: 'waive_proposal_stale' } } });
-    await title();
+    await screen.findByLabelText(CHECKED);
     type(CHECKED, 'Looks right.');
     press('Accept suggestion');
     expect(await screen.findByRole('alert')).toHaveTextContent(/no longer applies.*not recorded/);
@@ -1041,6 +1066,12 @@ describe('Unreadable plan', () => {
     expect(
       screen.queryByText(/The old revision|What remains|The agent writes, “”|None. The plan names/),
     ).toBeNull();
+    if (gap === 'remaining scope') {
+      const partial = screen.getByText('Partial delivery. The issue stays open after merge.');
+      expect(partial).toBeVisible();
+      expect(partial.closest('[role="alert"]')?.querySelector('blockquote')).toBeNull();
+      expect(screen.queryByRole('button', { name: /Approve plan|Reject plan/ })).toBeNull();
+    }
     if (gap === 'files') expect(screen.getByText('File count unknown')).toBeVisible();
     if (gap === 'child runs' || gap === 'issue phases')
       expect(screen.getByText(/\(incomplete\)/)).toBeVisible();
@@ -1150,5 +1181,304 @@ describe('warnings remain advisory', () => {
     await act(async () => pending.resolve(recorded(warningRow(3, ['Late warning']))));
     expect(screen.queryByText('Late warning')).toBeNull();
     beforeAnswers(/couldn't read all recorded warnings/);
+  });
+});
+
+// The parked stage differs from both review starts. The same reviewer returned
+// for the full second round, then a late result arrived for the first one.
+function concernView(item: AttentionItem) {
+  const view = structuredClone(gateWire);
+  view.run_id = item.run_id;
+  const [first, second] = view.review_history.rounds;
+  first.reviewed_head.inventory_best_effort = false;
+  first.verdicts[1].head_sha = 'confirmed-head';
+  second.reviewed_head = {
+    ...second.reviewed_head,
+    patch_rendered: true,
+    full_file_count: 2,
+    omitted_files: [],
+    sha: 'unrelated-head',
+  };
+  second.verdicts.push({ ...second.verdicts[0], sequence: 45, head_sha: 'unrelated-head' });
+  view.open = [
+    {
+      ...gateFixtures.concerns.open[0],
+      id: 'another-concern',
+      origin_review_sequence: 26,
+      resolutions: [{ sequence: 45, resolution: 'confirmed', note: 'Another concern.' }],
+    },
+    {
+      ...gateFixtures.concerns.open[0],
+      id: item.concern_id,
+      round: 2,
+      category: item.context.category,
+      note: item.context.note,
+    },
+  ];
+  return view;
+}
+const fact = (name: string) => screen.getByText(name).nextElementSibling!;
+
+describe.each(['paged_concern', 'split_verdict'] as const)('review attribution on %s', (kind) => {
+  it('follows the raising verdict', async () => {
+    const item = itemOf(kind);
+    const view = concernView(item);
+    const { fetchMock } = open(item, { view });
+    const row = (await screen.findByText('Not checked')).nextElementSibling!;
+    expect(row).toHaveTextContent('In round one, two files were not fully shown to reviewers.');
+    expect(row).toHaveTextContent('The review that raised this concern was in round one.');
+    expect(row).toHaveTextContent('wip');
+    expect(row).not.toHaveTextContent(/unrelated-head|No files were left out/);
+    expect(screen.getAllByText(/two files were not fully shown/)).toHaveLength(1);
+    expect(
+      screen.getAllByText(/Fishhawk doesn't judge whether later reviews covered them/),
+    ).toHaveLength(1);
+    fireEvent.click(within(row).getByText('Files in round one'));
+    expect(within(row).getByText('partial.go')).toBeVisible();
+    expect(within(row).getByText('omitted.go')).toBeVisible();
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).includes('gate-view')).map(([url]) => url),
+    ).toEqual([`/v0/runs/${item.run_id}/gate-view`]);
+  });
+  it('keeps the category, explanation and new evidence with this concern when attention omits them', async () => {
+    const item = itemOf(kind);
+    item.context = {};
+    const view = concernView(item);
+    const row = view.open[1];
+    row.category = 'test_coverage';
+    row.note = 'A branch was missed.';
+    row.new_evidence = 'One missing assertion.';
+    open(item, { view });
+    await screen.findByText('Not checked');
+    const region = screen.getByRole('region', { name: 'The concern' });
+    expect(region).toHaveTextContent(row.note);
+    if (kind === 'split_verdict') {
+      expect(region).toHaveTextContent('test coverage');
+      expect(region).toHaveTextContent(row.new_evidence);
+    } else {
+      expect(fact('About')).toHaveTextContent('test coverage');
+      expect(fact('New evidence')).toHaveTextContent(row.new_evidence);
+    }
+  });
+  it('shows other gaps separately from the complete raising review', async () => {
+    const item = itemOf(kind);
+    const view = concernView(item);
+    view.open[1].origin_review_sequence = 26;
+    open(item, { view });
+    await screen.findByText('Not checked');
+    const row = fact('Not checked');
+    expect(row).toHaveTextContent('round two');
+    expect(row).toHaveTextContent('No files were left out or shown only in part.');
+    expect(row).not.toHaveTextContent('round one');
+    expect(screen.getByText(/In round one, two files/)).toBeVisible();
+  });
+  it('names a fix-up-only raising review even with a complete file list', async () => {
+    const item = itemOf(kind);
+    const view = concernView(item);
+    view.open[1].origin_review_sequence = 26;
+    view.review_history.rounds[1].fixup_only = true;
+    open(item, { view });
+    await screen.findByText('Not checked');
+    expect(fact('Not checked')).toHaveTextContent('Reviewers read only the fix-up in round two.');
+    expect(fact('Not checked')).not.toHaveTextContent(/No files were left out|whole change/);
+  });
+  it.each([
+    'missing row',
+    'absent origin',
+    'unmatched verdict',
+    'different supplemental head',
+    'missing inventory',
+    'plan',
+    'automatic check',
+    'duplicate sequence',
+    'wrong stage',
+  ])('does not borrow a different review for %s', async (reason) => {
+    const item = itemOf(kind);
+    const view = concernView(item);
+    const row = view.open[1];
+    const first = view.review_history.rounds[0];
+    let expected = 'The review that raised this concern is unknown.';
+    switch (reason) {
+      case 'missing row':
+        view.open.pop();
+        break;
+      case 'absent origin':
+        delete row.origin_review_sequence;
+        break;
+      case 'unmatched verdict':
+        row.origin_review_sequence = 31;
+        break;
+      case 'different supplemental head':
+        first.verdicts[0].head_sha = 'elsewhere';
+        expected = 'File coverage for the review that raised this concern is unknown.';
+        break;
+      case 'missing inventory':
+        first.reviewed_head = { status: 'recorded', sha: 'first' };
+        expected = 'File coverage in round one is unknown.';
+        break;
+      case 'plan':
+        row.stage_kind = 'plan';
+        expected = 'A plan review raised this concern.';
+        break;
+      case 'automatic check':
+        item.context.provenance = 'server_check';
+        expected = 'There is no review to link to this automatic check.';
+        break;
+      case 'duplicate sequence':
+        view.review_history.rounds[1].verdicts[0].sequence = 25;
+        break;
+      case 'wrong stage':
+        first.verdicts[0].stage_id = 'other-step';
+        break;
+    }
+    open(item, { view });
+    await screen.findByText('Not checked');
+    const unchecked = fact('Not checked');
+    expect(unchecked).toHaveTextContent(expected);
+    expect(unchecked).not.toHaveTextContent(
+      /No files were left out|not fully shown|round two|unrelated-head|wip|extra/,
+    );
+    expect(button('Waive concern')).toBeDisabled();
+    expect(screen.getByLabelText('What is it?')).toHaveValue('');
+  });
+  it.each([true, false])(
+    'keeps lowered severity, unverified quotes and suggested patches with the matched concern (present = %s)',
+    async (present) => {
+      const item = itemOf(kind);
+      const view = concernView(item);
+      view.open[present ? 0 : 1] = {
+        ...view.open[present ? 0 : 1],
+        severity_clamped_from: undefined,
+        quote_unverified: false,
+        has_suggested_patch: false,
+      };
+      open(item, { view });
+      await screen.findByText('Not checked');
+      const region = screen.getByRole('region', { name: 'The concern' });
+      expect(region).toHaveTextContent(item.context.note!);
+      if (present) {
+        expect(
+          within(region).getByText('Fishhawk lowered the severity from high to low.'),
+        ).toBeVisible();
+        expect(
+          within(region).getByText('Fishhawk could not verify the quoted passage.'),
+        ).toBeVisible();
+        const patch = within(region).getByText('The reviewer suggested a patch.');
+        expect(patch).not.toBeVisible();
+        fireEvent.click(within(region).getByText('Concern details'));
+        expect(patch).toBeVisible();
+      } else {
+        expect(region).not.toHaveTextContent(
+          /lowered the severity|quoted passage|suggested a patch/,
+        );
+        expect(within(region).queryByText('Concern details')).toBeNull();
+      }
+    },
+  );
+});
+
+describe('the two sides of a split verdict', () => {
+  const item = itemOf('split_verdict');
+  item.context.dispute_reasons = ['The last row is still missing.', 'The cursor repeats.'];
+  const confirmed = { resolution: 'confirmed', sequence: 29, note: 'The last page loads.' };
+  const older = { resolution: 'confirmed', sequence: 26, note: 'Older confirmation.' };
+  it.each([
+    ['newer only in gate', older.note, [older, confirmed]],
+    ['newer only in attention', 'A newer confirmation.', [confirmed]],
+    [
+      'equal notes on different sequences',
+      confirmed.note,
+      [{ ...older, note: confirmed.note }, confirmed],
+    ],
+    [
+      'later reopen',
+      older.note,
+      [confirmed, { sequence: 45, resolution: 'reopened', note: 'Reopened.' }],
+    ],
+  ] as const)(
+    'keeps a confirmation with its own version (%s)',
+    async (_, confirmation_note, resolutions) => {
+      const view = concernView(item);
+      view.open[1].resolutions = resolutions;
+      open({ ...item, context: { ...item.context, confirmation_note } }, { view });
+      await screen.findByText('Not checked');
+      const fixed = fact("Says it's fixed");
+      expect(fixed).toHaveTextContent(confirmed.note);
+      expect(fixed).toHaveTextContent('Version: confirmed-head.');
+      expect(fixed).not.toHaveTextContent(
+        /unrelated-head|Reopened|Older confirmation|A newer confirmation|Another concern/,
+      );
+      for (const reason of item.context.dispute_reasons!)
+        expect(fact("Says it isn't")).toHaveTextContent(reason);
+      expect(screen.getAllByText(confirmed.note)).toHaveLength(1);
+    },
+  );
+  it.each([
+    'no note',
+    'attention only',
+    'blank gate note',
+    'missing verdict',
+    'ambiguous verdict',
+    'unmatched collision',
+    'unknown head',
+    'plan confirmation',
+    'check confirmation',
+  ])('keeps the version unknown for %s', async (reason) => {
+    const view = concernView(item);
+    const [first, second] = view.review_history.rounds;
+    let confirmation_note: string | undefined = 'Attention explanation.';
+    let expected = confirmed.note;
+    switch (reason) {
+      case 'no note':
+        view.open[1].resolutions = [older, { ...confirmed, note: undefined }];
+        confirmation_note = undefined;
+        expected = 'A later review did, without explaining why.';
+        break;
+      case 'attention only':
+        view.open[1].resolutions = [];
+        expected = confirmation_note;
+        break;
+      case 'blank gate note':
+        view.open[1].resolutions = [{ ...confirmed, note: '  ' }];
+        expected = confirmation_note;
+        break;
+      case 'missing verdict':
+        first.verdicts.pop();
+        break;
+      case 'ambiguous verdict':
+        second.verdicts[0].sequence = 29;
+        break;
+      case 'unmatched collision':
+        view.review_history.unmatched_verdicts[0].sequence = 29;
+        break;
+      case 'unknown head':
+        delete first.verdicts[1].head_sha;
+        first.reviewed_head.status = 'head_unknown';
+        break;
+      case 'plan confirmation':
+        view.open[1].stage_kind = 'plan';
+        break;
+      case 'check confirmation':
+        break;
+    }
+    open(
+      {
+        ...item,
+        context: {
+          ...item.context,
+          confirmation_note,
+          provenance: reason === 'check confirmation' ? 'server_check' : undefined,
+        },
+      },
+      { view },
+    );
+    await screen.findByText('Not checked');
+    const fixed = fact("Says it's fixed");
+    expect(fixed).toHaveTextContent(expected);
+    expect(fixed).toHaveTextContent('The version is unknown.');
+    expect(fixed).not.toHaveTextContent(
+      /confirmed-head|unrelated-head|wip|extra|Older confirmation/,
+    );
+    expect(fact("Says it isn't")).toHaveTextContent('The cursor repeats.');
   });
 });
