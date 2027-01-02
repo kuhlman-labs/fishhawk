@@ -1,0 +1,13 @@
+id: scenario:issue-6871/actionable-failure
+statement: With both reads unreachable or sign-in refused, CLI stdout names the problem and remedy in one sentence and the process exits 3.
+verify_hint: Compare stdout for an unreachable localhost address, 401 and insufficient_scope responses. Expect address or startup guidance, fishhawk token login, or read:audit respectively. Check exit codes and absence of credential and raw diagnostic markers in both streams.
+steps: From the designated read-only candidate root (tested e2ae05aa3) export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd cli && go build -o "$D/fishhawk" ./cmd/fishhawk). Use "$D/fishhawk" as fishhawk with an empty temporary HOME, TZ=America/New_York and idle open stdin. At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario":"implement-running"} there. Use runs["target-run"] or the sole run, R=run_id, S=stages, P=/v0/runs/R. POST {} to P/signing-key. For signed POSTs send identical compact JSON bytes to POST /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key and to the destination with signature in X-Fishhawk-Signature. Signed POST {} to P/mcp-token and use token as Bearer. Set FISHHAWK_BACKEND_URL=http://localhost:8090. Run bare, --short and --json with FISHHAWK_TOKEN set to the run token then unset. Compare GET /v0/attention?limit=500 and /v0/work?limit=200. Repeat against an unreachable loopback port with a synthetic marker.
+assertions:
+    expected: Exit 3 with one problem and remedy sentence for unreachable, 401 or insufficient scope.
+    observed_at_record: All three exited 3 with empty stderr. The first sentence named FISHHAWK_BACKEND_URL or starting fishhawkd, fishhawk token login, or read:audit respectively. No marker, token or raw diagnostic. JSON complete=false.
+origin:
+    issue: 6871
+    pr: 6895
+    run_id: f043890a-cdef-48e9-9f1f-fc53ba24ba4a
+    head_sha: e2ae05aa330d61d410c57e6f8db6e54d7ee3b0e9
+    recorded_at: 2027-01-02T15:52:09Z

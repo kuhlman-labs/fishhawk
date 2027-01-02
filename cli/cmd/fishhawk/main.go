@@ -105,6 +105,9 @@ func main() {
 // run dispatches to the appropriate subcommand. Split out of main
 // so tests can drive it without exiting the test process.
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return runOverview(args, stdout, stderr)
+	}
 	cmd, rest := splitCommand(args)
 	if fn, ok := dispatch[cmd]; ok {
 		return fn(rest, stdout, stderr)
@@ -116,26 +119,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "version", "--version":
 		_, _ = fmt.Fprintln(stdout, version.String())
 		return exitOK
-	case "-h", "--help", "help":
+	case "help":
 		printUsage(stdout)
 		return exitOK
 	default:
+		if strings.HasPrefix(cmd, "-") {
+			return runOverview(args, stdout, stderr)
+		}
 		_, _ = fmt.Fprintf(stderr, "fishhawk: unknown subcommand %q\n\n", cmd)
 		printUsage(stderr)
 		return exitUsage
 	}
 }
 
-// splitCommand pulls the first positional arg as the subcommand.
-// Anything starting with "-" is preserved as a flag for the
-// implicit (currently empty) top-level command — no leading flags
-// are accepted today, so that path returns usage.
+// splitCommand preserves leading options for the root and inbox list parsers.
 func splitCommand(args []string) (cmd string, rest []string) {
 	if len(args) == 0 {
 		return "", nil
-	}
-	if strings.HasPrefix(args[0], "-") {
-		return args[0], args[1:]
 	}
 	return args[0], args[1:]
 }
@@ -145,7 +145,11 @@ func splitCommand(args []string) (cmd string, rest []string) {
 // reference page renders from — so the binary's help and the docs cannot
 // list a different set of commands.
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "Usage: fishhawk <command> [args]")
+	_, _ = fmt.Fprintln(w, "Usage: fishhawk [options]\n       fishhawk <command> [args]")
+	_, _ = fmt.Fprintln(w, cmdinfo.Root().Synopsis)
+	_, _ = fmt.Fprintln(w, "\nOverview options:")
+	fs, _ := overviewFlags(w)
+	fs.PrintDefaults()
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Commands:")
 	width := 0
@@ -159,16 +163,7 @@ func printUsage(w io.Writer) {
 	}
 	_, _ = fmt.Fprintf(w, "  %-*s  %s\n", width, "version", "Print the CLI version and exit.")
 	_, _ = fmt.Fprintf(w, "  %-*s  %s\n", width, "help", "Show this help.")
-	for _, line := range []string{
-		"",
-		"Global flags (apply to every subcommand):",
-		"  --backend-url URL   Fishhawk backend URL (default $FISHHAWK_BACKEND_URL or http://localhost:8080)",
-		"  --token TOKEN       Bearer token (default $FISHHAWK_TOKEN, may be empty for dev backends)",
-		"",
-		"For per-command flags: fishhawk run start --help",
-	} {
-		_, _ = fmt.Fprintln(w, line)
-	}
+	_, _ = fmt.Fprintln(w, "\nFor per-command flags: fishhawk run start --help")
 }
 
 // credentialFlag registers a string flag whose default is the value of the

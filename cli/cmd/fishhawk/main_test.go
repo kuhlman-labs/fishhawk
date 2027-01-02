@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -23,21 +24,27 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/cli/internal/cmdinfo"
+	"github.com/kuhlman-labs/fishhawk/cli/internal/docgen"
 	"github.com/kuhlman-labs/fishhawk/cli/internal/httpclient"
 	"github.com/kuhlman-labs/fishhawk/cli/internal/version"
+	"github.com/kuhlman-labs/fishhawk/credstore"
 )
 
 func TestRun_Help(t *testing.T) {
-	for _, arg := range []string{"--help", "-h", "help"} {
-		t.Run(arg, func(t *testing.T) {
-			var stdout, stderr strings.Builder
-			got := run([]string{arg}, &stdout, &stderr)
-			if got != exitOK {
-				t.Errorf("run(%q) = %d, want exitOK", arg, got)
+	server := overviewServer(t, nil)
+	loads := countOverviewLoads(t)
+	var help string
+	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"-help"}, {"--short", "--help"}, {"--repo", app, "-h"}, {"--short", "--json", "-h"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			out := invokeOverview(t, 0, args...)
+			requireText(t, out, "Usage: fishhawk [options]", "fishhawk <command> [args]", "Commands:", "run start", "-repo", "-short", "-watch", "-json", "-token", "-timeout", "default 10s")
+			if help == "" {
+				help = out
 			}
-			if !strings.Contains(stdout.String(), "Usage: fishhawk") {
-				t.Errorf("usage missing for %q:\n%s", arg, stdout.String())
+			if help != out || strings.Count(out, "Usage:") != 1 || *loads != 0 {
+				t.Fatal("root help changed or accessed credentials")
 			}
+			server.check(t, 0, "")
 		})
 	}
 }
@@ -131,6 +138,18 @@ func TestRun_Help_ListsInit(t *testing.T) {
 }
 
 func TestRun_Version(t *testing.T) {
+	server := overviewServer(t, nil)
+	loads := countOverviewLoads(t)
+	if invokeOverview(t, 0, "--version") != version.String()+"\n" {
+		t.Error("--version mismatch")
+	}
+	defer func() {
+		server.check(t, 0, "")
+		if *loads != 0 {
+			t.Error("version loaded credentials")
+		}
+	}()
+
 	var stdout strings.Builder
 	got := run([]string{"version"}, &stdout, io.Discard)
 	if got != exitOK {
@@ -167,9 +186,16 @@ func TestRun_Version_StampedSHA(t *testing.T) {
 }
 
 func TestRun_NoArgs(t *testing.T) {
-	got := run(nil, io.Discard, io.Discard)
-	if got != exitUsage {
-		t.Errorf("status = %d, want exitUsage", got)
+	a, _ := emptyOverview(t)
+	srv := serveOverview(t, a, wirePage(t, "work_list"))
+	out := invokeOverview(t, 0)
+	srv.check(t, 1, "Bearer synthetic")
+	for _, part := range []string{"NEEDS YOU", "NOT MOVING", "MOVING  3 total", "1 starting", "1 build", "1 deploy", "WAITING  2 waiting", "1 not started", "SHIPPED  2"} {
+		_, rest, found := strings.Cut(out, part)
+		if !found {
+			t.Fatalf("missing or out of order %q in %q", part, out)
+		}
+		out = rest
 	}
 }
 
@@ -1844,7 +1870,9 @@ func commonPlus(extra ...string) []string {
 // command without updating cmdinfo, or a cmdinfo flag that no longer
 // exists, reddens this.
 func TestCLIFlagsMatchExecutableSurface(t *testing.T) {
-	for _, c := range cmdinfo.Commands() {
+	help := invokeOverview(t, 0, "-h")
+	requireText(t, help, cmdinfo.Root().Synopsis, "per-request timeout (default 10s)")
+	for _, c := range append([]cmdinfo.Command{cmdinfo.Root()}, cmdinfo.Commands()...) {
 		c := c
 		t.Run(c.Key, func(t *testing.T) {
 			got := harvestFlags(t, c.Key)
@@ -2332,6 +2360,527 @@ func TestRun_Help_ListsInbox(t *testing.T) {
 			if r.loads != 0 || r.refreshes != 0 {
 				t.Error("help accessed credentials")
 			}
+		})
+	}
+}
+
+// The two pages share no cursor or arrival order.
+type sample = map[string]any
+
+const (
+	app        = "acme/app"
+	childRun   = "11111111-1111-4111-8111-111111111111"
+	parentRun  = "22222222-2222-4222-8222-222222222222"
+	campaignID = "33333333-3333-4333-8333-333333333333"
+	recorded   = "2026-01-02T11:00:00Z"
+)
+
+var checked = time.Date(2026, 1, 2, 11, 8, 0, 0, time.UTC)
+
+func wirePage(t *testing.T, name string) sample {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../../testdata/wire", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decoded(t, string(data))
+}
+
+func decoded(t *testing.T, text string) sample {
+	t.Helper()
+	var v sample
+	if err := json.Unmarshal([]byte(text), &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func encoded(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}
+
+func emptyOverview(t *testing.T) (sample, sample) {
+	a := wirePage(t, "attention_list_mixed")
+	a["items"] = []any{}
+	a["scanned_runs"] = 0
+	w := sample{"items": []any{}, "shipped": []any{}, "checked_at": recorded, "truncated": false, "degraded": []any{}}
+	return a, w
+}
+
+func decision(id string) sample {
+	return sample{"id": id, "kind": "plan_gate", "priority": 1, "run_id": id, "repo": app, "title": "Visible run", "context": sample{}, "detail_path": "/runs/" + id, "since": recorded}
+}
+
+func progressItem(id, state string) sample {
+	return sample{"run_id": id, "repo": app, "title": "Visible work", "step": "build", "steps_done": 0, "steps_total": 2, "state": state, "started_at": recorded, "issue_ref": "issue:42"}
+}
+
+func escalation(anchor sample) sample {
+	return sample{"id": "crew_escalation:2", "kind": "crew_escalation", "priority": 11, "repo": "", "title": "Crew escalation 2", "context": sample{"crew_escalation": sample{"sent_sequence": 2, "sender_role": "planner", "age_seconds": 90, "anchor": anchor}}}
+}
+
+func captainItem(t *testing.T, index int) (sample, sample, sample) {
+	if index == 1 {
+		items := wirePage(t, "attention_list_mixed")["items"].([]any)
+		row := items[len(items)-2].(sample)
+		entry := row["context"].(sample)["captain_request"].(sample)
+		return row, entry, entry
+	}
+	list := decoded(t, string(loadInbox(t).Responses["list"]))
+	entry := list["items"].([]any)[index].(sample)
+	plain := entry["request"].(sample)
+	row := sample{"id": "captain_request:" + plain["id"].(string), "repo": app, "title": "Hidden request", "kind": "captain_request", "priority": 11, "since": "2025-11-01T00:00:00Z", "context": sample{"captain_request": entry}}
+	return row, entry, plain
+}
+
+func requireText(t *testing.T, text string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in %.1600s", want, text)
+		}
+	}
+}
+
+func excludeText(t *testing.T, text string, unwanted ...string) {
+	t.Helper()
+	for _, bad := range unwanted {
+		if strings.Contains(text, bad) {
+			t.Errorf("unexpected %q in %.1600s", bad, text)
+		}
+	}
+}
+
+type overviewRecorder struct {
+	mu   sync.Mutex
+	auth map[string][]string
+	url  string
+}
+
+const (
+	attentionPath = "/v0/attention"
+	workPath      = "/v0/work"
+	// Allow for the CLI suite's 5x CI margin, still below credential refresh.
+	overviewBound = 20 * time.Second
+)
+
+func overviewServer(t *testing.T, handle func(http.ResponseWriter, *http.Request, int)) *overviewRecorder {
+	t.Helper()
+	rec := &overviewRecorder{auth: map[string][]string{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		rec.mu.Lock()
+		n := len(rec.auth[path])
+		rec.auth[path] = append(rec.auth[path], r.Header.Get("Authorization"))
+		rec.mu.Unlock()
+		if path == "/token" {
+			if r.Method != "POST" {
+				t.Error("expected refresh POST")
+			}
+		} else {
+			want := map[string]string{attentionPath: "limit=500", workPath: "limit=200"}[path]
+			if want == "" || r.Method != "GET" || r.URL.RawQuery != want {
+				t.Errorf("unexpected request %s %s", r.Method, r.RequestURI)
+			}
+		}
+		if handle == nil {
+			t.Error("unexpected network request")
+			return
+		}
+		handle(w, r, n)
+	}))
+	t.Cleanup(server.Close)
+	rec.url = server.URL
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("FISHHAWK_BACKEND_URL", rec.url)
+	t.Setenv("FISHHAWK_TOKEN", "synthetic")
+	return rec
+}
+
+func serveOverview(t *testing.T, a, w sample) *overviewRecorder {
+	pages := map[string]string{attentionPath: encoded(a), workPath: encoded(w)}
+	return overviewServer(t, func(out http.ResponseWriter, r *http.Request, _ int) { io.WriteString(out, pages[r.URL.Path]) })
+}
+
+func (r *overviewRecorder) check(t *testing.T, n int, auth string) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, path := range []string{attentionPath, workPath} {
+		if len(r.auth[path]) != n {
+			t.Errorf("%s calls=%d want %d", path, len(r.auth[path]), n)
+		}
+		for _, got := range r.auth[path] {
+			if got != auth {
+				t.Error("wrong credential on", path)
+			}
+		}
+	}
+}
+
+func countOverviewLoads(t *testing.T) *int {
+	t.Setenv("FISHHAWK_TOKEN", "")
+	loads := 0
+	withFakeCredLoad(t, func(string) (credstore.Credential, error) {
+		loads++
+		return credstore.Credential{Token: "stored"}, nil
+	})
+	return &loads
+}
+
+func invokeOverview(t *testing.T, want int, args ...string) string {
+	t.Helper()
+	var out, diag strings.Builder
+	code := run(args, &out, &diag)
+	if code != want || diag.Len() != 0 || !strings.HasSuffix(out.String(), "\n") {
+		t.Fatalf("want %d, got %d stderr=%q stdout=%.1400s", want, code, diag.String(), out.String())
+	}
+	return out.String()
+}
+
+func TestOverviewEndToEnd(t *testing.T) {
+	old := overviewNow
+	overviewNow = func() time.Time { return checked }
+	t.Cleanup(func() { overviewNow = old })
+	t.Run("mixed", func(t *testing.T) {
+		a, w := wirePage(t, "attention_list_mixed"), wirePage(t, "work_list")
+		d, _, _ := captainItem(t, 0)
+		action, _, _ := captainItem(t, 2)
+		a["items"] = append(a["items"].([]any), d, action)
+		srv := serveOverview(t, a, w)
+		long := invokeOverview(t, 0)
+		short := invokeOverview(t, 0, "--short")
+		raw := invokeOverview(t, 0, "--json")
+		srv.check(t, 3, "Bearer synthetic")
+		if !strings.HasPrefix(long, short) || strings.Count(short, "\n") != 1 || strings.Count(raw, "\n") != 1 {
+			t.Fatal("bad framing")
+		}
+		requireText(t, short, "15 things need you. One more piece of work to check.", "Checked "+checked.Local().Format("15:04")+".")
+		requireText(t, long, "DECISION acme/app D7, waiting 8 min", "ACTION acme/app A3", "fishhawk inbox", "the planner has questions", "crew escalation", "Add an export button")
+		dec := json.NewDecoder(strings.NewReader(raw))
+		var obj sample
+		if dec.Decode(&obj) != nil || dec.Decode(&sample{}) != io.EOF || len(obj) != 13 {
+			t.Fatalf("expected one object with documented keys, got %d", len(obj))
+		}
+		for _, key := range []string{"repo", "checked_at", "last_complete_at", "summary", "complete", "gaps", "needs_you", "to_check", "not_moving", "moving", "waiting", "shipped_24h", "next"} {
+			if _, ok := obj[key]; !ok {
+				t.Error("missing", key)
+			}
+		}
+		if obj["summary"] != strings.TrimSpace(short) || obj["repo"] != nil || obj["checked_at"] != checked.Format(time.RFC3339) || obj["last_complete_at"] != obj["checked_at"] || obj["complete"] != true ||
+			len(obj["gaps"].([]any)) != 0 || len(obj["to_check"].([]any)) != 1 || len(obj["not_moving"].([]any)) != 3 || obj["moving"].(sample)["total"] != float64(3) || obj["waiting"].(sample)["not_started"] != float64(1) || obj["shipped_24h"] != float64(2) {
+			t.Fatal(obj)
+		}
+		needs := obj["needs_you"].([]any)
+		if len(needs) != 15 {
+			t.Fatalf("got %d decisions", len(needs))
+		}
+		for i, raw := range a["items"].([]any) {
+			item := raw.(sample)
+			got := needs[i].(sample)
+			if got["id"] != strings.TrimPrefix(item["id"].(string), "captain_request:") || got["label"] == "" {
+				t.Errorf("row %d out of order: %+v", i, got)
+			}
+		}
+		if obj["next"] != "fishhawk run status "+needs[0].(sample)["run_id"].(string) {
+			t.Fatal(obj["next"])
+		}
+		excludeText(t, raw+long+short, "Release the migration?", "Which auth backend", "recommended_default", "rendered")
+	})
+	t.Run("omitted", func(t *testing.T) {
+		srv := serveOverview(t, wirePage(t, "attention_list"), wirePage(t, "work_list"))
+		for range 2 {
+			out := invokeOverview(t, 3)
+			requireText(t, out, "does not show the captain's inbox", "read:audit", "Add the attention queue", "Tidy the docs")
+		}
+		srv.check(t, 2, "Bearer synthetic")
+	})
+	t.Run("split", func(t *testing.T) {
+		a, w := emptyOverview(t)
+		a["items"] = []any{decision(childRun)}
+		w["items"] = []any{progressItem(parentRun, "needs_person")}
+		srv := serveOverview(t, a, w)
+		for _, mode := range []string{"", "--json", "--short"} {
+			out := invokeOverview(t, 0, strings.Fields("--repo acme/app "+mode)...)
+			requireText(t, out, "One thing needs you. One more piece of work to check.")
+			switch mode {
+			case "":
+				requireText(t, out, "11111111…1111", "22222222…2222")
+			case "--json":
+				requireText(t, out, childRun, parentRun)
+			}
+		}
+		srv.check(t, 3, "Bearer synthetic")
+	})
+	t.Run("args", func(t *testing.T) {
+		srv := overviewServer(t, nil)
+		loads := countOverviewLoads(t)
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{""}, "Usage:"}, {[]string{"--short", "extra"}, "unexpected argument"}, {[]string{"nope"}, "unknown subcommand"}, {[]string{"run"}, "subcommand required"},
+			{[]string{"--wrong"}, "flag provided but not defined"}, {[]string{"--repo"}, "flag needs an argument"}, {[]string{"--timeout=bad"}, "invalid value"}, {[]string{"--timeout=0"}, "positive"}, {[]string{"--timeout=-1s"}, "positive"},
+			{[]string{"--repo="}, "owner/name"}, {[]string{"--repo", "bad"}, "owner/name"}, {[]string{"--repo", "--help"}, "owner/name"}, {[]string{"--json", "--short"}, "choose either"},
+		} {
+			t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+				var out, diag strings.Builder
+				if code := run(tc.args, &out, &diag); code != 2 || out.Len() != 0 || *loads != 0 {
+					t.Fatalf("args=%q code=%d out=%q loads=%d", tc.args, code, out.String(), *loads)
+				}
+				requireText(t, diag.String(), tc.want)
+				srv.check(t, 0, "")
+			})
+		}
+	})
+	t.Run("reads", testOverviewReads)
+	t.Run("concurrency", testOverviewConcurrency)
+	t.Run("credentials", testOverviewCredentials)
+}
+
+func testOverviewReads(t *testing.T) {
+	for _, source := range []string{"attention", "work"} {
+		for _, failure := range []string{"transport", "timeout", "500", "503", "body", "json", "null", "object"} {
+			for _, known := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/known=%v", source, failure, known), func(t *testing.T) {
+					a, w := emptyOverview(t)
+					if known {
+						a["items"] = []any{decision(childRun)}
+						w["items"] = []any{progressItem(parentRun, "needs_person")}
+					}
+					srv := overviewServer(t, func(out http.ResponseWriter, r *http.Request, _ int) {
+						if r.URL.Path != "/v0/"+source {
+							// On a reused connection net/http can retry the aborted GET.
+							out.Header().Set("Connection", "close")
+							if source == "attention" {
+								io.WriteString(out, encoded(w))
+							} else {
+								io.WriteString(out, encoded(a))
+							}
+							return
+						}
+						switch failure {
+						case "transport":
+							panic(http.ErrAbortHandler)
+						case "timeout":
+							<-r.Context().Done()
+						case "500", "503":
+							status, _ := strconv.Atoi(failure)
+							http.Error(out, "PRIVATE", status)
+						case "body":
+							out.Header().Set("Content-Length", "100")
+							io.WriteString(out, "PRIVATE")
+						case "json":
+							io.WriteString(out, "{PRIVATE")
+						case "null":
+							io.WriteString(out, "null")
+						case "object":
+							io.WriteString(out, "{}")
+						}
+					})
+					raw := invokeOverview(t, 3, "--json", "--timeout=500ms")
+					srv.check(t, 1, "Bearer synthetic")
+					obj := decoded(t, raw)
+					gaps := obj["gaps"].([]any)
+					reason := "read_failed"
+					switch failure {
+					case "transport":
+						reason = "unreachable"
+					case "timeout":
+						reason = "timeout"
+					case "object":
+						reason = "invalid_items"
+					}
+					if obj["complete"] != false || obj["last_complete_at"] != nil || len(gaps) == 0 || gaps[0].(sample)["source"] != source || gaps[0].(sample)["reason"] != reason {
+						t.Fatal(raw)
+					}
+					summary := obj["summary"].(string)
+					excludeText(t, raw, "PRIVATE", "synthetic", "Nothing needs you.")
+					requireText(t, strings.ToLower(summary), map[string]string{"attention": "decisions", "work": "work"}[source])
+					requireText(t, summary, gaps[0].(sample)["remedy"].(string))
+					if failure == "timeout" {
+						requireText(t, summary, "timed out", "--timeout")
+					}
+					if source == "work" && (obj["moving"] != nil || obj["shipped_24h"] != nil) {
+						t.Error("invented work totals")
+					}
+					if !known {
+						requireText(t, summary, "Can't tell whether anything needs you.")
+					} else if source == "attention" {
+						requireText(t, summary, "One piece of work may need you.")
+						requireText(t, raw, "Visible work")
+						excludeText(t, raw, "Visible run")
+					} else {
+						requireText(t, summary, "One thing needs you.")
+						requireText(t, raw, "Visible run")
+						excludeText(t, raw, "Visible work")
+					}
+				})
+			}
+		}
+	}
+}
+
+func testOverviewConcurrency(t *testing.T) {
+	t.Setenv("FISHHAWK_TOKEN", "synthetic")
+	fs, o := overviewFlags(io.Discard)
+	if fs.Lookup("timeout").DefValue != "10s" || newClient(o.commonFlags).HTTP.Timeout != 10*time.Second || newClient(bindCommonFlags(flag.NewFlagSet("named", flag.ContinueOnError))).HTTP.Timeout != 60*time.Second {
+		t.Error("check defaults in cli/README.md and generated CLI reference")
+	}
+	if fs.Parse([]string{"--timeout=123ms"}) != nil || newClient(o.commonFlags).HTTP.Timeout != 123*time.Millisecond {
+		t.Error("timeout override ignored")
+	}
+	for _, slow := range []string{attentionPath, workPath} {
+		t.Run(slow, func(t *testing.T) {
+			a, w := emptyOverview(t)
+			a["items"] = []any{decision(childRun)}
+			w["items"] = []any{progressItem(parentRun, "needs_person")}
+			both := make(chan struct{})
+			var arrived atomic.Int32
+			srv := overviewServer(t, func(out http.ResponseWriter, r *http.Request, _ int) {
+				if arrived.Add(1) == 2 {
+					close(both)
+				}
+				select {
+				case <-both:
+				case <-r.Context().Done():
+					t.Error("timed out before sibling arrived")
+					return
+				}
+				if r.URL.Path == slow {
+					<-r.Context().Done()
+					return
+				}
+				if slow == workPath {
+					io.WriteString(out, encoded(a))
+				} else {
+					io.WriteString(out, encoded(w))
+				}
+			})
+			start := time.Now()
+			out := invokeOverview(t, 3, "--timeout=1500ms")
+			if time.Since(start) > 2800*time.Millisecond {
+				t.Error("serialized waits")
+			}
+			srv.check(t, 1, "Bearer synthetic")
+			requireText(t, out, "timed out", map[string]string{attentionPath: "Visible work", workPath: "Visible run"}[slow])
+		})
+	}
+}
+
+func testOverviewCredentials(t *testing.T) {
+	for _, kind := range []string{"unreachable", "401", "403", "expired", "failed_refresh", "rotate", "explicit", "anonymous"} {
+		t.Run(kind, func(t *testing.T) {
+			a, w := emptyOverview(t)
+			srv := overviewServer(t, func(out http.ResponseWriter, r *http.Request, _ int) {
+				switch kind {
+				case "unreachable":
+					panic(http.ErrAbortHandler)
+				case "401", "403":
+					code, _ := strconv.Atoi(kind)
+					http.Error(out, `{"error":{"code":"insufficient_scope","message":"PRIVATE"}}`, code)
+				default:
+					if r.URL.Path == attentionPath {
+						io.WriteString(out, encoded(a))
+					} else {
+						io.WriteString(out, encoded(w))
+					}
+				}
+			})
+			t.Setenv("FISHHAWK_TOKEN", "")
+			loads, refreshes := 0, 0
+			withFakeCredLoad(t, func(string) (credstore.Credential, error) {
+				loads++
+				if kind == "anonymous" {
+					return credstore.Credential{}, credstore.ErrNotFound
+				}
+				if kind == "expired" {
+					past := time.Now().Add(-time.Hour)
+					return credstore.Credential{Token: "PRIVATE", ExpiresAt: &past}, nil
+				}
+				return cliExpiringRefreshable(srv.url + "/token"), nil
+			})
+			withFakeCredRefresh(t, func(string) (credstore.Credential, error) {
+				refreshes++
+				if kind == "failed_refresh" {
+					return credstore.Credential{}, errors.New("PRIVATE")
+				}
+				return credstore.Credential{Token: "ROTATED"}, nil
+			})
+			status, calls, auth, wantLoads, wantRefresh := 3, 1, "Bearer ROTATED", 1, 1
+			var args []string
+			switch kind {
+			case "expired":
+				calls, wantRefresh = 0, 0
+			case "failed_refresh":
+				calls = 0
+			case "anonymous":
+				status, auth, wantRefresh = 0, "", 0
+			case "explicit":
+				status, auth, wantLoads, wantRefresh = 0, "Bearer FLAG", 0, 0
+				t.Setenv("FISHHAWK_TOKEN", "ENV")
+				args = []string{"--token", "FLAG"}
+			case "rotate":
+				status = 0
+			}
+			out := invokeOverview(t, status, args...)
+			srv.check(t, calls, auth)
+			if loads != wantLoads || refreshes != wantRefresh {
+				t.Fatalf("loads=%d refreshes=%d", loads, refreshes)
+			}
+			excludeText(t, out, "PRIVATE", "ROTATED", "fho_stale", "fhr_seed", "FLAG", "ENV")
+			if status == 3 {
+				requireText(t, out, "Can't tell whether anything needs you —")
+				switch kind {
+				case "unreachable":
+					requireText(t, out, "Fishhawk is unreachable for decisions and work, so check FISHHAWK_BACKEND_URL or start fishhawkd.")
+				case "403":
+					requireText(t, out, "credential with read:audit")
+				default:
+					requireText(t, out, "rejected the sign-in", "fishhawk token login")
+				}
+			}
+		})
+	}
+}
+
+func TestOverviewExitCodeReference(t *testing.T) {
+	readme, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"cli/README.md": string(readme), "generated CLI reference": docgen.RenderCLI()} {
+		t.Run(name, func(t *testing.T) {
+			_, section, found := strings.Cut(text, "## Overview\n")
+			root, _, ok := strings.Cut(section, "\n##")
+			if !found || !ok {
+				t.Fatal("missing root section")
+			}
+			_, codes, ok := strings.Cut(root, "Root exit codes\n")
+			if !ok {
+				t.Fatal("missing root exit guidance")
+			}
+			rootCodes, watch, ok := strings.Cut(codes, "For `fishhawk run watch` only, ")
+			if !ok {
+				t.Fatal("missing run watch contrast")
+			}
+			for _, tc := range []struct {
+				code    int
+				meaning string
+			}{
+				{exitOK, "complete"}, {exitFailure, "output failure"}, {exitUsage, "usage error"}, {exitOverviewIncomplete, "incomplete answer"},
+			} {
+				re := regexp.MustCompile(fmt.Sprintf("(?m)^- `%d` %s(,|$)", tc.code, tc.meaning))
+				if !re.MatchString(rootCodes) {
+					t.Errorf("update cli/README.md and generated CLI reference for %d %s", tc.code, tc.meaning)
+				}
+			}
+			requireText(t, watch, fmt.Sprintf("`%d` means `amendment_pending`", exitWatchAmendmentPending), fmt.Sprintf("`%d` means timeout.", exitWatchTimeout))
+			requireText(t, root, "Row `title`", "not checked by Fishhawk", "10s", "60s", "read:audit", "fishhawk help")
 		})
 	}
 }

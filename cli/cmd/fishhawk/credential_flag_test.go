@@ -117,6 +117,20 @@ func TestCredentialsAreNotPrintedAsFlagDefaults(t *testing.T) {
 		t.Fatal("the source scan did not find FISHHAWK_TOKEN")
 	}
 	setCredentialMarkers(t, envs)
+	for _, args := range [][]string{{"help"}, {"-h"}, {"--short", "--help"}, {"--no-such-flag"}, {"--token", "explicit-marker", "--help"}, {"--token=explicit-marker", "--no-such-flag"}} {
+		t.Run("root "+strings.Join(args, " "), func(t *testing.T) {
+			var out, diag strings.Builder
+			code := run(args, &out, &diag)
+			text := out.String() + diag.String()
+			assertNoMarker(t, envs, text)
+			if !flagLineRE.MatchString(text) || !strings.Contains(text, "-token") || strings.Contains(text, "explicit-marker") {
+				t.Error("root usage missing or printed a credential")
+			}
+			if (code == exitUsage) != (args[len(args)-1] == "--no-such-flag") {
+				t.Error("unexpected status", code)
+			}
+		})
+	}
 	for _, c := range cmdinfo.Commands() {
 		for _, last := range []string{"-h", "--no-such-flag"} {
 			t.Run(c.Key+" "+last, func(t *testing.T) {

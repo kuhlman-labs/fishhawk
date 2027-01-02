@@ -34,6 +34,86 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 Every command below is rendered from the `cli/internal/cmdinfo` inventory, which `TestCLIFlagsMatchExecutableSurface` binds to the live `flag.FlagSet` of each command in both directions — so a flag cannot appear here that the binary does not register, nor a registered flag be omitted. `fishhawk <command> --help` prints the same flags with their defaults.
 
+### Overview
+
+Show decisions, work to check, stalled work, progress and recent merges.
+
+Flags: `--backend-url`, `--token`, `--timeout`, `--short`, `--json`, `--watch`, `--repo`
+
+Bare `fishhawk` used to print usage on stderr and exit 2. It now reads the
+network and writes an overview to stdout, which may include sensitive titles.
+Use `fishhawk help` or `fishhawk --help` for offline help. The overview never
+prompts. It uses the usual token flag, environment, stored sign-in or anonymous
+development access.
+
+Each check reads decisions and work concurrently. The root `--timeout` defaults
+to 10s. Named commands using the common flags default to 60s. A stored sign-in
+refresh can take a separate 30s first, for up to about 40s of network wait by
+default. A positive `--timeout` changes only the concurrent reads.
+
+`fishhawk --repo acme/app` filters both lists and recent merges by exact,
+case-sensitive repository name. Without it you see all visible repositories,
+regardless of Git origin. The server limits each read globally to 500 attention
+entries and 200 work entries. Filtering happens afterward. A cut, damaged row,
+missing source or escalation that cannot be assigned under the filter can
+leave a partial answer even for an empty repository.
+
+The first line counts decisions, including crew escalations, separately from
+work **to check**. Only an exact repository and run ID match removes work from
+that second group. For split work, a child decision and a parent waiting for a
+person can describe the same wait. Never add those counts. Failed, quiet and
+unknown work each have a count. Moving includes starting. Waiting and work
+that has yet to start are separate. Shipped counts merges in the past 24 hours.
+
+Captain requests show the kind, repository, ID, wait from `raised_at` and any
+positive `open_blocks` count. Read the full request with `fishhawk inbox`.
+Clarifications show the quoted run title and “the planner has questions”.
+Request text, questions, suggested answers and crew prose stay out of every
+format. A damaged request gets a placeholder and contributes no confirmed need.
+
+A partial answer keeps readable rows, marks counts as known so far and gives
+a remedy on stdout. Check `FISHHAWK_BACKEND_URL` or start `fishhawkd` if
+unreachable. Retry a timeout with a longer `--timeout`. For a rejected sign-in,
+use `fishhawk token login`. A cut or unavailable inbox can be checked with
+`fishhawk inbox`. An unreported captain inbox keeps returning 3 on every check
+until visibility changes. Use a captain sign-in with `read:audit` or ask an
+administrator to enable the inbox.
+
+`fishhawk --short` prints one line, for example
+`Nothing needs you. Seven pieces of work are moving. Checked 14:05.`
+Text times use local HH:MM with the date on other days.
+`fishhawk --json` prints one object per line. Choose one of these formats
+or omit both for the full text.
+
+| JSON field | Meaning |
+|---|---|
+| `complete`, `summary` | Boolean result and the short line as a string. |
+| `checked_at`, `last_complete_at` | RFC3339 observation time and last complete check in this process, or null before success. |
+| `repo`, `next` | Repository filter and suggested read command, each a string or null. |
+| `gaps` | Array of objects with `source`, `reason` and `remedy` strings, for example `captain_inbox` with `not_reported`. |
+| `needs_you`, `to_check`, `not_moving` | Ordered arrays of known rows with labels, available identifiers and times. Empty arrays can accompany gaps. A request can have `"label":"DECISION"`, `"repo":"acme/app"`, `"id":"D7"`, RFC3339 `since`, a positive integer `open_blocks` and `"pointer":"fishhawk inbox"`. Crew ages use integer `age_seconds`. |
+| Row `title` | External issue and run titles are not checked by Fishhawk. This string removes controls, format characters and line and paragraph separators. Text quotes it on one line and escapes quotes and backslashes. Titles never supply command arguments. |
+| `moving`, `waiting` | Objects or null when unread. Moving has integer `total`, `starting` and a `steps` map of counts. Waiting counts `waiting` and `not_started`. |
+| `shipped_24h` | Integer count or null when unread. |
+
+`fishhawk --watch` checks immediately and waits 30s after each result, including
+partial answers. It appends blocks separated by a blank line, or one short or
+JSON line per check. It resolves credentials each time and never replays old
+rows. SIGINT or SIGTERM during reads or the wait returns the last emitted
+status, initially 3. Normal signal handling applies during refresh and output.
+Ctrl-C there usually gives shell status 130. A closed pipe can end with SIGPIPE.
+
+Root exit codes
+
+- `0` complete, even with decisions or stalled work
+- `1` output failure
+- `2` usage error
+- `3` incomplete answer
+
+For `fishhawk run watch` only, `3` means `amendment_pending` and `4` means timeout.
+
+### Named commands
+
 | Command | Arguments | Synopsis |
 |---|---|---|
 | `fishhawk run start` | — | Trigger a workflow run. |
