@@ -199,6 +199,17 @@ function resetFixture() {
     settled: [],
     suppressed_relitigations: [],
     history_incomplete: false,
+    review_history: {
+      rounds_status: 'ok',
+      verdicts_status: 'ok',
+      commits_status: 'ok',
+      children_status: 'ok',
+      unavailable_sources: [],
+      rounds: [],
+      unmatched_verdicts: [{ sequence: 9, verdict: 'reject', head_sha: 'other' }],
+      post_review_commits: [],
+      has_children: false,
+    },
   };
 }
 
@@ -264,62 +275,132 @@ describe('loadRunNarrative — per-section degrade', () => {
     await expect(loadRunNarrative(RUN)).rejects.toThrow('404 run');
   });
 
-  it('a rejected gate view degrades ONLY the verdicts lifecycle, naming the read', async () => {
-    m.getRunGateView.mockRejectedValue(new Error('gate_view_unconfigured'));
-    const n = await loadRunNarrative(RUN);
-    expect(n.degraded).toEqual([
-      {
-        section: 'verdicts',
-        kind: 'read_failed',
-        read: 'getRunGateView',
-        message: 'concern lifecycle unavailable: gate_view_unconfigured',
-      },
-    ]);
-    expect(n.sections.verdicts.model?.verdicts[0].concerns[0].lifecycle).toBe('unavailable');
-    expect(n.sections.plan.model).not.toBeNull();
-    expect(n.sections.acceptance.model?.rows).not.toBeNull();
-    expect(n.sections.approvals.model).toHaveLength(1);
-  });
+  describe('keeps independently readable evidence', () => {
+    async function load() {
+      const n = await loadRunNarrative(RUN);
+      expect(m.getRunGateView).toHaveBeenCalledExactlyOnceWith(RUN);
+      expect(n.degraded).toEqual(n.sections.verdicts.notes);
+      expect(n.sections.plan.model?.summary).toBe('Do it');
+      expect(n.sections.diff.model?.both).toEqual(['a.ts']);
+      expect(n.sections.acceptance.model?.outcome?.verdict).toBe('passed');
+      expect(n.sections.approvals.model).toHaveLength(1);
+      expect(n.sections.merge.model?.unavailable).toEqual([]);
+      return n.sections.verdicts;
+    }
 
-  it('notes an incomplete gate-view history with its gaps', async () => {
-    m.getRunGateView.mockResolvedValue({
-      ...gateView,
-      history_incomplete: true,
-      history_gaps: ['stage_fixup_triggered'],
+    it.each([
+      ['plan', ['plan_reviewed'], ['implement']],
+      ['change', ['implement_reviewed'], ['plan']],
+      ['both', ['plan_reviewed', 'implement_reviewed'], []],
+    ] as const)('when %s review reads fail', async (_, failed, kept) => {
+      audit.implement_reviewed = [entry('implement_reviewed', { verdict: 'approve' })];
+      for (const category of failed) delete audit[category];
+      const { model, notes } = await load();
+      expect(notes.map((n) => n.read)).toEqual(failed.map((c) => 'audit:' + c));
+      expect(notes.every((n) => n.kind === 'read_failed')).toBe(true);
+      expect(JSON.stringify(notes)).not.toContain('unexpected category');
+      expect(model?.verdicts.map((v) => v.stageKind)).toEqual(kept);
+      expect(model?.history.gate?.open[0].id).toBe('c1');
+      expect(model?.history.unmatched[0].head_sha).toBe('other');
     });
-    const n = await loadRunNarrative(RUN);
-    expect(n.sections.verdicts.notes).toEqual([
-      expect.objectContaining({
-        kind: 'incomplete',
-        message: 'concern history incomplete: stage_fixup_triggered',
-      }),
-    ]);
-  });
 
-  it('both review reads rejecting leaves the verdicts section unavailable', async () => {
-    const base = m.listRunAudit.getMockImplementation()!;
-    m.listRunAudit.mockImplementation(async (id, p) => {
-      if (p?.category === 'plan_reviewed' || p?.category === 'implement_reviewed')
-        throw new Error('403');
-      return base(id, p);
+    it.each(['missing', 'failed', 'foreign', 'timed out'])('when the gate is %s', async (mode) => {
+      if (mode === 'missing') m.getRunGateView.mockResolvedValue(undefined!);
+      if (mode === 'failed')
+        m.getRunGateView.mockRejectedValue(new Error('gate_view_unconfigured'));
+      if (mode === 'foreign')
+        m.getRunGateView.mockResolvedValue({ ...gateView, run_id: 'another' });
+      if (mode === 'timed out') {
+        vi.useFakeTimers();
+        m.getRunGateView.mockReturnValue(new Promise(() => {}));
+      }
+      try {
+        const pending = load();
+        if (mode === 'timed out') {
+          const done = vi.fn();
+          void pending.then(done);
+          await vi.advanceTimersByTimeAsync(19_999);
+          expect(done).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(done).toHaveBeenCalledTimes(1);
+        }
+        const { model, notes } = await pending;
+        expect(notes).toEqual([
+          {
+            section: 'verdicts',
+            kind: 'read_failed',
+            read: 'getRunGateView',
+            message: "Fishhawk couldn't read review evidence. Reload the page to try again.",
+          },
+        ]);
+        expect(model?.history.gate).toBeNull();
+        expect(model?.verdicts[0].concerns[0].lifecycle).toBe('unavailable');
+      } finally {
+        vi.useRealTimers();
+      }
     });
-    const n = await loadRunNarrative(RUN);
-    expect(n.sections.verdicts.model).toBeNull();
-    expect(n.sections.verdicts.notes.map((x) => x.read)).toEqual([
-      'audit:plan_reviewed',
-      'audit:implement_reviewed',
-    ]);
-  });
 
-  it('counts an undecodable review verdict', async () => {
-    audit.implement_reviewed = [entry('implement_reviewed', 'garbage')];
-    const n = await loadRunNarrative(RUN);
-    expect(n.sections.verdicts.notes).toEqual([
-      expect.objectContaining({
-        kind: 'unreadable',
-        message: '1 review verdict(s) could not be decoded',
-      }),
-    ]);
+    it('names partial history once and keeps its readable siblings', async () => {
+      m.getRunGateView.mockResolvedValue({
+        ...gateView,
+        review_history: { ...gateView.review_history!, commits_status: 'unavailable' },
+        history_incomplete: true,
+        history_gaps: ['stage_fixup_triggered', 'stage_fixup_triggered'],
+      });
+      const { model, notes } = await load();
+      expect(notes).toEqual([
+        expect.objectContaining({
+          kind: 'incomplete',
+          read: 'getRunGateView',
+          message:
+            "Fishhawk couldn't read fix-up attempts and recorded commits. Reload the page to try again.",
+        }),
+      ]);
+      expect(model?.history.unmatched[0].head_sha).toBe('other');
+      expect(model?.verdicts[0].concerns[0].lifecycle).toBe('raised');
+    });
+
+    it('keeps the ledger when review history is missing', async () => {
+      m.getRunGateView.mockResolvedValue({ ...gateView, review_history: undefined });
+      const { model, notes } = await load();
+      expect(notes[0].kind).toBe('incomplete');
+      expect(model?.history.gaps).toEqual(['review history']);
+      expect(model?.verdicts[0].concerns[0].lifecycle).toBe('raised');
+    });
+
+    it.each([
+      ['bad payload', entry('implement_reviewed', 'garbage')],
+      ['foreign run', { ...entry('implement_reviewed', { verdict: 'approve' }), run_id: 'child' }],
+      ['wrong category', entry('plan_reviewed', { verdict: 'approve' })],
+      ['null entry', null!],
+    ])('counts an undecodable review verdict with %s', async (_, bad) => {
+      audit.implement_reviewed = [
+        bad,
+        entry('implement_reviewed', { verdict: 'reject', head_sha: 'local' }),
+      ];
+      const { model, notes } = await load();
+      expect(notes).toEqual([
+        expect.objectContaining({
+          kind: 'unreadable',
+          message: 'One review verdict was unreadable. Reload the page to try again.',
+        }),
+      ]);
+      expect(model?.verdicts.map((v) => v.headSha)).toEqual([undefined, 'local']);
+      expect(model?.history.unmatched[0].sequence).toBe(9);
+    });
+
+    it('names every missing read when the entire review section fails', async () => {
+      delete audit.plan_reviewed;
+      delete audit.implement_reviewed;
+      m.getRunGateView.mockRejectedValue(new Error('down'));
+      const { model, notes } = await load();
+      expect(model).toBeNull();
+      expect(notes.map((n) => n.read)).toEqual([
+        'audit:plan_reviewed',
+        'audit:implement_reviewed',
+        'getRunGateView',
+      ]);
+    });
   });
 
   it('no plan stage → "no plan artifact" and "declared scope unavailable" while the staged column still renders', async () => {

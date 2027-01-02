@@ -5,7 +5,7 @@ import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '@/App';
 import { isDrivePlaneVerb } from '@/attention/decision-verbs';
-import { list, queue, serve, type Reply } from '@/test-api';
+import { gateFixtures, list, queue, serve, type Reply } from '@/test-api';
 
 /* The work, evidence, step and campaign pages, driven from URL to screen. */
 
@@ -98,6 +98,25 @@ const running = [
   stage('review', 'pending'),
 ];
 
+const emptyGate = {
+  run_id: 'r1',
+  open: [],
+  settled: [],
+  suppressed_relitigations: [],
+  history_incomplete: false,
+  review_history: {
+    rounds_status: 'ok',
+    verdicts_status: 'ok',
+    commits_status: 'ok',
+    children_status: 'ok',
+    unavailable_sources: [],
+    rounds: [],
+    unmatched_verdicts: [],
+    post_review_commits: [],
+    has_children: false,
+  },
+};
+
 function open(path: string, table: Record<string, Reply> = {}) {
   let where = '';
   function Where() {
@@ -112,13 +131,7 @@ function open(path: string, table: Record<string, Reply> = {}) {
     '/v0/runs/r1': run(),
     '/v0/runs/r1/stages': list(...running),
     '/v0/runs/r1/audit': list(),
-    '/v0/runs/r1/gate-view': {
-      run_id: 'r1',
-      open: [],
-      settled: [],
-      suppressed_relitigations: [],
-      history_incomplete: false,
-    },
+    '/v0/runs/r1/gate-view': emptyGate,
     '/v0/stages/s-plan': stage('plan', 'succeeded'),
     '/v0/stages/s-plan/artifacts': list(planArtifact()),
     '/v0/stages/s-implement': stage('implement', 'running'),
@@ -357,6 +370,548 @@ describe('evidence page', () => {
   const low = { severity: 'low', category: 'style', note: 'Rename it.' };
   const high = { severity: 'high', category: 'bug', note: 'It loses rows.' };
 
+  const gatePath = '/v0/runs/r1/gate-view';
+  const changePath = '/v0/runs/r1/audit?limit=500&category=implement_reviewed';
+  const planPath = '/v0/runs/r1/audit?limit=500&category=plan_reviewed';
+  const wire = JSON.parse(
+    readFileSync(resolve(__dirname, '../../../testdata/wire/gate_view.json'), 'utf8'),
+  );
+  const gate = { ...wire, run_id: 'r1', ...gateFixtures.concerns };
+  const stageId = wire.review_history.rounds[0].stage_id;
+  const [raised] = gateFixtures.concerns.open;
+  const [fixed] = gateFixtures.concerns.settled;
+  const finding = (note: string) => section('What reviewers found').getByText(note).closest('li')!;
+  const reviewLink = 'Review in the record';
+  const unknown = 'The review that raised this concern is unknown.';
+
+  it('keeps recorded rounds beside the findings', async () => {
+    const attention = JSON.parse(
+      readFileSync(resolve(__dirname, '../../../testdata/wire/attention_list.json'), 'utf8'),
+    );
+    const item = attention.items.find((i: { kind: string }) => i.kind === 'review_gate');
+    const { fetchMock } = open('/runs/r1', {
+      '/v0/attention': { ...attention, items: [{ ...item, run_id: 'r1', stage_id: 's-review' }] },
+      '/v0/runs/r1/stages': list(
+        running[0],
+        stage('implement', 'succeeded', { id: stageId }),
+        running[2],
+      ),
+      [gatePath]: { ...gate, ...gateFixtures.checks, ...gateFixtures.cut },
+      [changePath]: list(
+        entry(
+          25,
+          'implement_reviewed',
+          {
+            reviewer_model: 'first',
+            verdict: 'approve',
+            concerns: [
+              { severity: 'low', category: 'correctness', note: 'A search result is missing.' },
+            ],
+          },
+          { stage_id: stageId },
+        ),
+        entry(
+          29,
+          'implement_reviewed',
+          {
+            reviewer_model: 'second',
+            persona: 'security',
+            verdict: 'reject',
+            head_sha: 'wip',
+            concerns: [{ severity: 'low', category: 'style', note: 'The label was unclear.' }],
+          },
+          { stage_id: stageId },
+        ),
+      ),
+    });
+    expect(await title()).toBe('Faster search');
+    expect(rowTexts('One thing needs you')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('link', { name: 'See the evidence' }));
+    await screen.findByRole('heading', { name: 'Evidence' });
+    expect(
+      fetchMock.mock.calls.map(([url]) => url).filter((url) => String(url).startsWith(gatePath)),
+    ).toEqual([gatePath]);
+    const page = screen.getByText('What reviewers found').closest('section')!;
+    const one = within(page).getByRole('link', { name: 'Round one' });
+    const two = within(page).getByRole('link', { name: 'Round two' });
+    const first = one.closest('section')!;
+    expect(one).toHaveAttribute('href', '/record/runs/r1/10');
+    expect(two).toHaveAttribute('href', '/record/runs/r1/20');
+    expect(finding(raised.note)).toAppearBefore(finding(fixed.note));
+    expect(finding(fixed.note)).toAppearBefore(one);
+    expect(one).toAppearBefore(two);
+    expect(two).toAppearBefore(screen.getByText('The plan'));
+    expect(within(first).getByRole('link', { name: 'first' }).closest('p')).toHaveTextContent(
+      'approved. Version: wip tree wip. One concern.',
+    );
+    const late = within(first).getByRole('link', { name: 'second (security)' });
+    expect(late).toHaveAttribute('href', '/record/runs/r1/29');
+    expect(late.closest('p')).toHaveTextContent('rejected. Version: wip. One concern.');
+    expect(within(finding(fixed.note)).getByRole('link', { name: reviewLink })).toHaveAttribute(
+      'href',
+      '/record/runs/r1/29',
+    );
+    expect(finding(fixed.note)).toHaveTextContent('Marked fixed');
+    expect(finding(raised.note)).toHaveTextContent('The last page is empty.');
+    expect(finding(raised.note)).not.toHaveTextContent('From the concern ledger');
+    expect(first).toHaveTextContent('Changed files: at least four. Shown in full: at least two.');
+    expect(page).toHaveTextContent('A review patch was cut short.');
+    expect(page).toHaveTextContent('Reviewed head: compare.');
+    expect(page).toHaveTextContent('Pushed head: published.');
+    expect(page).toHaveTextContent('Version: extra.');
+    expect(page).toHaveTextContent('published — the pull request was opened (first publication)');
+    expect(page).toHaveTextContent('fix — a fix-up');
+    expect(page).not.toHaveTextContent('A fix-up was pushed.');
+    expect(within(page).getByText('Record 27')).toHaveAttribute('href', '/record/runs/r1/27');
+    expect(page.querySelector('details details')).toBeNull();
+    const summary = within(first).getByText('Files in round one', { selector: 'summary' });
+    summary.focus();
+    expect(summary).toHaveFocus();
+    fireEvent.click(summary);
+    expect(within(page).getByText('partial.go')).toBeVisible();
+    expect(within(page).getByText('omitted.go')).toBeVisible();
+    expect(within(first).getByText('Shown in part')).toAppearBefore(
+      within(first).getByText('Left out'),
+    );
+    expect(page).not.toHaveTextContent(
+      /Latest on the change|Reviewers raised no concerns|Both approved it/,
+    );
+  });
+
+  it('shows each verdict once across overlapping, different-stage, gate-only and audit-only records', async () => {
+    open('/runs/r1/evidence', {
+      [gatePath]: { ...wire, run_id: 'r1' },
+      [changePath]: list(
+        entry(
+          25,
+          'implement_reviewed',
+          {
+            reviewer_model: 'first',
+            persona: 'reader',
+            verdict: 'approve',
+            head_sha: 'supplemental',
+            concerns: [low],
+          },
+          { stage_id: stageId },
+        ),
+        review(29, 'different stage', 'reject', [low, high]),
+        entry(
+          31,
+          'implement_reviewed',
+          { reviewer_model: 'unlinked', verdict: 'approve', concerns: [high] },
+          { stage_id: stageId },
+        ),
+        entry(40, 'implement_reviewed', {
+          reviewer_model: 'audit only',
+          head_sha: 'separate',
+          verdict: 'approve_with_concerns',
+          concerns: [low],
+        }),
+      ),
+    });
+    await title();
+    const reviews = section('What reviewers found');
+    function result(name: string, sequence: number) {
+      const link = reviews.getByRole('link', { name });
+      expect(link).toHaveAttribute('href', '/record/runs/r1/' + sequence);
+      return link.closest('p')!;
+    }
+    expect(result('first (reader)', 25)).toHaveTextContent(
+      'Version: supplemental. File coverage for this version is unknown. One concern.',
+    );
+    expect(result('first', 26)).toHaveTextContent('approved. Version: compare head compare.');
+    expect(result('first', 26)).not.toHaveTextContent(/concerns?/i);
+    expect(result('second (security)', 29)).toHaveTextContent('rejected. Version: wip.');
+    expect(result('second (security)', 29)).not.toHaveTextContent(/concerns?/i);
+    expect(result('different stage', 29)).toHaveTextContent(
+      'Version: unknown. The reason is unknown. Two concerns.',
+    );
+    expect(result('unlinked', 31)).toHaveTextContent(
+      'Version: extra. No round number was recorded. One concern.',
+    );
+    expect(result('audit only', 40)).toHaveTextContent(
+      'approved with concerns. Version: separate.',
+    );
+    expect(reviews.queryByText('Unknown reviewer')).toBeNull();
+    expect(reviews.queryByText('Latest on the change')).toBeNull();
+  });
+
+  it('shows each verdict once for plan-only records without borrowing a change version', async () => {
+    open('/runs/r1/evidence', {
+      [planPath]: list(
+        entry(7, 'plan_reviewed', {
+          reviewer_model: 'planner',
+          persona: 'architect',
+          verdict: 'reject',
+          concerns: [high],
+          head_sha: 'irrelevant',
+        }),
+      ),
+    });
+    await title();
+    const reviews = section('What reviewers found');
+    expect(reviews.getByText('Plan reviews')).toBeVisible();
+    const link = reviews.getByRole('link', { name: 'planner (architect)' });
+    expect(link).toHaveAttribute('href', '/record/runs/r1/7');
+    expect(link.closest('p')).toHaveTextContent('rejected. Plan revision unknown. One concern.');
+    expect(reviews.getByText('No review of the change is recorded.')).toBeVisible();
+    expect(reviews.queryByText(/irrelevant|Latest on the plan/)).toBeNull();
+  });
+
+  it('retains gate evidence without either audit', async () => {
+    open('/runs/r1/evidence', {
+      [changePath]: 403,
+      [planPath]: 503,
+      [gatePath]: { ...gate, open: [raised, raised], settled: [fixed, fixed] },
+    });
+    await title();
+    const reviews = section('What reviewers found');
+    expect(reviews.getByText('Round one')).toBeVisible();
+    expect(reviews.getByText(/couldn't read the plan reviews/)).toBeVisible();
+    expect(reviews.getByText(/couldn't read the change reviews/)).toBeVisible();
+    const openRow = finding(raised.note);
+    const settledRow = finding(fixed.note);
+    expect(openRow).toAppearBefore(settledRow);
+    expect(openRow).toHaveTextContent('From the concern ledger.');
+    expect(openRow).toHaveTextContent('Reviewers disagree');
+    expect(openRow).toHaveTextContent('The fix-up was superseded before it ran.');
+    expect(within(openRow).getByRole('link', { name: reviewLink })).toHaveAttribute(
+      'href',
+      '/record/runs/r1/25',
+    );
+    expect(within(openRow).getByRole('link', { name: 'Fix-up attempt' })).toHaveAttribute(
+      'href',
+      '/record/runs/r1/26',
+    );
+    expect(within(openRow).getByRole('link', { name: 'Follow-up review' })).toHaveAttribute(
+      'href',
+      '/record/runs/r1/29',
+    );
+    expect(openRow).toHaveTextContent('confirmed. The last page loads.');
+    expect(settledRow).toHaveTextContent('From the concern ledger.');
+    expect(settledRow).toHaveTextContent('Marked fixed');
+    expect(settledRow).toHaveTextContent('The label changed.');
+    expect(settledRow).toHaveTextContent(unknown);
+    expect(within(settledRow).queryByRole('link')).toBeNull();
+  });
+
+  it.each([
+    ['absent', undefined],
+    ['zero', 0],
+    ['child only', 500],
+    ['parent start', 10],
+    ['different reviewer', 29],
+    ['commit', 27],
+  ])(
+    'keeps a ledger origin unknown for a %s sequence even with later events',
+    async (_, origin_review_sequence) => {
+      open('/runs/r1/evidence', {
+        [gatePath]: {
+          ...gate,
+          open: [{ ...raised, origin_review_sequence }],
+          review_history: { ...gate.review_history, has_children: true },
+        },
+        [changePath]: 503,
+        [planPath]: 503,
+      });
+      await title();
+      const row = finding(raised.note);
+      expect(row).toHaveTextContent(unknown);
+      expect(within(row).queryByRole('link', { name: reviewLink })).toBeNull();
+      expect(within(row).getByRole('link', { name: 'Fix-up attempt' })).toHaveAttribute(
+        'href',
+        '/record/runs/r1/26',
+      );
+      expect(within(row).getByRole('link', { name: 'Follow-up review' })).toHaveAttribute(
+        'href',
+        '/record/runs/r1/29',
+      );
+      expect(row).toAppearBefore(finding(fixed.note));
+      expect(screen.getByText('See the child runs for their reviews.')).toBeVisible();
+    },
+  );
+
+  it('links an audit-backed ledger origin only for a matching review kind and reviewer', async () => {
+    open('/runs/r1/evidence', {
+      [gatePath]: {
+        ...emptyGate,
+        open: [raised, { ...raised, id: 'plan', note: 'Plan item', stage_kind: 'plan' }],
+      },
+      [changePath]: list(review(25, 'first', 'reject', [])),
+    });
+    await title();
+    expect(within(finding(raised.note)).getByRole('link', { name: reviewLink })).toHaveAttribute(
+      'href',
+      '/record/runs/r1/25',
+    );
+    expect(finding('Plan item')).toHaveTextContent(unknown);
+    expect(finding(raised.note)).toAppearBefore(finding('Plan item'));
+    expect(screen.queryByText('No review of the change is recorded.')).toBeNull();
+  });
+
+  it('keeps superseded findings with their reason, review and stable severity order', async () => {
+    open('/runs/r1/evidence', {
+      [changePath]: list(review(5, 'second', 'reject', [fixed, low])),
+      [gatePath]: {
+        ...emptyGate,
+        open: [{ ...raised, origin_review_sequence: undefined }],
+        settled: [{ ...fixed, state: 'superseded', state_reason: 'Replaced by a later plan.' }],
+      },
+    });
+    await title();
+    const summary = screen.getByText('Concerns that no longer apply (1)');
+    fireEvent.click(summary);
+    const row = finding(fixed.note);
+    expect(row).toBeVisible();
+    expect(row).toHaveTextContent('No longer applies');
+    expect(row).toHaveTextContent('Replaced by a later plan.');
+    expect(row).not.toHaveTextContent('From the concern ledger');
+    expect(within(row).getByRole('link', { name: reviewLink })).toHaveAttribute(
+      'href',
+      '/record/runs/r1/5',
+    );
+    expect(finding(low.note)).toAppearBefore(finding(raised.note));
+    expect(finding(raised.note)).toAppearBefore(row);
+  });
+
+  it('keeps lowered severity, unverified quotes and suggested patches with the matched concern', async () => {
+    const unchanged = {
+      ...low,
+      id: 'plain',
+      stage_kind: 'implement',
+      origin_review_sequence: 25,
+      reviewer_model: 'first',
+      state: 'raised',
+      has_suggested_patch: false,
+      quote_unverified: false,
+    };
+    const noQuote = {
+      ...unchanged,
+      id: 'legacy',
+      note: 'No quote',
+      quote_unverified: undefined,
+      has_suggested_patch: undefined,
+    };
+    open('/runs/r1/evidence', {
+      [gatePath]: {
+        ...gate,
+        open: [{ ...raised, suggested_patch: 'hidden text' }, unchanged, noQuote],
+      },
+      [changePath]: list(
+        entry(
+          25,
+          'implement_reviewed',
+          {
+            reviewer_model: 'first',
+            verdict: 'approve',
+            concerns: [raised, unchanged, noQuote].map(({ severity, category, note }) => ({
+              severity,
+              category,
+              note,
+            })),
+          },
+          { stage_id: stageId },
+        ),
+      ),
+    });
+    await title();
+    const row = finding(raised.note);
+    expect(row).toHaveTextContent('Low severity');
+    expect(row).toHaveTextContent('Fishhawk lowered the severity from high to low.');
+    expect(row).toHaveTextContent('Fishhawk could not verify the quoted passage.');
+    expect(row).toHaveTextContent('The reviewer suggested a patch.');
+    expect(row).not.toHaveTextContent(/hidden text|From the concern ledger/);
+    expect(finding(fixed.note)).toHaveTextContent('lowered the severity from medium to low');
+    expect(finding(fixed.note)).toHaveTextContent('could not verify the quoted passage');
+    expect(finding(fixed.note)).not.toHaveTextContent('suggested a patch');
+    for (const other of [unchanged, noQuote]) {
+      expect(finding(other.note)).not.toHaveTextContent(/lowered|quoted passage|suggested a patch/);
+    }
+  });
+
+  it('shows successful filing, the latest isolation and a complete suppression count', async () => {
+    open('/runs/r1/evidence', { [gatePath]: { ...emptyGate, ...gateFixtures.checks } });
+    await title();
+    const page = screen.getByText('What reviewers found').closest('section')!;
+    expect(page).toHaveTextContent('Live checks pending: two. Filed in #14300.');
+    expect(page).toHaveTextContent('Latest isolation path: container. Worst isolation: container.');
+    expect(page).toHaveTextContent('Suppressed secret matches: three.');
+    expect(within(page).queryByRole('alert')).toBeNull();
+  });
+
+  it.each([
+    ['failed', true, false, 'fallback', 'Fishhawk couldn’t file the live checks.'],
+    ['incomplete', false, true, 'refused', 'Filing the live checks is incomplete.'],
+  ])(
+    'keeps %s filing, earlier isolation problems and incomplete counts visible once',
+    async (_, filing_failed, filing_incomplete, worst_class, message) => {
+      open('/runs/r1/evidence', {
+        [gatePath]: {
+          ...emptyGate,
+          ...gateFixtures.problems,
+          live_validation: {
+            ...gateFixtures.checks.live_validation,
+            filing_failed,
+            filing_incomplete,
+          },
+          gate_isolation: { path: 'container', worst_class },
+          diff_secrets_suppressed: {
+            suppressed_hit_count: 3,
+            suppressed: [{ rule_id: 'private rule' }],
+          },
+        },
+      });
+      await title();
+      const page = screen.getByText('What reviewers found').closest('section')!;
+      expect(page).toHaveTextContent(message);
+      expect(page).toHaveTextContent('Live checks pending: two.');
+      expect(page).not.toHaveTextContent(/Filed in|private rule/);
+      expect(page).toHaveTextContent(
+        'Latest isolation path: container. Worst isolation: ' + worst_class + '.',
+      );
+      expect(page).toHaveTextContent('Suppressed secret matches: at least three.');
+      expect(
+        within(page).getByText(/couldn't read the count of suppressed secret matches/),
+      ).toBeVisible();
+    },
+  );
+
+  it('does not treat absent check blocks as successes or hide an unreadable review source', async () => {
+    open('/runs/r1/evidence', {
+      [gatePath]: {
+        ...emptyGate,
+        review_history: {
+          ...emptyGate.review_history,
+          verdicts_status: 'unavailable',
+          unavailable_sources: ['implement_reviewed'],
+        },
+        history_incomplete: true,
+        history_gaps: ['implement_reviewed'],
+      },
+    });
+    await title();
+    const page = screen.getByText('What reviewers found').closest('section')!;
+    expect(within(page).getByRole('alert')).toHaveTextContent(
+      "Fishhawk couldn't read review verdicts. Reload the page to try again.",
+    );
+    expect(page).not.toHaveTextContent(
+      /passed|live checks|cut short|versions match|no review of the change|raised no concerns/i,
+    );
+  });
+
+  it('keeps each fix-up attempt and its destination with the right ledger row', async () => {
+    const examples = [
+      ['pushed', 'A fix-up was pushed.'],
+      ['no_changes', 'The fix-up made no changes.'],
+      ['recovered', 'The fix-up failed. Fishhawk restored the previous check.'],
+      ['superseded', 'The fix-up was superseded before it ran.'],
+      ['pending', 'The fix-up has no recorded outcome yet.'],
+      ['future', 'The fix-up outcome is unknown.'],
+    ];
+    const fixups = examples.map(([outcome], i) => ({
+      sequence: 50 + i,
+      outcome,
+      reason: 'Attempt ' + i,
+      head_sha: i === 0 ? 'earlier' : undefined,
+    }));
+    open('/runs/r1/evidence', { [gatePath]: { ...gate, open: [{ ...raised, fixups }] } });
+    await title();
+    const row = finding(raised.note);
+    const links = within(row).getAllByRole('link', { name: 'Fix-up attempt' });
+    expect(links).toHaveLength(6);
+    expect(within(row).getByRole('link', { name: 'Follow-up review' })).toAppearBefore(links[0]);
+    examples.forEach(([, expected], i) => {
+      expect(links[i]).toHaveAttribute('href', '/record/runs/r1/' + (50 + i));
+      expect(links[i].closest('p')).toHaveTextContent(expected);
+      expect(links[i].closest('p')).toHaveTextContent('Attempt ' + i);
+    });
+    expect(row).toHaveTextContent('A fix-up was pushed. earlier');
+    expect(finding(fixed.note)).not.toHaveTextContent('Fix-up attempt');
+    expect(screen.getAllByText('Fix-up attempt')).toHaveLength(6);
+  });
+
+  it('keeps paths inert in one disclosure and names a failed section without dropping the plan', async () => {
+    open('/runs/r1/evidence', {
+      [gatePath]: {
+        ...emptyGate,
+        review_diff_truncated: {
+          ...gateFixtures.cut.review_diff_truncated,
+          omitted_files: ['<img src=x>', 'javascript:alert(1)'],
+        },
+      },
+      [changePath]: 503,
+    });
+    await title();
+    const page = screen.getByText('What reviewers found').closest('section')!;
+    fireEvent.click(within(page).getByText('Files in the cut patch'));
+    expect(within(page).getByText('<img src=x>')).toBeVisible();
+    expect(within(page).getByText('javascript:alert(1)')).toBeVisible();
+    expect(page.querySelector('img, a, details details')).toBeNull();
+    expect(within(page).getByRole('alert')).toHaveTextContent("couldn't read the change reviews");
+    expect(screen.getByText('Index the titles.')).toBeVisible();
+  });
+
+  it('preserves an audit-only version without a gate and hides foreign history', async () => {
+    open('/runs/r1/evidence', {
+      [gatePath]: { ...gate, run_id: 'child' },
+      [changePath]: list(
+        entry(72, 'implement_reviewed', {
+          reviewer_model: 'local',
+          persona: 'reader',
+          head_sha: 'own',
+          verdict: 'approve_with_concerns',
+          concerns: [low],
+        }),
+      ),
+    });
+    await title();
+    const page = screen.getByText('What reviewers found').closest('section')!;
+    const link = within(page).getByRole('link', { name: 'local (reader)' });
+    expect(link).toHaveAttribute('href', '/record/runs/r1/72');
+    expect(link.closest('p')).toHaveTextContent(
+      'approved with concerns. Version: own. One concern.',
+    );
+    expect(page).not.toHaveTextContent(/wip|Round one|A search result is missing/);
+    expect(within(page).getByRole('alert')).toHaveTextContent("couldn't read review evidence");
+  });
+
+  it('uses only the requested record for unversioned and unfamiliar audit results', async () => {
+    open('/runs/r1/evidence', {
+      '/v0/runs/r1': run({ id: 'another' }),
+      [gatePath]: 503,
+      [changePath]: list(
+        entry(8, 'implement_reviewed', { verdict: 'future', concerns: [high] }),
+        review(9, 'known', 'approve', []),
+        entry(10, 'implement_reviewed', { verdict: 'reject' }, { run_id: 'child' }),
+      ),
+    });
+    await title();
+    const reviews = section('What reviewers found');
+    const link = reviews.getByRole('link', { name: 'Unknown reviewer' });
+    expect(link).toHaveAttribute('href', '/record/runs/r1/8');
+    expect(link.closest('p')).toHaveTextContent('verdict unknown. Version: unknown. One concern.');
+    expect(reviews.getByRole('link', { name: reviewLink })).toHaveAttribute(
+      'href',
+      '/record/runs/r1/8',
+    );
+    expect(reviews.getByRole('link', { name: 'known' }).closest('p')).toHaveTextContent(
+      'approved. Version: unknown. No concerns.',
+    );
+    expect(reviews.queryByText(/rejected/)).toBeNull();
+    expect(reviews.getByText(/One review verdict was unreadable/)).toBeVisible();
+  });
+
+  it('names all three unavailable reads once and keeps unrelated sections', async () => {
+    open('/runs/r1/evidence', { [gatePath]: 503, [planPath]: 500, [changePath]: 'down' });
+    await title();
+    const reviews = section('What reviewers found');
+    for (const source of ['review evidence', 'the plan reviews', 'the change reviews']) {
+      expect(reviews.getByText(new RegExp("couldn't read " + source))).toBeVisible();
+    }
+    expect(reviews.queryByText(/No reviews|no concerns|status 50|Failed to fetch/i)).toBeNull();
+    expect(screen.getByText('Index the titles.')).toBeVisible();
+  });
+
   it('puts the most severe concern first and keeps one that was marked fixed', async () => {
     open('/runs/r1/evidence', {
       '/v0/runs/r1/audit?limit=500&category=implement_reviewed': list(
@@ -397,7 +952,9 @@ describe('evidence page', () => {
     const items = rowTexts('What reviewers found');
     expect(items[0]).toMatch(/^High severityMarked fixedIt loses rows\..*confirmed by fable/);
     expect(items[1]).toMatch(/^Low severity! OpenRename it\./);
-    expect(screen.getByText('fable rejected it with 2 concerns.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'fable' }).closest('p')).toHaveTextContent(
+      'fable — rejected. Version: unknown. The reason is unknown. Two concerns.',
+    );
     expect(section('What reviewers found').getAllByRole('link')[0]).toHaveAttribute(
       'href',
       '/record/runs/r1/5',
@@ -414,7 +971,7 @@ describe('evidence page', () => {
     await title();
     expect(rowTexts('What reviewers found')[0]).toContain('! Unknown state');
     expect(section('What reviewers found').getByRole('alert')).toHaveTextContent(
-      'may not be the whole story',
+      "Fishhawk couldn't read review evidence. Reload the page to try again.",
     );
   });
 

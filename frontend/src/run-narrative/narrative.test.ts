@@ -137,6 +137,30 @@ const reviewPayload = {
 };
 
 describe('decodeReviewVerdict(s)', () => {
+  it.each([
+    [{ origin: 'base_rebase_reinvoke', head_sha: ' supplemental ' }, 'supplemental'],
+    [{}, undefined],
+    [{ head_sha: null }, undefined],
+    [{ head_sha: 42 }, undefined],
+    [{ head_sha: '   ' }, undefined],
+  ])('retains the audit head for %j', (fields, expected) => {
+    const row = decodeReviewVerdict(
+      entry(12, 'implement_reviewed', { ...reviewPayload, ...fields }),
+    );
+    expect(row?.headSha).toBe(expected);
+    expect(row?.verdict).toBe('approve_with_concerns');
+    expect(
+      decodeReviewVerdict(entry(11, 'plan_reviewed', { ...reviewPayload, ...fields }))?.headSha,
+    ).toBeUndefined();
+  });
+
+  it.each([0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects an unusable review sequence %s',
+    (sequence) => {
+      expect(decodeReviewVerdict(entry(sequence, 'implement_reviewed', reviewPayload))).toBeNull();
+    },
+  );
+
   it('decodes a plan_reviewed payload with its entry provenance', () => {
     const row = decodeReviewVerdict(
       entry(10, 'plan_reviewed', reviewPayload, { stage_id: 'st-plan' }),
@@ -224,6 +248,69 @@ describe('joinConcernLifecycle', () => {
     expect(joined.concerns[0].concernId).toBe('c-open');
     expect(joined.concerns[1].stateReason).toBe('cosmetic');
     expect(joined.concerns[2].concernId).toBeUndefined();
+  });
+
+  it('keeps lowered severity and unverified quotes on both joins', () => {
+    const markers = {
+      severity_clamped_from: 'critical',
+      quote_unverified: true,
+      new_evidence: 'More details',
+    };
+    const [joined] = joinConcernLifecycle([verdict], {
+      ...gateView,
+      open: [{ ...gateView.open[0], ...markers, has_suggested_patch: true }],
+      settled: [{ ...gateView.settled[0], ...markers }],
+    });
+    for (const concern of joined.concerns.slice(0, 2)) {
+      expect(concern).toMatchObject({
+        severityClampedFrom: 'critical',
+        quoteUnverified: true,
+        newEvidence: 'More details',
+      });
+    }
+    expect(joined.concerns[0].hasSuggestedPatch).toBe(true);
+    expect(joined.concerns[1].hasSuggestedPatch).toBeUndefined();
+    expect(joined.concerns[2].quoteUnverified).toBe(false);
+    expect(joined.concerns[2].severityClampedFrom).toBeUndefined();
+  });
+
+  it('retains audit markers without borrowing a patch or attempts from an audit payload', () => {
+    const marked = decodeReviewVerdict(
+      entry(30, 'implement_reviewed', {
+        ...reviewPayload,
+        concerns: reviewPayload.concerns.map((c) => ({
+          ...c,
+          severity_clamped_from: 'critical',
+          quote_unverified: true,
+          new_evidence: 'Source',
+          has_suggested_patch: true,
+          fixups: [{ sequence: 45, outcome: 'pending' }],
+        })),
+      }),
+    )!;
+    const [joined] = joinConcernLifecycle([marked], gateView);
+    for (const concern of joined.concerns) {
+      expect(concern).toMatchObject({
+        severityClampedFrom: 'critical',
+        quoteUnverified: true,
+        newEvidence: 'Source',
+      });
+      expect(concern.hasSuggestedPatch).toBeFalsy();
+      expect(concern.fixups.map((f) => f.sequence)).not.toContain(45);
+    }
+  });
+
+  it('uses an open ID only once even if the ledger repeats it', () => {
+    const [joined] = joinConcernLifecycle(
+      [
+        {
+          ...verdict,
+          concerns: [verdict.concerns[0], verdict.concerns[0]],
+        },
+      ],
+      { ...gateView, open: [gateView.open[0], gateView.open[0]] },
+    );
+    expect(joined.concerns.map((c) => c.lifecycle)).toEqual(['addressed_pending', 'unmatched']);
   });
 
   it('does not join an open row raised by a DIFFERENT review sequence', () => {

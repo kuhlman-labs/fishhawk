@@ -1,8 +1,7 @@
 import type { ReactNode } from 'react';
 import { Navigate, useParams } from 'react-router';
-import type { Stage } from '@/api/types';
+import type { GateReviewVerdict, Stage } from '@/api/types';
 import { useAsync } from '@/api/use-async';
-import { latestVerdicts, verdictText } from '@/decisions/latest-verdicts';
 import { BackLink } from '@/components/ui/back-link';
 import { Details } from '@/components/ui/details';
 import { Fact } from '@/components/ui/fact';
@@ -14,12 +13,13 @@ import { Row } from '@/components/ui/row';
 import { StateText } from '@/components/ui/state-text';
 import { OutLink, TextLink } from '@/components/ui/text-link';
 import type { StateLabel } from '@/lib/state-labels';
-import { countWord, countWordCap, shortTime, workName } from '@/lib/words';
+import { countWord, countWordCap, plainId, shortTime, workName } from '@/lib/words';
 import type {
   AcceptanceOutcome,
   AcceptanceRow,
   AcceptanceRowStatus,
   ApprovalRow,
+  JoinedVerdict,
 } from '@/run-narrative/narrative';
 import {
   loadRunNarrative,
@@ -34,6 +34,8 @@ import { acceptanceSentence } from '@/work/acceptance-result';
 import { FileList } from '@/work/file-list';
 import { findingState, findingsOf, type Finding } from '@/work/findings';
 import { entryPath, stagePath, workPath } from '@/work/paths';
+import { FixupAttempts, ReviewEvidence } from '@/work/review-evidence';
+import type { ReviewHistory } from '@/work/review-history';
 import { Rules } from '@/work/rules';
 import { inOrder, lastOfType, stageName } from '@/work/steps';
 
@@ -48,10 +50,10 @@ function LoadedEvidence({ runId }: { runId: string }) {
   const evidence = useAsync(() => loadRunNarrative(runId), [runId]);
   if (evidence.status === 'loading') return <LoadingPage what="the evidence" />;
   if (evidence.status === 'error') return <FailedPage what="the evidence" error={evidence.error} />;
-  return <EvidencePage narrative={evidence.data} />;
+  return <EvidencePage narrative={evidence.data} runId={runId} />;
 }
 
-function EvidencePage({ narrative }: { narrative: RunNarrative }) {
+function EvidencePage({ narrative, runId }: { narrative: RunNarrative; runId: string }) {
   const { run, stages, sections } = narrative;
   const steps = stages && inOrder(stages);
   const buildStage = steps && lastOfType(steps, 'implement');
@@ -65,7 +67,7 @@ function EvidencePage({ narrative }: { narrative: RunNarrative }) {
         <p>{workName(run)}</p>
       </header>
 
-      <Findings section={sections.verdicts} runId={run.id} />
+      <Findings section={sections.verdicts} runId={runId} />
 
       <Part id="plan" title="The plan" notes={sections.plan.notes} none="There is no plan yet.">
         {plan && (
@@ -151,51 +153,119 @@ function Part({
   );
 }
 
+function concernCount(n: number) {
+  return ` ${countWordCap(n)} ${n === 1 ? 'concern' : 'concerns'}.`;
+}
+
+// The reads can straddle an append. Keep the gate's round links and add only
+// facts from the same verdict, leaving other change reviews unlinked.
+function combinedReviews({ history, verdicts }: VerdictsModel) {
+  const changes = verdicts.filter((v) => v.stageKind === 'implement');
+  const counts = new Map<GateReviewVerdict, number>();
+  const remaining = new Set(changes);
+  function withAudit(v: GateReviewVerdict) {
+    const audit = changes.find(
+      (a) => a.sequence === v.sequence && (!a.stageId || !v.stage_id || a.stageId === v.stage_id),
+    );
+    if (!audit) return v;
+    remaining.delete(audit);
+    const result = {
+      ...v,
+      head_sha: v.head_sha?.trim() || audit.headSha,
+      persona: v.persona || audit.persona,
+      reviewer_model: v.reviewer_model || audit.reviewerModel,
+      verdict: v.verdict || audit.verdict,
+    };
+    counts.set(result, audit.concerns.length);
+    return result;
+  }
+  const rounds = history.rounds.map((r) => ({ ...r, verdicts: r.verdicts?.map(withAudit) }));
+  const unmatched = history.unmatched.map(withAudit);
+  for (const a of remaining) {
+    const result = {
+      sequence: a.sequence,
+      reviewer_model: a.reviewerModel,
+      persona: a.persona,
+      verdict: a.verdict,
+      head_sha: a.headSha,
+    };
+    unmatched.push(result);
+    counts.set(result, a.concerns.length);
+  }
+  return { history: { ...history, rounds, unmatched }, counts };
+}
+
 function Findings({ section, runId }: { section: SectionState<VerdictsModel>; runId: string }) {
-  const verdicts = section.model?.verdicts;
-  const findings = verdicts ? findingsOf(verdicts) : [];
+  const model = section.model;
+  const findings = model ? findingsOf(model.verdicts, model.history) : [];
   const current = findings.filter((f) => f.lifecycle !== 'superseded');
   const replaced = findings.filter((f) => f.lifecycle === 'superseded');
-  const complete = section.notes.length === 0;
+  const combined = model && combinedReviews(model);
+  // ReviewEvidence already names the gate gaps and their remedy.
+  const notes = section.notes.filter((n) => !model || n.read !== 'getRunGateView');
   return (
-    <Part id="reviewers" title="What reviewers found" notes={section.notes}>
-      {verdicts && verdicts.length === 0 && complete && <p>No reviews are recorded yet.</p>}
-      {verdicts && verdicts.length > 0 && (
+    <Part id="reviewers" title="What reviewers found" notes={notes}>
+      {model && combined && (
         <>
-          {(['plan', 'implement'] as const).map((about) => {
-            const latest = latestVerdicts(
-              verdicts
-                .filter((v) => v.stageKind === about)
-                .map((v) => ({
-                  reviewer_model: v.reviewerModel,
-                  persona: v.persona,
-                  verdict: v.verdict,
-                  concern_count: v.concerns.length,
-                })),
-            );
-            return (
-              latest.length > 0 && (
-                <div key={about}>
-                  <h3 className="text-muted">
-                    {about === 'plan' ? 'Latest on the plan' : 'Latest on the change'}
-                  </h3>
-                  {latest.map((v) => (
-                    <p key={`${v.reviewer_model} ${v.persona}`}>{verdictText(v)}</p>
-                  ))}
-                </div>
-              )
-            );
-          })}
-          {findings.length === 0 && complete && <p>Reviewers raised no concerns.</p>}
-          {current.length > 0 && <FindingList findings={current} runId={runId} />}
+          {current.length > 0 && (
+            <FindingList findings={current} history={model.history} runId={runId} />
+          )}
           {replaced.length > 0 && (
             <Details label={`Concerns that no longer apply (${replaced.length})`}>
-              <FindingList findings={replaced} runId={runId} />
+              <FindingList findings={replaced} history={model.history} runId={runId} />
             </Details>
           )}
+          <ReviewEvidence
+            history={combined.history}
+            attemptsWithFindings
+            verdictDetail={({ verdict }) => {
+              const count = combined.counts.get(verdict);
+              return count === undefined ? null : concernCount(count);
+            }}
+          />
+          {!model.history.gate && (
+            <AuditReviews runId={runId} verdicts={model.verdicts} about="implement" />
+          )}
+          <AuditReviews runId={runId} verdicts={model.verdicts} about="plan" />
         </>
       )}
     </Part>
+  );
+}
+
+function AuditReviews({
+  runId,
+  verdicts,
+  about,
+}: {
+  runId: string;
+  verdicts: JoinedVerdict[];
+  about: JoinedVerdict['stageKind'];
+}) {
+  const rows = verdicts.filter((v) => v.stageKind === about);
+  if (!rows.length) return null;
+  return (
+    <div className="space-y-2 [overflow-wrap:anywhere]">
+      <h3>{about === 'plan' ? 'Plan reviews' : 'Change reviews in the record'}</h3>
+      {rows.map((v) => (
+        <p key={v.sequence}>
+          <TextLink to={entryPath(runId, v.sequence)}>
+            {v.reviewerModel || 'Unknown reviewer'}
+            {v.persona && ` (${v.persona})`}
+          </TextLink>
+          {' — '}
+          {v.verdict === 'approve'
+            ? 'approved'
+            : v.verdict === 'approve_with_concerns'
+              ? 'approved with concerns'
+              : v.verdict === 'reject'
+                ? 'rejected'
+                : 'verdict unknown'}
+          .{about === 'plan' ? ' Plan revision unknown.' : ` Version: ${v.headSha ?? 'unknown'}.`}
+          {concernCount(v.concerns.length)}
+        </p>
+      ))}
+    </div>
   );
 }
 
@@ -205,16 +275,35 @@ function severityText(severity: string): string {
     : 'Unknown severity';
 }
 
-function FindingList({ findings, runId }: { findings: Finding[]; runId: string }) {
+function FindingList({
+  findings,
+  history,
+  runId,
+}: {
+  findings: Finding[];
+  history: ReviewHistory;
+  runId: string;
+}) {
   return (
     <ul>
       {findings.map((f, i) => (
-        <li key={`${f.sequence}-${i}`} className="border-line space-y-2 border-t py-4">
+        <li
+          key={`${f.sequence}-${i}`}
+          className="border-line space-y-2 border-t py-4 [overflow-wrap:anywhere]"
+        >
           <p className="flex flex-wrap justify-between gap-x-6">
             <span className="font-medium">{severityText(f.severity)}</span>
             <StateText state={findingState(f)} />
           </p>
           <p className="break-words whitespace-pre-wrap">{f.note}</p>
+          {f.severityClampedFrom && (
+            <p>
+              Fishhawk lowered the severity from {f.severityClampedFrom} to {f.severity}.
+            </p>
+          )}
+          {f.quoteUnverified && <p>Fishhawk could not verify the quoted passage.</p>}
+          {f.newEvidence && <p className="whitespace-pre-wrap">New evidence: {f.newEvidence}</p>}
+          {f.hasSuggestedPatch && <p>The reviewer suggested a patch.</p>}
           {f.disputed && <p>Reviewers disagree about this one.</p>}
           {f.stateReason && (
             <p className="text-small break-words whitespace-pre-wrap">
@@ -222,19 +311,28 @@ function FindingList({ findings, runId }: { findings: Finding[]; runId: string }
             </p>
           )}
           <p className="text-small text-muted">
-            {f.reviewer}, about the {f.about === 'plan' ? 'plan' : 'change'}.{' '}
-            <TextLink to={entryPath(runId, f.sequence)}>Review in the record</TextLink>
-            {[...f.fixups, ...f.resolutions]
-              .sort((a, b) => a.sequence - b.sequence)
-              .map((step) => (
-                <span key={step.sequence}>
-                  {', '}
-                  <TextLink to={entryPath(runId, step.sequence)}>
-                    {'outcome' in step ? 'fix' : 'follow-up review'}
-                  </TextLink>
-                </span>
-              ))}
+            {f.ledgerOnly && 'From the concern ledger. '}
+            {f.reviewer}, about the {f.about === 'plan' ? 'plan' : 'change'}
+            {f.category && ` (${plainId(f.category)})`}.{' '}
+            {f.sequence === undefined ? (
+              'The review that raised this concern is unknown.'
+            ) : (
+              <TextLink to={entryPath(runId, f.sequence)}>Review in the record</TextLink>
+            )}
           </p>
+          {[...f.fixups, ...f.resolutions]
+            .sort((a, b) => a.sequence - b.sequence)
+            .map((step) =>
+              'outcome' in step ? (
+                <FixupAttempts key={step.sequence} history={history} attempts={[step]} />
+              ) : (
+                <p key={step.sequence} className="whitespace-pre-wrap">
+                  <TextLink to={entryPath(runId, step.sequence)}>Follow-up review</TextLink>
+                  {' — '}
+                  {plainId(step.resolution)}.{step.note && ' ' + step.note}
+                </p>
+              ),
+            )}
         </li>
       ))}
     </ul>
