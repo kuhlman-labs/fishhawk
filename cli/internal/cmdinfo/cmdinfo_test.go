@@ -112,3 +112,15 @@ func TestInboxInventory(t *testing.T) {
 	}
 	t.Errorf("missing inbox reply group (%s)", sites)
 }
+
+func TestRootInventory(t *testing.T) {
+	root := Root()
+	if root.Key != "" || root.Args != "" || root.Synopsis == "" || !slices.Equal(root.Flags, []string{"backend-url", "token", "timeout", "short", "json", "watch", "repo"}) {
+		t.Fatalf("unexpected root command: %+v", root)
+	}
+	for _, cmd := range Commands() {
+		if cmd.Key == root.Key {
+			t.Error("root in named inventory")
+		}
+	}
+}
