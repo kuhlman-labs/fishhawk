@@ -1,0 +1,13 @@
+id: scenario:issue-6871/local-help
+statement: Root help and version aliases stay local and exit 0. Help after another valid root option also prints the full root help once on stdout. Invalid root arguments report usage on stderr with exit 2 before any server call.
+verify_hint: Compare stdout, stderr, exit code and localhost request counts for fishhawk help, -h, --help, -help, --short --help and --repo acme/app -h. Expect both forms, the commands and live options, empty stderr and zero requests. Check version and --version offline. Check a bad flag, incompatible formats and invalid repo for status 2, no calls and no token marker on either stream.
+steps: 'From the designated read-only candidate root (tested e2ae05aa3) export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd cli && go build -o "$D/fishhawk" ./cmd/fishhawk). Use "$D/fishhawk" as fishhawk with an empty temporary HOME, TZ=America/New_York and idle open stdin. Set FISHHAWK_BACKEND_URL to a counting localhost listener and FISHHAWK_TOKEN to TOKENMARKER. Invoke help, -h, --help, -help, --short --help, --repo acme/app -h, version, --version, --bad, --short --json and --repo bad separately. Compare streams, status and count. (cd cli && go test -count=1 -v -run ''^TestOverviewEndToEnd$/^args$'' ./cmd/fishhawk). '
+assertions:
+    expected: Offline single full help or version exits 0. Bad arguments give usage only on stderr and exit 2 without token leakage.
+    observed_at_record: Six byte-identical help outputs, one Usage each, both versions exit 0. Three invalid invocations exited 2 with empty stdout and usage on stderr. No token marker or handler calls. Candidate args cases passed.
+origin:
+    issue: 6871
+    pr: 6895
+    run_id: f043890a-cdef-48e9-9f1f-fc53ba24ba4a
+    head_sha: e2ae05aa330d61d410c57e6f8db6e54d7ee3b0e9
+    recorded_at: 2027-01-02T15:52:09Z

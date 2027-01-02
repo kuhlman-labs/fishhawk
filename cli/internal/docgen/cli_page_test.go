@@ -27,6 +27,24 @@ var bannedPrefixes = []string{
 // from one command reddens even when the same flag renders elsewhere.
 func TestCLIPageRendersEveryCommand(t *testing.T) {
 	md := RenderCLI()
+	_, rest, found := strings.Cut(md, "### Overview\n")
+	root, end, ok := strings.Cut(rest, "### Named commands\n")
+	if !found || !ok || end == "" {
+		t.Fatal("missing separate root overview")
+	}
+	for _, f := range cmdinfo.Root().Flags {
+		if !strings.Contains(root, codeSpan("--"+f)) {
+			t.Errorf("root missing flag %q", f)
+		}
+	}
+	for _, term := range []string{cmdinfo.Root().Synopsis, "stderr", "exit 2", "stdout", "fishhawk help", "10s", "60s", "30s", "40s", "500", "200", "split work", "Never add", "unreported captain inbox", "every check", "read:audit", "fishhawk inbox", "the planner has questions", "raised_at", "open_blocks", "last_complete_at", "not checked by Fishhawk", "SIGINT", "SIGTERM", "SIGPIPE", "Root exit codes", "amendment_pending"} {
+		if !strings.Contains(root, term) {
+			t.Errorf("overview missing %q", term)
+		}
+	}
+	if strings.Count(root, "fishhawk run watch") != 1 || strings.Contains(root, "fishhawk run start") {
+		t.Error("keep exit guidance local to the root and run watch contrast")
+	}
 	for _, c := range cmdinfo.Commands() {
 		if !strings.Contains(md, "fishhawk "+c.Key) {
 			t.Errorf("CLI page missing command %q", c.Key)

@@ -333,6 +333,12 @@ for the [offline commands](deploy/self-hosted.md#managing-workspace-grants).
 
 The `--adr-ratify` flag has no environment variable and is outside the environment-name counts.
 
+The bare `fishhawk` options in `cli/cmd/fishhawk/overview.go` are client
+configuration outside the environment-name counts. `--short` and `--json`
+select the output format, `--watch` repeats the check and `--repo` filters the
+results. The overview reuses `--backend-url`, `--token` and `--timeout`, with
+a 10-second default for `--timeout`.
+
 The `fishhawk inbox` flags in `cli/cmd/fishhawk/inbox.go` are client
 configuration outside the environment-name counts. `--repo` qualifies a
 reply or filters the list, `--state` filters the list and `--text`, `--reason`,

@@ -38,6 +38,12 @@ func brokenInboxForms(text string) map[string]string {
 
 func TestInboxEnvelope(t *testing.T) {
 	text := loadInbox(t).response("decision").Request.Rendered.Text
+	for _, control := range []rune{'\n', '\t', '\r', 0, 27, 127, 0x85, 0x9b} {
+		candidate := strings.Replace(text, "Release the migration?", "Before"+string(control)+"After", 1)
+		if _, ok := readInboxForm(candidate); ok != (control == '\n') {
+			t.Errorf("inbox control %U accepted=%t", control, ok)
+		}
+	}
 	for _, good := range []string{text, reframeInbox(text), strings.Replace(text, "acme/app D7", "unresolved reference", 1), strings.Replace(text, "Release the migration?", inboxAttribution+"inside the block", 1)} {
 		f, ok := readInboxForm(good)
 		if !ok {

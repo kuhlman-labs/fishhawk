@@ -15,6 +15,77 @@ This directory is its own Go module (`github.com/kuhlman-labs/fishhawk/cli`) so 
 
 E6.1 (#55), E6.2 (#33), E6.3 (#34), E6.4 (#35), E6.5 (#36) shipped: scaffold + `run start`, `run status`, `run list`, `run cancel`, `run open`, `validate`. E18.1 (#332), E18.2 (#333), E18.3 (#334), E18.4 (#335), E18.5 (#336) added `plan approve`, `plan reject`, `run retry`, `audit list`, `audit tail`. E23.8 (#1388) added `deploy status`, `deploy approve`, `deploy reject`, `deploy rollback`. E25.9 (#1448) added `campaign start`, `campaign status`, `campaign list`, `campaign resume`. E29.3 (#1504) added `init`. E9.4 (#1607) added `export`. E32.3 (#1550) added `run watch`. E39.3 (#1708) added `token login` / `token list` (OAuth device-flow, user-bound tokens) and the local credential store. E33.5 (#1590) added `release preview`, `release prepare`, `release cut`, `release publish`. E54.55 (#3051) added `approve-review-gate`.
 
+## Overview
+
+Bare `fishhawk` now makes network reads and writes potentially sensitive results
+to stdout. It used to print usage on stderr and exit 2. Use `fishhawk help`
+or `fishhawk --help` for offline help. The overview never reads stdin.
+
+`cli/cmd/fishhawk/overview.go` owns the root options as client configuration
+outside the environment-name counts. The common token and backend settings
+apply. The root `--timeout` defaults to 10s for the concurrent attention and work
+reads. Named commands with the common flags default to 60s. Stored sign-in
+refresh has its own 30s limit before the reads, for up to about 40s by default.
+A positive `--timeout` changes only the read window.
+
+- `fishhawk --repo acme/app` matches exactly, including case. By default all
+  visible repositories count, independent of Git origin. The filter runs
+  after the global 500-entry attention and 200-entry work limits. A cut page
+  can hide matches and an unresolved escalation is withheld under a filter.
+- `fishhawk --short` gives one line such as
+  `Two things need you. One more piece of work to check. 0 moving. Checked 14:05.`
+  Text uses local HH:MM with the date on other days.
+- `fishhawk --json` gives one object per line and excludes `--short`.
+- `fishhawk --watch` checks immediately and again 30s after each result,
+  refreshing credentials as needed. Each round appends a new block after a
+  blank line or a single short or JSON line. It retries incomplete reads and
+  remembers only the last complete time in this process. During reads and
+  waits, SIGINT or SIGTERM returns the last emitted status, initially 3.
+  Refresh and writes use normal signal handling, so Ctrl-C can terminate
+  them with SIGINT (usually shell status 130). Closed stdout can end with SIGPIPE.
+
+Decisions include crew escalations. Work waiting for a person without a
+decision for that exact repository and run ID appears separately as **to
+check**. The two reads can reflect different instants. With split work the
+child's decision and the parent run can describe the same wait. Never add
+the counts. The headline also counts failed, quiet and unknown work. Moving
+includes starting and groups active work by step. Waiting and work yet to
+start stay separate. Shipped covers the past 24 hours.
+
+Captain requests show a qualified pointer such as
+`DECISION acme/app D7, waiting 8 min` and a positive block count if present.
+Use `fishhawk inbox` for request text. A damaged request cannot contribute
+a confirmed decision. Clarifications say “the planner has questions” beside
+the run title. All formats omit questions, defaults and crew prose.
+
+Incomplete results retain readable rows with counts known so far. Follow
+the remedy on stdout. Retry a timeout with a larger `--timeout`, check
+`FISHHAWK_BACKEND_URL` or start `fishhawkd` if unreachable, and use
+`fishhawk token login` for a rejected sign-in. Check a cut or unavailable
+inbox with `fishhawk inbox`. An unreported captain inbox keeps returning 3
+until the sign-in or server changes. Use a captain credential with
+`read:audit` or ask your administrator to enable the inbox.
+
+| JSON field | Meaning |
+|---|---|
+| `complete`, `summary` | Boolean result and the short line as a string. |
+| `checked_at`, `last_complete_at` | RFC3339 observation time and last complete check in this process, or null before success. |
+| `repo`, `next` | Repository filter and suggested read command, each a string or null. |
+| `gaps` | Array of objects with `source`, `reason` and `remedy` strings, for example `captain_inbox` with `not_reported`. |
+| `needs_you`, `to_check`, `not_moving` | Ordered arrays of known rows with labels, available identifiers and times. Empty arrays can accompany gaps. A request can have `"label":"DECISION"`, `"repo":"acme/app"`, `"id":"D7"`, RFC3339 `since`, a positive integer `open_blocks` and `"pointer":"fishhawk inbox"`. Crew ages use integer `age_seconds`. |
+| Row `title` | External issue and run titles are not checked by Fishhawk. This string removes controls, format characters and line and paragraph separators. Text quotes it on one line and escapes quotes and backslashes. Titles never supply command arguments. |
+| `moving`, `waiting` | Objects or null when unread. Moving has integer `total`, `starting` and a `steps` map of counts. Waiting counts `waiting` and `not_started`. |
+| `shipped_24h` | Integer count or null when unread. |
+
+Root exit codes
+
+- `0` complete, even with decisions or stalled work
+- `1` output failure
+- `2` usage error
+- `3` incomplete answer
+
+For `fishhawk run watch` only, `3` means `amendment_pending` and `4` means timeout.
+
 ## Subcommands
 
 ```
@@ -656,9 +727,9 @@ unchanged.
 |---|---|---|
 | `--backend-url` | `FISHHAWK_BACKEND_URL` | `http://localhost:8080` |
 | `--token` | `FISHHAWK_TOKEN` | `""` (dev backends with stubbed auth) |
-| `--timeout` | — | `60s` |
+| `--timeout` | — | `10s` for the root overview, `60s` for named commands using the common flags |
 
-`--token` will become required once auth is enforced everywhere; for now most dev backends accept anonymous calls via the `authStub` middleware. When `--token` / `FISHHAWK_TOKEN` is empty, subcommands fall back to an ordinary credential minted by `fishhawk token login` (keyed by `--backend-url`); an explicit flag/env token always wins over the stored one.
+`--token` will become required once auth is enforced everywhere; for now most dev backends accept anonymous calls via the `authStub` middleware. When `--token` / `FISHHAWK_TOKEN` is empty, the overview and subcommands fall back to an ordinary credential minted by `fishhawk token login` (keyed by `--backend-url`); an explicit flag/env token always wins over the stored one.
 
 Device login accepts `--adr-ratify` (off by default), `--provider` (`github` by default, or `gitlab`) and `--client-id` / `FISHHAWK_OAUTH_CLIENT_ID`. The client ID defaults to the deployment's advertised device client. A token issued to another client fails with `401 token_verification_failed` (#4627). Browser login with `--oauth` refuses all three explicit device flags and reads `--oauth-client-id` instead (default `fishhawk-cli`, registered with `fishhawkd oauth client register`).
 
@@ -777,7 +848,7 @@ The four **Reference** pages of the documentation site — the workflow spec, th
 plan schema, the CLI, and the REST API — are generated from the canonical
 sources rather than hand-written, so they cannot drift from what they document:
 
-- `internal/cmdinfo` is the importable inventory of the CLI surface: every leaf
+- `internal/cmdinfo` is the importable inventory of the CLI surface: the root overview and every leaf
   command, its synopsis, argument summary, and the exact set of flag names it
   registers. Both `cmd/fishhawk`'s `printUsage` and the docs generator render
   from it. It is hand-maintained but bound to the binary — the package-main test

@@ -26,11 +26,13 @@ type inboxForm struct {
 	text, block, reference string
 }
 
+func displayControl(r rune) bool { return unicode.IsControl(r) }
+
 // readInboxForm checks complete delimiter lines only. The writer can mention
 // either delimiter in its framing, and attribution inside the block is data.
 func readInboxForm(text string) (inboxForm, bool) {
 	for _, r := range text {
-		if r != '\n' && unicode.IsControl(r) {
+		if r != '\n' && displayControl(r) {
 			return inboxForm{}, false
 		}
 	}

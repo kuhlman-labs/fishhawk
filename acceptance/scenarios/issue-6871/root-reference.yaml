@@ -1,0 +1,13 @@
+id: scenario:issue-6871/root-reference
+statement: The CLI reference checker exits 0. Root help, the README and the generated CLI reference agree on root options and defaults. Both documents cover migration, timing, split work, watch framing, title handling and root exit codes, with just the run watch distinction.
+verify_hint: Compare help stdout and observed CLI statuses with cli/README.md and the generated root section of site/src/content/docs/reference/cli.md. Check the reference checker's exit code. Look for the warning on the JSON title field, root 0 for complete, 1 for output errors, 2 for usage and 3 for incomplete including a persistently unreported inbox. The only contrast is run watch 3 for amendment_pending and 4 for timeout.
+steps: From the designated read-only candidate root (tested e2ae05aa3) export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run (cd cli && go build -o "$D/fishhawk" ./cmd/fishhawk). Use "$D/fishhawk" as fishhawk with an empty temporary HOME, TZ=America/New_York and idle open stdin. Run fishhawk --help and (cd cli && go run ./cmd/fishhawk-docgen -check). (cd cli && go test -count=1 -v -run '^TestOverviewExitCodeReference$' ./cmd/fishhawk). Compare cli/README.md Overview, generated Overview in site/src/content/docs/reference/cli.md and client configuration in docs/configuration-ownership.md at the candidate head.
+assertions:
+    expected: Checker 0, help and both documents agree on defaults, migration, timing, split work, framing, titles, statuses and configuration ownership.
+    observed_at_record: Checker exit 0 and both exit-code reference tests passed. Help and docs match on options and 10s default. Both describe migration, refresh, split IDs, framing, untrusted titles, root 0/1/2/3 and run watch 3/4. Both ownership entries name cli/cmd/fishhawk/overview.go.
+origin:
+    issue: 6871
+    pr: 6895
+    run_id: f043890a-cdef-48e9-9f1f-fc53ba24ba4a
+    head_sha: e2ae05aa330d61d410c57e6f8db6e54d7ee3b0e9
+    recorded_at: 2027-01-02T15:52:09Z
