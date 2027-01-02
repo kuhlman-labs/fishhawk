@@ -2404,7 +2404,7 @@ _tls_caddyfile()  { print "${TLS_DIR}/Caddyfile" }
 # a client connecting to the IP-literal https://127.0.0.1:<port>, defeating the
 # dual-SAN leaf), but the listener itself is pinned loopback-only with
 # `bind 127.0.0.1 ::1` — a bare :<port> would otherwise bind 0.0.0.0 and publish
-# the loopback-only fishhawkd (bare-bearer MCP surface + the whole OAuth AS) to
+# the loopback-only fishhawkd (its API + the whole OAuth AS) to
 # every host on the network. `auto_https off` stops caddy attempting ACME;
 # `admin off` stops it binding its default admin endpoint on localhost:2019.
 _tls_render_caddyfile() {
@@ -7653,6 +7653,8 @@ _watch_mcp_preflight() {
     2[0-9][0-9]:*) return 0 ;;
     403:mcp_route_loopback_only)
       _watch_refuse "POST /mcp initialize answered 403 mcp_route_loopback_only: fishhawkd serves /mcp only on a loopback listener; set FISHHAWKD_ADDR=127.0.0.1:8080 in .env and restart the stack (scripts/dev reload)" ;;
+    401:authentication_required)
+      _watch_refuse "POST /mcp initialize answered 401 authentication_required: a seat token works on /mcp only on a direct connection to a fishhawkd that listens on a loopback address; use --backend-url http://127.0.0.1:<port>, not a proxy or the TLS front end, with the port of its FISHHAWKD_ADDR, for example 127.0.0.1:8080" ;;
     403:mcp_standard_headers_required)
       _watch_refuse "POST /mcp initialize answered 403 mcp_standard_headers_required: the daemon did not accept MCP protocol ${WATCH_MCP_PROTOCOL_VERSION} with the Mcp-Protocol-Version and Mcp-Method headers; update fishhawkd (and use a Claude Code that speaks ${WATCH_MCP_PROTOCOL_VERSION} with Mcp-Method/Mcp-Name)" ;;
     *)

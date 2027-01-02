@@ -94,7 +94,8 @@ type mcpRouteState struct {
 	// ONLY an audience-validated OAuth identity (Identity.OAuthAudience != "")
 	// — a bare fhk_/fhm_ token is refused, keeping ADR-033's
 	// no-bare-bearer-off-host invariant intact. False in every other posture,
-	// including a normal loopback-served route.
+	// including a normal loopback-served route, where handleMCP applies the
+	// same rule to each request that came through a proxy.
 	authenticatedOnly bool
 
 	// challengeResource is the resource identifier the lift enforces, echoed so
@@ -489,7 +490,7 @@ func newMCPHandler(state mcpRouteState, newServer MCPServerFactory, logger *slog
 // can never reach the tool surface, so exempting the path from the
 // double-submit check cannot open a browser-driven CSRF path onto it.
 //
-// Both fhk_ and fhm_ identities are accepted with no special-casing — an
+// On a direct request to a loopback listener, fhk_ and fhm_ identities are accepted alike — an
 // MCP tool call is exactly as privileged as the equivalent REST call,
 // including its denials, because the tools reach data by dialling
 // fishhawkd's own REST API with the caller's token.
@@ -523,14 +524,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Lifted (off-loopback) authenticated-only mode: accept ONLY an
-	// audience-validated OAuth identity. A bare fhk_/fhm_ token carries a
+	// Lifted (off-loopback) authenticated-only mode, or a request that came
+	// through a proxy (ADR-189 D7): accept ONLY an audience-validated OAuth
+	// identity. A bare fhk_/fhm_ token carries a
 	// TokenID (so it passed the gate above) but no OAuthAudience, and must be
 	// refused off-host with the SAME 401 challenge — giving it a distinct
 	// message would make a VALID bare token distinguishable from an invalid
 	// one, the exact token-validity leak the byte-identical challenge above
 	// prevents.
-	if s.mcpRoute.authenticatedOnly && id.OAuthAudience == "" {
+	if (s.mcpRoute.authenticatedOnly || forwardedRequest(r)) && id.OAuthAudience == "" {
 		s.writeMCPAuthChallenge(w, r)
 		return
 	}
@@ -552,15 +554,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 // writeMCPAuthChallenge emits the /mcp 401 authentication_required envelope with
 // the RFC 6750 §3 / RFC 9728 §5.1 Bearer discovery challenge. It is the ONE
 // builder for all three refusal paths — the no-Authorization-header request, the
-// unknown-bearer request and the off-loopback bare-token request — so all three
+// unknown-bearer request and the off-loopback or proxied bare-token request — so all three
 // produce a BYTE-IDENTICAL status, header and body. The challenge names the
 // derived PRM URL when an AS is enabled and is the realm-only form otherwise
 // (oauthChallengeHeader), and prmURL is empty on a disabled AS.
 func (s *Server) writeMCPAuthChallenge(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("WWW-Authenticate", oauthChallengeHeader(s.oauthAS.prmURL))
 	s.writeError(w, r, http.StatusUnauthorized, "authentication_required",
-		"the MCP route requires a Fishhawk bearer token (Authorization: Bearer fhk_… or fhm_…); "+
-			"a browser cookie session is not accepted", nil)
+		"the MCP route requires a Fishhawk bearer token: an OAuth access token (fho_…), or, only on a direct request "+
+			"to a server that listens on its own machine alone, a static token (fhk_… or fhm_…); a browser cookie session is not accepted", nil)
 }
 
 // ---------------------------------------------------------------------------

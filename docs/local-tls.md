@@ -9,6 +9,9 @@ Keep `FISHHAWK_BACKEND_URL` on `http://localhost:8080` for runners. Without OIDC
 verification `fishhawkd` issues signing keys only to direct local requests, so a
 runner pointed at the TLS address gets `403 signing_key_local_only`.
 
+Through this front end, `/mcp` accepts only OAuth tokens (ADR-189 D7). A client
+with a static `fhk_` token uses `http://127.0.0.1:8080/mcp` directly.
+
 ## Why a front proxy, not in-process TLS
 
 `fishhawkd` stays on `http://127.0.0.1:8080`. Terminating TLS *inside* `fishhawkd`
@@ -27,8 +30,7 @@ where TLS terminates at ingress (see #2301 for the deployed-posture answer).
 
 The proxy binds **loopback only** (`bind 127.0.0.1 ::1` inside the Caddy site
 block). A bare `:8443` site address alone would bind `0.0.0.0` and publish the
-loopback-only `fishhawkd` — the bare-bearer MCP tool surface and the whole
-OAuth AS — to every host on the operator's network, which would be a worse
+loopback-only `fishhawkd` — its API and the whole OAuth AS — to every host on the operator's network, which would be a worse
 security posture than shipping no TLS at all.
 
 ## Enable it
@@ -153,8 +155,8 @@ answer.
 
 **Symptom.** Fishhawk works from one repository. In a second repository on the
 same host, MCP calls fail with `unable to verify the first certificate`, yet
-`fishhawk token login` is done, the token is valid, and no OAuth prompt
-appears. This is **a missing CA, not an auth fault**: re-authenticating does
+the MCP client is already signed in with OAuth, the token is valid, and no
+OAuth prompt appears. This is **a missing CA, not an auth fault**: re-authenticating does
 not fix it.
 
 **Why the token works while TLS fails.** Authentication is per host and trust
@@ -165,6 +167,10 @@ own MCP registration and launch environment. A shell, IDE terminal or launcher
 that exported the CA for the first repository does not carry it to the
 second, so the second session presents a valid token over a TLS connection it
 cannot verify.
+
+`/mcp` through the TLS front end also needs the client's OAuth sign-in. A static
+`fhk_` token, such as the one from `fishhawk token login` without `--oauth`,
+doesn't work there.
 
 **Remedy.** Before launching `claude` in the second repository, export the CA
 from the Fishhawk checkout that runs the TLS front end (not from the second

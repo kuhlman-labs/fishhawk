@@ -536,7 +536,8 @@ This loop is served only when the OAuth AS is ENABLED (`--oauth-issuer` set,
 plus a wired store and CIMD fetcher). A DISABLED or MISCONFIGURED AS answers the
 discovery routes `503 oauth_as_unconfigured`, and the `/mcp` `401` degrades to
 the realm-only challenge — the client then falls back to an operator-issued
-`fhk_` bearer.
+`fhk_` bearer, which `/mcp` accepts only on a direct request from the server's
+own machine.
 
 ### Bind address vs. the loopback lift
 
@@ -551,3 +552,6 @@ audience-validated `fho_` identity and a bare `fhk_`/`fhm_` token is refused
 off-host. Network exposure and auth tightening land together — you do not get one
 without the other. `--oauth-require-loopback` (default off) forces BOTH the AS and
 `/mcp` back to loopback-only even with an issuer configured.
+
+A request that reaches `/mcp` through a proxy needs OAuth too, also when the
+server listens only on a loopback address (ADR-189 D7).

@@ -59,9 +59,11 @@ var browserHeaders = []string{"Origin", "Sec-Fetch-Site"}
 // container that sets a local Host over a connection the container runtime
 // relays from loopback.
 func directLocalRequest(r *http.Request) bool {
+	if forwardedRequest(r) {
+		return false
+	}
 	for name := range r.Header {
-		if strings.HasPrefix(name, "X-Forwarded-") ||
-			slices.Contains(forwardingHeaders, name) || slices.Contains(browserHeaders, name) {
+		if slices.Contains(browserHeaders, name) {
 			return false
 		}
 	}
@@ -75,6 +77,17 @@ func directLocalRequest(r *http.Request) bool {
 	}
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	return strings.EqualFold(host, "localhost") || isLoopbackIP(host)
+}
+
+// forwardedRequest reports whether r carries a header that a reverse proxy
+// adds. False proves nothing: a proxy may add none.
+func forwardedRequest(r *http.Request) bool {
+	for name := range r.Header {
+		if strings.HasPrefix(name, "X-Forwarded-") || slices.Contains(forwardingHeaders, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLoopbackIP(s string) bool {
