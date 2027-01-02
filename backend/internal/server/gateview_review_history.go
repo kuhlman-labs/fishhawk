@@ -123,15 +123,16 @@ func (s *Server) gateReviewHistoryFor(ctx context.Context, runID uuid.UUID, shar
 		h.UnavailableSources = append(h.UnavailableSources, "implement_review_started")
 	}
 
-	verdicts, ok := read("implement_reviewed")
-	if ok {
-		if err := h.joinVerdicts(verdicts); err != nil {
-			warn("implement_reviewed", err)
-		}
-	}
-	if h.UnmatchedVerdicts == nil {
+	markVerdictsUnavailable := func() {
 		h.VerdictsStatus = "unavailable"
 		h.UnavailableSources = append(h.UnavailableSources, "implement_reviewed")
+	}
+	verdicts, verdictsOK := read("implement_reviewed")
+	if !verdictsOK {
+		markVerdictsUnavailable()
+	} else if err := h.joinVerdicts(verdicts); err != nil {
+		warn("implement_reviewed", err)
+		markVerdictsUnavailable()
 	}
 
 	var commits []reviewCommitEvent

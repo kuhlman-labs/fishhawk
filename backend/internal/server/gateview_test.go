@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -6647,7 +6648,7 @@ func TestGateViewReviewHistoryUnavailable(t *testing.T) {
 	for _, src := range sources {
 		cases := map[string]string{
 			"read": "", "syntax": "{", "null": "null", "array": "[]", "scalar": "5",
-			"field": `{"` + src.field + `":17}`, "null_field": `{"` + src.field + `":null}`,
+			"field": `{"` + src.field + `":17}`, "null_field": `{"` + src.field + `":null,"detail":"private-payload"}`,
 		}
 		if src.category == starts {
 			for _, field := range []string{"sha", "tree_sha", "base_sha"} {
@@ -6669,7 +6670,19 @@ func TestGateViewReviewHistoryUnavailable(t *testing.T) {
 				} else {
 					au.seeded = append(au.seeded, &audit.Entry{RunID: &id, StageID: &stage, Sequence: 20, Category: src.category, Payload: json.RawMessage(bad)})
 				}
+				var logs bytes.Buffer
+				s.cfg.Logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 				body, h := readReviewHistory(t, s, id, "")
+				if src.category == starts && name == "read" || src.category == "branch_reset" && name == "null_field" {
+					var warning map[string]any
+					if err := json.Unmarshal(logs.Bytes(), &warning); err != nil {
+						t.Fatalf("want one warning, got %q: %v", logs.String(), err)
+					}
+					if warning["level"] != "WARN" || warning["run_id"] != id.String() || warning["category"] != src.category ||
+						warning["error"] == nil || strings.Contains(logs.String(), "private-payload") {
+						t.Errorf("unexpected source warning: %s", logs.String())
+					}
+				}
 				checkReviewJSON(t, h["unavailable_sources"], `["`+src.category+`"]`)
 				if len(body["open"].([]any)) != 1 || h["children_status"] != "ok" || h["has_children"] != false {
 					t.Fatalf("healthy sections lost: %v", body)
