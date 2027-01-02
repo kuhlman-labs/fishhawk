@@ -17,7 +17,7 @@ UPDATE oauth_authorization_codes
    SET consumed_at = $2
  WHERE id = $1
    AND consumed_at IS NULL
-RETURNING id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at
+RETURNING id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at, grant_id, grant_revision
 `
 
 type ConsumeAuthorizationCodeParams struct {
@@ -55,6 +55,8 @@ func (q *Queries) ConsumeAuthorizationCode(ctx context.Context, arg ConsumeAutho
 		&i.IssuedAt,
 		&i.ExpiresAt,
 		&i.ConsumedAt,
+		&i.GrantID,
+		&i.GrantRevision,
 	)
 	return i, err
 }
@@ -165,10 +167,10 @@ func (q *Queries) CreateAccessToken(ctx context.Context, arg CreateAccessTokenPa
 const createAuthorizationCode = `-- name: CreateAuthorizationCode :one
 INSERT INTO oauth_authorization_codes (
     id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method,
-    scopes, resource, subject, provider, account_id, expires_at
+    scopes, resource, subject, provider, account_id, expires_at, grant_id, grant_revision
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at, grant_id, grant_revision
 `
 
 type CreateAuthorizationCodeParams struct {
@@ -184,6 +186,8 @@ type CreateAuthorizationCodeParams struct {
 	Provider            string             `json:"provider"`
 	AccountID           *uuid.UUID         `json:"account_id"`
 	ExpiresAt           pgtype.Timestamptz `json:"expires_at"`
+	GrantID             *uuid.UUID         `json:"grant_id"`
+	GrantRevision       *int64             `json:"grant_revision"`
 }
 
 // code_hash is the hex sha256 of the plaintext; the plaintext itself is never
@@ -202,6 +206,8 @@ func (q *Queries) CreateAuthorizationCode(ctx context.Context, arg CreateAuthori
 		arg.Provider,
 		arg.AccountID,
 		arg.ExpiresAt,
+		arg.GrantID,
+		arg.GrantRevision,
 	)
 	var i OauthAuthorizationCode
 	err := row.Scan(
@@ -219,6 +225,8 @@ func (q *Queries) CreateAuthorizationCode(ctx context.Context, arg CreateAuthori
 		&i.IssuedAt,
 		&i.ExpiresAt,
 		&i.ConsumedAt,
+		&i.GrantID,
+		&i.GrantRevision,
 	)
 	return i, err
 }
@@ -336,7 +344,7 @@ func (q *Queries) GetAccessTokenByHash(ctx context.Context, tokenHash string) (O
 }
 
 const getAuthorizationCodeByHash = `-- name: GetAuthorizationCodeByHash :one
-SELECT id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at FROM oauth_authorization_codes
+SELECT id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at, grant_id, grant_revision FROM oauth_authorization_codes
  WHERE code_hash = $1
 `
 
@@ -362,36 +370,8 @@ func (q *Queries) GetAuthorizationCodeByHash(ctx context.Context, codeHash strin
 		&i.IssuedAt,
 		&i.ExpiresAt,
 		&i.ConsumedAt,
-	)
-	return i, err
-}
-
-const getAuthorizationCodeForRefreshToken = `-- name: GetAuthorizationCodeForRefreshToken :one
-SELECT c.id, c.code_hash, c.client_id, c.redirect_uri, c.code_challenge, c.code_challenge_method, c.scopes, c.resource, c.subject, c.provider, c.account_id, c.issued_at, c.expires_at, c.consumed_at FROM oauth_authorization_codes c
-  JOIN oauth_refresh_tokens t ON t.authorization_code_id = c.id
- WHERE t.token_hash = $1
-`
-
-// READ-ONLY: the consent a refresh token descends from, whatever the state of
-// either row. The caller decides on the consent, the rotation on the token.
-func (q *Queries) GetAuthorizationCodeForRefreshToken(ctx context.Context, tokenHash string) (OauthAuthorizationCode, error) {
-	row := q.db.QueryRow(ctx, getAuthorizationCodeForRefreshToken, tokenHash)
-	var i OauthAuthorizationCode
-	err := row.Scan(
-		&i.ID,
-		&i.CodeHash,
-		&i.ClientID,
-		&i.RedirectUri,
-		&i.CodeChallenge,
-		&i.CodeChallengeMethod,
-		&i.Scopes,
-		&i.Resource,
-		&i.Subject,
-		&i.Provider,
-		&i.AccountID,
-		&i.IssuedAt,
-		&i.ExpiresAt,
-		&i.ConsumedAt,
+		&i.GrantID,
+		&i.GrantRevision,
 	)
 	return i, err
 }
@@ -503,7 +483,7 @@ func (q *Queries) ListClients(ctx context.Context) ([]OauthClient, error) {
 }
 
 const lockAuthorizationCodeByHash = `-- name: LockAuthorizationCodeByHash :one
-SELECT id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at FROM oauth_authorization_codes
+SELECT id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at, grant_id, grant_revision FROM oauth_authorization_codes
  WHERE code_hash = $1
    FOR UPDATE
 `
@@ -531,12 +511,14 @@ func (q *Queries) LockAuthorizationCodeByHash(ctx context.Context, codeHash stri
 		&i.IssuedAt,
 		&i.ExpiresAt,
 		&i.ConsumedAt,
+		&i.GrantID,
+		&i.GrantRevision,
 	)
 	return i, err
 }
 
-const lockAuthorizationCodeByID = `-- name: LockAuthorizationCodeByID :exec
-SELECT id FROM oauth_authorization_codes
+const lockAuthorizationCodeByID = `-- name: LockAuthorizationCodeByID :one
+SELECT id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scopes, resource, subject, provider, account_id, issued_at, expires_at, consumed_at, grant_id, grant_revision FROM oauth_authorization_codes
  WHERE id = $1
    FOR UPDATE
 `
@@ -556,12 +538,31 @@ SELECT id FROM oauth_authorization_codes
 // sweep's later snapshot includes its successor, or the sweep commits first and
 // the rotation's post-lock re-read observes revoked_at set and mints nothing.
 //
-// Selecting only `id` keeps this a pure lock acquisition. A missing row locks
-// nothing and is NOT an error (RevokeGrantsForCode on an unknown code id must
-// still revoke zero rows rather than fail), which is why this is :exec.
-func (q *Queries) LockAuthorizationCodeByID(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, lockAuthorizationCodeByID, id)
-	return err
+// The row also carries the consent that the rotation's verify callback checks.
+// A missing row locks nothing; RevokeGrantsForCode on an unknown code id must
+// still revoke zero rows rather than fail, so it ignores that case.
+func (q *Queries) LockAuthorizationCodeByID(ctx context.Context, id uuid.UUID) (OauthAuthorizationCode, error) {
+	row := q.db.QueryRow(ctx, lockAuthorizationCodeByID, id)
+	var i OauthAuthorizationCode
+	err := row.Scan(
+		&i.ID,
+		&i.CodeHash,
+		&i.ClientID,
+		&i.RedirectUri,
+		&i.CodeChallenge,
+		&i.CodeChallengeMethod,
+		&i.Scopes,
+		&i.Resource,
+		&i.Subject,
+		&i.Provider,
+		&i.AccountID,
+		&i.IssuedAt,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+		&i.GrantID,
+		&i.GrantRevision,
+	)
+	return i, err
 }
 
 const lockAuthorizationCodesForSubject = `-- name: LockAuthorizationCodesForSubject :many

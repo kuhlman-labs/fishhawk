@@ -9317,6 +9317,60 @@ const (
 	cpBase    = "refs/fishhawk/checkpoints/" + cpRunID + "/" + cpStageID
 )
 
+func TestGetRunStatus_VerifiedPinWithoutResumeCheckpoint(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	runID := uuid.MustParse(cpRunID)
+	category := "C"
+	reason := "commit+push: gitops: commit failed; verified head 0123456789abcdef0123456789abcdef01234567 pinned at " + cpBase + "-verify"
+	fb.mu.Lock()
+	fb.getRunByID[runID] = Run{ID: cpRunID, Repo: "x/y", State: "running", WorkflowID: "feature_change", RunnerKind: "local"}
+	fb.stagesByRun[runID] = []Stage{
+		{ID: uuid.NewString(), RunID: cpRunID, Sequence: 1, Type: "plan", State: "succeeded"},
+		{ID: cpStageID, RunID: cpRunID, Sequence: 2, Type: "implement", State: "failed", FailureCategory: &category, FailureReason: &reason},
+		{ID: uuid.NewString(), RunID: cpRunID, Sequence: 3, Type: "acceptance", State: "pending"},
+		{ID: uuid.NewString(), RunID: cpRunID, Sequence: 4, Type: "review", State: "pending"},
+	}
+	fb.mu.Unlock()
+	_, out, err := newResolver(srv, nil).getRunStatus(context.Background(), nil, GetRunStatusInput{RunID: cpRunID})
+	if err != nil {
+		t.Fatalf("getRunStatus: %v", err)
+	}
+	if out.NextActions == nil {
+		t.Fatal("next_actions absent")
+	}
+	indices := map[string]int{}
+	count := 0
+	for i, a := range out.NextActions.Actions {
+		if a.Action == "fishhawk_retry_stage" || a.Action == "fishhawk_cancel_run" {
+			indices[a.Action] = i
+		}
+		if a.Action != "inspect_checkpoint_ref" {
+			continue
+		}
+		count++
+		indices[a.Action] = i
+		want := map[string]string{"run_id": cpRunID, "stage_id": cpStageID, "ref": cpBase + "-verify"}
+		if !reflect.DeepEqual(a.Params, want) || a.Consumes != consumesNone {
+			t.Errorf("inspection action = %+v, want params %v and consumes none", a, want)
+		}
+		prose := fixupGuidanceFlatten(a.Reason)
+		for _, phrase := range []string{"git show on params.ref before retrying", "pin alone is for inspection", "even after verification", "only if the backend recorded a matching resume checkpoint", "agent and gate again from the branch"} {
+			if !strings.Contains(prose, phrase) {
+				t.Errorf("inspection reason lacks %q: %s", phrase, prose)
+			}
+		}
+		if strings.Contains(prose, "held gate-verified pin is resumed by fishhawk_retry_stage itself") {
+			t.Errorf("inspection reason promises an unconditional resume: %s", prose)
+		}
+	}
+	retry, hasRetry := indices["fishhawk_retry_stage"]
+	cancel, hasCancel := indices["fishhawk_cancel_run"]
+	inspect, hasInspect := indices["inspect_checkpoint_ref"]
+	if count != 1 || !hasRetry || !hasCancel || !hasInspect || retry >= cancel || cancel >= inspect {
+		t.Errorf("actions = %v, want retry then cancel then exactly one inspection", actionNames(out.NextActions))
+	}
+}
+
 // cpTruncate mirrors the runner's upload.TruncateReason output shape: a head, the
 // "\n… [truncated N bytes] …\n" marker, and a tail.
 func cpTruncate(head, tail string, elided int) string {

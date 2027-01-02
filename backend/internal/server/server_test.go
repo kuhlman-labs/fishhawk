@@ -26,6 +26,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/stagecheck"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/webhook"
 )
 
@@ -2491,5 +2492,68 @@ func TestNew_WiresChildPRRecoveryResolver(t *testing.T) {
 	New(Config{Orchestrator: o})
 	if o.ChildPRRecovery == nil || o.ChildPRRecovery(t.Context(), nil) != orchestrator.ChildPRUnknown {
 		t.Fatal("bare orchestrator did not receive the server recovery resolver")
+	}
+}
+
+func TestServer_ShutdownP95Refresh(t *testing.T) {
+	for _, name := range []string{"drain", "bounded"} {
+		t.Run(name, func(t *testing.T) {
+			id := uuid.New()
+			entered := make(chan struct{})
+			cancelled := make(chan error, 1)
+			hold, release := p95Barrier(t)
+			f := &p95Audit{load: func(ctx context.Context, n int) ([]*audit.Entry, error) {
+				if n == 1 {
+					close(entered)
+					select {
+					case <-ctx.Done():
+						cancelled <- context.Cause(ctx)
+					case <-hold:
+					}
+					<-hold
+				}
+				return []*audit.Entry{runtimeObservedImplementEntry(id, 34)}, nil
+			}}
+			s := staleP95Server(f, id)
+			defer func() { release(); s.bgP95.Wait() }()
+			old := cachedP95(s, "wf")
+			s.stageReadP95("wf")
+			waitP95(t, entered)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.Shutdown(ctx) }()
+			select {
+			case cause := <-cancelled:
+				if !errors.Is(cause, context.Canceled) {
+					t.Fatalf("cause=%v, want shutdown cancellation", cause)
+				}
+			case <-time.After(timescale.D(time.Second)):
+				t.Fatal("shutdown left background refresh uncancelled")
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("shutdown returned before worker release: %v", err)
+			case <-time.After(timescale.D(20 * time.Millisecond)):
+			}
+			if name == "bounded" {
+				cancel()
+				waitP95(t, done)
+				release()
+			} else {
+				release()
+				if err := waitP95(t, done); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.bgP95.Wait()
+			if got, ok := s.stageReadP95("stopped"); got != 0 || ok {
+				t.Fatalf("unexpected post-stop result %v,%v", got, ok)
+			}
+			s.bgP95.Wait()
+			if f.calls() != 1 || cachedP95(s, "wf") != old || len(s.p95Refreshes) != 0 {
+				t.Fatalf("shutdown scans=%d cache=%v", f.calls(), s.p95Cache)
+			}
+		})
 	}
 }

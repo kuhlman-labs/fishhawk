@@ -31,6 +31,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/plan/planfixture"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
@@ -4594,6 +4595,210 @@ func TestPlanDefectAuditProjection(t *testing.T) {
 						f.checkChain(t)
 					}
 				})
+			}
+		})
+	}
+}
+
+func p95Spec(workflow string) []byte {
+	return bytes.ReplaceAll(specBudgetDistinctTimeouts, []byte("  w:"), []byte("  "+workflow+":"))
+}
+
+func p95StagePaths(runID, stageID uuid.UUID) [2]string {
+	return [2]string{"/v0/stages/" + stageID.String(), "/v0/runs/" + runID.String() + "/stages"}
+}
+
+func seedP95Stage(rr *planPromptRunRepo, id uuid.UUID, workflow string) [2]string {
+	st := &run.Stage{ID: uuid.New(), RunID: id, Type: run.StageTypeImplement, State: run.StageStateRunning, ExecutorKind: run.ExecutorAgent}
+	rr.seedRun(&run.Run{ID: id, WorkflowID: workflow, WorkflowSpec: p95Spec(workflow)})
+	rr.seedStages(id, st)
+	return p95StagePaths(id, st.ID)
+}
+
+func readStageP95(ctx context.Context, s *Server, path string) <-chan *httptest.ResponseRecorder {
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+		done <- w
+	}()
+	return done
+}
+
+func requireStageP95(t *testing.T, reply <-chan *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	w := waitP95(t, reply)
+	var body struct {
+		stageResponse
+		Items []stageResponse `json:"items"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+		t.Fatalf("GET status=%d body=%s", w.Code, w.Body.String())
+	}
+	got := body.stageResponse
+	for _, st := range body.Items {
+		if st.Type == "implement" {
+			got = st
+		}
+	}
+	if got.Type != "implement" || got.AgentTimeoutSeconds != want {
+		t.Fatalf("implement agent_timeout_seconds=%d want %d (see server/docs/endpoints.md Runtime calibration): %s", got.AgentTimeoutSeconds, want, w.Body.String())
+	}
+}
+
+func TestStageReads_P95Refresh(t *testing.T) {
+	for i, endpoint := range []string{"single", "list"} {
+		for _, state := range []string{"cold", "expired", "behind sync", "failed", "prediction"} {
+			t.Run(endpoint+"/"+state, func(t *testing.T) {
+				rr := newPlanPromptRunRepo()
+				id := uuid.New()
+				paths := seedP95Stage(rr, id, "wf")
+				hold, release := p95Barrier(t)
+				entered := make(chan context.Context, 1)
+				var once sync.Once
+				f := &p95Audit{load: func(ctx context.Context, n int) ([]*audit.Entry, error) {
+					if n == 1 && state == "behind sync" {
+						entered <- ctx
+						select {
+						case <-ctx.Done():
+						case <-hold:
+						}
+						return nil, ctx.Err()
+					}
+					if n == 1 && state == "failed" {
+						return nil, errors.New("unavailable")
+					}
+					once.Do(func() { entered <- ctx })
+					<-hold
+					return []*audit.Entry{runtimeObservedImplementEntry(id, 34)}, nil
+				}}
+				ar := newPlanArtifactRepo()
+				s := New(Config{RunRepo: rr, AuditRepo: f, ArtifactRepo: ar})
+				defer func() { release(); s.bgP95.Wait() }()
+				now := time.Now()
+				s.nowFunc = func() time.Time { return now }
+				want := 2340
+				if state == "cold" || state == "prediction" {
+					want = 1800
+				} else {
+					s.p95Cache["wf"] = p95CacheEntry{value: 26, ok: true, computedAt: now.Add(-2 * time.Minute)}
+				}
+				if state == "prediction" {
+					planID := uuid.New()
+					rr.seedStages(id, &run.Stage{ID: planID, RunID: id, Type: run.StageTypePlan, State: run.StageStateSucceeded})
+					raw, err := json.Marshal(planfixture.Valid(func(m map[string]any) { m["predicted_runtime_minutes"] = 23 }))
+					if err != nil {
+						t.Fatal(err)
+					}
+					v := "standard_v1"
+					ar.seed(planID, &artifact.Artifact{ID: uuid.New(), StageID: planID, Kind: artifact.KindPlan, SchemaVersion: &v, Content: raw})
+					want = 2760
+				}
+				loads := 1
+				if state == "behind sync" {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					owner := callP95(s, ctx, "wf")
+					waitP95(t, entered)
+					var burst []<-chan *httptest.ResponseRecorder
+					for n := range 10 {
+						burst = append(burst, readStageP95(t.Context(), s, paths[n%2]))
+					}
+					for _, ch := range burst {
+						requireStageP95(t, ch, 2340)
+					}
+					s.p95CacheMu.Lock()
+					current := s.p95Refreshes["wf"]
+					s.p95CacheMu.Unlock()
+					if current == nil || current.cancel != nil || f.calls() != 1 {
+						cancel()
+						release()
+						s.bgP95.Wait()
+						waitP95(t, owner)
+						t.Fatalf("GET burst behind synchronous owner started %d scans, want 1", f.calls())
+					}
+					cancel()
+					requireP95(t, owner, 26)
+					loads++
+				}
+				if state == "failed" {
+					old := cachedP95(s, "wf")
+					requireStageP95(t, readStageP95(t.Context(), s, paths[i]), 2340)
+					s.bgP95.Wait()
+					if cachedP95(s, "wf") != old || f.calls() != 1 {
+						t.Fatal("failed background load lost or re-aged snapshot")
+					}
+					loads++
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := time.Now()
+				reply := readStageP95(ctx, s, paths[i])
+				worker := waitP95(t, entered)
+				requireStageP95(t, reply, want)
+				cancel()
+				if deadline, ok := worker.Deadline(); !ok || deadline.Before(start.Add(10*time.Second)) || deadline.After(time.Now().Add(10*time.Second)) || worker.Err() != nil {
+					t.Fatalf("worker deadline %v error %v, want independent 10s", deadline, worker.Err())
+				}
+				var replies []<-chan *httptest.ResponseRecorder
+				for n := range 10 {
+					replies = append(replies, readStageP95(t.Context(), s, paths[n%2]))
+				}
+				for _, ch := range replies {
+					requireStageP95(t, ch, want)
+				}
+				release()
+				s.bgP95.Wait()
+				for _, path := range paths {
+					requireStageP95(t, readStageP95(t.Context(), s, path), 3060)
+				}
+				if f.calls() != loads || worker.Err() == nil {
+					t.Fatalf("scans=%d want %d, worker after drain=%v", f.calls(), loads, worker.Err())
+				}
+			})
+		}
+	}
+}
+
+func TestStageReads_P95RefreshLimit(t *testing.T) {
+	for _, name := range []string{"same server", "second server"} {
+		t.Run(name, func(t *testing.T) {
+			rr := newPlanPromptRunRepo()
+			a, b := uuid.New(), uuid.New()
+			pathsA, pathsB := seedP95Stage(rr, a, "first"), seedP95Stage(rr, b, "second")
+			entered := make(chan struct{})
+			hold, release := p95Barrier(t)
+			f := &p95Audit{load: func(_ context.Context, n int) ([]*audit.Entry, error) {
+				if n == 1 {
+					close(entered)
+				}
+				<-hold
+				return []*audit.Entry{runtimeObservedImplementEntry(a, 26), runtimeObservedImplementEntry(b, 34)}, nil
+			}}
+			cfg := Config{RunRepo: rr, AuditRepo: f}
+			s := New(cfg)
+			second := s
+			if name == "second server" {
+				second = New(cfg)
+			}
+			defer func() { release(); s.bgP95.Wait(); second.bgP95.Wait() }()
+			requireStageP95(t, readStageP95(t.Context(), s, pathsA[0]), 1800)
+			waitP95(t, entered)
+			requireStageP95(t, readStageP95(t.Context(), second, pathsB[1]), 1800)
+			second.p95CacheMu.Lock()
+			extra := second.p95Refreshes["second"] != nil
+			second.p95CacheMu.Unlock()
+			release()
+			s.bgP95.Wait()
+			second.bgP95.Wait()
+			if extra || f.calls() != 1 {
+				t.Fatalf("second workflow admitted while busy: scans=%d, want 1", f.calls())
+			}
+			requireStageP95(t, readStageP95(t.Context(), second, pathsB[1]), 1800)
+			second.bgP95.Wait()
+			requireStageP95(t, readStageP95(t.Context(), second, pathsB[0]), 3060)
+			if f.calls() != 2 {
+				t.Fatalf("scans after retry=%d, want 2", f.calls())
 			}
 		})
 	}

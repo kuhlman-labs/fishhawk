@@ -388,6 +388,10 @@ expires. So only an admin creates one from the browser.
 - **Before upgrading to a version with these rules,** make sure that the
   workspace has an admin. Auto-join gives `member` by default. MCP clients that
   non-admins connected stop at their next refresh.
+- **Before upgrading to schema 0146,** stop every instance of the older
+  version. From 0146 on, a connection records the entry that approved it, and
+  an older version doesn't compare that entry. After the upgrade, everyone
+  connects their browser-connected MCP clients once more.
 - **A new server without an admin.** On the host, follow
   [Bootstrapping without the auto-join profile](#bootstrapping-without-the-auto-join-profile)
   with `--role admin` instead of `--role member`, then sign in. `fishhawkd token issue` works without any entry.

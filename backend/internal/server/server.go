@@ -1599,21 +1599,13 @@ type Server struct {
 	// GET's filing block. Zero value ready.
 	refinementFiling refinementFilingTracker
 
-	// p95Cache memoizes implement-stage calibration p95 results keyed
-	// by workflow_id so resolveImplementTimeout's per-prompt-fetch call
-	// to implementCalibrationP95 doesn't run a full AuditRepo.ListAll
-	// scan (plus the per-entry RunRepo.GetRun N+1) on every implement
-	// prompt fetch. Best-effort: entries expire after
-	// implementP95CacheTTL and a miss simply re-scans the audit log.
-	// Guarded by p95CacheMu.
-	//
-	// p95CacheMu serializes the whole check-compute-store across ALL
-	// workflow_ids, not just concurrent fetches for the same workflow —
-	// a single mutex protects the one shared map. At v0 implement-fetch
-	// volumes this is acceptable: it dedupes the thundering-herd scan
-	// rather than harming throughput.
-	p95CacheMu sync.Mutex
-	p95Cache   map[string]p95CacheEntry
+	// p95CacheMu protects completed snapshots, refresh ownership and
+	// background admission. No storage operations or waits under this lock.
+	p95CacheMu   sync.Mutex
+	p95Cache     map[string]p95CacheEntry
+	p95Refreshes map[string]*p95Refresh
+	p95Stopped   bool
+	bgP95        sync.WaitGroup
 
 	// nowFunc is the clock the p95 cache uses to age out entries against
 	// implementP95CacheTTL. It ALSO drives the spend-alert hour bucketing in
@@ -1802,7 +1794,8 @@ func New(cfg Config) *Server {
 		cfg.ReviewBudget = planreview.DefaultReviewBudget
 	}
 
-	s := &Server{cfg: cfg, p95Cache: map[string]p95CacheEntry{}, transferSem: make(chan struct{}, 1),
+	s := &Server{cfg: cfg, p95Cache: map[string]p95CacheEntry{},
+		p95Refreshes: make(map[string]*p95Refresh), transferSem: make(chan struct{}, 1),
 		mergeQueueBootAt: cfg.MergeQueueBootAt, mergeInFlight: newMergeInFlightRegistry(),
 		mergeQueueGateHolds: newMergeQueueGateHoldRegistry()}
 	s.watchCaptainRead = newWatchCaptainReader(cfg.CaptainStore)
@@ -2048,6 +2041,7 @@ func (s *Server) Start() error {
 // bounded wait after it (reviewerShutdownGrace) lets their group kills land. A
 // stopped reviewer writes no terminal row (ADR-140 (#5047) D8).
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.stopP95Refreshes()
 	shutdownCtx, cancel := context.WithTimeout(ctx, s.cfg.ShutdownTimeout)
 	defer cancel()
 	// http.Server.Shutdown does not cancel request contexts and reviewers run
@@ -2078,6 +2072,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.bgRefinementFiling.Wait()
 		s.bgSplitFiling.Wait()
 		s.bgMergeQueuePump.Wait()
+		s.bgP95.Wait()
 		close(done)
 	}()
 	select {

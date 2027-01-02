@@ -897,6 +897,41 @@ func (q *Queries) LockGrantAccount(ctx context.Context, accountID uuid.UUID) (Lo
 	return i, err
 }
 
+const shareGrantAccount = `-- name: ShareGrantAccount :one
+SELECT id FROM accounts WHERE id = $1 FOR SHARE
+`
+
+func (q *Queries) ShareGrantAccount(ctx context.Context, accountID uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, shareGrantAccount, accountID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const shareGrantRevision = `-- name: ShareGrantRevision :one
+SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin,
+       m.forge_host, m.forge_user_id, m.revoked_at, m.retired_member_ref,
+       m.grant_revision, m.created_at, m.updated_at,
+       a.account_key, a.granularity, a.auto_join_role
+  FROM account_members m JOIN accounts a ON a.id = m.account_id
+ WHERE m.account_id = $1 AND m.id = $2 AND m.grant_revision = $3
+   FOR SHARE OF m
+`
+
+type ShareGrantRevisionParams struct {
+	AccountID     uuid.UUID `json:"account_id"`
+	ID            uuid.UUID `json:"id"`
+	GrantRevision int64     `json:"grant_revision"`
+}
+
+func (q *Queries) ShareGrantRevision(ctx context.Context, arg ShareGrantRevisionParams) (GrantInventoryRow, error) {
+	rows, err := q.db.Query(ctx, shareGrantRevision, arg.AccountID, arg.ID, arg.GrantRevision)
+	if err != nil {
+		return GrantInventoryRow{}, err
+	}
+	return pgx.CollectExactlyOneRow(rows, scanGrantInventory)
+}
+
 const lockMemberGrant = `-- name: LockMemberGrant :one
 SELECT id, account_id, provider, member_ref, role, origin,
        forge_host, forge_user_id, revoked_at, retired_member_ref,
@@ -1083,7 +1118,7 @@ SELECT m.id,
             WHERE prior.account_id = m.account_id AND prior.provider = m.provider
               AND prior.retired_member_ref = m.member_ref AND prior.forge_user_id IS NOT NULL
        ) THEN 'member' ELSE m.role END AS role,
-       m.origin, m.forge_host, m.forge_user_id,
+       m.grant_revision, m.origin, m.forge_host, m.forge_user_id,
        s.forge_subject, s.forge_host AS session_host, s.forge_user_id AS session_forge_user_id,
        a.account_key, a.granularity, a.auto_join_role
   FROM sessions s
@@ -1109,6 +1144,7 @@ type GetSessionGrantRoleParams struct {
 type GetSessionGrantRoleRow struct {
 	ID                 uuid.UUID `json:"id"`
 	Role               *string   `json:"role"`
+	GrantRevision      int64     `json:"grant_revision"`
 	Origin             string    `json:"origin"`
 	ForgeHost          *string   `json:"forge_host"`
 	ForgeUserID        *int64    `json:"forge_user_id"`
@@ -1124,7 +1160,7 @@ func (q *Queries) GetSessionGrantRole(ctx context.Context, arg GetSessionGrantRo
 	row := q.db.QueryRow(ctx, getSessionGrantRole,
 		arg.SessionID, arg.UserID, arg.AccountID, arg.Provider, arg.Subject)
 	var i GetSessionGrantRoleRow
-	err := row.Scan(&i.ID, &i.Role, &i.Origin, &i.ForgeHost, &i.ForgeUserID,
+	err := row.Scan(&i.ID, &i.Role, &i.GrantRevision, &i.Origin, &i.ForgeHost, &i.ForgeUserID,
 		&i.ForgeSubject, &i.SessionHost, &i.SessionForgeUserID, &i.AccountKey, &i.Granularity, &i.AutoJoinRole)
 	return i, err
 }

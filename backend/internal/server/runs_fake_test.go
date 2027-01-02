@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
@@ -52,10 +53,8 @@ type fakeRepo struct {
 	// params the handler built.
 	lastCreateRunParams run.CreateRunParams
 
-	// getRunCalls counts GetRun invocations so the calibration cache
-	// tests can assert a cache hit skips the filterRuntimeObservedSamples
-	// per-entry run-resolve N+1.
-	getRunCalls int
+	getRunCalls     int
+	workflowBatches [][]uuid.UUID
 }
 
 func newFakeRepo() *fakeRepo {
@@ -394,7 +393,14 @@ func (f fakeAccountRoles) LoginMayCreateToken(context.Context, string, identity.
 	return f.role == account.RoleAdmin, f.err
 }
 
-func (f fakeAccountRoles) AdminSince(context.Context, string, string, string, time.Time) (bool, error) {
+func (f fakeAccountRoles) ApproveAsAdmin(_ context.Context, _, _, _ string, fn func(pgx.Tx, account.GrantRevision) error) (bool, error) {
+	if f.err != nil || f.role != account.RoleAdmin {
+		return false, f.err
+	}
+	return true, fn(nil, account.GrantRevision{ID: uuid.New(), Revision: 1})
+}
+
+func (f fakeAccountRoles) StillAdmin(context.Context, pgx.Tx, string, string, string, account.GrantRevision) (bool, error) {
 	return f.role == account.RoleAdmin, f.err
 }
 
@@ -430,4 +436,21 @@ func testOperatorIdentity() Identity {
 // s.Handler(), which would overwrite the identity via bearerAuth).
 func withAuth(req *http.Request) *http.Request {
 	return req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, testOperatorIdentity()))
+}
+
+func workflowIDsIn(runs map[uuid.UUID]*run.Run, ids []uuid.UUID) map[uuid.UUID]string {
+	result := make(map[uuid.UUID]string)
+	for _, id := range ids {
+		if r := runs[id]; r != nil {
+			result[id] = r.WorkflowID
+		}
+	}
+	return result
+}
+
+func (r *fakeRepo) WorkflowIDsForRuns(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.workflowBatches = append(r.workflowBatches, append([]uuid.UUID(nil), ids...))
+	return workflowIDsIn(r.runs, ids), nil
 }
