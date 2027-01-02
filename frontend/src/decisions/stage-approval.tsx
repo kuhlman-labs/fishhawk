@@ -7,11 +7,18 @@ import { Button } from '@/components/ui/button';
 import { Notice } from '@/components/ui/notice';
 import { OutLink, TextLink } from '@/components/ui/text-link';
 import { evidencePath } from '@/work/paths';
+import { ReviewFacts } from '@/work/review-evidence';
+import type { ReviewHistory } from '@/work/review-history';
 import { Answers, CannotAnswer, Fact, FailureNotice, Question, TextArea, WorkLink } from './parts';
 import { useAnswer } from './use-answer';
 
-/** A finished change or a deploy that waits for approval. */
-export function StageApprovalDecision({ item }: { item: AttentionItem }) {
+export function StageApprovalDecision({
+  item,
+  history,
+}: {
+  item: AttentionItem;
+  history?: ReviewHistory;
+}) {
   if (!item.stage_id || !item.run_id) {
     return (
       <CannotAnswer>
@@ -19,75 +26,116 @@ export function StageApprovalDecision({ item }: { item: AttentionItem }) {
       </CannotAnswer>
     );
   }
-  // GitHub holds the approval of a pull request, so there is no answer to record here.
-  const { answered_on: where, stage_kind: step } = item.context;
-  if (item.kind === 'review_gate' && (where ? where === 'github' : step !== 'implement')) {
-    return <OnGithub item={item} runId={item.run_id} />;
-  }
-  return <Loaded item={item} stageId={item.stage_id} runId={item.run_id} />;
-}
+  const local = (
+    <Loaded item={item} stageId={item.stage_id} runId={item.run_id} history={history} />
+  );
+  if (item.kind === 'deploy_approval') return local;
 
-function OnGithub({ item, runId }: { item: AttentionItem; runId: string }) {
-  const url = item.context.pull_request_url;
+  const { answered_on: where, stage_kind: step, pull_request_url: url } = item.context;
+  const github = where ? where === 'github' : step !== 'implement';
+  const concerns = history?.gate?.open.filter((c) => c.stage_kind === 'implement' && c.note.trim());
+  const risk = ['critical', 'high', 'medium', 'low']
+    .map((severity) => concerns?.find((c) => c.severity === severity))
+    .find(Boolean);
   return (
-    <article className="space-y-6">
-      <Question title="Review this change on GitHub" item={item}>
-        <p>
-          &ldquo;{item.title}&rdquo; is finished, and no concern is open. It is approved and merged
-          on GitHub, not here.
-        </p>
+    <>
+      <Question
+        title={github ? 'Review this change on GitHub' : 'Approve this change?'}
+        item={item}
+      >
+        <p>The change is for ‘{item.title}’.</p>
       </Question>
-      {url ? (
+      {!github && url && (
         <p>
-          <OutLink href={url}>Open the pull request</OutLink>
+          <OutLink href={url}>Open it on GitHub</OutLink>
         </p>
-      ) : (
-        <Notice tone="warning">Fishhawk has no pull request on record for this work.</Notice>
       )}
-      <p>
-        <TextLink to={evidencePath(runId)}>See the evidence first</TextLink>
-      </p>
-    </article>
+      {history && (
+        <ReviewFacts history={history}>
+          {risk && <Fact label="Biggest risk">{risk.note}</Fact>}
+        </ReviewFacts>
+      )}
+      {github ? history && <OnGithub url={url} /> : local}
+    </>
   );
 }
 
-function Loaded({ item, stageId, runId }: { item: AttentionItem; stageId: string; runId: string }) {
+function OnGithub({ url }: { url?: string }) {
+  return url ? (
+    <p>
+      <OutLink href={url}>Open the pull request</OutLink>
+    </p>
+  ) : (
+    <Notice tone="warning">Fishhawk has no pull request on record for this work.</Notice>
+  );
+}
+
+function Loaded({
+  item,
+  stageId,
+  runId,
+  history,
+}: {
+  item: AttentionItem;
+  stageId: string;
+  runId: string;
+  history?: ReviewHistory;
+}) {
   const stage = useAsync(() => api.getStage(stageId), [stageId]);
   const deploy = item.kind === 'deploy_approval';
   if (stage.status === 'loading') {
-    return (
+    return deploy || history ? (
       <p role="status" className="text-muted">
         Loading the {deploy ? 'deploy' : 'change'}…
       </p>
-    );
-  }
-  if (stage.status === 'error') {
-    return (
-      <CannotAnswer>
-        This didn&apos;t load, so nothing has been decided here. Reload the page to try again.
-      </CannotAnswer>
-    );
+    ) : null;
   }
   const waiting: StageState = deploy ? 'awaiting_deploy_approval' : 'awaiting_approval';
-  if (stage.data.state !== waiting) {
-    return (
-      <CannotAnswer>
-        This is no longer waiting. Someone may have answered it, or the work may have moved on.
-      </CannotAnswer>
+  const state = stage.status === 'ok' ? stage.data?.state : undefined;
+  if (state !== waiting) {
+    const reason = !state
+      ? "This didn't load, so nothing has been decided here. Reload the page to try again."
+      : 'This is no longer waiting. Someone may have answered it, or the work may have moved on.';
+    return deploy ? (
+      <CannotAnswer>{reason}</CannotAnswer>
+    ) : (
+      <Notice tone="warning">{reason}</Notice>
     );
   }
-  return <Approval item={item} stageId={stageId} runId={runId} waiting={waiting} />;
+  const form = <Approval item={item} stageId={stageId} waiting={waiting} />;
+  if (!deploy) return history ? form : null;
+  return (
+    <article className="space-y-6">
+      <Question title="Approve this deploy?" item={item}>
+        <p>{`The change for "${item.title}" is ready to deploy.`}</p>
+      </Question>
+      <dl>
+        <Fact label="Where it goes">
+          Unknown. Fishhawk doesn&apos;t say here which environment or version this deploys.
+        </Fact>
+        <Fact label="Biggest risk">Unknown. Fishhawk has no risk assessment for this deploy.</Fact>
+        <Fact label="Evidence">
+          <TextLink to={evidencePath(runId)}>Reviews, files and tests</TextLink>
+        </Fact>
+        {item.context.pull_request_url && (
+          <Fact label="Pull request">
+            <OutLink href={item.context.pull_request_url}>Open it on GitHub</OutLink>
+          </Fact>
+        )}
+      </dl>
+      {form}
+      <WorkLink item={item} />
+    </article>
+  );
 }
 
 function Approval({
   item,
   stageId,
-  runId,
   waiting,
 }: {
   item: AttentionItem;
   stageId: string;
-  runId: string;
   waiting: StageState;
 }) {
   const [message, setMessage] = useState('');
@@ -118,31 +166,7 @@ function Approval({
     );
 
   return (
-    <article className="space-y-6">
-      <Question title={deploy ? 'Approve this deploy?' : 'Approve this change?'} item={item}>
-        <p>
-          {deploy
-            ? `The change for "${item.title}" is ready to deploy.`
-            : `The change for "${item.title}" is finished, and no concern is open.`}
-        </p>
-      </Question>
-      <dl>
-        {deploy && (
-          <Fact label="Where it goes">
-            Unknown. Fishhawk doesn&apos;t say here which environment or version this deploys.
-          </Fact>
-        )}
-        <Fact label="Biggest risk">Unknown. Fishhawk has no risk assessment for this {what}.</Fact>
-        <Fact label="Evidence">
-          <TextLink to={evidencePath(runId)}>Reviews, files and tests</TextLink>
-        </Fact>
-        {item.context.pull_request_url && (
-          <Fact label="Pull request">
-            <OutLink href={item.context.pull_request_url}>Open it on GitHub</OutLink>
-          </Fact>
-        )}
-      </dl>
-
+    <>
       {earlier && (
         <Notice>
           You already {earlier} this {what}. That answer stands, and this one was not recorded.
@@ -188,7 +212,6 @@ function Approval({
           </Answers>
         </div>
       )}
-      <WorkLink item={item} />
-    </article>
+    </>
   );
 }

@@ -1,10 +1,13 @@
 import type { ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { api } from '@/api/client';
+import type { AttentionItem } from '@/api/types';
 import { useAsync } from '@/api/use-async';
 import { Notice } from '@/components/ui/notice';
 import { PageTitle } from '@/components/ui/page-title';
-import type { AttentionItem } from '@/api/types';
+import { TextLink } from '@/components/ui/text-link';
+import { evidencePath } from '@/work/paths';
+import { readReviewHistory, unavailableReview } from '@/work/review-history';
 import { AcceptanceDecision } from './acceptance';
 import { ClarificationDecision } from './clarification';
 import { ConcernDecision } from './concern';
@@ -43,9 +46,10 @@ function DecisionScreen({ item, incomplete }: { item: AttentionItem; incomplete:
   switch (item.kind) {
     case 'scope_amendment':
       return <FileRequestDecision item={item} />;
+    case 'review_gate':
     case 'paged_concern':
     case 'split_verdict':
-      return <ConcernDecision item={item} />;
+      return <ReviewDecision item={item} />;
     case 'acceptance_disposition':
       return <AcceptanceDecision item={item} />;
     case 'clarification':
@@ -53,7 +57,6 @@ function DecisionScreen({ item, incomplete }: { item: AttentionItem; incomplete:
     case 'scope_completeness':
       return <IncompleteChangeDecision item={item} />;
     case 'deploy_approval':
-    case 'review_gate':
       return <StageApprovalDecision item={item} />;
     case 'plan_gate':
       return <PlanDecision item={item} incomplete={incomplete} />;
@@ -66,6 +69,41 @@ function DecisionScreen({ item, incomplete }: { item: AttentionItem; incomplete:
   }
 }
 
+// DecisionScreen is keyed by item. Keep the question mounted while the
+// independent stage and review reads settle so focus stays with the reader.
+function ReviewDecision({ item }: { item: AttentionItem }) {
+  const runId = item.run_id;
+  const state = useAsync(() => readReviewHistory(runId ?? ''), [runId]);
+  const history =
+    state.status === 'loading'
+      ? undefined
+      : state.status === 'ok'
+        ? state.data
+        : unavailableReview();
+  const change = item.kind === 'review_gate';
+  const identified = change ? item.stage_id && runId : item.concern_id;
+  return (
+    <article className="space-y-6 [overflow-wrap:anywhere]">
+      {change ? (
+        <StageApprovalDecision item={item} history={history} />
+      ) : (
+        <ConcernDecision item={item} history={history} />
+      )}
+      {identified && !history && (
+        <p role="status" className="text-muted">
+          Loading what reviewers read. The answers appear after that, or after 20 seconds at the
+          latest.
+        </p>
+      )}
+      {identified && runId && (
+        <p>
+          <TextLink to={evidencePath(runId)}>See all the evidence</TextLink>
+        </p>
+      )}
+    </article>
+  );
+}
+
 /*
  * One decision, found by its attention item id. There is no single-item
  * endpoint, so this reads the queue. An id missing from an incomplete queue is
@@ -73,6 +111,11 @@ function DecisionScreen({ item, incomplete }: { item: AttentionItem; incomplete:
  */
 export function DecisionRoute() {
   const { itemId } = useParams<{ itemId: string }>();
+  // Don't mount a new decision against the previous route's attention list.
+  return <ListedDecision key={itemId} itemId={itemId} />;
+}
+
+function ListedDecision({ itemId }: { itemId?: string }) {
   const state = useAsync(() => api.listAttention({ limit: LIST_LIMIT }), [itemId]);
 
   if (state.status === 'loading') {
