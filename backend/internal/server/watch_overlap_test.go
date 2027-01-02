@@ -350,6 +350,7 @@ func TestWatchClearanceVocabulary_Closed(t *testing.T) {
 			watchClearanceEvidencePeerHoldUnreadable: "peer_hold_unreadable", watchClearanceEvidenceClearanceCapacity: "clearance_capacity",
 			watchClearanceEvidenceLockUnavailable: "clearance_lock_unavailable", watchClearanceEvidenceLockLapsed: "clearance_lock_lapsed",
 			watchClearanceEvidenceCommitFailed: "commit_failed",
+			watchClearanceEvidenceCheckTimeout: "check_timeout", watchClearanceEvidenceHoldStateUnknown: "hold_state_unknown",
 		},
 		"outcome": {
 			watchClearanceOutcomeClearance: "clearance", watchClearanceOutcomeUnknown: "unknown",
@@ -363,6 +364,9 @@ func TestWatchClearanceVocabulary_Closed(t *testing.T) {
 			watchClearanceReasonUntenantedPeerOnly: "untenanted_peer_only", watchClearanceReasonSeatRetired: "seat_retired",
 			watchClearanceReasonHotfixLineage: "hotfix_lineage", watchClearanceReasonSeatUnverifiable: "seat_unverifiable",
 			watchClearanceReasonAlreadyHeld: "already_held", watchClearanceReasonCommitRefused: "commit_refused",
+			watchClearanceReasonNoCodeOverlap: "no_code_overlap", watchClearanceReasonTargetsStale: "targets_stale",
+			watchClearanceReasonAutomaticHoldsUnavailable: "automatic_holds_unavailable",
+			watchClearanceReasonSatisfiedHoldNewOverlap:   "satisfied_hold_new_overlap",
 		},
 		"trigger": {
 			watchClearanceTriggerPlanSubmitted: "plan_submitted", watchClearanceTriggerAmendmentPending: "scope_amendment_pending",
@@ -371,7 +375,15 @@ func TestWatchClearanceVocabulary_Closed(t *testing.T) {
 			watchClearanceActionHold: "hold", watchClearanceActionRelease: "release", watchClearanceActionNone: "none",
 		},
 	}
-	wantSizes := map[string]int{"class": 3, "evidence": 15, "outcome": 7, "reason": 10, "trigger": 2, "action": 3}
+	wantSizes := map[string]int{"class": 3, "evidence": 17, "outcome": 7, "reason": 14, "trigger": 2, "action": 3}
+	if len(watchClearanceEvidenceVocabulary) != len(sets["evidence"]) {
+		t.Fatalf("answer evidence vocabulary has %d entries", len(watchClearanceEvidenceVocabulary))
+	}
+	for ev := range sets["evidence"] {
+		if _, ok := watchClearanceEvidenceVocabulary[ev]; !ok {
+			t.Errorf("answer drops closed token %q", ev)
+		}
+	}
 	for name, set := range sets {
 		if len(set) != wantSizes[name] {
 			t.Errorf("%s: %d distinct values, want %d (a duplicate constant collapses the map)", name, len(set), wantSizes[name])
@@ -410,5 +422,96 @@ func TestWatchClearancePairs_SupersetOnlyPathPairs(t *testing.T) {
 	got := f.pairs(t, subject)
 	if p := pairFor(got, peer.ID); p == nil || p.Class != watchClearancePairCode || strings.Join(p.Paths, ",") != "pkg/s/shared.yaml" {
 		t.Fatalf("pair = %+v, want code [pkg/s/shared.yaml] from the peer's other-stage amendment; pairs %+v", p, got)
+	}
+}
+
+// Only the list moves between states. Both rows point to the same stored run.
+type watchClearancePeerPages struct {
+	*overlapRunRepo
+	peer *run.Run
+}
+
+func (r watchClearancePeerPages) ListRuns(ctx context.Context, filter run.ListRunsFilter) ([]*run.Run, error) {
+	if filter.State == string(run.StatePending) || filter.State == string(run.StateRunning) {
+		row := *r.peer
+		row.State = run.State(filter.State)
+		return []*run.Run{&row}, nil
+	}
+	return r.overlapRunRepo.ListRuns(ctx, filter)
+}
+
+func TestWatchClearanceDistinctPeers(t *testing.T) {
+	for _, tc := range []struct {
+		name, subjectAccount, peerAccount string
+		unreadable                        bool
+		wantOutcome, wantReason           string
+		wantCount                         int
+	}{
+		{"named once", "a", "a", false, "hold_recommended", "no_grant", 0},
+		{"anonymous once", "a", "", false, "hold_withheld", "untenanted_peer_only", 1},
+		{"shared null partition", "", "", false, "hold_recommended", "no_grant", 0},
+		{"anonymous unreadable", "a", "", true, "unknown", "scope_read_failed", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchClearanceFixture(t)
+			subject := f.seedPlannedRun(t, run.StateRunning, overlapPlan("private/shared.go"))
+			peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("private/shared.go"))
+			subject.AccountID, peer.AccountID = tc.subjectAccount, tc.peerAccount
+			f.s.cfg.RunRepo = watchClearancePeerPages{f.rr, peer}
+			if tc.unreadable {
+				f.sa.failRun = peer.ID
+			}
+			pairs := f.pairs(t, subject)
+			d := watchClearanceAdvisory(f.decide(decideSeat(t, watchseat.GrantAllStop), subject, pairs))
+			row := watchClearanceAnsweredFrom(subject.ID, "plan_submitted", "", 1, pairs, d, watchClearanceCommitResult{})
+			raw, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.Outcome != tc.wantOutcome || row.Reason != tc.wantReason || row.UntenantedPeers != tc.wantCount || strings.Contains(string(raw), "private/") {
+				t.Fatalf("verdict %s/%s, count %d, want %s/%s count %d, row %s", row.Outcome, row.Reason, row.UntenantedPeers, tc.wantOutcome, tc.wantReason, tc.wantCount, raw)
+			}
+			if tc.subjectAccount == tc.peerAccount {
+				if len(row.CodeOverlaps) != 1 || row.CodeOverlaps[0] != (watchClearanceOverlapCount{peer.ID, 2}) || !watchClearanceSameIDs(row.LiveTargets, peer.ID) {
+					t.Fatalf("want one named peer and target, got %s", raw)
+				}
+				return
+			}
+			if strings.Contains(string(raw), peer.ID.String()) || len(row.LiveTargets)+len(row.CodeOverlaps) != 0 {
+				t.Fatalf("anonymous peer was named: %s", raw)
+			}
+			if tc.unreadable && (len(pairs.Pairs) != 1 || pairs.Pairs[0].RunID != uuid.Nil) {
+				t.Fatalf("want one anonymous unknown, got %+v", pairs)
+			}
+		})
+	}
+}
+
+func TestWatchClearanceDistinctPeers_BadListing(t *testing.T) {
+	for _, name := range []string{"repository", "changed account", "changed UUID", "read failure"} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchClearanceFixture(t)
+			subject := f.seedPlannedRun(t, run.StateRunning, overlapPlan("docs/shared.md"))
+			peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("docs/shared.md"))
+			switch name {
+			case "repository":
+				peer.Repo = "other/repo"
+				f.s.cfg.RunRepo = watchClearancePeerPages{f.rr, peer}
+			case "changed account", "changed UUID":
+				changed := *peer
+				if name == "changed account" {
+					changed.AccountID = "other"
+				} else {
+					changed.ID = uuid.New()
+				}
+				f.s.cfg.RunRepo = &watchClearanceMappingRepo{overlapRunRepo: f.rr, id: peer.ID, on: 1, replacement: &changed}
+			case "read failure":
+				f.rr.failGetRun = peer.ID
+			}
+			pairs := f.pairs(t, subject)
+			if len(pairs.Pairs) != 1 || !pairs.Unknown() || pairs.Pairs[0].RunID != uuid.Nil || !hasEvidence(pairs.Evidence, "target_state_unknown") {
+				t.Fatalf("want one anonymous unknown before classifying docs, got %+v", pairs)
+			}
+		})
 	}
 }

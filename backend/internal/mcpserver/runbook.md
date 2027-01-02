@@ -17,7 +17,7 @@ committed code at the PR head — not the agent's prose — before you approve o
 merge. The agent must not file follow-up issues, take git actions, or merge;
 those are yours. When a run-status response carries a delegation block marking
 an action `delegated:true`, you may take it under the operator-agent token;
-otherwise loop a human.
+otherwise, or if the server names a `page_event` in its refusal, loop a human.
 
 Prefer the server's `next_actions` block (on `fishhawk_get_run_status`) over
 procedure recall: it is the authoritative, run-state-aware "what to do next"

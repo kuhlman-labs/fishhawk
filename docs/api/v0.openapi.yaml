@@ -2327,7 +2327,8 @@ components:
           type: integer
           description: |
             The executing implement stage's remaining agent wall clock
-            (seconds) at request time (#2540): the spec-resolved
+            (seconds) at filing, recomputed for the response only if watch
+            clearance ran (#2540, #6188). This is the spec-resolved
             `agent_timeout_seconds` budget minus the current attempt's
             elapsed time (from its dispatch, so a re-dispatched fix-up
             pass or retry reports its own per-attempt remainder; #5226). A legacy row
@@ -7664,7 +7665,8 @@ components:
           description: |
             Whether current run state satisfies the condition. `met:
             true` here is advisory — the delegated action endpoints
-            re-evaluate server-side at action time.
+            re-evaluate server-side at action time, and refuse while a
+            page event is active even when this is true.
         unmet_reason:
           type: string
           description: |
@@ -35206,6 +35208,8 @@ paths:
                     (fail-closed — including legacy runs with no cached
                     spec), `delegation_condition_unmet` with the named
                     failed predicate in `details.unmet_reason` otherwise.
+                    An active page event refuses a met condition with the
+                    same code; `details.page_event` names it.
                     A refusal inserts no approval row, so a later retry
                     flows normally. When met, the approval proceeds and
                     its `approval_submitted` audit payload records
@@ -35392,7 +35396,7 @@ paths:
               whether or not `not` names `agent`) and the distinct-human
               quorum count. Author separation-of-duties is enforced
               PRE-Submit, so no approval row is recorded and the quorum
-              count is not incremented. Runs with no resolved author skip
+              count is not incremented. Runs with no author on record skip
               this check while the agent floor and distinct-count quorum
               still apply.
             - `insufficient_scope` — a **deploy-stage** `approve` from an
@@ -35410,14 +35414,20 @@ paths:
               satisfied by current run state. `details` carries
               `action`, `condition`, and `unmet_reason` naming the exact
               failed predicate (e.g. `clean_dual_approval: 1 of 2
-              reviewer verdicts received`).
+              reviewer verdicts received`). The same code refuses a met
+              condition while a page event is active or could not be
+              ruled out, on this and the
+              other delegated actions: `details.page_event` names the
+              event, `next_actions` says to ask a person, and repeating
+              the delegated request does not help.
 
               Both delegation codes (#5227) additionally carry
               `details.delegated_identity` (`operator-agent/operator-role-v0`,
               the operator-agent token subject), `details.next_actions`
               and, on this approve path, `details.recorded_as`
               (`operator-agent/delegated`, the identity a delegated
-              approval is recorded under). `next_actions` says that
+              approval is recorded under). Except for the page event
+              above, `next_actions` says that
               delegation is granted by the workflow spec (the workflow-v2
               `autonomy` tier or `actions.<class>.mode`; `operator_agent.may_*`
               on v0/v1), not by a token; that a human operator issues the
@@ -35971,6 +35981,14 @@ paths:
               **Clients MUST key retry on `details.retryable`, not on the
               code alone**: a retry cannot clear the unconfigured shape
               without operator configuration.
+            - `change_author_unreadable` — an `approve` on a gate whose
+              `approvals.not` includes `author` could not read the run's
+              audit log. Only a read error triggers this refusal. No
+              author on record still skips the author check. No vote is
+              recorded and the stage does not transition.
+              `details` carries `retryable: true`, `stage_id` and
+              `next_actions`. The same reviewer can retry once the log
+              is readable. Other gates and rejects are unaffected.
             - `escalation_unevaluable` — E53.4 / #2227, extended by
               E53.14 / #2374: the workflow declares `escalations` whose
               effect on this gate could not be evaluated, so the gate
@@ -36359,10 +36377,12 @@ paths:
                     `operator_agent.may_retry` condition (`infra_flake`)
                     against current run state at action time: 403
                     `delegation_not_configured` when no effective block
-                    delegates the retry action (fail-closed), 403
+                    delegates the retry action (fail-closed) or the request
+                    would re-open a succeeded acceptance stage, 403
                     `delegation_condition_unmet` with the named failed
                     predicate when the latest failure is not a
-                    category-A infra flake. When met, the retry proceeds
+                    category-A infra flake, or while a page event is active
+                    (`details.page_event`). Otherwise the retry proceeds
                     and the `stage_retried` payload records
                     `delegated: "infra_flake"`. Omitted → behavior
                     byte-identical to today.
@@ -36390,12 +36410,14 @@ paths:
             within their own run. (3) `delegated: true` refusals
             (ADR-040 / #1026): `delegation_not_configured` when no
             effective `operator_agent` block delegates the retry action
-            (fail-closed), `delegation_condition_unmet` when the
+            (fail-closed) and always on the acceptance-reopen arm, which
+            cannot be delegated, `delegation_condition_unmet` when the
             `infra_flake` condition is not satisfied — `details` names
-            the exact failed predicate in `unmet_reason`. (4) the
+            the exact failed predicate in `unmet_reason` — or while a page
+            event is active, named in `details.page_event`. (4) the
             acceptance-reopen arm (#1567) invoked by an agent
-            (`mcp:run:*`) token — body `error` is `agent_token_forbidden`
-            (operator-only verb).
+            (`mcp:run:*`) token without `delegated: true` — body `error` is
+            `agent_token_forbidden` (operator-only verb).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -36912,7 +36934,8 @@ paths:
                     is approve-class — every open concern is below the
                     effective `route_fixup_min_severity` threshold
                     (default `medium`; a reject verdict bypasses the
-                    threshold), #1964. When met, the fix-up proceeds and
+                    threshold), #1964, or while a page event is active
+                    (`details.page_event`). Otherwise the fix-up proceeds and
                     the `stage_fixup_triggered` payload records
                     `delegated: "convergent_concerns"`. Omitted →
                     behavior byte-identical to today.
@@ -37070,7 +37093,8 @@ paths:
             an all-approve round whose open concerns are all below the
             effective `route_fixup_min_severity` threshold (default
             `medium`, #1964) — `details` names the exact failed predicate
-            in `unmet_reason`.
+            in `unmet_reason` — or while a page event is active, named in
+            `details.page_event`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -38283,7 +38307,8 @@ paths:
                     delegates the waive action (fail-closed), 403
                     `delegation_condition_unmet` with the named failed
                     predicate unless exactly one concern is open and its
-                    severity is low. When met, the waive proceeds and
+                    severity is low, and also while a page event is active
+                    (`details.page_event`). Otherwise the waive proceeds and
                     the `concern_waived` payload records
                     `delegated: "solo_low"`. Omitted → behavior
                     byte-identical to today.
@@ -38324,7 +38349,8 @@ paths:
             `operator_agent` block delegates the waive action
             (fail-closed), `delegation_condition_unmet` when the
             `solo_low` condition is not satisfied — `details` names the
-            exact failed predicate in `unmet_reason`. (4)
+            exact failed predicate in `unmet_reason` — or while a page
+            event is active, named in `details.page_event`. (4)
             `concern_requires_human` (E80.3 / #3760): the concern was
             raised by a server check (`provenance: server_check`, e.g.
             the diff secrets check) and the caller is an agent token
@@ -38900,7 +38926,8 @@ paths:
                     the run BEFORE any intent entry is appended (every batched
                     concern shares the run), with the same 403
                     `delegation_not_configured` / `delegation_condition_unmet`
-                    refusals the single waive uses.
+                    refusals the single waive uses, including the one for an
+                    active page event.
       responses:
         '200':
           description: |
@@ -40257,11 +40284,31 @@ paths:
   /v0/runs/{run_id}/plan:
     post:
       operationId: shipPlan
-      summary: Upload a plan-stage artifact (plan or a discriminated sibling)
+      summary: Upload a plan-stage artifact with advisory watch clearance for new plans
       description: |
         Called by the runner after a successful plan-stage agent
         invocation. Auth is the per-run Ed25519 signature in
         `X-Fishhawk-Signature` (same scheme as `/v0/runs/{run_id}/trace`).
+
+        **Advisory watch clearance (#6188).** For a new plan on a plan stage,
+        a current watch seat enables a synchronous `plan_submitted` check
+        against other campaigns' live work. It uses the stored submission,
+        including sub-plans. Replays, sibling artifacts and refusals before
+        storage skip the check. Reviews, stage advancement and plan-ready
+        notification go first where applicable. A stored but unaccepted plan
+        qualifies only on server-side gating rejection, automatic retry or
+        interrupted review (409/503). An overtaken upload, a 409 `stage_terminal`
+        or a 500 after storage skips the check. A missing answer means
+        not checked, never clear.
+        A recommendation can arrive after the next stage starts. A manual
+        hold then stops only later stages. ADR-151 D4’s automatic `until_merged`
+        hold for confirmed overlap with the `hold_dispatch` grant follows in #6632.
+
+        The server attempts a path-free `watch_clearance_answered` run audit
+        entry and a captain notice, both hidden from run-bound readers.
+        Neither changes approval, dispatch or the upload response. With a live
+        seat the earlier test sweep may record `incomplete: true` on timeout.
+        Reviewers receive any findings, never a clean result from that timeout.
 
         The endpoint DISCRIMINATES on the body's top-level `kind` field
         BEFORE validation, so each artifact is checked against its own
@@ -41786,7 +41833,7 @@ paths:
   /v0/runs/{run_id}/scope-amendments:
     post:
       operationId: requestScopeAmendment
-      summary: Request a mid-stage scope amendment (implement agent)
+      summary: Request a mid-stage scope amendment with advisory watch clearance
       description: |
         Files an operator-gated request to fold specific file paths
         into the executing implement stage's effective `scope.files`
@@ -41817,7 +41864,25 @@ paths:
         entry on the stage (`{amendment_id, paths, reason,
         remaining_budget}`) — the operator's `fishhawk_await_audit`
         anchor. Delivery is poll-based: the agent polls the GET
-        until the status leaves `pending` (bounded ~5 minutes).
+        until the status leaves `pending` (bounded at 15 minutes).
+
+        **Advisory watch clearance (#6188).** After the filing audit and
+        operator page, a current watch seat enables a synchronous
+        `scope_amendment_pending` check. The subject includes pending and
+        approved amendments from one snapshot. If the triggering request has
+        been denied or has lapsed, the server skips the answer and notice.
+        Peers include only approved amendments. The server attempts a path-free `watch_clearance_answered`
+        run audit entry and a captain notice. Both are hidden from run-bound
+        readers. The filing response stays 201. A missing answer means
+        not checked, never clear. Dispatch is unchanged.
+        Holds are manual. ADR-151 D4’s automatic `until_merged` hold for
+        confirmed overlap with the `hold_dispatch` grant follows in #6632.
+
+        Only when the check runs, the response recomputes
+        `stage_deadline_seconds_remaining` against the same attempt. The audit
+        retains the filing value. The poll window stays at 900 seconds.
+        Each snapshot omits both numbers if the remainder is uncertain or
+        non-positive. Neither number can cause a refusal.
 
         **Slice-ownership guard (#4679).** On a decomposition child,
         a requested path that overlaps (identical, or directory

@@ -1,12 +1,8 @@
 package server
 
-// watch_clearance_targets.go is the watch clearance's PRE-LOCK decision
-// (E5717.1 / #6036, phase 1 of the #5717 split, slice 3). It lands DARK:
-// nothing in phase 1 calls it on an event. watchClearanceDecide turns the
-// subject's classified pairs (watch_overlap.go) into a watchClearanceDecision
-// the locked commit (watch_clearance_commit.go) acts on. Every read here is a
-// POOL read; the locked commit re-checks reciprocity on its own transaction
-// through watchClearanceReciprocal.
+// watchClearanceDecide reads through the pool. Advisory events project this
+// decision without executing it. The dormant locked commit rechecks
+// reciprocity on its own transaction through watchClearanceReciprocal.
 
 import (
 	"context"
@@ -23,10 +19,8 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
-// errWatchClearanceReadUnavailable: the server has no repository to read a
-// hold chain or a lineage link through. The decision treats it as an
-// unreadable read, never as an empty one.
-var errWatchClearanceReadUnavailable = errors.New("watch clearance: repository is not configured")
+// Missing stores and unverified links are unreadable, never empty chains.
+var errWatchClearanceReadUnavailable = errors.New("watch clearance: run or chain unavailable")
 
 // watchClearancePRState is a target's PR state as overlapPREvidence reads it.
 // It is a variable only so a test can stub the PR evidence apart from the
@@ -82,7 +76,7 @@ func (s *Server) watchClearanceDecide(ctx context.Context, seat watchseat.Seat, 
 	peerTarget := map[uuid.UUID]uuid.UUID{}
 	targetRows := map[uuid.UUID]*run.Run{}
 	for _, pair := range pairs.OfClass(watchClearancePairCode) {
-		target, err := s.watchClearanceTopParent(ctx, pair.RunID)
+		target, err := s.watchClearanceTopParent(ctx, subject, pair.RunID)
 		if err != nil {
 			return answer(watchClearanceOutcomeUnknown, "", watchClearanceEvidenceTargetStateUnknown)
 		}
@@ -107,7 +101,12 @@ func (s *Server) watchClearanceDecide(ctx context.Context, seat watchseat.Seat, 
 		if s.cfg.RunRepo == nil || s.cfg.AuditRepo == nil {
 			return answer(watchClearanceOutcomeUnknown, "", watchClearanceEvidenceTargetStateUnknown)
 		}
-		targets, refusals, err := s.resolveUntilMergedTargets(ctx, subject, refs)
+		// Resolve the exact rows whose PR state we checked. Confine the
+		// resolver's additional lineage reads to the same partition too.
+		cfg := s.cfg
+		cfg.RunRepo = watchClearanceRunReads{Repository: cfg.RunRepo, subject: subject, targets: targetRows}
+		resolver := &Server{cfg: cfg}
+		targets, refusals, err := resolver.resolveUntilMergedTargets(ctx, subject, refs)
 		if err != nil {
 			return answer(watchClearanceOutcomeUnknown, "", watchClearanceEvidenceTargetStateUnknown)
 		}
@@ -207,7 +206,7 @@ func (s *Server) watchClearanceDecide(ctx context.Context, seat watchseat.Seat, 
 			livePeers[peer] = true
 		}
 	}
-	set, err := s.watchClearanceReciprocitySet(ctx, watchClearanceSortedSet(livePeers), d.Targets)
+	set, err := s.watchClearanceReciprocitySet(ctx, subject, watchClearanceSortedSet(livePeers), d.Targets)
 	if err != nil {
 		return answer(watchClearanceOutcomeUnknown, "", watchClearanceEvidencePeerHoldUnreadable)
 	}
@@ -276,12 +275,39 @@ func watchClearanceReciprocal(chain runDispatchChain, self map[uuid.UUID]struct{
 	return false
 }
 
+// watchClearanceRunReads checks every requested id against its origin before
+// a PR, hold or next link can be read. Only the merge resolver gets a map of
+// already admitted target rows, keyed by the exact ids used for its refs.
+type watchClearanceRunReads struct {
+	run.Repository
+	subject *run.Run
+	targets map[uuid.UUID]*run.Run
+}
+
+func (r watchClearanceRunReads) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if target := r.targets[id]; target != nil {
+		return target, nil
+	}
+	if r.Repository == nil || id == uuid.Nil {
+		return nil, errWatchClearanceReadUnavailable
+	}
+	row, err := r.Repository.GetRun(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil || row.ID != id || !untilMergedSameScope(r.subject, row) {
+		return nil, errWatchClearanceReadUnavailable
+	}
+	return row, nil
+}
+
 // watchClearanceSelfIDs is the subject and its ancestors (runParentID links,
 // at most retryPlanChainDepth hops): the ids a reciprocal until_merged names.
-// A missing ancestor ends the walk; any other read error is returned.
+// A missing or out-of-partition link makes reciprocity unknown.
 func (s *Server) watchClearanceSelfIDs(ctx context.Context, subject *run.Run) (map[uuid.UUID]struct{}, error) {
 	out := map[uuid.UUID]struct{}{subject.ID: {}}
-	ancestors, err := s.watchClearanceAncestors(ctx, subject)
+	reads := watchClearanceRunReads{Repository: s.cfg.RunRepo, subject: subject}
+	ancestors, err := reads.watchClearanceAncestors(ctx, subject)
 	if err != nil {
 		return nil, err
 	}
@@ -295,21 +321,19 @@ func (s *Server) watchClearanceSelfIDs(ctx context.Context, subject *run.Run) (m
 // for a reciprocal hold (V5): each live code peer, each peer's ancestors
 // (which include a decomposition child's parents) and each mapped target,
 // sorted and deduplicated.
-func (s *Server) watchClearanceReciprocitySet(ctx context.Context, peers, targets []uuid.UUID) ([]uuid.UUID, error) {
+func (s *Server) watchClearanceReciprocitySet(ctx context.Context, subject *run.Run, peers, targets []uuid.UUID) ([]uuid.UUID, error) {
+	reads := watchClearanceRunReads{Repository: s.cfg.RunRepo, subject: subject}
 	set := map[uuid.UUID]bool{}
 	for _, id := range targets {
 		set[id] = true
 	}
 	for _, id := range peers {
 		set[id] = true
-		if s.cfg.RunRepo == nil {
-			return nil, errWatchClearanceReadUnavailable
-		}
-		peer, err := s.cfg.RunRepo.GetRun(ctx, id)
+		peer, err := reads.GetRun(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		ancestors, err := s.watchClearanceAncestors(ctx, peer)
+		ancestors, err := reads.watchClearanceAncestors(ctx, peer)
 		if err != nil {
 			return nil, err
 		}
@@ -321,9 +345,8 @@ func (s *Server) watchClearanceReciprocitySet(ctx context.Context, peers, target
 }
 
 // watchClearanceAncestors walks r's runParentID links up to
-// retryPlanChainDepth hops. A missing ancestor ends the walk (it holds
-// nothing); any other read error is returned.
-func (s *Server) watchClearanceAncestors(ctx context.Context, r *run.Run) ([]uuid.UUID, error) {
+// retryPlanChainDepth hops. Only admitted ancestors can enter the hold set.
+func (reads watchClearanceRunReads) watchClearanceAncestors(ctx context.Context, r *run.Run) ([]uuid.UUID, error) {
 	var out []uuid.UUID
 	cur := r
 	for hops := 0; hops < retryPlanChainDepth; hops++ {
@@ -331,18 +354,15 @@ func (s *Server) watchClearanceAncestors(ctx context.Context, r *run.Run) ([]uui
 		if parent == nil {
 			return out, nil
 		}
-		out = append(out, *parent)
-		if s.cfg.RunRepo == nil {
-			return nil, errWatchClearanceReadUnavailable
-		}
-		next, err := s.cfg.RunRepo.GetRun(ctx, *parent)
-		if errors.Is(err, run.ErrNotFound) {
-			return out, nil
-		}
+		next, err := reads.GetRun(ctx, *parent)
 		if err != nil {
 			return nil, err
 		}
+		out = append(out, next.ID)
 		cur = next
+	}
+	if runParentID(cur) != nil {
+		return nil, errors.New("watch clearance: reciprocity walk exceeds its bound")
 	}
 	return out, nil
 }
@@ -351,11 +371,9 @@ func (s *Server) watchClearanceAncestors(ctx context.Context, r *run.Run) ([]uui
 // merge: the peer itself, or its topmost DecomposedFrom parent (R4). A walk
 // past retryPlanChainDepth hops, a missing parent or a read error is an
 // error: the target cannot be named.
-func (s *Server) watchClearanceTopParent(ctx context.Context, peerID uuid.UUID) (*run.Run, error) {
-	if s.cfg.RunRepo == nil {
-		return nil, errWatchClearanceReadUnavailable
-	}
-	cur, err := s.cfg.RunRepo.GetRun(ctx, peerID)
+func (s *Server) watchClearanceTopParent(ctx context.Context, subject *run.Run, peerID uuid.UUID) (*run.Run, error) {
+	reads := watchClearanceRunReads{Repository: s.cfg.RunRepo, subject: subject}
+	cur, err := reads.GetRun(ctx, peerID)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +381,7 @@ func (s *Server) watchClearanceTopParent(ctx context.Context, peerID uuid.UUID) 
 		if hops >= retryPlanChainDepth {
 			return nil, errors.New("watch clearance: decomposition walk exceeds its bound")
 		}
-		if cur, err = s.cfg.RunRepo.GetRun(ctx, *cur.DecomposedFrom); err != nil {
+		if cur, err = reads.GetRun(ctx, *cur.DecomposedFrom); err != nil {
 			return nil, err
 		}
 	}

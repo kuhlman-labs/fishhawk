@@ -560,7 +560,8 @@ type Shadow struct {
 	Verdict   ShadowVerdict
 	Met       bool
 	// Reason is the evaluator's unmet reason (verbatim, the same string a
-	// delegated call's delegation_condition_unmet carries), or the
+	// delegated call's delegation_condition_unmet carries while no page
+	// event is active), or the
 	// not_delegable reason. Empty when met.
 	Reason string
 	// Mode and Source are the class's resolved, escalation-CLAMPED mode and

@@ -120,7 +120,7 @@ ADR-081 D2/D3 and rule 7. Files: `state.go` (the pure state machine), `store.go`
 
 | Category | Written by | Payload |
 |---|---|---|
-| `crew_message_sent` | `Send` | `message` (the raw crew-message-v1 document), `thread_root_sequence` (absent on a thread root); the entry's `stage_id` column carries `SendParams.StageID` when set (run anchor only) |
+| `crew_message_sent` | `Send` or `SendGuarded` | `message` (the raw crew-message-v1 document), `thread_root_sequence` (absent on a thread root); the entry's `stage_id` column carries `SendParams.StageID` when set (run anchor only) |
 | `crew_message_disposed` | `Dispose` | `sent_sequence`, `thread_root_sequence`, `disposition`, `round`, `reason` (the prose lives ONLY here; the row's `reason_sequence` points at this entry) |
 | `crew_message_escalated` | `Dispose`, on the refused (bound+1)th rejection | `sent_sequence`, `thread_root_sequence`, `round_bound`, `rejections` — once per thread |
 
@@ -129,6 +129,35 @@ All three are INTERNAL, not `issuecomment` activity categories (`docs/issue-comm
 **State machine.** `open -> accepted | rejected | expired`; `open` is the only non-terminal state and every transition is one-way. An invalid transition is refused, never coerced.
 
 **Send** validates through `Parse` — so invariant #8, the `response_required` rule and the duplicate-member refusal gate every stored message; there is no second, weaker path — and, for a reply, validates thread membership BEFORE appending: the named `ThreadRootSequence` must be a `crew_message_sent` entry (`ErrThreadRootNotFound`), in the reply's account (`ErrThreadCrossAccount`; for a run anchor the account follows from the anchor check, since one run has one account), itself a root (`ErrThreadRootNotRoot` — a reply names its thread's ROOT), on the same anchor (`ErrThreadAnchorMismatch`).
+
+**SendGuarded** shares every send check, append and projection. Its optional
+guard runs after validation on the append transaction, before the chain lock.
+Use only the supplied transaction and context. A negative decision rolls back
+and returns `(nil, nil)`. Failed admission or proof returns `ErrSendGuard`
+before any append attempt. Once an append starts, even an uncertain commit
+must wait for durable evidence before retry. A `ProjectionError` means the
+message committed. See `TestMailbox_ClearanceGuard`.
+
+**Watch clearance (#6188).** For a confirmed live seat, a new plan submission
+or pending scope amendment triggers a check. The watch addresses the captain
+on the repository in the subject's exact account partition, including null.
+The notice cites the run and, when available, the committed answer. Run-bound readers cannot see either the
+run-less notice or the internal answer. The check follows ordinary stage and
+page work. A recommendation may arrive after the next stage starts. Holds
+are manual and then stop only later stages. ADR-151 D4’s automatic until_merged hold
+for confirmed overlap with the hold_dispatch grant follows in #6632.
+
+The server takes a two-integer transaction lock per run and trigger and checks
+the chains in a fresh READ COMMITTED statement. Suppression requires a matching
+ordinary or marked root notice referencing an answer in the same uninterrupted
+sequence of equal results. Changed answers and run-only notices break that
+sequence. The lock wait gets half the remaining notice time. Admission and proof
+together get two thirds. A guard failure rolls back before one ordinary send
+with the unchecked marker, so a duplicate is possible. If the answer could
+not be stored, the notice goes out marked with only the run as evidence.
+The next equal event checks again. No mailbox index or background retry is
+involved in proof. See `TestWatchClearanceDeliveryPG` and
+`TestWatchClearanceRecoveryPG` in `server`.
 
 **Dispose** order is load-bearing, and every refusal appends NOTHING: `ValidDisposition` (`ErrInvalidDisposition`) → resolve the sent entry from the CHAIN (`ErrMessageNotFound`; an entry of another category at that sequence is not found) → one READ COMMITTED transaction taking `pg_advisory_xact_lock(thread_root_sequence)` FIRST, then: the chain already records a disposition for the message → `ErrAlreadyDisposed` (refuse-before-append; this, not the table's pending-only UPDATE, is what makes a concurrent disposition exactly-one on the chain) → the round bound → append. The thread lock is always taken before the chain helper's own run-row / partition lock, so they cannot invert.
 
