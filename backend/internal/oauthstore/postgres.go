@@ -103,7 +103,7 @@ func (r *postgresRepo) DeleteClient(ctx context.Context, clientID string) error 
 	return nil
 }
 
-func (r *postgresRepo) CreateAuthorizationCode(ctx context.Context, in NewAuthorizationCode) (*AuthorizationCode, error) {
+func (r *postgresRepo) CreateAuthorizationCode(ctx context.Context, tx pgx.Tx, in NewAuthorizationCode) (*AuthorizationCode, error) {
 	if in.Subject == "" {
 		return nil, errors.New("oauthstore: subject required")
 	}
@@ -122,7 +122,15 @@ func (r *postgresRepo) CreateAuthorizationCode(ctx context.Context, in NewAuthor
 	if err != nil {
 		return nil, err
 	}
+	var grantID *uuid.UUID
+	var grantRevision *int64
+	if in.GrantID != uuid.Nil {
+		grantID, grantRevision = &in.GrantID, &in.GrantRevision
+	}
 	q := oauthstoredb.New(r.pool)
+	if tx != nil {
+		q = q.WithTx(tx)
+	}
 	row, err := q.CreateAuthorizationCode(ctx, oauthstoredb.CreateAuthorizationCodeParams{
 		ID:                  uuid.New(),
 		CodeHash:            hash,
@@ -136,6 +144,8 @@ func (r *postgresRepo) CreateAuthorizationCode(ctx context.Context, in NewAuthor
 		Provider:            defaultProvider(in.Provider),
 		AccountID:           accountID,
 		ExpiresAt:           tstz(in.ExpiresAt),
+		GrantID:             grantID,
+		GrantRevision:       grantRevision,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("oauthstore: create authorization code: %w", err)
@@ -161,22 +171,7 @@ func (r *postgresRepo) LookupAuthorizationCode(ctx context.Context, plaintext st
 	return rowToCode(row), nil
 }
 
-func (r *postgresRepo) LookupConsentForRefreshToken(ctx context.Context, plaintext string) (*AuthorizationCode, error) {
-	hash, err := HashPlaintext(RefreshTokenPrefix, plaintext)
-	if err != nil {
-		return nil, err
-	}
-	row, err := oauthstoredb.New(r.pool).GetAuthorizationCodeForRefreshToken(ctx, hash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("oauthstore: lookup consent for refresh token: %w", err)
-	}
-	return rowToCode(row), nil
-}
-
-func (r *postgresRepo) RedeemAuthorizationCode(ctx context.Context, plaintext string, verify func(*AuthorizationCode) error, redeem RedemptionRequest) (*IssuedGrant, error) {
+func (r *postgresRepo) RedeemAuthorizationCode(ctx context.Context, plaintext string, verify func(pgx.Tx, *AuthorizationCode) error, redeem RedemptionRequest) (*IssuedGrant, error) {
 	hash, err := HashPlaintext(CodePrefix, plaintext)
 	if err != nil {
 		return nil, err
@@ -208,7 +203,7 @@ func (r *postgresRepo) RedeemAuthorizationCode(ctx context.Context, plaintext st
 			return ErrExpired
 		}
 		if verify != nil {
-			if err := verify(code); err != nil {
+			if err := verify(tx, code); err != nil {
 				// Returned UNCHANGED so BeginFunc rolls back: a wrong verifier
 				// must not burn the legitimate client's code.
 				return err
@@ -258,7 +253,7 @@ func (r *postgresRepo) RevokeGrantsForCode(ctx context.Context, codeID uuid.UUID
 	// sweep's statement snapshot cannot see. See lockLineage.
 	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
 		q := oauthstoredb.New(tx)
-		if err := lockLineage(ctx, q, codeID); err != nil {
+		if _, err := lockLineage(ctx, q, codeID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 		var err error
@@ -341,12 +336,13 @@ func (r *postgresRepo) RevokeGrantsForSubject(ctx context.Context, subject strin
 // This is what makes the whole-lineage revocation guarantee hold under
 // CONCURRENCY rather than only in isolation — see the query's own comment in
 // queries.sql for why per-token row locks are not sufficient. A missing code row
-// locks nothing and is not an error.
-func lockLineage(ctx context.Context, q *oauthstoredb.Queries, codeID uuid.UUID) error {
-	if err := q.LockAuthorizationCodeByID(ctx, codeID); err != nil {
-		return fmt.Errorf("oauthstore: lock authorization code lineage: %w", err)
+// locks nothing and is pgx.ErrNoRows, which a sweep ignores.
+func lockLineage(ctx context.Context, q *oauthstoredb.Queries, codeID uuid.UUID) (*AuthorizationCode, error) {
+	row, err := q.LockAuthorizationCodeByID(ctx, codeID)
+	if err != nil {
+		return nil, fmt.Errorf("oauthstore: lock authorization code lineage: %w", err)
 	}
-	return nil
+	return rowToCode(row), nil
 }
 
 // revokeLineage revokes every still-active access and refresh token descended
@@ -404,7 +400,7 @@ func (r *postgresRepo) AuthenticateAccessToken(ctx context.Context, plaintext st
 	return tok, nil
 }
 
-func (r *postgresRepo) RotateRefreshToken(ctx context.Context, plaintext string, verify func(*RefreshToken) error, rotate RotationRequest) (*IssuedGrant, error) {
+func (r *postgresRepo) RotateRefreshToken(ctx context.Context, plaintext string, verify func(pgx.Tx, *RefreshToken, *AuthorizationCode) error, rotate RotationRequest) (*IssuedGrant, error) {
 	hash, err := HashPlaintext(RefreshTokenPrefix, plaintext)
 	if err != nil {
 		return nil, err
@@ -447,7 +443,11 @@ func (r *postgresRepo) RotateRefreshToken(ctx context.Context, plaintext string,
 		// longer interleave such that the sweep commits while a successor pair
 		// it never saw is still being minted. Pinned by
 		// TestRotateRefreshToken_ReuseSweepSerializesOnLineage.
-		if err := lockLineage(ctx, q, lineageRow.AuthorizationCodeID); err != nil {
+		consent, err := lockLineage(ctx, q, lineageRow.AuthorizationCodeID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound // the lineage was deleted since step 1
+		}
+		if err != nil {
 			return err
 		}
 
@@ -502,7 +502,7 @@ func (r *postgresRepo) RotateRefreshToken(ctx context.Context, plaintext string,
 		// to enforce the RFC 6749 §6 client binding, which derivation cannot
 		// give it (see Repository.RotateRefreshToken).
 		if verify != nil {
-			if err := verify(presented); err != nil {
+			if err := verify(tx, presented, consent); err != nil {
 				// Returned UNCHANGED so BeginFunc rolls back: a rejected
 				// rotation must not consume the legitimate client's token.
 				return err
@@ -737,7 +737,7 @@ func rowToClient(r oauthstoredb.OauthClient) *Client {
 }
 
 func rowToCode(r oauthstoredb.OauthAuthorizationCode) *AuthorizationCode {
-	return &AuthorizationCode{
+	code := &AuthorizationCode{
 		ID:                  r.ID,
 		ClientID:            r.ClientID,
 		RedirectURI:         r.RedirectUri,
@@ -752,6 +752,10 @@ func rowToCode(r oauthstoredb.OauthAuthorizationCode) *AuthorizationCode {
 		ExpiresAt:           r.ExpiresAt.Time,
 		ConsumedAt:          timePtr(r.ConsumedAt),
 	}
+	if r.GrantID != nil && r.GrantRevision != nil {
+		code.GrantID, code.GrantRevision = *r.GrantID, *r.GrantRevision
+	}
+	return code
 }
 
 func rowToAccessToken(r oauthstoredb.OauthAccessToken) *AccessToken {

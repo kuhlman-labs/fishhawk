@@ -77,9 +77,9 @@ DELETE FROM oauth_clients
 -- persisted and is returned to the caller exactly once, here.
 INSERT INTO oauth_authorization_codes (
     id, code_hash, client_id, redirect_uri, code_challenge, code_challenge_method,
-    scopes, resource, subject, provider, account_id, expires_at
+    scopes, resource, subject, provider, account_id, expires_at, grant_id, grant_revision
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 RETURNING *;
 
 -- name: GetAuthorizationCodeByHash :one
@@ -100,7 +100,7 @@ SELECT * FROM oauth_authorization_codes
  WHERE code_hash = $1
    FOR UPDATE;
 
--- name: LockAuthorizationCodeByID :exec
+-- name: LockAuthorizationCodeByID :one
 -- THE LINEAGE LOCK. The authorization-code row is the mutex for its WHOLE
 -- lineage: RotateRefreshToken and RevokeGrantsForCode both take it FOR UPDATE
 -- before reading or mutating any descendant, so every rotation and every sweep
@@ -116,10 +116,10 @@ SELECT * FROM oauth_authorization_codes
 -- sweep's later snapshot includes its successor, or the sweep commits first and
 -- the rotation's post-lock re-read observes revoked_at set and mints nothing.
 --
--- Selecting only `id` keeps this a pure lock acquisition. A missing row locks
--- nothing and is NOT an error (RevokeGrantsForCode on an unknown code id must
--- still revoke zero rows rather than fail), which is why this is :exec.
-SELECT id FROM oauth_authorization_codes
+-- The row also carries the consent that the rotation's verify callback checks.
+-- A missing row locks nothing; RevokeGrantsForCode on an unknown code id must
+-- still revoke zero rows rather than fail, so it ignores that case.
+SELECT * FROM oauth_authorization_codes
  WHERE id = $1
    FOR UPDATE;
 
@@ -208,13 +208,6 @@ RETURNING *;
 -- would erase the reuse signal entirely.
 SELECT * FROM oauth_refresh_tokens
  WHERE token_hash = $1;
-
--- name: GetAuthorizationCodeForRefreshToken :one
--- READ-ONLY: the consent a refresh token descends from, whatever the state of
--- either row. The caller decides on the consent, the rotation on the token.
-SELECT c.* FROM oauth_authorization_codes c
-  JOIN oauth_refresh_tokens t ON t.authorization_code_id = c.id
- WHERE t.token_hash = $1;
 
 -- name: LockRefreshTokenByHash :one
 -- The in-transaction load for RotateRefreshToken. Holding this lock is what

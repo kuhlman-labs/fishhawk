@@ -276,6 +276,22 @@ SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin,
 SELECT id, provider, account_key, granularity, auto_join_role
   FROM accounts WHERE id = $1 FOR NO KEY UPDATE;
 
+-- name: ShareGrantAccount :one
+-- The same lock's shared half, for a reader that writes a credential in this
+-- transaction: it waits for grant changes, and they wait for it.
+SELECT id FROM accounts WHERE id = $1 FOR SHARE;
+
+-- name: ShareGrantRevision :one
+-- Take the account lock first. The row lock also covers the older upserts
+-- above, which raise the revision without locking the account.
+SELECT m.id, m.account_id, m.provider, m.member_ref, m.role, m.origin,
+       m.forge_host, m.forge_user_id, m.revoked_at, m.retired_member_ref,
+       m.grant_revision, m.created_at, m.updated_at,
+       a.account_key, a.granularity, a.auto_join_role
+  FROM account_members m JOIN accounts a ON a.id = m.account_id
+ WHERE m.account_id = $1 AND m.id = $2 AND m.grant_revision = $3
+   FOR SHARE OF m;
+
 -- name: LockMemberGrant :one
 SELECT id, account_id, provider, member_ref, role, origin,
        forge_host, forge_user_id, revoked_at, retired_member_ref,
@@ -349,7 +365,7 @@ SELECT m.id,
             WHERE prior.account_id = m.account_id AND prior.provider = m.provider
               AND prior.retired_member_ref = m.member_ref AND prior.forge_user_id IS NOT NULL
        ) THEN 'member' ELSE m.role END AS role,
-       m.origin, m.forge_host, m.forge_user_id,
+       m.grant_revision, m.origin, m.forge_host, m.forge_user_id,
        s.forge_subject, s.forge_host AS session_host, s.forge_user_id AS session_forge_user_id,
        a.account_key, a.granularity, a.auto_join_role
   FROM sessions s

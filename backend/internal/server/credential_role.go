@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
@@ -106,54 +108,43 @@ func (s *Server) writeRoleUnavailable(w http.ResponseWriter, r *http.Request) {
 	s.writeError(w, r, http.StatusServiceUnavailable, "service_unavailable", roleUnavailableMessage, nil)
 }
 
-var (
-	errConsentNotAdmin     = errors.New("oauth: the consenting user's admin grant changed")
-	errConsentUnverifiable = errors.New("oauth: the consenting user's role could not be read")
-)
+var errConsentNotAdmin = errors.New("oauth: the consenting user's admin grant changed")
 
-// consentStillAdmin repeats the role check at the token endpoint, where no
-// session exists. It runs before the store opens its transaction, and the
-// store applies the answer through its verify callback. So a replayed
-// credential still triggers the lineage sweep, and a refusal or an outage
-// consumes nothing. A consent the store does not know is left to the store.
-func (s *Server) consentStillAdmin(r *http.Request, consent *oauthstore.AuthorizationCode, lookupErr error) error {
-	switch {
-	case errors.Is(lookupErr, oauthstore.ErrNotFound), errors.Is(lookupErr, oauthstore.ErrMalformedCredential):
-		return errConsentNotAdmin
-	case lookupErr != nil || s.cfg.AccountRoles == nil:
-		return errConsentUnverifiable
+// requireConsentRole repeats the role check at the token endpoint, where no
+// session exists: the entry that approved the consent, in that same revision.
+// It runs in the store's verify callback, last and in the transaction that
+// writes the tokens. So a replayed credential still triggers the lineage
+// sweep, and a refusal or an outage consumes nothing.
+func (s *Server) requireConsentRole(r *http.Request, tx pgx.Tx, consent *oauthstore.AuthorizationCode) error {
+	if s.cfg.AccountRoles == nil {
+		return errors.New("oauth: no role reader")
 	}
-	ok, err := s.cfg.AccountRoles.AdminSince(r.Context(), consent.AccountID, consent.Provider, consent.Subject, consent.IssuedAt)
-	if err != nil {
-		return errConsentUnverifiable
+	ok, err := s.cfg.AccountRoles.StillAdmin(r.Context(), tx, consent.AccountID, consent.Provider, consent.Subject,
+		account.GrantRevision{ID: consent.GrantID, Revision: consent.GrantRevision})
+	if err == nil && !ok {
+		err = errConsentNotAdmin
 	}
-	if !ok {
-		return errConsentNotAdmin
-	}
-	return nil
+	return err
 }
 
-// consentOutage reports whether a failed exchange or refresh is an outage and
-// not an answer about the credential: the role could not be read, and the
-// store gave no verdict of its own.
-func consentOutage(consentErr, err error) bool {
-	if !errors.Is(consentErr, errConsentUnverifiable) {
-		return false
-	}
+// tokenOutage reports whether a failed exchange or refresh is an outage and
+// not an answer about the credential.
+func tokenOutage(err error) bool {
 	var refusal *oauthas.Error
-	if errors.As(err, &refusal) {
+	if err == nil || errors.As(err, &refusal) {
 		return false
 	}
-	for _, verdict := range []error{oauthstore.ErrNotFound, oauthstore.ErrMalformedCredential, oauthstore.ErrCodeConsumed,
-		oauthstore.ErrExpired, oauthstore.ErrRevoked, oauthstore.ErrRefreshReused} {
+	for _, verdict := range []error{errConsentNotAdmin, oauthstore.ErrNotFound, oauthstore.ErrMalformedCredential,
+		oauthstore.ErrCodeConsumed, oauthstore.ErrExpired, oauthstore.ErrRevoked, oauthstore.ErrRefreshReused} {
 		if errors.Is(err, verdict) {
 			return false
 		}
 	}
-	return err != nil
+	return true
 }
 
-func (s *Server) writeConsentUnverifiable(w http.ResponseWriter, r *http.Request) {
+func (s *Server) writeTokenOutage(w http.ResponseWriter, r *http.Request, err error) {
+	s.cfg.Logger.Error("oauth token endpoint: could not verify the credential", "error", err.Error())
 	s.writeOAuthError(w, r, http.StatusServiceUnavailable, oauthas.ErrCodeTemporarilyUnavailable,
-		"could not read the consenting user's role; retry shortly")
+		"could not verify the credential; retry shortly")
 }

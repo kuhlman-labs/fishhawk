@@ -31,7 +31,7 @@ func newOAuthTokenServer(t *testing.T) (*Server, *fakeOAuthStore) {
 func mintCode(t *testing.T, store *fakeOAuthStore) string {
 	t.Helper()
 	_, challenge := testPKCE()
-	code, err := store.CreateAuthorizationCode(context.Background(), oauthstore.NewAuthorizationCode{
+	code, err := store.CreateAuthorizationCode(context.Background(), nil, oauthstore.NewAuthorizationCode{
 		ClientID:            "client-x",
 		RedirectURI:         "https://app.example/cb",
 		CodeChallenge:       challenge,
@@ -354,7 +354,7 @@ func TestToken_LoopbackPortBearingCodeExchangesWithTheURIItWasBoundTo(t *testing
 	mint := func(t *testing.T) string {
 		t.Helper()
 		_, challenge := testPKCE()
-		code, err := store.CreateAuthorizationCode(context.Background(), oauthstore.NewAuthorizationCode{
+		code, err := store.CreateAuthorizationCode(context.Background(), nil, oauthstore.NewAuthorizationCode{
 			ClientID:            "client-loop",
 			RedirectURI:         loopbackRequestedRedirect, // the DELIVERY URI the authorize handler binds
 			CodeChallenge:       challenge,
@@ -428,7 +428,7 @@ func TestToken_ResourceOmittedInheritsCodeAudience(t *testing.T) {
 func TestToken_ExpiredCodeIsInvalidGrant(t *testing.T) {
 	srv, store := newOAuthTokenServer(t)
 	_, challenge := testPKCE()
-	code, _ := store.CreateAuthorizationCode(context.Background(), oauthstore.NewAuthorizationCode{
+	code, _ := store.CreateAuthorizationCode(context.Background(), nil, oauthstore.NewAuthorizationCode{
 		ClientID: "client-x", RedirectURI: "https://app.example/cb", CodeChallenge: challenge,
 		CodeChallengeMethod: oauthas.CodeChallengeMethodS256, Scopes: []string{"read:runs"},
 		Resource: testResource, Subject: "github:octocat", Provider: "github",

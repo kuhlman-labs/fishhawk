@@ -454,8 +454,11 @@ admin privileges, even with a 0142 observation. NULL and unknown roles also conf
 Database and tenant errors propagate as 503.
 
 `credentials.go` answers the same question for credentials that are created
-without a live session. `AdminSince` takes the time of an OAuth consent
-instead of a session. `LoginMayCreateToken` covers the accountless device-login
+for later use. `ApproveAsAdmin` lets the session's admin write an OAuth
+approval that records the entry and its revision, and `StillAdmin` accepts
+exactly that revision when tokens are written. Both check in the writing
+transaction. So every statement that changes an entry must raise
+`grant_revision` (`TestEntryWritersRaiseRevision`). `LoginMayCreateToken` covers the accountless device-login
 token: every entry of the person, in all workspaces, must be an active admin
 entry. In doubt it refuses. The matching and HTTP rules are in
 [the server's auth topic](../server/docs/auth.md#who-may-create-a-credential-credential_rolego).

@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
 )
@@ -171,6 +172,11 @@ type AuthorizationCode struct {
 	ExpiresAt           time.Time
 	ConsumedAt          *time.Time
 
+	// GrantID and GrantRevision name the workspace entry that approved the
+	// code, in that exact state. Zero for a code that recorded none.
+	GrantID       uuid.UUID
+	GrantRevision int64
+
 	// PlainText is the code the client receives. Empty on every read.
 	PlainText string
 }
@@ -261,6 +267,10 @@ type NewAuthorizationCode struct {
 	Provider            string
 	AccountID           string
 	ExpiresAt           time.Time
+
+	// See AuthorizationCode. The caller's approval rule sets them.
+	GrantID       uuid.UUID
+	GrantRevision int64
 }
 
 // RedemptionRequest is the WHOLE of what a redemption caller supplies: the
@@ -365,8 +375,9 @@ type Repository interface {
 	DeleteClient(ctx context.Context, clientID string) error
 
 	// CreateAuthorizationCode mints a code and returns the row with PlainText
-	// set — the only time that value exists outside the client.
-	CreateAuthorizationCode(ctx context.Context, in NewAuthorizationCode) (*AuthorizationCode, error)
+	// set — the only time that value exists outside the client. tx is the
+	// transaction that checked the approving user's role; nil writes on its own.
+	CreateAuthorizationCode(ctx context.Context, tx pgx.Tx, in NewAuthorizationCode) (*AuthorizationCode, error)
 
 	// LookupAuthorizationCode is a READ-ONLY load. It never touches
 	// consumed_at, so #2391's token endpoint can validate client_id,
@@ -376,13 +387,6 @@ type Repository interface {
 	// the hash, ErrMalformedCredential on a bad string.
 	LookupAuthorizationCode(ctx context.Context, plaintext string) (*AuthorizationCode, error)
 
-	// LookupConsentForRefreshToken is a READ-ONLY load of the authorization
-	// code that a refresh token descends from, whatever the state of either.
-	// It lets the token endpoint check the consenting user BEFORE the rotation
-	// opens its transaction. ErrNotFound and ErrMalformedCredential as in
-	// LookupAuthorizationCode.
-	LookupConsentForRefreshToken(ctx context.Context, plaintext string) (*AuthorizationCode, error)
-
 	// RedeemAuthorizationCode is the transactional single-use seam. Ordering is
 	// a CONTRACT, not an implementation detail:
 	//
@@ -390,7 +394,8 @@ type Repository interface {
 	//  2. SELECT the code FOR UPDATE (serializing concurrent redemptions);
 	//  3. refuse a consumed code with ErrCodeConsumed — verify is NOT called;
 	//  4. refuse a lapsed code with ErrExpired — verify is NOT called;
-	//  5. call verify with the loaded row;
+	//  5. call verify with this transaction and the loaded row, so that what it
+	//     reads and locks still holds when the tokens are written;
 	//  6. ONLY when verify returns nil, run the conditional consume and mint
 	//     the token pair.
 	//
@@ -406,7 +411,7 @@ type Repository interface {
 	// authority the code was ISSUED with and RevokeGrantsForCode stays reachable.
 	// RedemptionRequest carries only the pair's expiries; see its doc for why the
 	// wrong value is made inexpressible rather than validated.
-	RedeemAuthorizationCode(ctx context.Context, plaintext string, verify func(*AuthorizationCode) error, redeem RedemptionRequest) (*IssuedGrant, error)
+	RedeemAuthorizationCode(ctx context.Context, plaintext string, verify func(pgx.Tx, *AuthorizationCode) error, redeem RedemptionRequest) (*IssuedGrant, error)
 
 	// RevokeGrantsForCode revokes every still-active access and refresh token
 	// descended from codeID and returns the total number of rows revoked. This
@@ -465,8 +470,9 @@ type Repository interface {
 	// provider or tenant (its implement-review follow-up).
 	//
 	// verify is the READ/VERIFY SEAM this otherwise-opaque plaintext API would
-	// lack. It receives the presented token row — PlainText empty, like every
-	// other read — AFTER classification and BEFORE anything is minted or
+	// lack. It receives this transaction, the presented token row and the
+	// authorization code it descends from — PlainText empty, like every other
+	// read — AFTER classification and BEFORE anything is minted or
 	// consumed, so #2391 can enforce RFC 6749 §6's "was this refresh token
 	// issued to the authenticated client?" binding. Derivation alone does not
 	// cover that: it stops a thief minting under someone else's authority, but a
@@ -503,7 +509,7 @@ type Repository interface {
 	// and returns ErrRefreshReused, never ErrExpired. ErrExpired is reserved for
 	// a token that lapsed WITHOUT having been rotated; a token with no matching
 	// row yields ErrNotFound.
-	RotateRefreshToken(ctx context.Context, plaintext string, verify func(*RefreshToken) error, rotate RotationRequest) (*IssuedGrant, error)
+	RotateRefreshToken(ctx context.Context, plaintext string, verify func(pgx.Tx, *RefreshToken, *AuthorizationCode) error, rotate RotationRequest) (*IssuedGrant, error)
 
 	// RevokeAccessToken marks an access token revoked. Idempotent: a second
 	// call returns the existing row with its original revoked_at. Carries NO
