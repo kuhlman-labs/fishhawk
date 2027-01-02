@@ -5,13 +5,14 @@ steps: |-
     At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario":"trace-upload-target"} there. Use runs["target-run"], P=/v0/runs/{run_id} and its stages by key. POST {} to P/signing-key. To sign a POST, send the exact JSON bytes to POST /v0/dev/sign with private_key as X-Fishhawk-Dev-Private-Key and use signature as X-Fishhawk-Signature on the original bytes. Sign and POST this exact compact JSON twice to P/plan?stage_id={stages.plan} {"plan_version":"standard_v1","ticket_reference":{"url":"https://github.com/kuhlman-labs/fishhawk/issues/3","id":"3"},"generated_by":{"agent":"codex","model":"test","timestamp":"2027-01-01T22:28:00Z"},"summary":"Add a document describing the new behavior.","scope":{"files":[{"path":"docs/new.md","operation":"create"}]},"approach":[{"step":1,"description":"Write documentation."}],"verification":{"test_strategy":"Read the new documentation.","rollback_plan":"Remove the documentation."},"predicted_runtime_minutes":5,"predicted_runtime_confidence":"high"} . Sign and POST {} to P/mcp-token. Use token as Bearer for reads. GET P/audit and /v0/audit?category=crew_message_sent. Compare plan_generated to both acknowledgments. Check no_seat for unrestricted absence. In the designated read-only candidate root, export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run each line independently from the root and inspect output and status.
     cd backend && go test -count=1 -v -run '^TestWatchClearanceRoutes_Plan$' ./internal/server
     Check that 201 then 200 for identical plan, stable artifact, stage and hash, idempotent true on retry, ordinary plan_generated and no answer or captain notice.
+steps_carried_from: head dc89d1034e76d5afe8c7c0c534d060a09785ed92 recorded_at 2027-01-01T22:30:47Z
 assertions:
-    expected: 201 then 200 for identical plan, stable artifact, stage and hash, idempotent true on retry, ordinary plan_generated and no answer or captain notice.
-    observed_at_record: 201 then 200, idempotent false then true. Artifact 7d08b8d7-7e71-4086-98c5-ca169436d8c4, stage and hash matched plan_generated sequence 120. No visible answer or notice. TestWatchClearanceRoutes_Plan/no_seat passed for unrestricted absence.
-    repro_handle: At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario":"trace-upload-target"} there. Use runs["target-run"], P=/v0/runs/{run_id} and its stages by key. POST {} to P/signing-key. To sign a POST, send the exact JSON bytes to POST /v0/dev/sign with private_key as X-Fishhawk-Dev-Private-Key and use signature a
+    expected: HTTP 201 then 200 return the same artifact, stage and hash with idempotent true only on retry and a matching plan_generated row. No answer or captain notice is written.
+    observed_at_record: 201 then 200, idempotent false then true. Both matched plan_generated for artifact aa2d7eb4-ed81-4a53-aba3-5b65079ad8a3 and hash 66651c96d2a4badecff9ab97fe960cbc8f2576bbc52797259be7ce461307ac0b on stage cbb195df-136a-4f60-8424-a8d9aee10b0c. Crew query empty. Candidate no_seat passed for unrestricted absence. sha256:85ed9933f48d6961928cc21efdf82e9a6f0fbdf451c5baae3d0e5bf7a0003b39
+    repro_handle: cd backend && go test -count=1 -v -run '^TestWatchClearanceRoutes_Plan$' ./internal/server
 origin:
     issue: 6188
     pr: 6830
     run_id: 491ec030-0a7e-482b-b18d-8c412ebaca2d
-    head_sha: dc89d1034e76d5afe8c7c0c534d060a09785ed92
-    recorded_at: 2027-01-01T22:30:47Z
+    head_sha: 7e83d89b93e5e339496522c77189ec2465d4054e
+    recorded_at: 2027-01-02T01:21:12Z

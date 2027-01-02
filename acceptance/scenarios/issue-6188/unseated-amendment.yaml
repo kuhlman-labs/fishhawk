@@ -5,13 +5,14 @@ steps: |-
     At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario":"implement-running"} there. Use runs["target-run"], P=/v0/runs/{run_id} and its stages by key. POST {} to P/signing-key. To sign a POST, send the exact JSON bytes to POST /v0/dev/sign with private_key as X-Fishhawk-Dev-Private-Key and use signature as X-Fishhawk-Signature on the original bytes. Sign and POST {} to P/mcp-token. Use token as Bearer for reads. With the bearer POST P/scope-amendments {"paths":[{"path":"docs/new.md","operation":"create"}],"reason":"Document the new behavior"}. GET P/scope-amendments, P/audit and /v0/audit?category=crew_message_sent. Compare ID and stage. Check no_seat for unrestricted absence. In the designated read-only candidate root, export GOPROXY=off GOFLAGS=-buildvcs=false D=$(mktemp -d). Run each line independently from the root and inspect output and status.
     cd backend && go test -count=1 -v -run '^TestWatchClearanceRoutes$' ./internal/server
     Check that 201 pending on implement with matching list and scope_amendment_requested, no clearance response data, answer or notice.
+steps_carried_from: head dc89d1034e76d5afe8c7c0c534d060a09785ed92 recorded_at 2027-01-01T22:30:47Z
 assertions:
-    expected: 201 pending on implement with matching list and scope_amendment_requested, no clearance response data, answer or notice.
-    observed_at_record: 201 pending, amendment 789a8738-9ad2-442e-844c-bc18326e3f32 matched implement stage, list and audit sequence 101. Remaining and polling windows both 900 seconds. No clearance fields. TestWatchClearanceRoutes/no_seat passed for unrestricted absence.
-    repro_handle: 'At http://localhost:8090 GET /v0/dev/fixtures then POST {"scenario":"implement-running"} there. Use runs["target-run"], P=/v0/runs/{run_id} and its stages by key. POST {} to P/signing-key. To sign a POST, send the exact JSON bytes to POST /v0/dev/sign with private_key as X-Fishhawk-Dev-Private-Key and use signature as '
+    expected: HTTP 201 pending on implement matches list and scope_amendment_requested without clearance data. No answer or captain notice is written.
+    observed_at_record: 201 pending with 900 seconds remaining and no clearance fields. List and scope_amendment_requested matched 9d1e8b74-65b0-447e-bcae-a0e51694df3a on stage 18d3ab69-4fa4-4596-9443-cb0c4d6ff77b. Crew query empty. Candidate no_seat passed for unrestricted absence. sha256:a89fab27bdc55a034d7003877960bfe814ad2867b66e22e49045c30ad0de9741
+    repro_handle: cd backend && go test -count=1 -v -run '^TestWatchClearanceRoutes$' ./internal/server
 origin:
     issue: 6188
     pr: 6830
     run_id: 491ec030-0a7e-482b-b18d-8c412ebaca2d
-    head_sha: dc89d1034e76d5afe8c7c0c534d060a09785ed92
-    recorded_at: 2027-01-01T22:30:47Z
+    head_sha: 7e83d89b93e5e339496522c77189ec2465d4054e
+    recorded_at: 2027-01-02T01:21:12Z
