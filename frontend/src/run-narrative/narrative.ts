@@ -4,7 +4,9 @@ import type {
   Artifact,
   AuditEntry,
   GateView,
+  GateViewConcern,
   GateViewFixup,
+  GateViewSettledConcern,
   GateViewResolution,
   GateViewStageKind,
 } from '@/api/types';
@@ -144,11 +146,15 @@ export const REVIEW_CATEGORIES = ['plan_reviewed', 'implement_reviewed'] as cons
 
 export interface ReviewConcern {
   severity: string;
+  severityClampedFrom?: string;
+  quoteUnverified?: boolean;
+  newEvidence?: string;
   category: string;
   note: string;
 }
 
 export interface ReviewVerdictRow {
+  headSha?: string;
   stageKind: GateViewStageKind;
   reviewerKind: string;
   reviewerModel: string;
@@ -165,6 +171,7 @@ export interface ReviewVerdictRow {
 
 /** Decode one plan_reviewed / implement_reviewed entry, or null. */
 export function decodeReviewVerdict(entry: AuditEntry): ReviewVerdictRow | null {
+  if (!Number.isSafeInteger(entry.sequence) || entry.sequence <= 0) return null;
   let stageKind: GateViewStageKind;
   if (entry.category === 'plan_reviewed') stageKind = 'plan';
   else if (entry.category === 'implement_reviewed') stageKind = 'implement';
@@ -180,11 +187,15 @@ export function decodeReviewVerdict(entry: AuditEntry): ReviewVerdictRow | null 
         severity: str(c.severity) ?? '',
         category: str(c.category) ?? '',
         note: c.note,
+        severityClampedFrom: nonEmpty(c.severity_clamped_from),
+        quoteUnverified: c.quote_unverified === true,
+        newEvidence: nonEmpty(c.new_evidence),
       });
     }
   }
   return {
     stageKind,
+    headSha: stageKind === 'implement' ? str(p.head_sha)?.trim() || undefined : undefined,
     reviewerKind: str(p.reviewer_kind) ?? '',
     reviewerModel: str(p.reviewer_model) ?? '',
     persona: nonEmpty(p.persona),
@@ -253,10 +264,39 @@ export interface JoinedConcern extends ReviewConcern {
   fixups: GateViewFixup[];
   resolutions: GateViewResolution[];
   disputed: boolean;
+  hasSuggestedPatch?: boolean;
 }
 
 export interface JoinedVerdict extends Omit<ReviewVerdictRow, 'concerns'> {
   concerns: JoinedConcern[];
+}
+
+export function ledgerConcern(row: GateViewSettledConcern, audit?: ReviewConcern): JoinedConcern {
+  return {
+    severity: row.severity,
+    category: row.category,
+    note: row.note,
+    severityClampedFrom: row.severity_clamped_from || audit?.severityClampedFrom,
+    quoteUnverified: row.quote_unverified === true || audit?.quoteUnverified === true,
+    newEvidence: row.new_evidence || audit?.newEvidence,
+    lifecycle: CONCERN_STATES.has(row.state) ? (row.state as ConcernState) : 'unknown_state',
+    rawState: row.state,
+    concernId: row.id,
+    stateReason: row.state_reason,
+    fixups: [],
+    resolutions: [],
+    disputed: false,
+  };
+}
+
+export function openConcern(row: GateViewConcern, audit?: ReviewConcern): JoinedConcern {
+  return {
+    ...ledgerConcern(row, audit),
+    fixups: row.fixups ?? [],
+    resolutions: row.resolutions ?? [],
+    disputed: row.disputed === true,
+    hasSuggestedPatch: row.has_suggested_patch === true,
+  };
 }
 
 /**
@@ -273,64 +313,35 @@ export function joinConcernLifecycle(
   verdicts: readonly ReviewVerdictRow[],
   gateView: GateView | null,
 ): JoinedVerdict[] {
-  const openUsed = new Set<number>();
-  const settledUsed = new Set<number>();
-  const open = gateView?.open ?? [];
-  const settled = gateView?.settled ?? [];
+  const used = new Set<string>();
   return verdicts.map((v) => ({
     ...v,
     concerns: v.concerns.map((c): JoinedConcern => {
-      const base: JoinedConcern = {
+      const matches = (row: GateViewSettledConcern) =>
+        !used.has(row.id) &&
+        row.stage_kind === v.stageKind &&
+        (row.reviewer_model ?? '') === v.reviewerModel &&
+        row.category === c.category &&
+        row.note === c.note;
+      const open = gateView?.open.find(
+        (row) => row.origin_review_sequence === v.sequence && matches(row),
+      );
+      if (open) {
+        used.add(open.id);
+        return openConcern(open, c);
+      }
+      const settled = gateView?.settled.find(matches);
+      if (settled) {
+        used.add(settled.id);
+        return ledgerConcern(settled, c);
+      }
+      return {
         ...c,
-        lifecycle: 'unmatched',
+        lifecycle: gateView ? 'unmatched' : 'unavailable',
         fixups: [],
         resolutions: [],
         disputed: false,
       };
-      if (gateView === null) return { ...base, lifecycle: 'unavailable' };
-      const oi = open.findIndex(
-        (row, i) =>
-          !openUsed.has(i) &&
-          row.stage_kind === v.stageKind &&
-          (row.reviewer_model ?? '') === v.reviewerModel &&
-          row.origin_review_sequence === v.sequence &&
-          row.category === c.category &&
-          row.note === c.note,
-      );
-      if (oi >= 0) {
-        openUsed.add(oi);
-        const row = open[oi];
-        return {
-          ...base,
-          lifecycle: CONCERN_STATES.has(row.state) ? (row.state as ConcernState) : 'unknown_state',
-          rawState: row.state,
-          concernId: row.id,
-          stateReason: row.state_reason,
-          fixups: row.fixups ?? [],
-          resolutions: row.resolutions ?? [],
-          disputed: row.disputed === true,
-        };
-      }
-      const si = settled.findIndex(
-        (row, i) =>
-          !settledUsed.has(i) &&
-          row.stage_kind === v.stageKind &&
-          (row.reviewer_model ?? '') === v.reviewerModel &&
-          row.category === c.category &&
-          row.note === c.note,
-      );
-      if (si >= 0) {
-        settledUsed.add(si);
-        const row = settled[si];
-        return {
-          ...base,
-          lifecycle: CONCERN_STATES.has(row.state) ? (row.state as ConcernState) : 'unknown_state',
-          rawState: row.state,
-          concernId: row.id,
-          stateReason: row.state_reason,
-        };
-      }
-      return base;
     }),
   }));
 }

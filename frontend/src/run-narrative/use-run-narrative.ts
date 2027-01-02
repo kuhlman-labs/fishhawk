@@ -1,6 +1,8 @@
 import { decodeAcceptanceArtifact, type AcceptanceArtifactBody } from '@/api/acceptance';
 import { api } from '@/api/client';
-import type { Artifact, AuditEntry, GateView, PaginatedList, Run, Stage } from '@/api/types';
+import type { Artifact, AuditEntry, PaginatedList, Run, Stage } from '@/api/types';
+import { countWordCap, listWords } from '@/lib/words';
+import { readReviewHistory, type ReviewHistory } from '@/work/review-history';
 import {
   MERGE_CATEGORIES,
   REVIEW_CATEGORIES,
@@ -24,11 +26,8 @@ import {
 
 /*
  * The composed loader behind the run-detail evidence narrative (#1715).
- * Every read runs under Promise.allSettled, deliberately: one failed or
- * unconfigured read (a 503 gate view, a 403 on one audit category) degrades
- * the ONE section that depends on it — recorded as a DegradeNote naming the
- * read — and never blanks the page. The only page-level failure is getRun,
- * whose absence leaves nothing to render a header for.
+ * Reads settle independently. A failed read leaves a DegradeNote on each
+ * affected section. Only getRun can leave the page without a header.
  */
 
 /** The subset of the API client the loader reads. Injectable for tests. */
@@ -70,6 +69,7 @@ export interface SectionState<T> {
 }
 
 export interface VerdictsModel {
+  history: ReviewHistory;
   verdicts: JoinedVerdict[];
 }
 
@@ -244,12 +244,14 @@ export async function loadRunNarrative(
   runId: string,
   client: NarrativeClient = api,
 ): Promise<RunNarrative> {
-  const [runR, stagesR, gateViewR, ...categoryRs] = await Promise.allSettled([
-    client.getRun(runId),
-    client.listRunStages(runId),
-    client.getRunGateView(runId),
-    ...NARRATIVE_AUDIT_CATEGORIES.map((c) => readCategory(client, runId, c)),
-  ] as const);
+  const [history, [runR, stagesR, ...categoryRs]] = await Promise.all([
+    readReviewHistory(runId, client),
+    Promise.allSettled([
+      client.getRun(runId),
+      client.listRunStages(runId),
+      ...NARRATIVE_AUDIT_CATEGORIES.map((c) => readCategory(client, runId, c)),
+    ] as const),
+  ]);
   if (runR.status === 'rejected') throw runR.reason;
   const run = runR.value as Run;
 
@@ -328,47 +330,46 @@ export async function loadRunNarrative(
   let verdicts: VerdictsModel | null = null;
   {
     const reviewEntries: AuditEntry[] = [];
-    let readable = 0;
-    for (const c of REVIEW_CATEGORIES) {
-      const es = entriesFor(c, ['verdicts']);
-      if (es === null) {
+    let readable = false;
+    let invalid = 0;
+    for (const category of REVIEW_CATEGORIES) {
+      const entries = entriesFor(category, ['verdicts']);
+      if (!entries) {
+        const subject = category === 'plan_reviewed' ? 'plan' : 'change';
         note(
           'verdicts',
           'read_failed',
-          `audit:${c}`,
-          `${c} verdicts unavailable: ${failedRead(c)}`,
+          `audit:${category}`,
+          `Fishhawk couldn't read the ${subject} reviews in the record. Reload the page to try again.`,
         );
-      } else {
-        readable++;
-        reviewEntries.push(...es);
+        continue;
+      }
+      readable = true;
+      for (const entry of entries) {
+        if (entry?.run_id === runId && entry.category === category) reviewEntries.push(entry);
+        else invalid++;
       }
     }
-    if (readable > 0) {
+    if (history.gaps.length) {
+      note(
+        'verdicts',
+        history.gate ? 'incomplete' : 'read_failed',
+        'getRunGateView',
+        `Fishhawk couldn't read ${listWords(history.gaps)}. Reload the page to try again.`,
+      );
+    }
+    if (readable || history.gate) {
       const { rows, undecodable } = decodeReviewVerdicts(reviewEntries);
-      if (undecodable > 0) {
+      const missed = undecodable + invalid;
+      if (missed) {
         note(
           'verdicts',
           'unreadable',
           'audit:review',
-          `${undecodable} review verdict(s) could not be decoded`,
+          `${countWordCap(missed)} review ${missed === 1 ? 'verdict was' : 'verdicts were'} unreadable. Reload the page to try again.`,
         );
       }
-      let gateView: GateView | null = null;
-      if (gateViewR.status === 'rejected') {
-        note(
-          'verdicts',
-          'read_failed',
-          'getRunGateView',
-          `concern lifecycle unavailable: ${errorText(gateViewR.reason)}`,
-        );
-      } else {
-        gateView = gateViewR.value as GateView;
-        if (gateView.history_incomplete) {
-          const gaps = gateView.history_gaps?.length ? `: ${gateView.history_gaps.join(', ')}` : '';
-          note('verdicts', 'incomplete', 'getRunGateView', `concern history incomplete${gaps}`);
-        }
-      }
-      verdicts = { verdicts: joinConcernLifecycle(rows, gateView) };
+      verdicts = { history, verdicts: joinConcernLifecycle(rows, history.gate) };
     }
   }
 
