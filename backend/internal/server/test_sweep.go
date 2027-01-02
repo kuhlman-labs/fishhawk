@@ -23,7 +23,7 @@ import (
 // categoryPlanTestSweep is the audit-log category for the entry
 // runTestSweep writes when it evaluates a plan's scope.files against the
 // repository's existing *_test.go files (#942). Like plan_scope_precheck
-// and plan_surface_sweep it is written even on a clean sweep (empty
+// and plan_surface_sweep it is written even on a clean sweep (complete, empty
 // Findings) so a reader can distinguish "checked and clean" from "never
 // checked" (an older run predating this feature).
 const categoryPlanTestSweep = "plan_test_sweep"
@@ -427,12 +427,13 @@ type TestSweepFinding struct {
 // clean sweep, mirroring scope_precheck's "checked and clean vs never
 // checked" rationale. ScannedFiles is the count of scope.files evaluated;
 // ListedDirs is the count of directories successfully listed via the
-// Contents API (0 means every listing failed open — findings may be
-// incomplete).
+// Contents API. Incomplete marks only the live-seat time cutoff, including
+// when no directory finished. Ordinary listing failures retain their old shape.
 type TestSweepPayload struct {
 	Findings     []TestSweepFinding `json:"findings"`
 	ScannedFiles int                `json:"scanned_files"`
 	ListedDirs   int                `json:"listed_dirs"`
+	Incomplete   bool               `json:"incomplete,omitempty"`
 }
 
 // testConvention is one effective test-location convention used by the
@@ -899,6 +900,10 @@ func evaluateTestSweep(scopeFiles []plan.ScopeFile, dirListings map[string][]str
 // returns the computed result — the entry is observability, the
 // evaluation itself succeeded.
 func (s *Server) runTestSweep(ctx context.Context, runID, stageID uuid.UUID, planBody []byte) *TestSweepPayload {
+	return s.watchClearanceTestSweep(ctx, time.Now(), runID, stageID, planBody)
+}
+
+func (s *Server) watchClearanceTestSweep(ctx context.Context, start time.Time, runID, stageID uuid.UUID, planBody []byte) *TestSweepPayload {
 	if s.cfg.RunRepo == nil || s.cfg.AuditRepo == nil {
 		return nil
 	}
@@ -1027,13 +1032,30 @@ func (s *Server) runTestSweep(ctx context.Context, runID, stageID uuid.UUID, pla
 		dirs = dirs[:testSweepMaxDirs]
 	}
 
+	// Reserve time for clearance only with a current seat. The entire loop
+	// shares one cutoff, independent of the later stored-event probe.
+	listCtx := ctx
+	timed := len(dirs) > 0 && s.watchClearanceSweepSeat(ctx, runRow)
+	if timed {
+		cutoff := time.Now().Add(8 * time.Second)
+		if end := start.Add(17 * time.Second); end.Before(cutoff) {
+			cutoff = end
+		}
+		var cancel context.CancelFunc
+		listCtx, cancel = context.WithDeadline(ctx, cutoff)
+		defer cancel()
+	}
+
 	// List each directory at the default-branch HEAD (empty ref). Each
 	// per-call failure fails open: the directory stays out of the map and
 	// contributes no findings.
 	dirListings := make(map[string][]string, len(dirs))
 	listedDirs := 0
 	for _, dir := range dirs {
-		entries, lerr := s.cfg.GitHub.ListDirectory(ctx, scope, repoRef, dir, "")
+		if timed && watchClearanceExpired(listCtx) {
+			break
+		}
+		entries, lerr := s.cfg.GitHub.ListDirectory(listCtx, scope, repoRef, dir, "")
 		if lerr != nil {
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "test sweep: list directory failed; skipping",
 				slog.String("run_id", runID.String()),
@@ -1052,11 +1074,11 @@ func (s *Server) runTestSweep(ctx context.Context, runID, stageID uuid.UUID, pla
 		listedDirs++
 	}
 
-	// Every listing failed: no tree data was consulted, so recording a
-	// "checked and clean" entry would be a lie — fail open with no entry
-	// ("never checked"). A partial failure still records: ListedDirs <
-	// the scoped-directory count flags the incompleteness.
-	if len(dirs) > 0 && listedDirs == 0 {
+	// The last call can exhaust the budget too. Keep completed listings and
+	// scope-only findings even on a first-call timeout. Parent cancellation
+	// and ordinary all-failed sweeps do not earn a timeout row.
+	incomplete := timed && watchClearanceExpired(listCtx) && !watchClearanceExpired(ctx)
+	if len(dirs) > 0 && listedDirs == 0 && !incomplete {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "test sweep: every directory listing failed; skipping",
 			slog.String("run_id", runID.String()),
 			slog.Int("dirs", len(dirs)),
@@ -1083,9 +1105,7 @@ func (s *Server) runTestSweep(ctx context.Context, runID, stageID uuid.UUID, pla
 	}
 
 	if findings == nil {
-		// Marshal an empty array rather than null so the audit payload's
-		// "checked and clean" state is explicit (a missing entry means
-		// "never checked").
+		// Keep the empty array on both clean and incomplete rows.
 		findings = []TestSweepFinding{}
 	}
 
@@ -1093,9 +1113,15 @@ func (s *Server) runTestSweep(ctx context.Context, runID, stageID uuid.UUID, pla
 		Findings:     findings,
 		ScannedFiles: len(parsedPlan.Scope.Files),
 		ListedDirs:   listedDirs,
+		Incomplete:   incomplete,
 	}
 	payload, _ := json.Marshal(result)
 	systemKind := audit.ActorKind("system")
+	if incomplete {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Second)
+		defer cancel()
+	}
 	if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
 		RunID:     runID,
 		StageID:   &stageID,

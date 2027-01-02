@@ -1,22 +1,18 @@
 package server
 
-// watch_clearance_audit.go is the watch clearance's answer row (E5717.1 /
-// #6036, phase 1 of the #5717 split, slice 5): the INTERNAL
-// watch_clearance_answered category, its payload and the ONE builder that
-// fills it. Phase 1 lands it DARK: nothing in phase 1 appends the row; phase
-// 2 (#6037) appends it on the subject's chain after the locked commit
-// returns (R6h).
+// watch_clearance_audit.go projects advisory decisions and owns the single
+// watch_clearance_answered row builder. The advisory path supplies an empty
+// commit result. Only the dormant act path can report a committed hold.
 //
 // The row is seat-readable and withheld from run-bound readers
 // (withholdDispatchHoldDetailFromRunBound in reads.go, V9). It is
 // seat-readable because it carries only exact-account run ids, closed tokens
 // and counts (ADR-151 D4): an overlap is {run_id, path_count}, never the
-// shared paths, which other runs' agents authored (S8/U5, R6j); an untenanted
-// peer of a tenanted subject is a count, never an id (S4). Both rules are
-// enforced here, in watchClearanceAnsweredFrom, the one place the payload is
-// built.
+// shared paths, which other runs' agents authored (S8/U5, R6j). The scan
+// supplies only a count for an untenanted peer of a tenanted subject (S4).
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/google/uuid"
@@ -50,6 +46,7 @@ type watchClearanceAnsweredPayload struct {
 	Evidence         []string                     `json:"evidence"`
 	CodeOverlaps     []watchClearanceOverlapCount `json:"code_overlaps"`
 	DocsOnlyOverlaps []watchClearanceOverlapCount `json:"docs_only_overlaps"`
+	LiveTargets      []uuid.UUID                  `json:"live_targets"`
 	ExcludedTargets  []uuid.UUID                  `json:"excluded_targets"`
 	StaleTargets     []uuid.UUID                  `json:"stale_targets"`
 	UntenantedPeers  int                          `json:"untenanted_peers"`
@@ -62,6 +59,8 @@ type watchClearanceAnsweredPayload struct {
 
 // watchClearanceEvidenceVocabulary is the closed evidence set the row admits.
 var watchClearanceEvidenceVocabulary = map[string]struct{}{
+	watchClearanceEvidenceCheckTimeout:       {},
+	watchClearanceEvidenceHoldStateUnknown:   {},
 	watchClearanceEvidencePlanAbsent:         {},
 	watchClearanceEvidenceScopeReadFailed:    {},
 	watchClearanceEvidenceScopeUnresolved:    {},
@@ -79,15 +78,72 @@ var watchClearanceEvidenceVocabulary = map[string]struct{}{
 	watchClearanceEvidenceCommitFailed:       {},
 }
 
+// watchClearanceAdvisory projects a pre-lock decision before the locked hold
+// fold. Copy only diagnostics. Neither a proposed act nor its authority,
+// episode, reciprocity set or digest belongs in an advisory answer. Only the
+// fold may introduce already_held or satisfied_hold_new_overlap.
+func watchClearanceAdvisory(d watchClearanceDecision) watchClearanceDecision {
+	out := watchClearanceDecision{
+		Action:          watchClearanceActionNone,
+		Outcome:         d.Outcome,
+		Evidence:        watchClearanceClosedEvidence(d.Evidence),
+		Targets:         d.Targets,
+		StaleTargets:    d.StaleTargets,
+		ExcludedTargets: d.ExcludedTargets,
+		UntenantedPeers: d.UntenantedPeers,
+		Overflow:        d.Overflow,
+	}
+	nonActing := d.Action == watchClearanceActionNone
+	switch {
+	case d.Outcome == watchClearanceOutcomeUnknown:
+		out.Reason = watchClearanceUnknownReason(out.Evidence)
+	case d.Outcome == watchClearanceOutcomeClearance && d.Reason == "" && (nonActing || d.Action == watchClearanceActionRelease):
+		out.Reason = watchClearanceReasonNoCodeOverlap
+	case d.Outcome == watchClearanceOutcomeStale && d.Reason == "" && nonActing:
+		out.Reason = watchClearanceReasonTargetsStale
+	case d.Outcome == watchClearanceOutcomeHoldWithheld && nonActing:
+		switch d.Reason {
+		case watchClearanceReasonUntenantedPeerOnly, watchClearanceReasonHotfixLineage, watchClearanceReasonSeatUnverifiable:
+			out.Reason = d.Reason
+		}
+	case d.Outcome == watchClearanceOutcomeHoldRecommended && d.Action == watchClearanceActionHold && d.Reason == "":
+		out.Reason = watchClearanceReasonAutomaticHoldsUnavailable
+	case d.Outcome == watchClearanceOutcomeHoldRecommended && nonActing:
+		switch d.Reason {
+		case watchClearanceReasonNoGrant, watchClearanceReasonTargetOverflow, watchClearanceReasonReciprocalHold:
+			out.Reason = d.Reason
+		}
+	}
+	if out.Reason == "" {
+		out.Outcome, out.Reason = watchClearanceOutcomeUnknown, watchClearanceEvidenceScopeUnresolved
+	}
+	return out
+}
+
+// Evidence is closed, sorted and unique. A count-only peer is a fact about
+// the scan, never the reason a check failed.
+func watchClearanceUnknownReason(evidence []string) string {
+	for _, priority := range []string{watchClearanceEvidenceCheckTimeout, watchClearanceEvidenceHoldStateUnknown} {
+		if slices.Contains(evidence, priority) {
+			return priority
+		}
+	}
+	for _, ev := range evidence {
+		if ev != watchClearanceEvidenceUntenantedPeer {
+			return ev
+		}
+	}
+	return ""
+}
+
 // watchClearanceAnsweredFrom builds the row for subjectID from the pairs, the
 // pre-lock decision and the commit result. It is the ONLY builder, and it
 // enforces the row's two rules:
 //   - no path string: a code or docs_only pair becomes {run_id, path_count};
 //     Evidence keeps only closed evidence tokens, so a value outside the
 //     vocabulary (a path, a free-text error) is dropped, not copied;
-//   - no untenanted id: untenanted peers arrive as a count only
-//     (watchClearancePairs never lists them); the row carries the larger of
-//     the pairs' and the decision's count.
+//   - no cross-partition id: a tenanted subject sees only a count of
+//     untenanted peers. Two untenanted runs share a partition.
 //
 // The outcome, reason and clearance fields come from result when it carries
 // an outcome (the commit ran, or short-circuited with the decision's answer),
@@ -105,6 +161,7 @@ func watchClearanceAnsweredFrom(subjectID uuid.UUID, trigger, amendmentID string
 		Reason:           decision.Reason,
 		CodeOverlaps:     watchClearanceOverlapCounts(pairs.OfClass(watchClearancePairCode)),
 		DocsOnlyOverlaps: watchClearanceOverlapCounts(pairs.OfClass(watchClearancePairDocsOnly)),
+		LiveTargets:      watchClearanceSortedIDs(decision.Targets),
 		ExcludedTargets:  watchClearanceSortedIDs(decision.ExcludedTargets),
 		StaleTargets:     watchClearanceSortedIDs(decision.StaleTargets),
 		UntenantedPeers:  max(pairs.UntenantedPeers, decision.UntenantedPeers),
