@@ -185,7 +185,11 @@ have been demonstrated. **Revisit trigger:** a concrete product change spanning
 at least two repositories demonstrates recurring manual coordination that the
 existing campaign surfaces cannot represent. Record the example and the expected
 reduction in coordination work before prioritizing implementation. Until then,
-project work advances a later phase (V5, D9). The accepted
+project coordination advances a later phase (V5, D9). Grouping repositories to
+find and filter them, and to see together what their own pages already show, for
+oneself or shared with others, is not project coordination: it states no shared
+goal, readiness or completion and grants no authority. Neither D9 nor the
+revisit trigger applies to it, and it adds no alpha exit criterion. The accepted
 [ADR-130](../docs/adr/130-cross-repository-project-coordination.md) sets
 constraints on any project feature. Coordinated execution needs its own ADR
 covering authorization and recovery before it can ship. Coordinated releases
@@ -351,3 +355,11 @@ is never reused. ADR-163 through ADR-168 were ratified by the captain on
 2026-12-11; this amendment lands with or after the ADR-163 (#6219) record. It
 enables no runtime capability ahead of the implementation those records direct,
 and it takes effect after merge as specified above.
+
+**Amendment 2027-01-01.** At the maintainer's express request of 2026-12-31: §2
+states that grouping repositories to find and filter them, and to see together
+what their own pages already show, for oneself or shared with others, is not
+project coordination, so D9 and its revisit trigger do not apply to it. The
+sentence on the later phase now names project coordination instead of project
+work. D9, N9 and the alpha done-means are unchanged. This amendment enables no
+runtime capability and takes effect after merge as specified above.
