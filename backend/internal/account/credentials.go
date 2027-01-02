@@ -5,16 +5,17 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	accountdb "github.com/kuhlman-labs/fishhawk/backend/internal/account/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 )
 
 // A credential carries no role, so the role is read before one is created.
-// Both readers below fail closed: an error is never an answer.
+// Every reader below fails closed: an error is never an answer.
 
 // LoginMayCreateToken decides whether a device login, which has no browser
 // session, may create a token. Such a token has no workspace and reaches all
@@ -96,33 +97,72 @@ func sameLogin(stored *string, login string) bool {
 	return stored != nil && strings.EqualFold(*stored, login)
 }
 
-// AdminSince reports whether subject's grant in the workspace is an active
-// admin grant that has not changed since issued. It serves the OAuth token
-// endpoint, where the consent is known but no browser session exists. Any
-// later change to the grant therefore ends the consent, as it ends a session.
-func (s *Store) AdminSince(ctx context.Context, accountID, provider, subject string, issued time.Time) (bool, error) {
-	if accountID == "" {
+// GrantRevision names a workspace entry in one exact state: every change to
+// an entry raises its revision, and a deleted entry's ID never returns. The
+// zero value names none.
+type GrantRevision struct {
+	ID       uuid.UUID
+	Revision int64
+}
+
+// ApproveAsAdmin runs fn if the cookie session's entry is an active admin
+// entry, and reports whether it did. fn stores the entry's revision with what
+// it writes, in the transaction that read the role and holds the workspace
+// lock. So no grant change lies between the check and the write.
+func (s *Store) ApproveAsAdmin(ctx context.Context, accountID, provider, subject string, fn func(pgx.Tx, GrantRevision) error) (bool, error) {
+	cookie, ok := cookieFor(ctx, accountID, provider, subject)
+	if !ok {
+		return false, nil
+	}
+	if s == nil {
+		return false, errors.New("account: missing role store")
+	}
+	approved := false
+	err := WithGrantTransaction(ctx, s.q, cookie.AccountID, func(g GrantTx) error {
+		role, grant, err := sessionGrantRole(ctx, g.Queries, cookie, provider, subject)
+		if err != nil || role != RoleAdmin {
+			return err
+		}
+		approved = true
+		return fn(g.Tx, grant)
+	})
+	if err != nil {
+		return false, err
+	}
+	return approved, nil
+}
+
+// StillAdmin reports whether exactly this revision of subject's entry is still
+// there and is an active admin entry. It serves the OAuth token endpoint,
+// where no browser session exists. tx is the transaction that writes the
+// tokens: until it ends, the entry and the workspace's policy can't change.
+func (*Store) StillAdmin(ctx context.Context, tx pgx.Tx, accountID, provider, subject string, grant GrantRevision) (bool, error) {
+	login, qualified := strings.CutPrefix(subject, provider+":")
+	if grant.ID == uuid.Nil || accountID == "" || provider == "" || !qualified || login == "" {
 		return false, nil
 	}
 	acct, err := uuid.Parse(accountID)
 	if err != nil {
 		return false, err
 	}
-	login, qualified := strings.CutPrefix(subject, provider+":")
-	if acct == uuid.Nil || provider == "" || !qualified || login == "" {
+	if err := postgres.SetTenant(ctx, tx, acct.String()); err != nil {
+		return false, err
+	}
+	q := accountdb.New(tx)
+	// The workspace first, in the order of all grant changes.
+	if _, err := q.ShareGrantAccount(ctx, acct); err != nil {
+		return false, err
+	}
+	row, err := q.ShareGrantRevision(ctx, accountdb.ShareGrantRevisionParams{
+		AccountID: acct, ID: grant.ID, GrantRevision: grant.Revision,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
-	if s == nil || s.q == nil {
-		return false, errors.New("account: missing role store")
-	}
-	rows, err := s.q.ListGrantConflicts(ctx, accountdb.ListGrantConflictsParams{Provider: provider, MemberRef: login})
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(rows, func(r accountdb.GrantInventoryRow) bool {
-		return r.AccountID == acct && sameValue(r.MemberRef, &login) && activeAdmin(r, login) &&
-			r.UpdatedAt.Valid && !issued.Before(r.UpdatedAt.Time)
-	}), nil
+	return row.Provider == provider && sameValue(row.MemberRef, &login) && activeAdmin(row, login), nil
 }
 
 func activeAdmin(r accountdb.GrantInventoryRow, login string) bool {

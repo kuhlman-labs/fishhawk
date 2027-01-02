@@ -12339,6 +12339,8 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 AND NOT (conrelid='public.account_members'::regclass AND (contype,conname) IN (
 		          ('c','account_members_forge_identity_check'),('c','account_members_grant_state_check'),
 		          ('u','account_members_forge_identity_key')))
+		 AND NOT (conrelid='public.oauth_authorization_codes'::regclass AND contype='c'
+		          AND conname='oauth_authorization_codes_grant_check')
 		 AND NOT (conrelid='public.api_tokens'::regclass AND contype='c'
 		          AND conname='api_tokens_forge_identity_check')
 		 AND NOT (conrelid='public.sessions'::regclass AND contype='c'
@@ -14002,6 +14004,36 @@ func grantBoundary(t *testing.T) (target, previous uint) {
 		t.Fatal("missing account_member_forge_identity migration")
 	}
 	return target, previous
+}
+
+// Codes from before the upgrade name no entry. A code names an entry and its
+// revision or neither.
+func TestMigrate_OAuthConsentGrant(t *testing.T) {
+	url := pgtest.NewURL(t)
+	downThrough(t, url, "0146")
+	write := migrationConn(t, url)
+	const insert = `INSERT INTO oauth_authorization_codes
+		(id,code_hash,client_id,redirect_uri,code_challenge,code_challenge_method,scopes,subject,provider,expires_at`
+	const values = `) VALUES (gen_random_uuid(),$1,'c','https://app.example/cb','x','S256','{}','github:alice','github',now()`
+	repositoryExec(t, write, insert+values+")", "old")
+	for range 2 {
+		historicalPrefix(t, url, "0146")
+		if !repositoryValue[bool](t, write, `SELECT count(*)=1 AND count(grant_id)=0 AND count(grant_revision)=0 FROM oauth_authorization_codes`) {
+			t.Fatal("the upgrade lost a code or inferred its entry")
+		}
+		for grant, ok := range map[string]bool{
+			"gen_random_uuid(),1": true, "gen_random_uuid(),NULL": false, "NULL,1": false, "gen_random_uuid(),0": false,
+		} {
+			_, err := write.Exec(t.Context(), insert+",grant_id,grant_revision"+values+","+grant+")", grant)
+			if (err == nil) != ok {
+				t.Errorf("%s: %v", grant, err)
+			}
+		}
+		repositoryExec(t, write, `DELETE FROM oauth_authorization_codes WHERE code_hash<>'old'`)
+		if err := postgres.MigrateDown(url); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestAccountMemberGrantConstraints(t *testing.T) {

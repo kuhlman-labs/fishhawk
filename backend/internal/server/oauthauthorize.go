@@ -7,7 +7,9 @@ import (
 	"net/url"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthstore"
@@ -281,24 +283,44 @@ func (s *Server) handleOAuthConsent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code, err := s.cfg.OAuthStore.CreateAuthorizationCode(r.Context(), oauthstore.NewAuthorizationCode{
-		ClientID: req.clientID,
-		// The DELIVERY URI, not the registration: the token endpoint compares this
-		// byte-exactly against the redirect_uri the client presents, and the client
-		// presents the one it requested (#2470).
-		RedirectURI:         resolved.responseRedirect,
-		CodeChallenge:       req.codeChallenge,
-		CodeChallengeMethod: resolved.method,
-		Scopes:              resolved.scopes,
-		Resource:            req.resource,
-		Subject:             id.Subject,
-		Provider:            user.Provider,
-		AccountID:           id.AccountID,
-		ExpiresAt:           s.nowFunc().Add(s.oauthAS.codeTTL),
-	})
+	// The role is read again in the transaction that writes the code, which
+	// records the entry and its revision. The token endpoint compares both.
+	var code *oauthstore.AuthorizationCode
+	var createErr error
+	approved, err := s.cfg.AccountRoles.ApproveAsAdmin(r.Context(), id.AccountID, providerFromSubject(id.Subject), id.Subject,
+		func(tx pgx.Tx, grant account.GrantRevision) error {
+			code, createErr = s.cfg.OAuthStore.CreateAuthorizationCode(r.Context(), tx, oauthstore.NewAuthorizationCode{
+				ClientID: req.clientID,
+				// The DELIVERY URI, not the registration: the token endpoint compares this
+				// byte-exactly against the redirect_uri the client presents, and the client
+				// presents the one it requested (#2470).
+				RedirectURI:         resolved.responseRedirect,
+				CodeChallenge:       req.codeChallenge,
+				CodeChallengeMethod: resolved.method,
+				Scopes:              resolved.scopes,
+				Resource:            req.resource,
+				Subject:             id.Subject,
+				Provider:            user.Provider,
+				AccountID:           id.AccountID,
+				ExpiresAt:           s.nowFunc().Add(s.oauthAS.codeTTL),
+				GrantID:             grant.ID,
+				GrantRevision:       grant.Revision,
+			})
+			return createErr
+		})
 	if err != nil {
+		s.cfg.Logger.Error("oauth approval: could not write the authorization code", "error", err.Error())
+	}
+	switch {
+	case createErr != nil:
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"could not mint the authorization code", nil)
+		return
+	case err != nil:
+		s.writeRoleUnavailable(w, r)
+		return
+	case !approved:
+		s.writeError(w, r, http.StatusForbidden, "insufficient_role", credentialRoleMessage, nil)
 		return
 	}
 

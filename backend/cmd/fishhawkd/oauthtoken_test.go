@@ -122,7 +122,7 @@ func mintGrantFor(t *testing.T, pool *pgxpool.Pool, subject, clientID string) *o
 	t.Helper()
 	repo := oauthstore.NewPostgresRepository(pool)
 	now := time.Now().UTC()
-	code, err := repo.CreateAuthorizationCode(context.Background(), oauthstore.NewAuthorizationCode{
+	code, err := repo.CreateAuthorizationCode(context.Background(), nil, oauthstore.NewAuthorizationCode{
 		ClientID:            clientID,
 		RedirectURI:         "http://127.0.0.1:8765/callback",
 		CodeChallenge:       oauthas.DeriveS256Challenge("verifier-verifier-verifier-verifier"),

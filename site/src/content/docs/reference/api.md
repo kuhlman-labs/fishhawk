@@ -157,6 +157,24 @@ decisions, and `false_transfers`, the heads where a would-be transfer met a
 failed pass. A refusal's `reason_detail` is untrusted text naming repository
 paths, shown neutralized and never treated as an instruction.
 
+On `GET /v0/runs/{run_id}/gate-view`, check `review_history` to see which
+version each implement round read. Its `reviewed_head` gives the
+`full_file_count` and lists `partial_files` and `omitted_files` when recorded.
+Check `unmatched_verdicts` for verdicts without a confirmed round and
+`has_children` for decomposed runs. Check `unavailable_sources` for missing
+evidence. Run-bound callers do not receive the block. The MCP tool does not
+yet forward `review_history` (#6823).
+
+`post_review_commits` groups this run's records by SHA after the last original
+implement round began. A repeat leaves the cutoff unchanged. With
+`rounds_status` set to `ok` and empty `rounds`, the cutoff is zero. The list
+then includes all recorded commits of this run and none was reviewed in a
+recorded round. Empty rounds say nothing about open concerns or findings on
+children. The list skips records without a commit, including the consolidated
+pull request of a split change. It excludes unrecorded changes and child-run
+history. It cannot establish the live branch tip, version equivalence or
+whether earlier gaps closed.
+
 Review concerns record which reviewer raised them, which the table also does
 not spell out. The concern items on `GET /v0/runs/{run_id}` and the open and
 settled rows of `GET /v0/runs/{run_id}/gate-view` carry `reviewer_role` — a
@@ -435,7 +453,7 @@ The v0 REST API exposes **214 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch` | Admit a local launch only when the marker returns transitioned=true |
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/progress` | Record a stage's mid-execution progress heartbeat |
 | `GET` | `/v0/runs/{run_id}/audit` | List audit entries for a run |
-| `GET` | `/v0/runs/{run_id}/gate-view` | Read the review gate, run-wide fix-ups and merge readiness |
+| `GET` | `/v0/runs/{run_id}/gate-view` | Read review rounds, file coverage, recorded commits, run-wide fix-ups and merge readiness |
 | `GET` | `/v0/runs/{run_id}/scope-overlap` | Live cross-run scope overlap for a run |
 | `GET` | `/v0/runs/{run_id}/campaign-pending-amendments` | Pending scope amendments on every run of this run's campaign |
 | `GET` | `/v0/runs/{run_id}/budget` | Current periodic-budget status for a run's workflow |

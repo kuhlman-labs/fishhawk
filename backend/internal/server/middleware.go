@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
@@ -605,10 +606,12 @@ func (id Identity) cookieEvidence(ctx context.Context) account.CookieEvidence {
 // fake in tests. Both consumers pass the authenticated request context.
 type AccountRoles interface {
 	MemberRole(ctx context.Context, accountID, provider, subject string) (string, error)
-	// LoginMayCreateToken and AdminSince decide where no cookie session
+	// ApproveAsAdmin reads the role in the transaction in which fn writes.
+	ApproveAsAdmin(ctx context.Context, accountID, provider, subject string, fn func(pgx.Tx, account.GrantRevision) error) (bool, error)
+	// LoginMayCreateToken and StillAdmin decide where no cookie session
 	// exists: at device login and at the OAuth token endpoint.
 	LoginMayCreateToken(ctx context.Context, subject string, holder identity.ForgeUser) (bool, error)
-	AdminSince(ctx context.Context, accountID, provider, subject string, issued time.Time) (bool, error)
+	StillAdmin(ctx context.Context, tx pgx.Tx, accountID, provider, subject string, grant account.GrantRevision) (bool, error)
 }
 
 // accountTier classifies a run-scoped route for centralized account

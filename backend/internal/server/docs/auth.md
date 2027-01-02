@@ -1980,15 +1980,18 @@ configured store (`s.cfg.X.Issue`).
   `403 insufficient_role` names the operator's
   commands for a server without an admin. `403 account_unresolved` without a
   workspace, `503 service_unavailable` on a failed read.
-- **Token endpoint** (`consentStillAdmin`): code exchange and refresh need the
-  consenting user's entry to be an active admin entry that hasn't changed
-  since the consent (`Store.AdminSince`), the same freshness rule as for
-  sessions. Any change, including binding the entry to a forge account, means
-  that the user connects the client again. The answer is applied in the
-  store's `verify` callback, so a refusal consumes nothing and a replayed
-  credential still ends its lineage. A failed read is `503
-  temporarily_unavailable`, unless the store itself finds the credential
-  invalid, expired or already used (`consentOutage`).
+- **OAuth approval** (`Store.ApproveAsAdmin`): the role is read once more in the
+  transaction that writes the authorization code, under the workspace lock that
+  every grant change takes. The code records the entry and its revision.
+- **Token endpoint** (`requireConsentRole`): code exchange and refresh need
+  exactly that revision of the entry, still an active admin entry
+  (`Store.StillAdmin`). Any change, including binding the entry to a forge
+  account, means that the user connects the client again. So does a code from
+  before migration 0146, which records no entry. The check runs last in the
+  store's `verify` callback, in the transaction that writes the tokens, and
+  locks the workspace and the entry until it ends. So a refusal consumes
+  nothing and a replayed credential still ends its lineage. A failed read is
+  `503 temporarily_unavailable` (`tokenOutage`).
 - **Device login** (`requireLoginRole`), in both modes and in addition to the
   permission on the operator repository: the token has no workspace, so every
   entry of this person must be an active admin entry

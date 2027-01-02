@@ -748,12 +748,100 @@ export interface GateViewSuppressedRelitigation {
   origin_review_sequence: number;
 }
 
+export type GateReviewStatus = 'ok' | 'unavailable';
+
+export interface GateReviewedHead {
+  status: 'recorded' | 'head_unknown';
+  unknown_reason?: string;
+  kind?: string;
+  origin?: string;
+  sha?: string;
+  tree_sha?: string;
+  change_id?: string;
+  base_sha?: string;
+  diff_mode?: string;
+  patch_rendered?: boolean;
+  truncated?: boolean;
+  inventory_best_effort?: boolean;
+  changed_file_count?: number;
+  full_file_count?: number;
+  partial_files?: string[];
+  omitted_files?: string[];
+}
+
+export interface GateReviewVerdict {
+  sequence: number;
+  stage_id?: string;
+  review_round_sequence?: number;
+  reviewer_kind?: string;
+  reviewer_model?: string;
+  persona?: string;
+  authority?: string;
+  verdict?: string;
+  origin?: string;
+  head_sha?: string;
+  reason?:
+    | 'missing_round_sequence'
+    | 'round_not_found'
+    | 'missing_stage'
+    | 'stage_mismatch'
+    | 'rounds_unavailable';
+}
+
+export interface GateReviewRound {
+  sequence: number;
+  stage_id?: string;
+  round_origin?: string;
+  rerun_of?: number;
+  redispatch_of?: number;
+  reviewed_head: GateReviewedHead;
+  fixup_only: boolean;
+  verdicts?: GateReviewVerdict[];
+}
+
+export interface GateReviewCommit {
+  sha: string;
+  kind: 'base_merge' | 'fixup' | 'pr_opened' | 'other';
+  initial_publication: boolean;
+  records: { category: string; sequence: number }[];
+}
+
+export interface GateReviewHistory {
+  rounds_status: GateReviewStatus;
+  verdicts_status: GateReviewStatus;
+  commits_status: GateReviewStatus;
+  children_status: GateReviewStatus;
+  unavailable_sources: string[];
+  rounds?: GateReviewRound[];
+  unmatched_verdicts?: GateReviewVerdict[];
+  post_review_commits?: GateReviewCommit[];
+  has_children?: boolean;
+}
+
 export interface GateView {
   run_id: string;
   stage_kind?: GateViewStageKind;
   open: GateViewConcern[];
   settled: GateViewSettledConcern[];
   suppressed_relitigations: GateViewSuppressedRelitigation[];
+  review_history?: GateReviewHistory | null;
+  review_head_mismatch?: {
+    stage_id: string;
+    reviewed_tree_sha: string;
+    pushed_tree_sha: string;
+    review_round_sequence: number;
+    reviewed_head_sha?: string;
+    pushed_head_sha?: string;
+  };
+  review_diff_truncated?: {
+    reason: string;
+    changed_file_count: number;
+    omitted_file_count: number;
+    omitted_files?: string[];
+    omitted_files_residual?: number;
+    delta_re_review?: boolean;
+    best_effort?: boolean;
+  };
   history_incomplete: boolean;
   history_gaps?: string[];
 }

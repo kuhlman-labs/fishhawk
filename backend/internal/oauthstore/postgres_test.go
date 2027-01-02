@@ -69,7 +69,7 @@ func codeSpec(clientID string, expiresAt time.Time) oauthstore.NewAuthorizationC
 
 func newCodeSpec(t *testing.T, repo oauthstore.Repository, in oauthstore.NewAuthorizationCode) *oauthstore.AuthorizationCode {
 	t.Helper()
-	code, err := repo.CreateAuthorizationCode(context.Background(), in)
+	code, err := repo.CreateAuthorizationCode(context.Background(), nil, in)
 	if err != nil {
 		t.Fatalf("CreateAuthorizationCode: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestRedeemAuthorizationCode_VerifyRejectionRollsBack(t *testing.T) {
 	code := newCode(t, repo, time.Now().UTC().Add(time.Minute))
 
 	sentinel := errors.New("pkce mismatch")
-	_, err := repo.RedeemAuthorizationCode(ctx, code.PlainText, func(*oauthstore.AuthorizationCode) error {
+	_, err := repo.RedeemAuthorizationCode(ctx, code.PlainText, func(pgx.Tx, *oauthstore.AuthorizationCode) error {
 		return sentinel
 	}, redeemReq())
 	if !errors.Is(err, sentinel) {
@@ -384,7 +384,7 @@ func TestRedeemAuthorizationCode_VerifyRejectionRollsBack(t *testing.T) {
 
 	// The concrete proof: an intercepted code plus a wrong verifier does not
 	// burn the legitimate client's code.
-	grant, err := repo.RedeemAuthorizationCode(ctx, code.PlainText, func(*oauthstore.AuthorizationCode) error {
+	grant, err := repo.RedeemAuthorizationCode(ctx, code.PlainText, func(pgx.Tx, *oauthstore.AuthorizationCode) error {
 		return nil
 	}, redeemReq())
 	if err != nil {
@@ -410,8 +410,8 @@ func TestRedeemAuthorizationCode_VerifySeesTheLoadedRow(t *testing.T) {
 	code := newCode(t, repo, time.Now().UTC().Add(time.Minute))
 
 	var seen *oauthstore.AuthorizationCode
-	bindTo := func(clientID string) func(*oauthstore.AuthorizationCode) error {
-		return func(c *oauthstore.AuthorizationCode) error {
+	bindTo := func(clientID string) func(pgx.Tx, *oauthstore.AuthorizationCode) error {
+		return func(_ pgx.Tx, c *oauthstore.AuthorizationCode) error {
 			seen = c
 			if c.ClientID != clientID {
 				return &oauthas.Error{Code: oauthas.ErrCodeInvalidGrant, Description: "client_id mismatch"}
@@ -457,7 +457,7 @@ func TestRedeemAuthorizationCode_ExpiredSkipsVerify(t *testing.T) {
 	code := newCode(t, repo, time.Now().UTC().Add(-time.Minute))
 
 	calls := 0
-	_, err := repo.RedeemAuthorizationCode(ctx, code.PlainText, func(*oauthstore.AuthorizationCode) error {
+	_, err := repo.RedeemAuthorizationCode(ctx, code.PlainText, func(pgx.Tx, *oauthstore.AuthorizationCode) error {
 		calls++
 		return nil
 	}, redeemReq())
@@ -490,7 +490,7 @@ func TestRedeemAuthorizationCode_ConsumedCodeSkipsVerify(t *testing.T) {
 	}
 
 	calls := 0
-	_, err := repo.RedeemAuthorizationCode(ctx, code.PlainText, func(*oauthstore.AuthorizationCode) error {
+	_, err := repo.RedeemAuthorizationCode(ctx, code.PlainText, func(pgx.Tx, *oauthstore.AuthorizationCode) error {
 		calls++
 		return nil
 	}, redeemReq())
@@ -1077,7 +1077,7 @@ func TestRotateRefreshToken_VerifyRejectionRollsBack(t *testing.T) {
 
 	wrongClient := errors.New("presenting client is not the token's client")
 	var seen *oauthstore.RefreshToken
-	if _, err := repo.RotateRefreshToken(ctx, grant.Refresh.PlainText, func(rt *oauthstore.RefreshToken) error {
+	if _, err := repo.RotateRefreshToken(ctx, grant.Refresh.PlainText, func(_ pgx.Tx, rt *oauthstore.RefreshToken, _ *oauthstore.AuthorizationCode) error {
 		seen = rt
 		return wrongClient
 	}, rotateReq()); !errors.Is(err, wrongClient) {
@@ -1114,7 +1114,7 @@ func TestRotateRefreshToken_VerifyRejectionRollsBack(t *testing.T) {
 	}
 
 	// The legitimate rotation still succeeds.
-	rotated, err := repo.RotateRefreshToken(ctx, grant.Refresh.PlainText, func(*oauthstore.RefreshToken) error {
+	rotated, err := repo.RotateRefreshToken(ctx, grant.Refresh.PlainText, func(pgx.Tx, *oauthstore.RefreshToken, *oauthstore.AuthorizationCode) error {
 		return nil
 	}, rotateReq())
 	if err != nil {
@@ -1135,7 +1135,7 @@ func TestRotateRefreshToken_ClassificationSkipsVerify(t *testing.T) {
 	repo, pool := newRepo(t)
 
 	calls := 0
-	counting := func(*oauthstore.RefreshToken) error {
+	counting := func(pgx.Tx, *oauthstore.RefreshToken, *oauthstore.AuthorizationCode) error {
 		calls++
 		return nil
 	}
@@ -1809,11 +1809,11 @@ func TestCreateAuthorizationCode_RejectsMissingIdentifiers(t *testing.T) {
 	repo, pool := newRepo(t)
 	pool.Close()
 
-	if _, err := repo.CreateAuthorizationCode(ctx, oauthstore.NewAuthorizationCode{ClientID: testClientID}); err == nil ||
+	if _, err := repo.CreateAuthorizationCode(ctx, nil, oauthstore.NewAuthorizationCode{ClientID: testClientID}); err == nil ||
 		!strings.Contains(err.Error(), "subject required") {
 		t.Errorf("CreateAuthorizationCode with no subject = %v, want a subject-required error", err)
 	}
-	if _, err := repo.CreateAuthorizationCode(ctx, oauthstore.NewAuthorizationCode{Subject: testSubject}); err == nil ||
+	if _, err := repo.CreateAuthorizationCode(ctx, nil, oauthstore.NewAuthorizationCode{Subject: testSubject}); err == nil ||
 		!strings.Contains(err.Error(), "client_id required") {
 		t.Errorf("CreateAuthorizationCode with no client_id = %v, want a client_id-required error", err)
 	}
@@ -1834,7 +1834,7 @@ func TestAccountID_RoundTripsAndRejectsMalformed(t *testing.T) {
 		t.Fatalf("seed account: %v", err)
 	}
 
-	code, err := repo.CreateAuthorizationCode(ctx, oauthstore.NewAuthorizationCode{
+	code, err := repo.CreateAuthorizationCode(ctx, nil, oauthstore.NewAuthorizationCode{
 		ClientID:            testClientID,
 		RedirectURI:         "http://127.0.0.1:8765/callback",
 		CodeChallenge:       oauthas.DeriveS256Challenge("verifier-verifier-verifier-verifier"),
@@ -1879,7 +1879,7 @@ func TestAccountID_RoundTripsAndRejectsMalformed(t *testing.T) {
 	}
 
 	// Malformed is refused, not dropped.
-	if _, err := repo.CreateAuthorizationCode(ctx, oauthstore.NewAuthorizationCode{
+	if _, err := repo.CreateAuthorizationCode(ctx, nil, oauthstore.NewAuthorizationCode{
 		ClientID:  testClientID,
 		Subject:   testSubject,
 		AccountID: "not-a-uuid",
@@ -1942,7 +1942,7 @@ func TestRepository_DatabaseErrorsAreNotMisclassified(t *testing.T) {
 	check("UpsertClient", err)
 	_, err = repo.GetClientByID(ctx, testClientID)
 	check("GetClientByID", err)
-	_, err = repo.CreateAuthorizationCode(ctx, oauthstore.NewAuthorizationCode{
+	_, err = repo.CreateAuthorizationCode(ctx, nil, oauthstore.NewAuthorizationCode{
 		ClientID: testClientID, Subject: testSubject, ExpiresAt: time.Now().UTC().Add(time.Minute),
 	})
 	check("CreateAuthorizationCode", err)
@@ -1971,7 +1971,7 @@ func TestSchema_RejectsUnsupportedEnumValues(t *testing.T) {
 	ctx := context.Background()
 	repo, _ := newRepo(t)
 
-	if _, err := repo.CreateAuthorizationCode(ctx, oauthstore.NewAuthorizationCode{
+	if _, err := repo.CreateAuthorizationCode(ctx, nil, oauthstore.NewAuthorizationCode{
 		ClientID:            testClientID,
 		Subject:             testSubject,
 		CodeChallengeMethod: "plain",
@@ -1979,7 +1979,7 @@ func TestSchema_RejectsUnsupportedEnumValues(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "challenge_method_check") {
 		t.Errorf("CreateAuthorizationCode with method=plain = %v, want the S256 CHECK violation", err)
 	}
-	if _, err := repo.CreateAuthorizationCode(ctx, oauthstore.NewAuthorizationCode{
+	if _, err := repo.CreateAuthorizationCode(ctx, nil, oauthstore.NewAuthorizationCode{
 		ClientID:            testClientID,
 		Subject:             testSubject,
 		CodeChallengeMethod: oauthas.CodeChallengeMethodS256,
@@ -2608,5 +2608,29 @@ func TestRevokeGrantsForSubject_RacesRotationLeavesNoLiveToken(t *testing.T) {
 				t.Errorf("round %d: the last successor minted by the racing rotation = %v, want ErrRevoked", round, err)
 			}
 		}
+	}
+}
+
+// The code belongs to the caller's transaction, which checked the role.
+func TestCreateAuthorizationCode_InCallersTransaction(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := oauthstore.NewPostgresRepository(pool)
+	tx, err := pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(t.Context())
+	code, err := repo.CreateAuthorizationCode(t.Context(), tx, oauthstore.NewAuthorizationCode{
+		ClientID: testClientID, RedirectURI: "http://127.0.0.1:8765/callback", CodeChallenge: "x",
+		CodeChallengeMethod: oauthas.CodeChallengeMethodS256, Subject: testSubject, ExpiresAt: time.Now().Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.LookupAuthorizationCode(t.Context(), code.PlainText); !errors.Is(err, oauthstore.ErrNotFound) {
+		t.Errorf("after the rollback: %v, want ErrNotFound", err)
 	}
 }

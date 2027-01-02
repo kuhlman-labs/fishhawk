@@ -65,40 +65,51 @@ func NewStore(q *accountdb.Queries) *Store {
 // Missing or stale admissions retain member access. Tenant and database faults
 // propagate to the caller, including failures to commit the read transaction.
 func (s *Store) MemberRole(ctx context.Context, accountID, provider, subject string) (string, error) {
-	cookie := CookieEvidenceFrom(ctx)
-	login, qualified := strings.CutPrefix(subject, provider+":")
-	if cookie.AccountID == uuid.Nil || cookie.AccountID.String() != accountID ||
-		cookie.UserID == uuid.Nil || cookie.SessionID == uuid.Nil ||
-		provider == "" || !qualified || login == "" {
+	cookie, ok := cookieFor(ctx, accountID, provider, subject)
+	if !ok {
 		return "", nil
 	}
 	if s == nil {
 		return "", errors.New("account: missing role store")
 	}
 	var role string
-	err := withGrantTenant(ctx, s.q, cookie.AccountID, func(_ pgx.Tx, q *accountdb.Queries) error {
-		row, err := q.GetSessionGrantRole(ctx, accountdb.GetSessionGrantRoleParams{
-			SessionID: cookie.SessionID, UserID: cookie.UserID, AccountID: cookie.AccountID,
-			Provider: provider, Subject: subject,
-		})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if row.Role != nil && *row.Role == RoleAdmin && rolePolicyMatches(row, provider, login) &&
-			roleHolderMatches(row, provider, subject, cookie.ForgeUser) {
-			role = RoleAdmin
-		} else {
-			role = RoleMember
-		}
-		return nil
+	err := withGrantTenant(ctx, s.q, cookie.AccountID, func(_ pgx.Tx, q *accountdb.Queries) (err error) {
+		role, _, err = sessionGrantRole(ctx, q, cookie, provider, subject)
+		return err
 	})
 	if err != nil {
 		return "", err
 	}
 	return role, nil
+}
+
+func cookieFor(ctx context.Context, accountID, provider, subject string) (CookieEvidence, bool) {
+	cookie := CookieEvidenceFrom(ctx)
+	login, qualified := strings.CutPrefix(subject, provider+":")
+	return cookie, cookie.AccountID != uuid.Nil && cookie.AccountID.String() == accountID &&
+		cookie.UserID != uuid.Nil && cookie.SessionID != uuid.Nil &&
+		provider != "" && qualified && login != ""
+}
+
+// sessionGrantRole returns the role together with the entry and revision it
+// was read from. Without a usable admission, all are zero.
+func sessionGrantRole(ctx context.Context, q *accountdb.Queries, cookie CookieEvidence, provider, subject string) (string, GrantRevision, error) {
+	row, err := q.GetSessionGrantRole(ctx, accountdb.GetSessionGrantRoleParams{
+		SessionID: cookie.SessionID, UserID: cookie.UserID, AccountID: cookie.AccountID,
+		Provider: provider, Subject: subject,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", GrantRevision{}, nil
+	}
+	if err != nil {
+		return "", GrantRevision{}, err
+	}
+	role := RoleMember
+	if row.Role != nil && *row.Role == RoleAdmin && rolePolicyMatches(row, provider, strings.TrimPrefix(subject, provider+":")) &&
+		roleHolderMatches(row, provider, subject, cookie.ForgeUser) {
+		role = RoleAdmin
+	}
+	return role, GrantRevision{ID: row.ID, Revision: row.GrantRevision}, nil
 }
 
 // SQL checks the configured automatic role. Check the parts of the membership
