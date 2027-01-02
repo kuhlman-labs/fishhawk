@@ -50,6 +50,18 @@ func newRecoverRepo() *recoverRepo {
 	return &recoverRepo{orchestratorRepo: newOrchestratorRepo()}
 }
 
+func (r *recoverRepo) beginMint(_ context.Context, runs run.Repository, amendments scopeamendment.Repository) (mintTx, error) {
+	return &fakeMintTx{Repository: runs, scopeWriter: amendments, undo: func(id uuid.UUID) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.runs, id)
+		for _, st := range r.stagesByRunID[id] {
+			delete(r.stagesByID, st.ID)
+		}
+		delete(r.stagesByRunID, id)
+	}}, nil
+}
+
 func (r *recoverRepo) ListStagesForRun(ctx context.Context, runID uuid.UUID) ([]*run.Stage, error) {
 	if r.listStagesErr != nil {
 		return nil, r.listStagesErr
@@ -282,6 +294,40 @@ func newRecoverServer(t *testing.T) (*Server, *recoverRepo, *fakeScopeAmendmentR
 	return s, rr, sa, au
 }
 
+func assertFlatRollback(t *testing.T, rr *recoverRepo, parent *run.Run, sa *fakeScopeAmendmentRepo, au *recoverAuditRepo, parentRows int) {
+	t.Helper()
+	assertNoRunMinted(t, rr)
+	if rr.runs[parent.ID] != parent || len(rr.stagesByRunID) != 1 || len(rr.stagesByRunID[parent.ID]) != 2 || len(rr.stagesByID) != 2 || len(sa.rows) != parentRows || len(sa.order) != parentRows || len(au.appended) != 0 {
+		t.Fatalf("rollback changed parent storage: runs=%v stages=%v scope=%v audits=%v", rr.runs, rr.stagesByRunID, sa.rows, au.appended)
+	}
+}
+
+func TestRecoverRun_FlatWriteErrors(t *testing.T) {
+	for _, name := range []string{"insert", "missing-implement"} {
+		t.Run(name, func(t *testing.T) {
+			s, rr, sa, au := newRecoverServer(t)
+			parent, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
+			want := "create recovery run failed"
+			if name == "insert" {
+				rr.createRunErr = errMintProbe
+			} else {
+				parent.WorkflowSpec = []byte(strings.Replace(outsideReviewSpec, "outside_review", "feature_change", 1))
+				want = "recovery run has no implement stage to attach the scope amendment to"
+			}
+			req := httptest.NewRequest("POST", "/v0/runs/"+parent.ID.String()+"/recover", strings.NewReader(`{"add_scope_files":[{"path":"extra.go"}]}`))
+			req.SetPathValue("run_id", parent.ID.String())
+			req = req.WithContext(context.WithValue(req.Context(), ctxKeyRequestID, "flat-error"))
+			w := httptest.NewRecorder()
+			s.handleRecoverRun(w, withAuth(req))
+			e := decodeEnvelope(t, w)
+			if w.Code != 500 || e.Code != "internal_error" || e.Message != want || e.ErrorRef != "flat-error" || strings.Contains(w.Body.String(), errMintProbe.Error()) {
+				t.Fatalf("status=%d: %s", w.Code, w.Body)
+			}
+			assertFlatRollback(t, rr, parent, sa, au, 0)
+		})
+	}
+}
+
 func TestRecoverRun_HappyPath(t *testing.T) {
 	s, rr, sa, au := newRecoverServer(t)
 	parent, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
@@ -428,6 +474,7 @@ func TestRecoverRun_ScopeAmendmentCreateFails_RedactsCauseJoinsInLog(t *testing.
 	req = withAuth(req)
 	w := httptest.NewRecorder()
 	s.handleRecoverRun(w, req)
+	assertFlatRollback(t, rr, parent, sa, au, 0)
 
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500:\n%s", w.Code, w.Body.String())
@@ -558,6 +605,7 @@ func TestRecoverRun_InheritedAmendmentCreateFails_RedactsCauseJoinsInLog(t *test
 	req = withAuth(req)
 	w := httptest.NewRecorder()
 	s.handleRecoverRun(w, req)
+	assertFlatRollback(t, rr, parent, sa, au, 1)
 
 	assertRedactedCauseJoinsInLog(t, w, &logBuf, reqID, causeSentinel, "could not record the inherited scope amendment")
 }
@@ -1903,6 +1951,25 @@ func TestRecoverRun_IdempotencyKeyReplay(t *testing.T) {
 	if len(rr.runs) != 2 || len(au.appended) != 1 || au.appended[0].Category != CategoryPlanReusedFrom || au.appended[0].RunID != first.ID {
 		t.Errorf("want one child and one plan_reused_from, got %d runs and %+v", len(rr.runs), au.appended)
 	}
+	t.Run("acceptance replay", func(t *testing.T) {
+		s, rr, sa, au := newRecoverServer(t)
+		parent, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
+		parent.WorkflowSpec = []byte(runMintAcceptanceWorkflow())
+		body := `{"add_scope_files":[{"path":"first.go"}]}`
+		post := func() *httptest.ResponseRecorder { return postRecover(t, s, parent.ID.String(), body, headers) }
+		first := post()
+		body = `{"add_scope_files":[{"path":"changed.go"}]}`
+		id := checkMintReplay(t, rr, first, 1, post, func(id, stageID uuid.UUID) {
+			rr.mu.Lock()
+			defer rr.mu.Unlock()
+			delete(rr.stagesByID, stageID)
+			rows := rr.stagesByRunID[id]
+			rr.stagesByRunID[id] = append(rows[:1], rows[2:]...)
+		})
+		if len(rr.runs) != 2 || len(au.appended) != 1 || au.appended[0].RunID != id || len(sa.order) != 1 || sa.rows[sa.order[0]].Paths[0].Path != "first.go" || sa.listCalls != 1 {
+			t.Fatalf("repeated recovery effects: runs=%v audits=%v scope=%v lists=%d", rr.runs, au.appended, sa.rows, sa.listCalls)
+		}
+	})
 }
 
 func newRecoverBudgetServer(t *testing.T, spent float64) (*Server, *budgetRecoverRepo, *recoverAuditRepo) {

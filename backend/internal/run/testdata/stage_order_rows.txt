@@ -113,5 +113,7 @@ server.Server.handleShipPullRequest | run~
 server.Server.recordCost | run~
 server.Server.recordReviewerCost | run~
 server.Server.watchClearanceRecord | run stage | no stage lock: AppendChainedTx takes it only with CurrentAttemptOnly, which this append does not set
+server.pgMintTx.CreateRun | run+
+server.pgMintTx.CreateStage | stage+
 server.watchClearanceLockRuns | run
 stagepin.LockTx | stage

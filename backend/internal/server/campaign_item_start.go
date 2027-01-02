@@ -31,8 +31,8 @@ const (
 	// itemRunAbandonTransitionFailed: the item's running transition failed
 	// after the link, so the item was unlinked again.
 	itemRunAbandonTransitionFailed = "transition_failed"
-	// itemRunAbandonStartIncomplete: the run row committed but its stages
-	// could not be created (*RunStartIncompleteError).
+	// itemRunAbandonStartIncomplete: the save could not be confirmed
+	// and the candidate was not linked (*RunStartIncompleteError).
 	itemRunAbandonStartIncomplete = "start_incomplete"
 )
 
@@ -181,7 +181,7 @@ func (s *Server) startClaimedCampaignItemRun(w http.ResponseWriter, r *http.Requ
 		if errors.As(err, &incomplete) {
 			key := s.cleanupAbandonedItemStart(r.Context(), budgets, c, item, claim, incomplete.RunID, itemRunAbandonStartIncomplete, nil, false)
 			s.writeError(w, r, http.StatusInternalServerError, "campaign_run_start_incomplete",
-				"the backend minted a run for the campaign item but could not create its stages; the run was not linked to the item",
+				"the run save could not be confirmed. The run was not linked to the campaign item",
 				map[string]any{"run_id": incomplete.RunID.String(), "issue_ref": item.IssueRef, key: incomplete.RunID.String(), "error": err.Error()})
 			return nil, nil, false
 		}
@@ -309,15 +309,13 @@ func (s *Server) cleanupAbandonedItemStart(parent context.Context, budgets itemS
 // commits. The host dispatcher's campaign gate permits an unlinked run and its
 // eligibility admits a marked one, so a tick in that window (normally
 // milliseconds) can admit the run's pending plan stage; later ticks refuse the
-// run as terminal. A residual this helper cannot reach: a CreateRun whose
-// commit raced the start deadline and then returned an error leaves a
-// committed, unlinked, possibly marked run whose id no caller learns, so
-// nobody cancels it (#5266 X6c).
+// run as terminal. An unconfirmed save still supplies a candidate
+// ID for this cleanup. Failed cancellation does not prove a row exists.
 func (s *Server) abandonCampaignItemRun(ctx context.Context, c *campaign.Campaign, item *campaign.Item, runID uuid.UUID, reason string, winner *uuid.UUID) bool {
 	cancelled := true
 	if err := s.CancelCampaignRun(ctx, runID); err != nil {
 		cancelled = false
-		s.cfg.Logger.Warn("cancelling an abandoned campaign item run failed; the run is left live for operator cancellation",
+		s.cfg.Logger.Warn("cancelling an abandoned campaign item run failed. Check the run ID and cancel if active",
 			"campaign_id", c.ID.String(), "item_id", item.ID.String(), "run_id", runID.String(), "reason", reason, "error", err.Error())
 	}
 	payload := map[string]any{

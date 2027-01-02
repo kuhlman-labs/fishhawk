@@ -1846,10 +1846,11 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 
 	created, err := s.CreateRunForTrigger(r.Context(), prepared.triggerParams(&req, idempKey))
 	if err != nil {
-		// CreateRunForTrigger wraps the stage-creation failure with the
-		// "create stages failed" prefix and the run-row failure with
-		// "create run failed"; surface that verbatim in details so the
-		// existing diagnostic contract is preserved.
+		var incomplete *RunStartIncompleteError
+		if appliesToOverride != nil && errors.As(err, &incomplete) {
+			s.abandonUnauditedOverrideRun(w, r, incomplete.RunID, appliesToOverride, incomplete)
+			return
+		}
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"create run failed", map[string]any{"error": err.Error()})
 		return
@@ -2019,23 +2020,19 @@ type StartRunForCampaignIssueParams struct {
 	AutoDispatch bool
 }
 
-// RunStartIncompleteError is CreateRunForTrigger's post-mint failure: the run
-// row RunID was persisted by RunRepo.CreateRun, but creating its stages failed
-// (#5266). A campaign item starter matches it with errors.As to cancel the run
-// it can no longer link, instead of leaving an unlinked, possibly
-// host-dispatch-marked run behind. Error() keeps the pre-#5266 text
-// "create stages failed: <cause>" and Unwrap returns the cause, so every other
-// caller sees the same diagnostic and the same wrapped error.
+// RunStartIncompleteError identifies a candidate whose commit could not be
+// confirmed. Callers that cannot safely leave it running can attempt to
+// cancel it by ID, even though the row may not exist.
 type RunStartIncompleteError struct {
 	RunID uuid.UUID
 	Err   error
 }
 
 func (e *RunStartIncompleteError) Error() string {
-	return fmt.Sprintf("create stages failed: %v", e.Err)
+	return fmt.Sprintf("could not confirm run save: %v", e.Err)
 }
 
-// Unwrap returns the stage-creation cause.
+// Unwrap returns the commit error.
 func (e *RunStartIncompleteError) Unwrap() error { return e.Err }
 
 // hydrateCampaignIssueContext best-effort fetches a campaign item's issue into
@@ -2152,11 +2149,8 @@ type CreateRunForTriggerParams struct {
 // transition). It is the single integrating seam for run creation: the HTTP
 // handler (handleCreateRun) and the campaign-driver ticker both route through
 // it so stage seeding, the deploy-first Advance, and the run_started board
-// edge are never duplicated. Returns the created run; on failure the error is
-// prefixed "create run failed" or "create stages failed" so callers can
-// surface the existing diagnostic. The stage-creation failure — its only error
-// return AFTER RunRepo.CreateRun persisted the row — is a
-// *RunStartIncompleteError naming that run (#5266).
+// edge are never duplicated. A failed insert rolls back the whole start. Only
+// an unconfirmed commit returns *RunStartIncompleteError.
 func (s *Server) CreateRunForTrigger(ctx context.Context, p CreateRunForTriggerParams) (*run.Run, error) {
 	createParams := run.CreateRunParams{
 		Repo:          p.Repo,
@@ -2182,11 +2176,15 @@ func (s *Server) CreateRunForTrigger(ctx context.Context, p CreateRunForTriggerP
 		AutoDispatch: p.AutoDispatch,
 	}
 	createParams = s.prepareStartRow(ctx, p, createParams)
-	created, err := insertStart(ctx, s.cfg.RunRepo, createParams)
+	var defs []spec.Stage
+	if p.HaveStageDefs {
+		defs = p.WorkflowDef.Stages
+	}
+	created, stages, err := s.mintRun(ctx, createParams, defs, nil)
 	if err != nil {
 		return nil, err
 	}
-	return s.finishStart(ctx, created, p)
+	return s.finishStart(ctx, created, stages, p)
 }
 
 type startCreator interface {
@@ -2203,22 +2201,8 @@ func insertStart(ctx context.Context, creator startCreator, params run.CreateRun
 	return created, nil
 }
 
-// finishStart runs after the insert has committed. A partial start must
-// retain the created ID even if seeding its stages fails.
-func (s *Server) finishStart(ctx context.Context, created *run.Run, p CreateRunForTriggerParams) (*run.Run, error) {
-	var createdStages []*run.Stage
-	if p.HaveStageDefs {
-		var err error
-		createdStages, err = webhook.CreateStagesFromSpec(ctx, s.cfg.RunRepo, created.ID, p.WorkflowDef.Stages)
-		if err != nil {
-			// The run row already committed: return the typed post-mint
-			// failure so a campaign starter can cancel the run it cannot
-			// link (#5266). Its Error() keeps the "create stages failed"
-			// text, so every other caller sees the same diagnostic.
-			return nil, &RunStartIncompleteError{RunID: created.ID, Err: err}
-		}
-	}
-
+// finishStart runs only after the run and its stages have committed.
+func (s *Server) finishStart(ctx context.Context, created *run.Run, createdStages []*run.Stage, p CreateRunForTriggerParams) (*run.Run, error) {
 	// Deploy-first creation park (E23.13 / #1429). A standalone delegating
 	// release run's only stage is a deploy stage, which has no agent or runner —
 	// so unlike a plan/implement-first run there is NO operator-driven

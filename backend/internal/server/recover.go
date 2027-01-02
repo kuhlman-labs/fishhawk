@@ -334,85 +334,52 @@ func (s *Server) handleRecoverRun(w http.ResponseWriter, r *http.Request) {
 		k := idempKey
 		createParams.IdempotencyKey = &k
 	}
-	child, err := s.cfg.RunRepo.CreateRun(r.Context(), createParams)
+	ctx := r.Context()
+	id := IdentityFrom(ctx)
+	// Select once before opening the transaction. A parent list failure is
+	// best-effort, but every selected approval must commit with the child.
+	inheritedPaths := s.resolveInheritedApprovedAmendments(ctx, parent.ID, implementStage.ID, amendPaths)
+	message := "create recovery run failed"
+	approve := func(writer scopeWriter, child *run.Run, stages []*run.Stage) error {
+		if len(amendPaths)+len(inheritedPaths) == 0 {
+			return nil
+		}
+		var target *run.Stage
+		for _, st := range stages {
+			if st.Type == run.StageTypeImplement {
+				target = st
+				break
+			}
+		}
+		if target == nil {
+			message = "recovery run has no implement stage to attach the scope amendment to"
+			return errors.New(message)
+		}
+		if len(amendPaths) > 0 {
+			if err := createApprovedScopeAmendment(ctx, writer, child.ID, target.ID, amendPaths, req.Reason,
+				"operator-named scope amendment at category-B recovery of run "+parent.ID.String(), id.Subject); err != nil {
+				message = "could not record the operator-named scope amendment"
+				return err
+			}
+		}
+		if len(inheritedPaths) > 0 {
+			if err := createApprovedScopeAmendment(ctx, writer, child.ID, target.ID, inheritedPaths, "",
+				"inherited APPROVED scope amendment from parent run "+parent.ID.String(), id.Subject); err != nil {
+				message = "could not record the inherited scope amendment"
+				return err
+			}
+		}
+		return nil
+	}
+	child, _, err := s.mintRun(ctx, createParams, recoveryStages, approve)
 	if err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"create recovery run failed", map[string]any{"error": err.Error()})
-		return
-	}
-
-	// Create stages — skip plan. The recovery's implement stage prompt
-	// walks ParentRunID to the parent's approved plan
-	// (loadApprovedPlanForRun), exactly like a CI retry. No
-	// workflow_dispatch is fired — identical to handleCreateRun:
-	// local-runner runs sit pending for fishhawk_run_stage.
-	createdStages, err := webhook.CreateStagesFromSpec(r.Context(), s.cfg.RunRepo, child.ID, recoveryStages)
-	if err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"create recovery stages failed", map[string]any{"error": err.Error()})
-		return
-	}
-
-	id := IdentityFrom(r.Context())
-
-	// Inherit the parent's APPROVED implement-stage scope amendments
-	// (#1770). Amendments are keyed by (run_id, stage_id) and the fresh
-	// child owns a brand-new implement stage, so without this the child's
-	// implement agent would re-file — and the operator re-decide — the
-	// identical amendment on every recovery attempt. The approval is
-	// plan-scoped, not attempt-scoped, so re-materializing it onto the
-	// child is correct. Denied and pending rows are excluded, and the set
-	// is deduped against the operator's add_scope_files so no path yields a
-	// duplicate row. Best-effort: a parent ListByRun error log-and-continues
-	// (recovery proceeds with no inherited amendments) rather than failing
-	// the recover.
-	inheritedPaths := s.resolveInheritedApprovedAmendments(r.Context(), parent.ID, implementStage.ID, amendPaths)
-
-	// Factor the child implement-stage lookup once — shared by the
-	// operator-amendment fold and the inherited-amendment fold below.
-	var newImplement *run.Stage
-	for _, st := range createdStages {
-		if st.Type == run.StageTypeImplement {
-			newImplement = st
-			break
+		var stageErr *mintStageError
+		if errors.As(err, &stageErr) {
+			message = "create recovery stages failed"
 		}
-	}
-	if (len(amendPaths) > 0 || len(inheritedPaths) > 0) && newImplement == nil {
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"recovery run has no implement stage to attach the scope amendment to", nil)
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error", message,
+			map[string]any{internalCauseKey: err.Error()})
 		return
-	}
-
-	// Fold the operator's scope amendment as a pre-approved #961 row
-	// on the new implement stage — exactly what
-	// mergeApprovedScopeAmendments and the runner's pre-commit
-	// refresh already consume; the operation=create entries flow into
-	// the #818/#825 net-new-file gates like any approved amendment.
-	if len(amendPaths) > 0 {
-		if err := s.createApprovedScopeAmendment(r.Context(), child.ID, newImplement.ID, amendPaths, req.Reason,
-			"operator-named scope amendment at category-B recovery of run "+parent.ID.String(), id.Subject); err != nil {
-			// Static message + the cause via internalCauseKey (E67.15 / #2587):
-			// the raw err is a DB-layer cause and must not reach the caller, but
-			// writeError logs it joined to error_ref for the operator.
-			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-				"could not record the operator-named scope amendment",
-				map[string]any{internalCauseKey: err.Error()})
-			return
-		}
-	}
-
-	// Fold the inherited amendments as ONE pre-approved row on the new
-	// implement stage — same create+auto-approve path as the operator fold,
-	// so no prompt.go or DB/query-layer change is needed.
-	if len(inheritedPaths) > 0 {
-		if err := s.createApprovedScopeAmendment(r.Context(), child.ID, newImplement.ID, inheritedPaths, "",
-			"inherited APPROVED scope amendment from parent run "+parent.ID.String(), id.Subject); err != nil {
-			// Static message + cause via internalCauseKey (E67.15 / #2587); see above.
-			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-				"could not record the inherited scope amendment",
-				map[string]any{internalCauseKey: err.Error()})
-			return
-		}
 	}
 
 	// Provenance: plan_reused_from on the NEW run. Best-effort — the
@@ -515,12 +482,12 @@ func (s *Server) refuseDecomposedRecovery(w http.ResponseWriter, r *http.Request
 // be non-empty. defaultReason is used when the operator gave no reason.
 // A decomposition-child caller must have passed refuseSliceOwnedPreApproval
 // first (#4798): this row is born approved, so no later decide re-checks it.
-func (s *Server) createApprovedScopeAmendment(ctx context.Context, runID, stageID uuid.UUID, amendPaths []scopeamendment.PathEntry, reason, defaultReason, decidedBy string) error {
+func createApprovedScopeAmendment(ctx context.Context, writer scopeWriter, runID, stageID uuid.UUID, amendPaths []scopeamendment.PathEntry, reason, defaultReason, decidedBy string) error {
 	rsn := strings.TrimSpace(reason)
 	if rsn == "" {
 		rsn = defaultReason
 	}
-	amendment, err := s.cfg.ScopeAmendmentRepo.Create(ctx, scopeamendment.CreateParams{
+	amendment, err := writer.Create(ctx, scopeamendment.CreateParams{
 		RunID:   runID,
 		StageID: stageID,
 		Paths:   amendPaths,
@@ -529,7 +496,7 @@ func (s *Server) createApprovedScopeAmendment(ctx context.Context, runID, stageI
 	if err != nil {
 		return fmt.Errorf("create scope amendment failed: %w", err)
 	}
-	if _, err := s.cfg.ScopeAmendmentRepo.Decide(ctx, scopeamendment.DecideParams{
+	if _, err := writer.Decide(ctx, scopeamendment.DecideParams{
 		ID:        amendment.ID,
 		Status:    scopeamendment.StatusApproved,
 		Reason:    "pre-approved by the recovering operator",
@@ -724,7 +691,7 @@ func (s *Server) handleRecoverDecompositionChild(w http.ResponseWriter, r *http.
 	// id is preserved by RetryStage's in-place reset, so implementStage.ID
 	// is still valid post-redrive).
 	if len(amendPaths) > 0 {
-		if err := s.createApprovedScopeAmendment(r.Context(), child.ID, implementStage.ID, amendPaths, reason,
+		if err := createApprovedScopeAmendment(r.Context(), s.cfg.ScopeAmendmentRepo, child.ID, implementStage.ID, amendPaths, reason,
 			"operator-named scope amendment at in-place recovery of decomposition child "+child.ID.String(), id.Subject); err != nil {
 			// Static message + cause via internalCauseKey (E67.15 / #2587); see above.
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
