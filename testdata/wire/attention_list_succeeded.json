@@ -1,0 +1,27 @@
+{
+  "items": [
+    {
+      "id": "00000000-0000-4000-8000-000000000703",
+      "kind": "paged_concern",
+      "priority": 8,
+      "run_id": "00000000-0000-4000-8000-000000000701",
+      "stage_id": "00000000-0000-4000-8000-000000000702",
+      "concern_id": "00000000-0000-4000-8000-000000000703",
+      "repo": "acme/app",
+      "title": "Check the upload fixture",
+      "context": {
+        "stage_kind": "implement",
+        "severity": "high",
+        "category": "security",
+        "note": "server check: secret-shaped string in the diff",
+        "new_evidence": "fixture.go:12",
+        "provenance": "server_check"
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000701/stages/00000000-0000-4000-8000-000000000702",
+      "since": "2026-09-01T12:00:00Z"
+    }
+  ],
+  "degraded": [],
+  "truncated": false,
+  "scanned_runs": 0
+}

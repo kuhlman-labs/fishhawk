@@ -365,6 +365,97 @@ func (q *Queries) ListReviewConcernsByRun(ctx context.Context, runID uuid.UUID) 
 	return items, nil
 }
 
+const listSucceededServerChecks = `-- name: ListSucceededServerChecks :many
+SELECT c.id, c.run_id, c.stage_id, c.stage_kind, c.origin_review_sequence, c.reviewer_model, c.severity, c.category, c.note, c.state, c.state_reason, c.created_at, c.updated_at, c.suggested_patch, c.new_evidence, c.settled_ref, c.reviewer_role, c.quote_unverified, c.severity_clamped_from, c.provenance, c.check_key, c.outcome, c.rolled_up_from, c.judgement, c.judgement_actor_kind, c.judgement_delegated, c.judgement_bulk, c.judgement_backfill, c.tradeoff_cost, c.duplicate_of, r.repo,
+       COALESCE(r.issue_context->>'title', '')::text AS issue_title,
+       COALESCE(r.trigger_ref, '')::text AS trigger_ref
+  FROM review_concerns c JOIN runs r ON c.run_id = r.id
+ WHERE c.provenance = 'server_check'
+   AND c.state IN ('raised', 'addressed_pending', 'reopened')
+   AND r.state = 'succeeded'
+   AND COALESCE(r.pull_request_url, '') <> ''
+   AND r.decomposed_from IS NULL
+   AND ($1::uuid IS NULL OR r.account_id = $1 OR r.account_id IS NULL)
+   AND NOT EXISTS (
+       SELECT 1 FROM runs peer JOIN audit_entries a ON a.run_id = peer.id
+        WHERE peer.account_id IS NOT DISTINCT FROM r.account_id
+          AND peer.repo = r.repo
+          AND peer.pull_request_url = r.pull_request_url
+          AND a.category = ANY($2::text[])
+   )
+ ORDER BY c.created_at, c.id
+ LIMIT $3
+`
+
+type ListSucceededServerChecksParams struct {
+	AccountID       *uuid.UUID `json:"account_id"`
+	MergeCategories []string   `json:"merge_categories"`
+	RowLimit        int32      `json:"row_limit"`
+}
+
+type ListSucceededServerChecksRow struct {
+	ReviewConcern ReviewConcern `json:"review_concern"`
+	Repo          string        `json:"repo"`
+	IssueTitle    string        `json:"issue_title"`
+	TriggerRef    string        `json:"trigger_ref"`
+}
+
+// Keep the open states in sync with State.IsOpen. Merge evidence can
+// belong to another attempt on the same pull request.
+func (q *Queries) ListSucceededServerChecks(ctx context.Context, arg ListSucceededServerChecksParams) ([]ListSucceededServerChecksRow, error) {
+	rows, err := q.db.Query(ctx, listSucceededServerChecks, arg.AccountID, arg.MergeCategories, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSucceededServerChecksRow
+	for rows.Next() {
+		var i ListSucceededServerChecksRow
+		if err := rows.Scan(
+			&i.ReviewConcern.ID,
+			&i.ReviewConcern.RunID,
+			&i.ReviewConcern.StageID,
+			&i.ReviewConcern.StageKind,
+			&i.ReviewConcern.OriginReviewSequence,
+			&i.ReviewConcern.ReviewerModel,
+			&i.ReviewConcern.Severity,
+			&i.ReviewConcern.Category,
+			&i.ReviewConcern.Note,
+			&i.ReviewConcern.State,
+			&i.ReviewConcern.StateReason,
+			&i.ReviewConcern.CreatedAt,
+			&i.ReviewConcern.UpdatedAt,
+			&i.ReviewConcern.SuggestedPatch,
+			&i.ReviewConcern.NewEvidence,
+			&i.ReviewConcern.SettledRef,
+			&i.ReviewConcern.ReviewerRole,
+			&i.ReviewConcern.QuoteUnverified,
+			&i.ReviewConcern.SeverityClampedFrom,
+			&i.ReviewConcern.Provenance,
+			&i.ReviewConcern.CheckKey,
+			&i.ReviewConcern.Outcome,
+			&i.ReviewConcern.RolledUpFrom,
+			&i.ReviewConcern.Judgement,
+			&i.ReviewConcern.JudgementActorKind,
+			&i.ReviewConcern.JudgementDelegated,
+			&i.ReviewConcern.JudgementBulk,
+			&i.ReviewConcern.JudgementBackfill,
+			&i.ReviewConcern.TradeoffCost,
+			&i.ReviewConcern.DuplicateOf,
+			&i.Repo,
+			&i.IssueTitle,
+			&i.TriggerRef,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markReviewConcernCarried = `-- name: MarkReviewConcernCarried :exec
 UPDATE review_concerns AS src SET outcome = 'carried'
  WHERE src.id = $1 AND src.outcome IN ('', 'carried')

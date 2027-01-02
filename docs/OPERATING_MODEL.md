@@ -258,17 +258,16 @@ A refusal appends no audit row and changes no state. A bulk or resolve batch hol
 **How a human clears one.**
 
 1. Sign in to the Fishhawk Web UI through the forge.
-2. Open the attention queue. An open server-check concern on a pending or running run is listed as a `paged_concern` marked "Server check", whether or not a gate is parked.
+2. Open **Needs you** and choose the question from the automatic check. Pending and running runs can have questions even when no gate is waiting. A succeeded run can still have a question holding up its pull request.
 3. In the decision panel, waive it with a reason and a judgement, or defer it to an issue. When the check flagged a credential, rotate the credential and remove the flagged change (a fix-up) as well.
 
-**When the queue cannot show one.** These are the named residual states. The attention queue does not reach an open server-check concern on:
+**After a run succeeds.** Needs you keeps open server-check questions on a run with a pull request until someone answers or Fishhawk records a merge on any run with the same account, repository and exact pull request URL. A merge verdict alone does not count. Closing or reopening the pull request leaves the question listed. Answer questions on abandoned pull requests to retire them. If the pull request merged but Fishhawk has no record of the merge, the question stays listed. Answer it or record the merge with `POST /v0/runs/{run_id}/record-merge-observation`.
 
-- a terminal run (succeeded, failed or cancelled), because the queue scans pending and running runs only;
-- a run past the 100-run scan cap, or an item past `limit` (the response reads `truncated: true`);
-- a run hidden by the caller's account or repo filter;
-- a run degraded with `stage_read_failed` (skipped before the concern read), `concern_store_unconfigured` or `concern_read_failed`.
+Failed and cancelled runs, succeeded runs without a pull request and succeeded decomposition children contribute no questions. A check copied to the parent can appear on the parent. Answering a question leaves the run complete. The usual merge rules still apply.
 
-A truncated or degraded response is incomplete even when it lists nothing. On a terminal run no path clears the concern.
+**When the list is incomplete.** The page warns when a scan or page limit cuts the list or a read fails. The active scan keeps the oldest 100 pending and running runs. A separate scan keeps the oldest 100 eligible questions from succeeded runs in the caller's account view **before** filtering by repository. If you cannot read the repositories with the older questions, you may see a short or empty list with the incomplete notice. Someone who can read those repositories must answer the older questions to make room for newer ones.
+
+Both scans respect account and repository access. A repository visibility error fails the request. A missing concern store or a failed concern read leaves a warning, and a stage read failure skips the affected active run. In the API, `truncated` or any entry in `degraded` means the list of decisions is incomplete. `scanned_runs` counts only visible pending and running candidates.
 
 **What an open one holds.** Delegated settlement stays held while any concern is open (the `may_approve` and `may_merge` conditions require zero open concerns), so auto-drive cannot settle the run until a human clears it. Every Fishhawk-owned merge path, the human `fishhawk_merge_run` included, holds only on a blocking concern (high severity or `first_officer` provenance). A high diff-secrets or permission-drift concern therefore holds the merge with 409 `blocking_concern_open`. A medium one (a `control_unpinned` concern, a GitHub App permission-drift concern) holds only delegated settlement, so read the gate view's `open[]` before merging by hand.
 

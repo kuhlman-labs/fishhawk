@@ -1,0 +1,14 @@
+id: scenario:issue-6876/completed-check-item
+statement: The recorded GET /v0/attention response for a succeeded run with one open server check contains exactly one priority-8 paged_concern with matching id and concern_id, server_check provenance, the concern note and a link to its own stage.
+verify_hint: Use a read-only CLI JSON assertion on testdata/wire/attention_list_succeeded.json in the sanctioned candidate checkout. Require exit 0 only for exactly one paged_concern of priority 8 with id equal to nonempty concern_id, context.provenance = server_check, context.stage_kind = implement, nonempty context.note, run_id, stage_id, title and since, and detail_path equal to /runs/{run_id}/stages/{stage_id} using those IDs. Require scanned_runs = 0, truncated = false and empty degraded. This checks the recorded HTTP response shared with the UI.
+steps: From the sanctioned read-only candidate root parse testdata/wire/attention_list_succeeded.json with Python json.load. Unpack items as a singleton and assert each expected field, interpolating the two IDs from that item into detail_path. Verify that one priority 8 paged_concern has nonempty equal id and concern_id, context.provenance server_check, context.stage_kind implement, nonempty context.note, run_id, stage_id, title and since, detail_path /runs/{run_id}/stages/{stage_id}, scanned_runs 0, truncated false and degraded [].
+assertions:
+    expected: one priority 8 paged_concern has nonempty equal id and concern_id, context.provenance server_check, context.stage_kind implement, nonempty context.note, run_id, stage_id, title and since, detail_path /runs/{run_id}/stages/{stage_id}, scanned_runs 0, truncated false and degraded [].
+    observed_at_record: Python assertions exited 0 on the recorded JSON. Sole priority 8 server_check item ID and concern ID end 0703. Implement link uses run 0701 and stage 0702. All required text present, scanned_runs 0, truncated false, degraded [].
+    repro_handle: From the sanctioned read-only candidate root parse testdata/wire/attention_list_succeeded.json with Python json.load. Unpack items as a singleton and assert each expected field, interpolating the two IDs from that item into detail_path. Verify that one priority 8 paged_concern has nonempty equal id and concern_id, context.provenance server_check, context.stage_kind implement, nonempty context.note, run_id, stage_id, title and since, detail_path /runs/{run_id}/stages/{stage_id}, scanned_runs 0, truncated false and degraded [].
+origin:
+    issue: 6876
+    pr: 6898
+    run_id: 2290885a-53e6-4f94-bf17-d5940c701ac3
+    head_sha: afe17c51ffc126460b7ff98756531454e312a47b
+    recorded_at: 2027-01-02T17:51:51Z

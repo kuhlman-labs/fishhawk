@@ -30,13 +30,15 @@ import (
 // Each parked read beyond the run scan degrades independently. A nil store
 // or per-run read error adds a reason to degraded[] and drops only that
 // contribution. Only the run repository is required. Completeness is never
-// silent — both bounded scans (runs, campaigns) and the gate-view budget
+// silent — bounded scans (active runs, succeeded checks, campaigns) and the gate-view budget
 // report when they bite. The inbox reports its own gaps separately.
 
 const (
 	// attentionRunScanLimit bounds the candidate non-terminal runs scanned per
 	// request (pending + running combined). A bite sets truncated=true.
 	attentionRunScanLimit = 100
+	// Independent of the active run budget, and applied before repo filtering.
+	attentionSucceededCheckLimit = 100
 	// attentionGateViewBudget bounds the per-request buildGateView calls (each
 	// is several audit reads). Runs past the budget contribute no
 	// reviewer-raised concern items and a gate_view_budget_exhausted degraded
@@ -115,7 +117,7 @@ const (
 type attentionResponse struct {
 	Items    []attentionItem     `json:"items"`
 	Degraded []attentionDegraded `json:"degraded"`
-	// Truncated is true when the candidate-run scan hit attentionRunScanLimit
+	// Truncated is true when the active run or succeeded check scan overflowed
 	// or the parked list was cut at ?limit. Campaign-scan truncation is reported
 	// as a campaign_scan_truncated degraded entry instead.
 	Truncated    bool            `json:"truncated"`
@@ -367,6 +369,10 @@ func (s *Server) listAttention(w http.ResponseWriter, r *http.Request, list atte
 			fmt.Sprintf("%d run(s) with open reviewer-raised concerns past the %d-run gate-view budget contributed no reviewer concern items (server-check concerns are still listed)", overBudget, attentionGateViewBudget))
 	}
 
+	if s.cfg.ConcernRepo != nil && !s.collectSucceededServerChecks(w, r, filter, accountFilter, col, &resp) {
+		return
+	}
+
 	// The campaign scan applies the SAME fail-closed repo filter: a filter
 	// fault is a 503 here exactly as for runs.
 	if !s.collectCampaignAttention(ctx, w, r, filter, accountFilter, col) {
@@ -410,7 +416,59 @@ func (s *Server) listAttention(w http.ResponseWriter, r *http.Request, list atte
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
-// collectRunAttention derives every item one run contributes. Each derivation
+// A run can finish between the active and succeeded reads. Keep any
+// already rendered gate item, including its dispute context and gate link.
+func (s *Server) collectSucceededServerChecks(w http.ResponseWriter, r *http.Request, filter *repoFilter, accountID string, col *attentionCollector, resp *attentionResponse) bool {
+	ctx := r.Context()
+	rows, err := s.cfg.ConcernRepo.ListSucceededServerChecks(ctx, accountID, attentionSucceededCheckLimit+1)
+	if err != nil {
+		s.cfg.Logger.WarnContext(ctx, "attention: succeeded-run concern read failed", "err", err)
+		col.degrade(attentionDegradedConcernReadFailed, "", "", "could not read server checks on succeeded runs")
+		return true
+	}
+	if len(rows) > attentionSucceededCheckLimit {
+		resp.Truncated = true
+		rows = rows[:attentionSucceededCheckLimit]
+	}
+	emitted := make(map[string]bool)
+	for _, it := range col.items {
+		emitted[it.ConcernID] = true
+	}
+
+	// Creation times interleave across runs. Fold proposals once per run.
+	type group struct {
+		ru    run.Run
+		title string
+		open  []*concern.Concern
+	}
+	groups := make(map[uuid.UUID]*group)
+	for _, row := range rows {
+		allowed, err := filter.allows(ctx, row.Repo)
+		if err != nil {
+			s.writeRepoFilterUnavailable(w, r)
+			return false
+		}
+		if !allowed {
+			continue
+		}
+		c := row.Concern
+		if emitted[c.ID.String()] {
+			continue
+		}
+		g := groups[c.RunID]
+		if g == nil {
+			g = &group{ru: run.Run{ID: c.RunID, Repo: row.Repo}, title: workTitle(c.RunID, row.IssueTitle, row.TriggerRef)}
+			groups[c.RunID] = g
+		}
+		g.open = append(g.open, c)
+	}
+	for _, g := range groups {
+		s.collectServerCheckConcerns(ctx, &g.ru, g.title, g.open, col)
+	}
+	return true
+}
+
+// collectRunAttention derives every item one active run contributes. Each derivation
 // is independent: a read failure degrades only its own contribution.
 func (s *Server) collectRunAttention(ctx context.Context, ru *run.Run, col *attentionCollector, gateViews, overBudget *int) {
 	runID := ru.ID.String()
@@ -602,9 +660,10 @@ func (s *Server) collectGateViewConcerns(ctx context.Context, ru *run.Run, revie
 
 // collectServerCheckConcerns lists each open server_check row directly, with
 // no gate view: the path for a run with no parked implement/review gate, or a
-// parked run past the gate-view budget. The item points at the row's own
-// stage. Reviewer-raised rows are skipped (the parked-gate rule). Each item
-// carries its pending waive proposal (ADR-143 A1, #5229) from one
+// parked run past the gate-view budget, or an eligible succeeded run.
+// The item points at the row's own stage. Reviewer-raised rows are skipped
+// (the parked-gate rule). Each item carries its pending waive proposal
+// (ADR-143 A1, #5229) from one
 // pendingWaiveProposals read, which reads the chain only when an open
 // server_check row exists; a read failure WARN-logs and omits every block.
 func (s *Server) collectServerCheckConcerns(ctx context.Context, ru *run.Run, title string, open []*concern.Concern, col *attentionCollector) {

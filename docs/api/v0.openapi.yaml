@@ -12878,21 +12878,26 @@ components:
           type: array
           description: |
             Parked decisions first by priority, since (unknown first) and id
-            ascending. Priority 11 follows in the combined captain list order.
+            ascending, including eligible server checks from succeeded runs.
+            Priority 11 follows in the combined captain list order.
           items: { $ref: '#/components/schemas/AttentionItem' }
         degraded:
           type: array
-          description: Missing parked contributions, even when no parked item is present.
+          description: |
+            Missing parked contributions, even when no parked item is present.
+            A failed succeeded-run read adds concern_read_failed without a run ID.
           items: { $ref: '#/components/schemas/AttentionDegraded' }
         truncated:
           type: boolean
           description: |
-            The candidate-run scan hit its 100-run cap (oldest kept) or
-            parked decisions alone exceeded the page limit. Campaign scan
-            truncation appears in degraded as campaign_scan_truncated.
+            More than 100 active candidates or more than 100 eligible
+            succeeded-run questions matched before repository filtering
+            (oldest kept independently), or parked decisions exceeded the
+            page limit. Campaign scan truncation appears in degraded as
+            campaign_scan_truncated.
         scanned_runs:
           type: integer
-          description: Candidate runs examined after account and repo narrowing.
+          description: Only pending and running candidates examined after account and repository narrowing.
         captain_inbox:
           type: object
           description: |
@@ -25812,9 +25817,9 @@ paths:
         acceptance gate parked at triage), `split_verdict` (7, an open concern
         a reviewer recorded as confirmed), `paged_concern` (8, any other open
         concern at a parked implement/review gate, or an open server-check
-        concern on any scanned run), `review_gate` (9, an implement or review
-        stage in `awaiting_approval` with no open concern, when a person is
-        next) and `attend_human_led_campaign` (10, a campaign in
+        concern on an active or eligible succeeded run), `review_gate` (9, an
+        implement or review stage in `awaiting_approval` with no open concern,
+        when a person is next) and `attend_human_led_campaign` (10, a campaign in
         `awaiting_human`, or any other unfinished campaign with a ready
         human-led item: one whose dependencies are met and that only a person
         can do. One item per campaign; `human_led_refs` names the ready items).
@@ -25875,13 +25880,24 @@ paths:
         view: `stage_id` and `detail_path` name the concern's own stage and
         the context carries `stage_kind`, `severity`, `category`, `note`,
         `new_evidence` and `provenance`. Reviewer-raised concerns keep the
-        parked-gate rule. An open server-check concern is NOT reachable from
-        the queue on: a terminal run (only `pending` and `running` runs are
-        scanned); a run past the 100-run scan cap or an item past `limit`
-        (`truncated: true`); a run hidden by the caller's account or
-        repository filter; and a run whose read degrades with
-        `stage_read_failed` (the run is skipped before the concern read),
-        `concern_store_unconfigured`, and `concern_read_failed`.
+        parked-gate rule. A stage read failure skips the affected active run.
+
+        **Succeeded runs.** The direct path also lists open server checks on
+        succeeded runs with a nonempty PR URL, excluding decomposition children.
+        Parent copies and retries remain eligible. Failed and cancelled runs
+        contribute nothing. A recorded merge on any run with the same account,
+        repository and exact PR URL excludes the question. Two NULL accounts
+        match each other only. A verdict, close or reopen does not count as a
+        merge. No live PR lookup occurs. The active item wins on overlap.
+
+        A separate account read (including NULL runs for a bound account)
+        keeps the oldest 100 eligible questions by creation time then ID
+        before repository filtering. Overflow sets `truncated` even on an
+        empty page. Proposal history is folded once per distinct visible run
+        with new checks. A failed read omits the batch and reports one
+        `concern_read_failed` without a run ID. A missing store reports
+        `concern_store_unconfigured` once across both scans. Only visible
+        pending and running candidates count toward `scanned_runs`.
 
         **Bounded scans, visible completeness.** At most 100 non-terminal runs
         (`pending` + `running`) are scanned, and the OLDEST are kept — a bite
@@ -25890,9 +25906,9 @@ paths:
         contribute no reviewer-raised concern items and are reported as a
         `gate_view_budget_exhausted` entry in `degraded` (their server-check
         concerns are still listed). The open-concern read runs once for every
-        scanned run. At most
-        50 campaigns are scanned in each of `pending`, `running`, `paused` and
-        `awaiting_human`, the newest kept; a bite appends
+        scanned active run. At most 50 campaigns are scanned in each of
+        `pending`, `running`, `paused` and `awaiting_human`. The newest are
+        kept, and exceeding that limit adds
         `campaign_scan_truncated` to `degraded`. A client MUST treat
         `truncated: true` or a non-empty `degraded` as "the parked list is
         incomplete", including when `items` is empty.
@@ -25903,8 +25919,8 @@ paths:
         only that contribution — the page still renders.
 
         **Narrowing.** Mirrors `GET /v0/runs`: the caller's workspace account
-        bounds the run and campaign scans, and for a non-admin cookie-session
-        caller rows are narrowed to repositories the caller can read at the
+        bounds the active, succeeded and campaign scans. For a non-admin
+        cookie session, rows are narrowed to repositories the caller can read at the
         forge (ADR-057 Amendment A2 / #2071). A repo-visibility fault fails the
         WHOLE request closed (503) — never a partially-narrowed 200.
 

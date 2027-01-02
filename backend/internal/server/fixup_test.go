@@ -2611,6 +2611,7 @@ type fakeConcernRepo struct {
 	insertErr   error
 	listErr     error
 	getByIDsErr error
+	succeeded   func(string, int32) ([]concern.SucceededServerCheck, error)
 	// applyResolutionErr, when set, makes ApplyResolution fail without
 	// transitioning — the #3395 recovery's per-row best-effort branch.
 	applyResolutionErr error
@@ -2721,6 +2722,13 @@ func (f *fakeConcernRepo) ListOpenByRun(_ context.Context, runID uuid.UUID) ([]*
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeConcernRepo) ListSucceededServerChecks(_ context.Context, accountID string, limit int32) ([]concern.SucceededServerCheck, error) {
+	if f.succeeded == nil {
+		return nil, nil
+	}
+	return f.succeeded(accountID, limit)
 }
 
 func (f *fakeConcernRepo) MarkAddressedPending(ctx context.Context, ids []uuid.UUID, reason string) error {

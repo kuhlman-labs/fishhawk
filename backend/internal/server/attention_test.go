@@ -571,7 +571,7 @@ func TestAttention_NilConcernRepo_DegradesVisibly(t *testing.T) {
 			t.Errorf("concern item emitted with no concern store: %+v", it)
 		}
 	}
-	if !attnHasDegraded(got, attentionDegradedConcernStoreUnconfigured, "") {
+	if len(got.Degraded) != 1 || !attnHasDegraded(got, attentionDegradedConcernStoreUnconfigured, "") {
 		t.Errorf("degraded = %+v, want %s", got.Degraded, attentionDegradedConcernStoreUnconfigured)
 	}
 	if len(got.Items) != 4 {
@@ -1139,8 +1139,7 @@ func attnFindConcernItem(items []attentionItem, concernID uuid.UUID) *attentionI
 // reachability half (#5228): a server-check concern can be cleared only from
 // the Web UI session, so it is listed on a scanned run with NO parked
 // implement/review gate, while a reviewer-raised concern on the same run keeps
-// the parked-gate rule and is NOT listed. A terminal run is a named residual
-// state: the scan reads pending and running runs only.
+// the parked-gate rule and is NOT listed. The succeeded example has no PR.
 //
 // COUNTERFACTUAL (8), run by hand: deleting the collectServerCheckConcerns
 // call at the end of collectRunAttention lists no item for the running run →
@@ -1154,7 +1153,7 @@ func TestAttention_ServerCheckConcern_ListedWithoutParkedGate(t *testing.T) {
 		attnServerCheckRow(attnID(3), runID, stageID, attnT0.Add(time.Minute)),
 		attnReviewerRow(attnID(4), runID, stageID, attnT0.Add(2*time.Minute)),
 	)
-	// A terminal run's open server-check concern is out of the scan.
+	// The succeeded run has no PR, so neither scan lists its check.
 	doneID, doneStage := attnID(5), attnID(6)
 	f.runs.seed(doneID, "acme/app", run.StateSucceeded, attnT0, "Done run")
 	f.runs.addStage(doneID, doneStage, run.StageTypeImplement, run.StageStateSucceeded, attnT0)
@@ -1162,7 +1161,7 @@ func TestAttention_ServerCheckConcern_ListedWithoutParkedGate(t *testing.T) {
 
 	got := decodeAttention(t, getAttention(t, New(f.config()), attnReader(""), ""))
 	if len(got.Items) != 1 {
-		t.Fatalf("items = %+v, want exactly the server-check concern (reviewer row and terminal run not listed)", got.Items)
+		t.Fatalf("items = %+v, want exactly the server-check concern (reviewer row and succeeded run without a PR excluded)", got.Items)
 	}
 	it := got.Items[0]
 	wantPath := "/runs/" + runID.String() + "/stages/" + stageID.String()
@@ -1471,6 +1470,7 @@ func TestAttention_InboxContract(t *testing.T) {
 			t.Errorf("%s: want valid=%t, got %v, %s", name, valid, err, sites)
 		}
 	}
+	validate("succeeded", fixture("attention_list_succeeded"), true)
 	legacy := fixture("attention_list")
 	validate("legacy", legacy, true)
 	unavailable := map[string]any{"unavailable": true, "escalations_truncated": false, "page_cut": false}
@@ -1577,5 +1577,285 @@ func TestAttention_NoReviewHistoryReads(t *testing.T) {
 	}
 	if !maps.Equal(au.reads, want) || len(repo.probes) != 0 {
 		t.Errorf("attention audit reads %v, want %v and no child probes, got %v", au.reads, want, repo.probes)
+	}
+}
+
+func attnSucceeded(id, runID int, created time.Time) concern.SucceededServerCheck {
+	return concern.SucceededServerCheck{
+		Concern: attnServerCheckRow(attnID(id), attnID(runID), attnID(runID+1), created),
+		Repo:    "acme/app", IssueTitle: "Check the upload fixture", TriggerRef: "issue:6876",
+	}
+}
+
+func (f *attnFixture) seedSucceeded(rows ...concern.SucceededServerCheck) {
+	f.concerns.succeeded = func(_ string, limit int32) ([]concern.SucceededServerCheck, error) {
+		return rows[:min(len(rows), int(limit))], nil
+	}
+}
+
+func TestAttention_SucceededGolden(t *testing.T) {
+	f := newAttnFixture()
+	f.seedSucceeded(attnSucceeded(703, 701, attnT0))
+	cfg := f.config()
+	cfg.APITokenRepo = stubToken(scopeGateViewRead)
+	req := httptest.NewRequest(http.MethodGet, "/v0/attention?limit=500", nil)
+	req.Header.Set("Authorization", "Bearer fhk_test_export_matrix")
+	rec := httptest.NewRecorder()
+	New(cfg).Handler().ServeHTTP(rec, req)
+	got := decodeAttention(t, rec)
+	if len(got.Items) != 1 || got.ScannedRuns != 0 || len(got.Degraded) != 0 || got.Truncated || got.Items[0].Context.WaiveProposal != nil {
+		t.Fatalf("want one direct check on a complete page: %s. Check concern/README.md, server/docs/{crew,review}.md, docs/OPERATING_MODEL.md §6 and both docs/api/v0 references", rec.Body)
+	}
+	path := filepath.Join(filepath.Dir(attnGoldenPath(t)), "attention_list_succeeded.json")
+	checkAttentionGolden(t, rec, path, false)
+}
+
+type attnReadCounts struct {
+	*attnRunRepo
+	scans, stages int
+}
+
+func (r *attnReadCounts) ListRuns(ctx context.Context, filter run.ListRunsFilter) ([]*run.Run, error) {
+	r.scans++
+	return r.attnRunRepo.ListRuns(ctx, filter)
+}
+
+func (r *attnReadCounts) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	r.stages++
+	return r.attnRunRepo.ListStagesForRun(ctx, id)
+}
+
+func TestAttention_SucceededProjection(t *testing.T) {
+	for _, mode := range []string{"live", "stale head", "audit error"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAttnFixture()
+			row := attnSucceeded(3, 1, attnT0)
+			c := row.Concern
+			hidden := attnID(80)
+			f.runs.seed(hidden, "private/lib", run.StateSucceeded, attnT0, "")
+			c.Note = "Review " + hidden.String()
+			f.runs.seed(c.RunID, row.Repo, run.StateSucceeded, attnT0, "")
+			f.runs.addStage(c.RunID, c.StageID, run.StageTypeImplement, run.StageStateAwaitingApproval, attnT0)
+			f.amends.rows[attnID(4)] = &scopeamendment.Amendment{ID: attnID(4), RunID: c.RunID, StageID: c.StageID, Status: scopeamendment.StatusPending}
+			f.amends.order = []uuid.UUID{attnID(4)}
+			ref := attnSucceeded(13, 11, attnT0.Add(time.Minute))
+			ref.IssueTitle = ""
+			again := attnSucceeded(5, 1, attnT0.Add(2*time.Minute))
+			fallback := attnSucceeded(23, 21, attnT0.Add(3*time.Minute))
+			fallback.IssueTitle, fallback.TriggerRef = "", ""
+			calls := 0
+			f.concerns.succeeded = func(account string, limit int32) ([]concern.SucceededServerCheck, error) {
+				calls++
+				if account == "" || account != memberIdentity().AccountID || limit != 101 {
+					t.Errorf("read account=%q limit=%d", account, limit)
+				}
+				return []concern.SucceededServerCheck{row, ref, again, fallback, attnSucceeded(6, 1, attnT0.Add(4*time.Minute))}, nil
+			}
+			head := attnProposalHead
+			if mode == "stale head" {
+				head = strings.Repeat("b", 40)
+			}
+			if mode == "audit error" {
+				f.audit.listByCategoryErrCategory = CategoryConcernWaiveProposed
+			}
+			f.audit.seeded = []*audit.Entry{
+				attnHeadEntry(c.RunID, 10, "pull_request_opened", head, attnT0),
+				attnWaiveProposalEntry(c.RunID, c.StageID, c.ID, 11, attnProposalHead, attnT0.Add(time.Minute)),
+			}
+			runs := &attnReadCounts{attnRunRepo: f.runs}
+			au := &readCountingAuditFake{auditFake: f.audit, reads: map[string]int{}}
+			checks := &attnCountingConcernRepo{fakeConcernRepo: f.concerns}
+			cfg := f.config()
+			cfg.RunRepo, cfg.AuditRepo, cfg.ConcernRepo = runs, au, checks
+			cfg.AccountRoles = fakeAccountRoles{role: account.RoleMember}
+			cfg.RepoVisibility = newFakeRepoVisibility(map[string]bool{row.Repo: true})
+			got := decodeAttention(t, getAttention(t, New(cfg), memberIdentity(), "?limit=4"))
+			if len(got.Items) != 4 || !got.Truncated || got.ScannedRuns != 0 || len(got.Degraded) != 0 {
+				t.Fatalf("page = %+v", got)
+			}
+			if calls != 1 || runs.scans != 2 || runs.stages != 0 || f.amends.listCalls != 0 || checks.calls != 0 {
+				t.Errorf("completed=%d scans=%d stages=%d amendments=%d per-run concerns=%d", calls, runs.scans, runs.stages, f.amends.listCalls, checks.calls)
+			}
+			if au.readsOf(CategoryConcernWaiveProposed) != 3 {
+				t.Errorf("want one proposal fold per run, got %v", au.reads)
+			}
+			for cat := range au.reads {
+				if !slices.Contains(waiveProposalFoldCategories, cat) && !slices.ContainsFunc(gateViewCurrentHeadSources, func(src struct{ category, field string }) bool { return src.category == cat }) {
+					t.Errorf("unexpected gate or merge read %q", cat)
+				}
+			}
+			it := got.Items[0]
+			if it.Kind != "paged_concern" || it.Priority != 8 || it.ID != c.ID.String() || it.ConcernID != it.ID ||
+				it.RunID != c.RunID.String() || it.Repo != row.Repo || it.StageID != c.StageID.String() ||
+				it.DetailPath != "/runs/"+it.RunID+"/stages/"+it.StageID || it.Since == nil || !it.Since.Equal(c.CreatedAt) ||
+				it.Context.Note != "Review "+redactedRunToken || it.Context.NewEvidence != c.NewEvidence ||
+				it.Context.Provenance != "server_check" || it.Context.Category != c.Category || it.Context.StageKind != c.StageKind || it.Context.Severity != c.Severity {
+				t.Errorf("wrong direct projection: %+v", it)
+			}
+			if it.Title != row.IssueTitle || got.Items[1].Title != ref.TriggerRef || got.Items[2].ID != again.Concern.ID.String() || got.Items[3].Title != "run "+fallback.Concern.RunID.String() {
+				t.Errorf("titles or order: %+v", got.Items)
+			}
+			p := it.Context.WaiveProposal
+			if (p != nil) != (mode == "live") || (p != nil && (p.ProposalSequence != 11 || p.ConcernID != it.ID)) {
+				t.Errorf("%s: proposal=%+v", mode, p)
+			}
+		})
+	}
+	for _, kind := range []string{"paged_concern", "split_verdict"} {
+		t.Run("overlap "+kind, func(t *testing.T) {
+			f := newAttnFixture()
+			row := attnSucceeded(3, 1, attnT0)
+			c := row.Concern
+			gate := attnID(9)
+			f.runs.seed(c.RunID, row.Repo, run.StateRunning, attnT0, "")
+			f.runs.addStage(c.RunID, gate, run.StageTypeReview, run.StageStateAwaitingApproval, attnT0)
+			f.concerns.rows = []*concern.Concern{c}
+			if kind == "split_verdict" {
+				payload, _ := json.Marshal(map[string]any{"verdict": "approve", "concern_resolutions": []map[string]string{{"id": c.ID.String(), "resolution": "confirmed", "note": "fixed"}}})
+				f.audit.seeded = []*audit.Entry{{RunID: &c.RunID, StageID: &c.StageID, Sequence: 5, Category: "implement_reviewed", Payload: payload}}
+			}
+			f.seedSucceeded(row)
+			got := decodeAttention(t, getAttention(t, New(f.config()), attnReader(""), ""))
+			if len(got.Items) != 1 || got.Items[0].Kind != kind || got.Items[0].ConcernID != c.ID.String() || got.Items[0].DetailPath != "/runs/"+c.RunID.String()+"/stages/"+gate.String() {
+				t.Fatalf("want original %s and gate link, got %+v", kind, got.Items)
+			}
+		})
+	}
+}
+
+func TestAttention_SucceededBounds(t *testing.T) {
+	f := newAttnFixture()
+	runs := &attnReadCounts{attnRunRepo: f.runs}
+	cfg := f.config()
+	cfg.RunRepo = runs
+	s := New(cfg)
+	var rows []concern.SucceededServerCheck
+	for i := range 101 {
+		rows = append(rows, attnSucceeded(1000+i, 500, attnT0.Add(time.Duration(i)*time.Minute)))
+	}
+	read := func(input []concern.SucceededServerCheck, n int, truncated bool) {
+		t.Helper()
+		requested := int32(0)
+		f.concerns.succeeded = func(_ string, limit int32) ([]concern.SucceededServerCheck, error) {
+			requested = limit
+			return input[:min(len(input), int(limit))], nil
+		}
+		before := runs.scans
+		got := decodeAttention(t, getAttention(t, s, attnReader(""), "?limit=500"))
+		if requested != 101 || runs.scans-before != 2 || got.ScannedRuns != n || got.Truncated != truncated || len(got.Items) != min(len(input), 100) {
+			t.Errorf("input=%d requested=%d scans=%d scanned_runs=%d truncated=%t items=%d, check docs/OPERATING_MODEL.md §6, server/docs/crew.md and both docs/api/v0 references",
+				len(input), requested, runs.scans-before, got.ScannedRuns, got.Truncated, len(got.Items))
+		}
+		for i, it := range got.Items {
+			if it.ID != input[i].Concern.ID.String() {
+				t.Fatalf("item %d=%s want %s", i, it.ID, input[i].Concern.ID)
+			}
+		}
+	}
+	read(rows[:100], 0, false)
+	read(rows, 0, true)
+	read(rows[1:], 0, false) // The oldest was answered. Number 101 now fits.
+	for i := range 100 {
+		f.runs.seed(attnID(100+i), "acme/app", run.StateRunning, attnT0, "")
+	}
+	read(rows[:100], 100, false)
+	f.runs.seed(attnID(200), "acme/app", run.StatePending, attnT0, "")
+	read(rows[:1], 100, true)
+
+	t.Run("before repository filter", func(t *testing.T) {
+		f := newAttnFixture()
+		denied := slices.Clone(rows)
+		for i := range 100 {
+			denied[i].Repo = "private/lib"
+		}
+		denied[100].Concern = attnServerCheckRow(attnID(1100), attnID(800), attnID(801), denied[100].Concern.CreatedAt)
+		f.seedSucceeded(denied...)
+		s := attnMemberServer(f, newFakeRepoVisibility(map[string]bool{"acme/app": true}))
+		got := decodeAttention(t, getAttention(t, s, memberIdentity(), "?limit=500"))
+		if !got.Truncated || len(got.Items) != 0 || len(got.Degraded) != 0 {
+			t.Fatalf("want incomplete empty page, got %+v", got)
+		}
+	})
+	t.Run("shared sort and inbox slots", func(t *testing.T) {
+		pg := newCRPGWithNow(t, captainrequest.Limits{}, nil, func() time.Time { return crInstant })
+		pg.raise(t, pg.alice(), crRepo, "Ready?")
+		pg.crRoot(t, crewmessage.Anchor{Repository: crRepo}, crInstant)
+		f := inboxParked(pg.account.String())
+		f.concerns.rows = []*concern.Concern{attnServerCheckRow(attnID(50), attnID(1), attnID(2), attnT0)}
+		f.seedSucceeded(attnSucceeded(60, 10, attnT0.Add(-time.Hour)), attnSucceeded(40, 10, attnT0))
+		cfg := f.config()
+		cfg.CaptainRequestDesk = pg.desk
+		s := New(cfg)
+		for _, limit := range []int{3, 5} {
+			got := inboxMetadata(t, getAttention(t, s, pg.alice(), fmt.Sprintf("?limit=%d", limit)), false, true, false, 0)
+			want := []string{attnID(3).String(), attnID(60).String(), attnID(40).String(), attnID(50).String(), "captain_request:D1"}
+			if got.Truncated != (limit == 3) || len(got.Items) != limit {
+				t.Fatalf("limit=%d: %+v", limit, got)
+			}
+			for i, it := range got.Items {
+				if it.ID != want[i] {
+					t.Errorf("slot %d=%s want %s", i, it.ID, want[i])
+				}
+			}
+		}
+	})
+}
+
+func TestAttention_SucceededReadFailure(t *testing.T) {
+	f := newAttnFixture()
+	f.seedPlanGateRun(attnID(1), attnID(2), "acme/app", run.StatePending, attnT0)
+	row := attnSucceeded(33, 31, attnT0)
+	row.Repo, row.Concern.Note = "private/lib", "sensitive note"
+	f.concerns.succeeded = func(string, int32) ([]concern.SucceededServerCheck, error) {
+		return []concern.SucceededServerCheck{row}, errors.New("private database detail")
+	}
+	rec := getAttention(t, New(f.config()), attnReader(""), "")
+	got := decodeAttention(t, rec)
+	if len(got.Items) != 1 || got.Items[0].Kind != "plan_gate" || len(got.Degraded) != 1 || got.Degraded[0].Reason != "concern_read_failed" || got.Degraded[0].RunID != "" || got.Degraded[0].CampaignID != "" || !strings.Contains(got.Degraded[0].Detail, "succeeded") {
+		t.Errorf("want active gate and one unscoped succeeded read failure: %s", rec.Body)
+	}
+	for _, secret := range []string{"private", row.Concern.Note, row.Concern.ID.String(), row.Concern.RunID.String()} {
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Errorf("partial result or raw error leaked: %s", rec.Body)
+		}
+	}
+}
+
+func TestAttention_SucceededVisibility(t *testing.T) {
+	for _, fault := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fault=%t", fault), func(t *testing.T) {
+			f := newAttnFixture()
+			allowed, hidden := attnSucceeded(3, 1, attnT0), attnSucceeded(6, 4, attnT0.Add(time.Minute))
+			hidden.Repo, hidden.Concern.Note = "private/lib", "sensitive note"
+			f.seedPlanGateRun(attnID(10), attnID(11), allowed.Repo, run.StatePending, attnT0)
+			f.seedSucceeded(allowed, hidden)
+			vis := fakeErrOnRepoVisibility{allowed: allowed.Repo}
+			if fault {
+				vis.failing = hidden.Repo
+			}
+			s := attnMemberServer(f, vis)
+			au := &readCountingAuditFake{auditFake: f.audit, reads: map[string]int{}}
+			s.cfg.AuditRepo = au
+			rec := getAttention(t, s, memberIdentity(), "")
+			forbidden := []string{hidden.Repo, hidden.Concern.Note, hidden.Concern.RunID.String(), hidden.Concern.ID.String(), hidden.Concern.StageID.String()}
+			if fault {
+				forbidden = append(forbidden, `"items"`, attnID(10).String(), allowed.Concern.ID.String(), allowed.Concern.RunID.String())
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Errorf("want 503, got %d: %s", rec.Code, rec.Body)
+				} else {
+					assertErrorCode(t, rec, "service_unavailable")
+				}
+			} else {
+				got := decodeAttention(t, rec)
+				if len(got.Items) != 2 || got.Items[0].Kind != "plan_gate" || got.Items[1].ConcernID != allowed.Concern.ID.String() || len(got.Degraded) != 0 || got.Truncated || au.readsOf(CategoryConcernWaiveProposed) != 1 {
+					t.Errorf("want active gate, one visible check and one proposal read, got %s reads=%v", rec.Body, au.reads)
+				}
+			}
+			for _, token := range forbidden {
+				if strings.Contains(rec.Body.String(), token) {
+					t.Errorf("queue data leaked %q: %s", token, rec.Body)
+				}
+			}
+		})
 	}
 }

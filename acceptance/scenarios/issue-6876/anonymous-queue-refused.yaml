@@ -1,0 +1,14 @@
+id: scenario:issue-6876/anonymous-queue-refused
+statement: An anonymous GET /v0/attention?limit=500 returns HTTP 401 authentication_required and discloses no queue data.
+verify_hint: Send GET /v0/attention?limit=500 on the localhost preview without credentials. Check HTTP 401, error.code = authentication_required and absence of items, degraded, truncated, scanned_runs and captain_inbox.
+steps: GET http://localhost:8090/v0/attention?limit=500 without credentials. Parse the JSON and inspect top-level keys. Verify that HTTP 401 error.code authentication_required omits items, degraded, truncated, scanned_runs and captain_inbox.
+assertions:
+    expected: HTTP 401 error.code authentication_required omits items, degraded, truncated, scanned_runs and captain_inbox.
+    observed_at_record: 401 authentication_required with error as the only top-level key.
+    repro_handle: GET /v0/attention?limit=500
+origin:
+    issue: 6876
+    pr: 6898
+    run_id: 2290885a-53e6-4f94-bf17-d5940c701ac3
+    head_sha: afe17c51ffc126460b7ff98756531454e312a47b
+    recorded_at: 2027-01-02T17:51:51Z

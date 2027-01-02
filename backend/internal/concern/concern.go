@@ -944,6 +944,12 @@ type InsertRaisedParams struct {
 	Concerns             []RaisedConcern
 }
 
+// SucceededServerCheck carries just the run context needed by the attention queue.
+type SucceededServerCheck struct {
+	Concern                      *Concern
+	Repo, IssueTitle, TriggerRef string
+}
+
 // Repository persists concerns.
 type Repository interface {
 	// InsertRaised persists one review entry's concerns in state
@@ -963,6 +969,10 @@ type Repository interface {
 	// ListOpenByRun returns the run's concerns in an open state
 	// (raised, addressed_pending, reopened), origin-sequence order.
 	ListOpenByRun(ctx context.Context, runID uuid.UUID) ([]*Concern, error)
+
+	// ListSucceededServerChecks returns the oldest open checks on succeeded runs
+	// with a PR and no recorded merge. Only an empty account selects all accounts.
+	ListSucceededServerChecks(ctx context.Context, accountID string, limit int32) ([]SucceededServerCheck, error)
 
 	// MarkAddressedPending transitions the given concerns to
 	// addressed_pending (the fix-up routed them back to the agent),
