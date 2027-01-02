@@ -173,6 +173,12 @@ func NewPostgresRepository(pool *pgxpool.Pool) Repository {
 
 // --- Run methods ---
 
+// BeginRunCreation lets a caller save a run and its dependent rows together.
+// The caller owns tenant setup, commit and rollback.
+func (r *postgresRepo) BeginRunCreation(ctx context.Context) (pgx.Tx, error) {
+	return r.pool.Begin(ctx)
+}
+
 func (r *postgresRepo) CreateRun(ctx context.Context, p CreateRunParams) (*Run, error) {
 	return createRun(ctx, rundb.New(r.pool), p)
 }

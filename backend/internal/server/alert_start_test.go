@@ -207,6 +207,9 @@ func TestStartAlertRun_StartsThenReplaysAlreadyStarted(t *testing.T) {
 	if second.Kind != AlertStartAlreadyStarted || second.Status != http.StatusOK || second.RunID != first.RunID {
 		t.Fatalf("replay outcome = %+v, want already_started/200 for run %s", second, first.RunID)
 	}
+	if stages := repo.stagesFor(first.RunID); len(stages) != 2 || stages[0].Sequence != 0 || stages[0].Type != run.StageTypePlan || stages[1].Sequence != 1 || stages[1].Type != run.StageTypeImplement {
+		t.Fatalf("stored stages=%v, want plan then implement", stages)
+	}
 	_ = onlyRun(t, repo)
 }
 

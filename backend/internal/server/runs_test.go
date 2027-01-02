@@ -1063,51 +1063,12 @@ func TestCreateRunForTrigger_StageCreateError(t *testing.T) {
 		HaveStageDefs: true,
 		WorkflowDef:   wf,
 	})
-	if err == nil || !strings.Contains(err.Error(), "create stages failed") {
-		t.Fatalf("err = %v, want it to contain 'create stages failed'", err)
-	}
-}
-
-// TestCreateRunForTrigger_StageCreationFailure_ReturnsRunStartIncompleteError
-// pins the typed post-mint failure (#5266): a stage-creation failure AFTER
-// CreateRun persisted the row is a *RunStartIncompleteError naming THAT run
-// (read back from the repository), whose Error() keeps the pre-#5266
-// "create stages failed: <cause>" text and whose Unwrap reaches the cause. A
-// campaign starter relies on the run id to cancel the run it cannot link.
-func TestCreateRunForTrigger_StageCreationFailure_ReturnsRunStartIncompleteError(t *testing.T) {
-	repo := newFakeRepo()
-	cause := errors.New("disk full")
-	repo.createStageErr = cause
-	s := newServer(t, repo)
-
-	parsed, err := spec.ParseBytes([]byte(minimalSpecYAML))
-	if err != nil {
-		t.Fatalf("parse spec: %v", err)
-	}
-	_, err = s.CreateRunForTrigger(context.Background(), CreateRunForTriggerParams{
-		Repo:          "x/y",
-		WorkflowID:    "trivial",
-		WorkflowSHA:   "abc",
-		TriggerSource: run.TriggerCLI,
-		HaveStageDefs: true,
-		WorkflowDef:   parsed.Workflows["trivial"],
-	})
 	var incomplete *RunStartIncompleteError
-	if !errors.As(err, &incomplete) {
-		t.Fatalf("err = %v (%T), want a *RunStartIncompleteError", err, err)
+	if !errors.Is(err, repo.createStageErr) || errors.As(err, &incomplete) || !strings.HasPrefix(err.Error(), "create stages failed: ") {
+		t.Fatalf("want ordinary wrapped stage error, got %v", err)
 	}
-	if !errors.Is(err, cause) {
-		t.Errorf("errors.Is(err, cause) = false, want the stage-creation cause unwrapped")
-	}
-	if want := "create stages failed: "; !strings.HasPrefix(err.Error(), want) {
-		t.Errorf("Error() = %q, want the %q prefix preserved", err.Error(), want)
-	}
-	stored, gerr := repo.GetRun(context.Background(), incomplete.RunID)
-	if gerr != nil {
-		t.Fatalf("RunID %s does not name a persisted run: %v", incomplete.RunID, gerr)
-	}
-	if stored.Repo != "x/y" {
-		t.Errorf("persisted run repo = %q, want x/y", stored.Repo)
+	if len(repo.runs)+len(repo.stagesByRun) != 0 {
+		t.Fatalf("rollback left runs=%v stages=%v", repo.runs, repo.stagesByRun)
 	}
 }
 

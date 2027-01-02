@@ -21,6 +21,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 )
 
 // The non-Fishhawk declaration changes its input without changing its name:
@@ -53,11 +54,21 @@ type reviewInitFaultRepo struct {
 	readOverride            *run.Run
 }
 
-func (r *reviewInitFaultRepo) CreateRun(ctx context.Context, p run.CreateRunParams) (*run.Run, error) {
+type reviewInitMintTx struct{ mintTx }
+
+func (r *reviewInitFaultRepo) beginMint(ctx context.Context, _ run.Repository, amendments scopeamendment.Repository) (mintTx, error) {
+	tx, err := beginMint(ctx, r.Repository, amendments)
+	if err != nil {
+		return nil, err
+	}
+	return reviewInitMintTx{tx}, nil
+}
+
+func (r reviewInitMintTx) CreateRun(ctx context.Context, p run.CreateRunParams) (*run.Run, error) {
 	// Stand in for installation attribution; the forge itself is an HTTP stub.
 	inst := int64(7)
 	p.InstallationID = &inst
-	return r.Repository.CreateRun(ctx, p)
+	return r.mintTx.CreateRun(ctx, p)
 }
 func (r *reviewInitFaultRepo) TransitionStage(ctx context.Context, id uuid.UUID, to run.StageState, c *run.StageCompletion) (*run.Stage, error) {
 	if to == r.failStage {

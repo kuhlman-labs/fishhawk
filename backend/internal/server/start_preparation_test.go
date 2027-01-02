@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 )
@@ -31,10 +33,15 @@ import (
 type startTransport struct {
 	http.RoundTripper
 	checks, installation, issues atomic.Int32
+	comments, dispatches         atomic.Int32
 }
 
 func (c *startTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	switch {
+	case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/comments"):
+		c.comments.Add(1)
+	case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/dispatches"):
+		c.dispatches.Add(1)
 	case r.URL.Path == "/repos/x/y":
 		c.checks.Add(1)
 	case strings.HasSuffix(r.URL.Path, "/installation"):
@@ -279,9 +286,25 @@ func TestStartCampaignChecksCharterBeforeHydration(t *testing.T) {
 // A failed post-initialization refresh must not change the creation snapshot.
 type startFinishRepo struct {
 	*driveStageRepo
-	refreshErr error
-	refreshes  int
-	inserts    int
+	refreshErr            error
+	refreshes             int
+	inserts               int
+	beginErr, rollbackErr error
+	onCommit              func()
+}
+
+func (r *startFinishRepo) beginMint(ctx context.Context, runs run.Repository, amendments scopeamendment.Repository) (mintTx, error) {
+	if r.beginErr != nil {
+		return nil, r.beginErr
+	}
+	tx, err := r.fakeRepo.beginMint(ctx, runs, amendments)
+	if err != nil {
+		return nil, err
+	}
+	fake := tx.(*fakeMintTx)
+	fake.onCommit = r.onCommit
+	fake.rollbackErr = r.rollbackErr
+	return fake, nil
 }
 
 func (r *startFinishRepo) CreateRun(ctx context.Context, p run.CreateRunParams) (*run.Run, error) {
@@ -302,7 +325,7 @@ func (r *startFinishRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, e
 }
 
 func TestStartCompletion(t *testing.T) {
-	for _, name := range []string{"insert-error", "stage-error", "deploy", "advance-error", "review", "refresh-error", "plan-first", "no-stages", "board", "permissions", "permission-error", "campaign"} {
+	for _, name := range []string{"unsupported", "begin-error", "tenant-error", "insert-error", "stage-error", "deploy", "advance-error", "review", "refresh-error", "plan-first", "no-stages", "board", "permissions", "permission-error", "campaign"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			repo := &startFinishRepo{driveStageRepo: newDriveStageRepo()}
@@ -324,10 +347,11 @@ func TestStartCompletion(t *testing.T) {
 				if name == "refresh-error" {
 					repo.refreshErr = fault
 				}
-			case "permissions", "permission-error", "campaign", "board", "stage-error", "insert-error":
+			case "permissions", "permission-error", "campaign", "board", "stage-error", "insert-error", "unsupported", "begin-error", "tenant-error":
 				doc = declaredPermissionsV2SpecYAML
 				if name == "insert-error" {
 					repo.createErr = fault
+					repo.rollbackErr = errors.New("rollback fault")
 				}
 				if name == "stage-error" {
 					repo.createStageErr = fault
@@ -343,7 +367,37 @@ func TestStartCompletion(t *testing.T) {
 				wf = mustParseWorkflow(t, doc, id)
 			}
 			p := CreateRunForTriggerParams{Repo: "x/y", WorkflowID: id, WorkflowSHA: "abc", TriggerSource: run.TriggerCLI, HaveStageDefs: doc != "", WorkflowDef: wf, WorkflowSpec: []byte(doc)}
-			if name == "board" || name == "stage-error" || name == "insert-error" {
+			var logs bytes.Buffer
+			s.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			commits := 0
+			repo.onCommit = func() {
+				commits++
+				if repo.inserts != 1 || repo.getRunCalls+repo.refreshes+len(fp.calls())+len(au.runCalls) != 0 {
+					t.Errorf("completion before commit: inserts=%d reads=%d board=%v audits=%v", repo.inserts, repo.getRunCalls, fp.calls(), au.runCalls)
+				}
+			}
+			if name == "no-stages" {
+				p.WorkflowDef = mustParseWorkflow(t, declaredPermissionsV2SpecYAML, id)
+			}
+			transport := &startTransport{RoundTripper: http.DefaultTransport}
+			preInsert := name == "unsupported" || name == "begin-error" || name == "tenant-error"
+			if name == "board" || name == "stage-error" || name == "insert-error" || preInsert {
+				gh := newFakeGitHubForRuns(doc).server(t)
+				s.cfg.GitHub = newServerWithGitHub(t, repo, gh).cfg.GitHub
+				s.cfg.GitHub.HTTP.Transport = transport
+				if name == "board" {
+					for _, route := range []string{"/issues/42/comments", "/actions/workflows/test.yml/dispatches"} {
+						req := httptest.NewRequest("POST", gh.URL+"/repos/x/y"+route, nil)
+						res, err := transport.RoundTrip(req)
+						if err != nil {
+							t.Fatal(err)
+						}
+						res.Body.Close()
+					}
+					if transport.comments.Swap(0) != 1 || transport.dispatches.Swap(0) != 1 {
+						t.Fatal("forge probes missed")
+					}
+				}
 				ref := "issue:42"
 				p.TriggerRef = &ref
 			}
@@ -356,84 +410,102 @@ func TestStartCompletion(t *testing.T) {
 				}
 				return
 			}
-			params := s.prepareStartRow(ctx, p, run.CreateRunParams{Repo: p.Repo, WorkflowID: id, WorkflowSHA: "abc", TriggerSource: p.TriggerSource, TriggerRef: p.TriggerRef})
-			row, err := insertStart(ctx, repo, params)
-			if repo.inserts != 1 || len(repo.stagesByRun)+repo.getRunCalls+len(fp.calls())+len(au.runCalls) != 0 {
-				t.Fatalf("insert crossed finish boundary: inserts=%d stages=%v reads=%d board=%v audit=%v", repo.inserts, repo.stagesByRun, repo.getRunCalls, fp.calls(), au.runCalls)
+			switch name {
+			case "unsupported":
+				s.cfg.RunRepo = struct{ run.Repository }{repo}
+			case "begin-error":
+				repo.beginErr = fault
+			case "tenant-error":
+				ctx = context.WithValue(ctx, ctxKeyIdentity, Identity{AccountID: "invalid"})
 			}
-			if name == "insert-error" {
-				if !errors.Is(err, fault) || row != nil || len(repo.runs) != 0 {
-					t.Fatalf("insert: row=%v err=%v", row, err)
+			row, err := s.CreateRunForTrigger(ctx, p)
+			if preInsert || name == "insert-error" || name == "stage-error" {
+				var incomplete *RunStartIncompleteError
+				if row != nil || err == nil || errors.As(err, &incomplete) || len(repo.runs)+len(repo.stagesByRun)+repo.getRunCalls+repo.refreshes+len(fp.calls())+len(au.runCalls)+commits != 0 {
+					t.Fatalf("failure crossed commit: row=%v err=%v rows=%v calls=%v", row, err, repo.runs, fp.calls())
 				}
-			} else {
-				if err != nil || len(repo.runs) != 1 {
-					t.Fatalf("insert: %v rows=%d", err, len(repo.runs))
+				if preInsert && repo.inserts != 0 || !preInsert && repo.inserts != 1 {
+					t.Fatalf("inserts=%d", repo.inserts)
 				}
-				result, finishErr := s.finishStart(ctx, row, p)
-				if name == "stage-error" {
-					var partial *RunStartIncompleteError
-					if !errors.As(finishErr, &partial) || partial.RunID != row.ID || !errors.Is(finishErr, fault) || result != nil {
-						t.Fatalf("partial result=%v err=%v", result, finishErr)
+				switch name {
+				case "unsupported":
+					if !strings.Contains(err.Error(), fmt.Sprintf("%T lacks BeginRunCreation", s.cfg.RunRepo)) {
+						t.Fatal(err)
 					}
-				} else {
-					if finishErr != nil || result.ID != row.ID {
-						t.Fatalf("finish result=%v err=%v", result, finishErr)
+				case "tenant-error":
+					if !strings.Contains(err.Error(), "set tenant") {
+						t.Fatal(err)
 					}
-					stages := repo.stagesFor(row.ID)
-					if len(stages) != len(wf.Stages) {
-						t.Fatalf("stages=%d want %d", len(stages), len(wf.Stages))
+				default:
+					if !errors.Is(err, fault) {
+						t.Fatal(err)
 					}
-					for i, stage := range stages {
-						if stage.Sequence != i || string(stage.Type) != string(wf.Stages[i].Type) {
-							t.Fatalf("stage %d: %+v", i, stage)
-						}
+				}
+				if name == "insert-error" && !strings.Contains(logs.String(), "rollback fault") {
+					t.Fatal(logs.String())
+				}
+				if !preInsert {
+					body := charterRunBody(id, doc)
+					body["trigger_ref"] = "issue:42"
+					w := createRunViaHandler(t, s, body)
+					if w.Code != 500 || decodeEnvelope(t, w).Code != "internal_error" || strings.Contains(w.Body.String(), fault.Error()) || len(fp.calls())+len(au.runCalls)+repo.getRunCalls+len(repo.runs) != 0 {
+						t.Fatalf("failure %d %s board=%v audit=%v", w.Code, w.Body, fp.calls(), au.runCalls)
 					}
-					switch name {
-					case "deploy", "advance-error":
-						want := run.StageStateAwaitingDeployApproval
-						if name == "advance-error" {
-							want = run.StageStatePending
-						}
-						if repo.getRunCalls != 1 || stages[0].State != want || hasDeployInitializationEntry(t, au.auditFake) != (name == "deploy") {
-							t.Fatalf("advance reads=%d state=%s records=%v", repo.getRunCalls, stages[0].State, au.runCalls)
-						}
-					case "review", "refresh-error":
-						want := run.StateRunning
-						if name == "refresh-error" {
-							want = run.StatePending
-						}
-						if repo.refreshes != 1 || result.State != want || repo.runs[row.ID].State != run.StateRunning {
-							t.Fatalf("refreshes=%d snapshot=%s stored=%s", repo.refreshes, result.State, repo.runs[row.ID].State)
-						}
-					default:
-						if repo.getRunCalls != 0 {
-							t.Fatalf("unexpected advance: reads=%d", repo.getRunCalls)
-						}
-					}
-					if name == "board" {
-						if len(fp.calls()) != 1 || fp.calls()[0].Trigger != lifecycleRunStarted || fp.calls()[0].IssueNumber != 42 {
-							t.Fatalf("board=%v", fp.calls())
-						}
-					} else if len(fp.calls()) != 0 {
-						t.Fatalf("unexpected board %v", fp.calls())
-					}
-					if name == "permissions" || name == "permission-error" || name == "board" {
-						wantStored := 1
-						if name == "permission-error" {
-							wantStored = 0
-						}
-						if strings.Count(strings.Join(au.runCalls, ","), "stage_permissions_declared") != 1 || countRunScopedAppends(au.auditFake, row.ID, "stage_permissions_declared") != wantStored {
-							t.Fatalf("permissions=%v stored=%v", au.runCalls, au.appended)
-						}
-					}
-					return
+				}
+				if transport.comments.Load()+transport.dispatches.Load() != 0 {
+					t.Error("unexpected comment or dispatch after failure")
+				}
+				return
+			}
+			if err != nil || commits != 1 || repo.inserts != 1 || len(repo.runs) != 1 {
+				t.Fatalf("start=%v commits=%d inserts=%d rows=%d", err, commits, repo.inserts, len(repo.runs))
+			}
+			stages := repo.stagesFor(row.ID)
+			if len(stages) != len(wf.Stages) {
+				t.Fatalf("stages=%d want %d", len(stages), len(wf.Stages))
+			}
+			for i, stage := range stages {
+				if stage.Sequence != i || string(stage.Type) != string(wf.Stages[i].Type) {
+					t.Fatalf("stage %d: %+v", i, stage)
 				}
 			}
-			body := charterRunBody(id, doc)
-			body["trigger_ref"] = "issue:42"
-			w := createRunViaHandler(t, s, body)
-			if w.Code != 500 || decodeEnvelope(t, w).Code != "internal_error" || strings.Contains(w.Body.String(), fault.Error()) || len(fp.calls())+len(au.runCalls)+repo.getRunCalls != 0 {
-				t.Fatalf("failure %d %s board=%v audit=%v", w.Code, w.Body, fp.calls(), au.runCalls)
+			switch name {
+			case "deploy", "advance-error":
+				want := run.StageStateAwaitingDeployApproval
+				if name == "advance-error" {
+					want = run.StageStatePending
+				}
+				if repo.getRunCalls != 1 || stages[0].State != want || hasDeployInitializationEntry(t, au.auditFake) != (name == "deploy") {
+					t.Fatalf("advance reads=%d state=%s records=%v", repo.getRunCalls, stages[0].State, au.runCalls)
+				}
+			case "review", "refresh-error":
+				want := run.StateRunning
+				if name == "refresh-error" {
+					want = run.StatePending
+				}
+				if repo.refreshes != 1 || row.State != want || repo.runs[row.ID].State != run.StateRunning {
+					t.Fatalf("refreshes=%d snapshot=%s stored=%s", repo.refreshes, row.State, repo.runs[row.ID].State)
+				}
+			default:
+				if repo.getRunCalls != 0 {
+					t.Fatalf("unexpected advance: reads=%d", repo.getRunCalls)
+				}
+			}
+			if name == "board" {
+				if len(fp.calls()) != 1 || fp.calls()[0].Trigger != lifecycleRunStarted || fp.calls()[0].IssueNumber != 42 {
+					t.Fatalf("board=%v", fp.calls())
+				}
+			} else if len(fp.calls()) != 0 {
+				t.Fatalf("unexpected board %v", fp.calls())
+			}
+			if name == "permissions" || name == "permission-error" || name == "board" {
+				wantStored := 1
+				if name == "permission-error" {
+					wantStored = 0
+				}
+				if strings.Count(strings.Join(au.runCalls, ","), "stage_permissions_declared") != 1 || countRunScopedAppends(au.auditFake, row.ID, "stage_permissions_declared") != wantStored {
+					t.Fatalf("permissions=%v stored=%v", au.runCalls, au.appended)
+				}
 			}
 		})
 	}
@@ -673,6 +745,75 @@ func TestStartAdmissionTx(t *testing.T) {
 }
 
 func TestStartPoolPostgresParity(t *testing.T) {
+	t.Run("override-lost-reply", func(t *testing.T) {
+		for _, fault := range []string{"lost", "lost-cancel-failed", "lost-absent", "lost-disconnect", "disconnect"} {
+			t.Run(fault, func(t *testing.T) {
+				f := newRunMintFixture(t, false, fault)
+				p := f.repo
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				p.cancel = cancel
+				body := guardedRunBody(labelsGuard)
+				body["applies_to_override"] = true
+				body["applies_to_override_reason"] = "approved"
+				raw, err := json.Marshal(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				post := func(ctx context.Context) *httptest.ResponseRecorder {
+					req := httptest.NewRequestWithContext(ctx, "POST", "/v0/runs", bytes.NewReader(raw))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Authorization", "Bearer "+f.token)
+					req.Header.Set("Idempotency-Key", "override")
+					w := httptest.NewRecorder()
+					f.s.Handler().ServeHTTP(w, req)
+					return w
+				}
+				w := post(ctx)
+				id := p.candidate
+				e := decodeEnvelope(t, w)
+				if w.Code != 503 || e.Code != "audit_unavailable" || id == uuid.Nil || e.Details["run_id"] != id.String() || p.cancels != 1 {
+					t.Fatalf("status=%d body=%s candidate=%s cancels=%d", w.Code, w.Body, id, p.cancels)
+				}
+				failed := fault == "lost-cancel-failed" || fault == "lost-absent"
+				if fault != "disconnect" {
+					if !strings.Contains(e.Message, "save could not be confirmed") || !strings.Contains(e.Message, id.String()) || strings.Contains(e.Message, "audit store") || strings.Contains(e.Message, "run was cancelled") == failed || strings.Contains(e.Message, "cancellation failed") != failed {
+						t.Fatalf("wrong cancellation outcome: %s", e.Message)
+					}
+				}
+				rows, err := p.ListRuns(t.Context(), run.ListRunsFilter{Repo: "x/y", Limit: 10})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fault == "lost-absent" {
+					if len(rows) != 0 {
+						t.Fatalf("unexpected rows %v", rows)
+					}
+				} else {
+					want := run.StateCancelled
+					if failed {
+						want = run.StatePending
+					}
+					if len(rows) != 1 || rows[0].ID != id || rows[0].State != want {
+						t.Fatalf("rows=%+v, want %s %s", rows, id, want)
+					}
+					w = post(t.Context())
+					var replay runResponse
+					if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &replay) != nil || replay.ID != id || replay.State != string(want) || p.attempts != 1 || p.cancels != 1 {
+						t.Fatalf("replay=%d %s attempts=%d cancels=%d", w.Code, w.Body, p.attempts, p.cancels)
+					}
+				}
+				accountID := uuid.MustParse(p.tenant)
+				globals, err := f.s.cfg.AuditRepo.ListGlobalByAccount(t.Context(), &accountID)
+				if err != nil || len(globals) != 1 || globals[0].Category != "run_admitted_applies_to_override" {
+					t.Fatalf("global grant=%v err=%v", globals, err)
+				}
+				if entries, err := f.s.cfg.AuditRepo.ListForRunByCategory(t.Context(), id, "run_admitted_applies_to_override"); err != nil || len(entries) != 0 {
+					t.Fatalf("unexpected run override: %v err=%v", entries, err)
+				}
+			})
+		}
+	})
 	for _, name := range []string{"unkeyed", "keyed", "replay", "override", "refusal"} {
 		t.Run(name, func(t *testing.T) {
 			pool := pgtest.NewPool(t)

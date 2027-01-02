@@ -317,25 +317,28 @@ func recordAppliesToOverride(ctx context.Context, writer startRunAppender, runID
 // what state the run is in, and that a retry recovers.
 const unauditedOverrideMessage = "applies_to_override was granted but its run-scoped audit entry could not be recorded, so the run has been cancelled rather than left running on a bypass its own audit chain does not carry. The bypass itself is recorded on the global chain; only the carry-forward entry the plan gate reads is missing. This failure is transient: start the run again once the audit store is reachable"
 
-// abandonUnauditedOverrideRun is the fail-closed answer to a carry-forward
-// append failure: the run row exists (the entry needs its id), so "refuse"
-// means CANCEL it and report 503, not leave it running.
-//
-// The cancel is best-effort — if it also fails there is nothing further this
-// handler can do — but the 503 is not conditional on it: the operator is told
-// the run is not usable either way, and a stuck run row is visible and
-// cancellable, whereas a 201 would report a healthy run carrying an unrecorded
-// governance bypass.
+// An unconfirmed commit and a failed carry-forward append both leave a
+// possible unaudited run. Cancellation must outlive a disconnected caller.
 func (s *Server) abandonUnauditedOverrideRun(w http.ResponseWriter, r *http.Request, runID uuid.UUID, rec *appliesToOverrideRecord, cause error) {
-	s.cfg.Logger.Warn("run-scoped applies_to override entry could not be recorded; cancelling the run (fail-closed)",
-		"run_id", runID.String(), "workflow_id", rec.WorkflowID, "error", cause.Error())
-	if s.cfg.RunRepo != nil {
-		if _, terr := s.cfg.RunRepo.TransitionRun(r.Context(), runID, run.StateCancelled); terr != nil {
-			s.cfg.Logger.Warn("cancelling the unaudited-override run failed; it is left for operator cancellation",
-				"run_id", runID.String(), "error", terr.Error())
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	_, cancelErr := s.cfg.RunRepo.TransitionRun(ctx, runID, run.StateCancelled)
+	message := unauditedOverrideMessage
+	if _, uncertain := cause.(*RunStartIncompleteError); uncertain {
+		outcome := "the run was cancelled"
+		if cancelErr != nil {
+			outcome = "cancellation failed or no run was found"
+		}
+		message = fmt.Sprintf("The run save could not be confirmed and the applies_to override was not recorded on the run. Check run %s. Cancellation outcome: %s.", runID, outcome)
+	} else {
+		s.cfg.Logger.Warn("run-scoped applies_to override entry could not be recorded",
+			"run_id", runID.String(), "workflow_id", rec.WorkflowID, "error", cause.Error())
+		if cancelErr != nil {
+			message = fmt.Sprintf("The run-scoped applies_to override could not be recorded and cancellation failed. Check run %s and cancel it if still active.", runID)
+			s.cfg.Logger.Warn("cancelling the unaudited-override run failed", "run_id", runID.String(), "error", cancelErr)
 		}
 	}
-	s.writeError(w, r, http.StatusServiceUnavailable, "audit_unavailable", unauditedOverrideMessage,
+	s.writeError(w, r, http.StatusServiceUnavailable, "audit_unavailable", message,
 		map[string]any{"run_id": runID.String(), "workflow_id": rec.WorkflowID, "error": cause.Error()})
 }
 

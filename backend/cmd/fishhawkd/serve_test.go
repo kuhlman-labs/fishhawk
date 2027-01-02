@@ -9451,40 +9451,6 @@ func (s *autoStartE2ECampaigns) TransitionCampaign(_ context.Context, _ uuid.UUI
 	return s.c, nil
 }
 
-// autoStartE2ERuns materializes the runs and stages CreateRunForTrigger mints.
-type autoStartE2ERuns struct {
-	runpkg.BaseFake
-	mu   sync.Mutex
-	runs []*runpkg.Run
-}
-
-func (s *autoStartE2ERuns) CreateRun(_ context.Context, p runpkg.CreateRunParams) (*runpkg.Run, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r := &runpkg.Run{
-		ID: uuid.New(), Repo: p.Repo, WorkflowID: p.WorkflowID, TriggerSource: p.TriggerSource,
-		TriggerRef: p.TriggerRef, RunnerKind: p.RunnerKind, WorkingDir: p.WorkingDir,
-		InstallationID: p.InstallationID, State: runpkg.StatePending,
-	}
-	s.runs = append(s.runs, r)
-	return r, nil
-}
-
-func (s *autoStartE2ERuns) CreateStage(_ context.Context, p runpkg.CreateStageParams) (*runpkg.Stage, error) {
-	return &runpkg.Stage{ID: uuid.New(), RunID: p.RunID, Sequence: p.Sequence, Type: p.Type, State: runpkg.StageStatePending}, nil
-}
-
-func (s *autoStartE2ERuns) GetRun(_ context.Context, id uuid.UUID) (*runpkg.Run, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, r := range s.runs {
-		if r.ID == id {
-			return r, nil
-		}
-	}
-	return nil, runpkg.ErrNotFound
-}
-
 // autoStartE2EAudit records the driver's global-chain appends with payloads.
 type autoStartE2EAudit struct {
 	audit.BaseFake
@@ -9571,7 +9537,7 @@ func TestCampaignDriver_AutoStartLocal_EndToEnd(t *testing.T) {
 		flagKind     string
 		recordedKind string
 		workingDir   string
-		wantKind     string // minted run's RunnerKind ("" = repo-layer default); ignored on refusal
+		wantKind     string // minted run's RunnerKind; ignored on refusal
 		wantDir      string
 		wantRefusal  string
 	}{
@@ -9579,7 +9545,7 @@ func TestCampaignDriver_AutoStartLocal_EndToEnd(t *testing.T) {
 		{name: "flag local, unbound", flagKind: runpkg.RunnerKindLocal, wantRefusal: server.CampaignAutoStartRefusalWorkingDirUnbound},
 		{name: "default flag, recorded local, bound", flagKind: "", recordedKind: runpkg.RunnerKindLocal, workingDir: dir, wantKind: runpkg.RunnerKindLocal, wantDir: dir},
 		{name: "default flag, recorded local, unbound", flagKind: "", recordedKind: runpkg.RunnerKindLocal, wantRefusal: server.CampaignAutoStartRefusalWorkingDirUnbound},
-		{name: "default flag, unrecorded, bound (no inference)", flagKind: runpkg.RunnerKindGitHubActions, workingDir: dir, wantKind: "", wantDir: ""},
+		{name: "default flag, unrecorded, bound (no inference)", flagKind: runpkg.RunnerKindGitHubActions, workingDir: dir, wantKind: runpkg.RunnerKindGitHubActions, wantDir: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &campaign.Campaign{
@@ -9589,7 +9555,7 @@ func TestCampaignDriver_AutoStartLocal_EndToEnd(t *testing.T) {
 			camps := &autoStartE2ECampaigns{c: c, items: []*campaign.Item{
 				{ID: uuid.New(), CampaignID: c.ID, IssueRef: "issue:10", State: campaign.ItemStatePending},
 			}}
-			runs := &autoStartE2ERuns{}
+			runs := runpkg.NewPostgresRepository(pgtest.NewPool(t))
 			au := &autoStartE2EAudit{}
 			cfg := server.Config{
 				Addr:         "127.0.0.1:0",
@@ -9605,10 +9571,14 @@ func TestCampaignDriver_AutoStartLocal_EndToEnd(t *testing.T) {
 			tk := newCampaignDriver(cfg, srv, slog.Default(), nil, time.Minute, "feature_change", "", tc.flagKind)
 			tk.Tick(context.Background())
 
+			rows, err := runs.ListRuns(t.Context(), runpkg.ListRunsFilter{Limit: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
 			refused := au.byCategory("campaign_auto_start_refused")
 			if tc.wantRefusal != "" {
-				if len(runs.runs) != 0 {
-					t.Fatalf("minted %d runs, want 0 for a refused campaign", len(runs.runs))
+				if len(rows) != 0 {
+					t.Fatalf("minted %d runs, want 0 for a refused campaign", len(rows))
 				}
 				if len(refused) != 1 {
 					t.Fatalf("campaign_auto_start_refused entries = %d, want 1", len(refused))
@@ -9628,10 +9598,13 @@ func TestCampaignDriver_AutoStartLocal_EndToEnd(t *testing.T) {
 			if len(refused) != 0 {
 				t.Fatalf("unexpected campaign_auto_start_refused entries: %d", len(refused))
 			}
-			if len(runs.runs) != 1 {
-				t.Fatalf("minted %d runs, want exactly 1", len(runs.runs))
+			if len(rows) != 1 {
+				t.Fatalf("minted %d runs, want exactly 1", len(rows))
 			}
-			got := runs.runs[0]
+			got := rows[0]
+			if !got.AutoDispatch {
+				t.Error("stored auto_dispatch is false")
+			}
 			if got.RunnerKind != tc.wantKind || got.WorkingDir != tc.wantDir {
 				t.Errorf("minted run RunnerKind=%q WorkingDir=%q, want %q / %q", got.RunnerKind, got.WorkingDir, tc.wantKind, tc.wantDir)
 			}
@@ -9642,55 +9615,53 @@ func TestCampaignDriver_AutoStartLocal_EndToEnd(t *testing.T) {
 	}
 }
 
-// cancellableE2ERuns adds a TransitionRun (the cancel path) and an optional
-// stage-creation failure to autoStartE2ERuns.
-type cancellableE2ERuns struct {
-	*autoStartE2ERuns
-	createStageErr error
-}
-
-func (s *cancellableE2ERuns) TransitionRun(_ context.Context, id uuid.UUID, to runpkg.State) (*runpkg.Run, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, r := range s.runs {
-		if r.ID == id {
-			r.State = to
-			return r, nil
-		}
-	}
-	return nil, runpkg.ErrNotFound
-}
-
-func (s *cancellableE2ERuns) CreateStage(ctx context.Context, p runpkg.CreateStageParams) (*runpkg.Stage, error) {
-	if s.createStageErr != nil {
-		return nil, s.createStageErr
-	}
-	return s.autoStartE2ERuns.CreateStage(ctx, p)
-}
-
 // TestCampaignRunStarter_CancelCampaignRun_CancelsThroughServer (#5266): the
 // adapter's RunCanceller seam reaches server.CancelCampaignRun, so a run the
 // driver abandons reads back cancelled.
 func TestCampaignRunStarter_CancelCampaignRun_CancelsThroughServer(t *testing.T) {
-	runs := &cancellableE2ERuns{autoStartE2ERuns: &autoStartE2ERuns{}}
-	r := &runpkg.Run{ID: uuid.New(), State: runpkg.StatePending}
-	runs.runs = append(runs.runs, r)
+	runs := runpkg.NewPostgresRepository(pgtest.NewPool(t))
+	r, err := runs.CreateRun(t.Context(), runpkg.CreateRunParams{Repo: "x/y", WorkflowID: "change", WorkflowSHA: "abc", TriggerSource: runpkg.TriggerCLI})
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv := server.New(server.Config{Addr: "127.0.0.1:0", RunRepo: runs})
 	var canceller campaigndriver.RunCanceller = campaignRunStarter{srv: srv}
 
 	if err := canceller.CancelCampaignRun(context.Background(), r.ID); err != nil {
 		t.Fatalf("CancelCampaignRun: %v", err)
 	}
-	if r.State != runpkg.StateCancelled {
-		t.Fatalf("run state = %s, want cancelled", r.State)
+	if got, err := runs.GetRun(t.Context(), r.ID); err != nil || got.State != runpkg.StateCancelled {
+		t.Fatalf("want cancelled run, got %v err=%v", got, err)
 	}
 }
 
-// TestCampaignRunStarter_StartIncomplete_MapsToDriverType (#5266): a start
-// whose run committed but whose stages failed surfaces to the driver as
-// *campaigndriver.StartIncompleteError naming the committed run.
+type lostStartReplyRepo struct {
+	runpkg.Repository
+	pool *pgxpool.Pool
+}
+
+type lostStartReplyTx struct{ pgx.Tx }
+
+func (r lostStartReplyRepo) BeginRunCreation(ctx context.Context) (pgx.Tx, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return lostStartReplyTx{tx}, nil
+}
+
+var errLostStartReply = errors.New("lost commit reply")
+
+func (tx lostStartReplyTx) Commit(ctx context.Context) error {
+	if err := tx.Tx.Commit(ctx); err != nil {
+		return err
+	}
+	return errLostStartReply
+}
+
 func TestCampaignRunStarter_StartIncomplete_MapsToDriverType(t *testing.T) {
-	runs := &cancellableE2ERuns{autoStartE2ERuns: &autoStartE2ERuns{}, createStageErr: errors.New("stage insert boom")}
+	pool := pgtest.NewPool(t)
+	runs := lostStartReplyRepo{runpkg.NewPostgresRepository(pool), pool}
 	srv := server.New(server.Config{Addr: "127.0.0.1:0", RunRepo: runs, AuditRepo: &autoStartE2EAudit{}, GitHub: newAutoStartE2EGitHub(t)})
 	a := campaignRunStarter{srv: srv, workflowID: "feature_change", runnerKind: runpkg.RunnerKindLocal}
 	c := &campaign.Campaign{ID: uuid.New(), Repo: "kuhlman-labs/fishhawk", State: campaign.StateRunning, WorkingDir: "/work/checkout"}
@@ -9702,8 +9673,16 @@ func TestCampaignRunStarter_StartIncomplete_MapsToDriverType(t *testing.T) {
 	if !errors.As(err, &incomplete) {
 		t.Fatalf("StartCampaignRun error = %v (%T), want *campaigndriver.StartIncompleteError", err, err)
 	}
-	if len(runs.runs) != 1 || incomplete.RunID != runs.runs[0].ID {
-		t.Fatalf("incomplete.RunID = %s, runs = %d, want the one committed run", incomplete.RunID, len(runs.runs))
+	rows, readErr := runs.ListRuns(t.Context(), runpkg.ListRunsFilter{Limit: 10})
+	if readErr != nil || len(rows) != 1 || incomplete.RunID != rows[0].ID {
+		t.Fatalf("incomplete.RunID=%s rows=%v err=%v", incomplete.RunID, rows, readErr)
+	}
+	var candidate *server.RunStartIncompleteError
+	if !errors.As(err, &candidate) || candidate.RunID != incomplete.RunID || !errors.Is(candidate, errLostStartReply) || candidate.Error() != "could not confirm run save: "+errLostStartReply.Error() {
+		t.Fatalf("lost server commit error: %v", err)
+	}
+	if stages, err := runs.ListStagesForRun(t.Context(), candidate.RunID); err != nil || len(stages) != 1 || stages[0].Type != runpkg.StageTypePlan {
+		t.Fatalf("committed stages=%v err=%v", stages, err)
 	}
 }
 

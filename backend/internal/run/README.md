@@ -634,7 +634,16 @@ share the pool mappings. An empty tenant leaves the GUC unchanged. Under RLS,
 NULL-account rows remain visible even to a named tenant. Recovery compares
 account identity exactly, including the accountless case.
 
-For recovery, supply the authorized target, its first implement ID and the
+For API, scheduled, alert and campaign starts and fresh flat recoveries,
+`server.mintRun` opens the run repository's pool transaction through
+`BeginRunCreation`. It sets the tenant, inserts the run and its ordered
+stages, then writes any selected recovery approvals on the same transaction.
+A failure before commit rolls back the rows and frees the idempotency key.
+A commit error leaves the outcome unknown. The server logs the candidate ID
+and returns it to callers in `RunStartIncompleteError`. See the
+[endpoint guide](../server/docs/endpoints.md) for cleanup and replay.
+
+For the recovery locking helpers, supply the authorized target, its first implement ID and the
 ordered lineage captured with `RecoveryIdentityOf`. Use READ COMMITTED.
 Call `LockRecoveryTx` or the self-locking `RedriveChildTx` before any run
 lock or chained audit append. Both lock all discovered stages in UUID order
@@ -660,7 +669,8 @@ The operator recovery verb for a run whose implement stage failed category-B aft
 
 - **`retry_attempt` is carried UNCHANGED** — operator recovery never consumes the `on_ci_failure` cap; `parent_run_id` is the provenance thread.
 - Eligibility gate: parent plan stage `succeeded` AND implement stage `failed` category-B, else `409 recovery_not_eligible` with `{plan_state, implement_state, failure_category}`; a parent without a cached spec is `422 recovery_unsupported`; an ELIGIBLE decomposed parent (its parent-walked approved plan carries `decomposition.sub_plans`, or it has decomposition children) is `422 resume_unsupported_decomposed` with `{run_id, sub_plan_count, decomposed_child_count, failed_child_run_ids?, gate_runtime_minutes?, next_actions}` and nothing is minted — a flat child cannot re-fan-out, so restart instead (E72.62 / #4081; a children-lookup error fails closed with 500).
-- Operator-named `add_scope_files` land as a PRE-APPROVED #961 scope-amendment row on the child implement stage (Create + Decide(approved) in the handler — consumed unchanged by `mergeApprovedScopeAmendments` and the runner's pre-commit refresh; `operation:create` entries flow into the #818/#825 gates).
+- Before the transaction the server reads approved paths on the parent implement stage. A failed read logs a warning and omits inheritance. Operator `add_scope_files` take precedence on overlap. The child must have an implement stage if either set is nonempty. Each nonempty set becomes a separate approved amendment on its first implement stage, preserving operations. Failure to create or approve either row rolls back the entire child.
+- After an unconfirmed save, look up the logged child ID and inspect its approved paths. Cancel the child if those paths are unwanted. A successful replay returns the stored state without repeating approvals, provenance or budget binding.
 - Provenance audit: `plan_reused_from` on the child (`{parent_run_id, parent_failure_category, added_paths, source:"operator_recovery", reason}`; internal kind, not an issue-comment surface).
 - Approval carryover: `prompt.go::resolveApprovalConditions` / `resolveApprovalAddScopeFiles` gain a single-level `ParentRunID` fallback (when the run's own lookup is empty and `DecomposedFrom` is nil) so the parent's binding conditions + #824 folded paths reach the recovery (and CI-retry) implement stage; the plan itself resolves via `loadApprovedPlanForRun`'s existing parent walk.
 - `Idempotency-Key` shares the `(repo, key)` keyspace with `POST /v0/runs` (ADR-164 D1). Among keyed rows, a start has no `ParentRunID` and a recovery records its immediate parent. A start replays only a start, and a flat recovery replays only a recovery of the same parent (200). Other hits return 409 `idempotency_key_conflict`. This depends on retained lineage because deleting the parent would clear the reference. Both operations require `write:runs`.

@@ -5946,12 +5946,37 @@ func TestRunOperationsTx(t *testing.T) {
 	pool := pgtest.NewPool(t)
 	repo := run.NewPostgresRepository(pool)
 	ctx := t.Context()
+	opener, ok := repo.(interface {
+		BeginRunCreation(context.Context) (pgx.Tx, error)
+	})
+	if !ok {
+		t.Fatalf("%T lacks BeginRunCreation", repo)
+	}
 	abort := errors.New("abort run creation")
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	to := from.Add(time.Hour)
 	params := func(repo, key string) run.CreateRunParams {
 		return run.CreateRunParams{Repo: repo, WorkflowID: "change", WorkflowSHA: "abc", TriggerSource: run.TriggerCLI, IdempotencyKey: &key}
 	}
+	t.Run("repository pool", func(t *testing.T) {
+		for _, commit := range []bool{false, true} {
+			tx, err := opener.BeginRunCreation(ctx)
+			checkRunDB(t, err)
+			defer func() { _ = tx.Rollback(ctx) }()
+			checkRunDB(t, postgres.SetTenant(ctx, tx, ""))
+			row, err := run.CreateRunTx(ctx, tx, params("acme/pool", "key"))
+			checkRunDB(t, err)
+			if commit {
+				checkRunDB(t, tx.Commit(ctx))
+			} else {
+				checkRunDB(t, tx.Rollback(ctx))
+			}
+			got, err := repo.GetRun(ctx, row.ID)
+			if commit && (err != nil || got.ID != row.ID) || !commit && !errors.Is(err, run.ErrNotFound) {
+				t.Fatalf("commit=%t: pool read %v, %v", commit, got, err)
+			}
+		}
+	})
 	for _, name := range []string{"commit", "abort", "defaults", "gate-fields", "parent-list", "key-miss", "id-miss", "stage-miss"} {
 		t.Run(name, func(t *testing.T) {
 			p := params("acme/"+name, "Key")

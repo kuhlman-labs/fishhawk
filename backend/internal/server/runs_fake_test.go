@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -11,10 +12,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 )
 
 // fakeRepo is a minimum in-memory implementation of run.Repository
@@ -453,4 +456,79 @@ func (r *fakeRepo) WorkflowIDsForRuns(_ context.Context, ids []uuid.UUID) (map[u
 	defer r.mu.Unlock()
 	r.workflowBatches = append(r.workflowBatches, append([]uuid.UUID(nil), ids...))
 	return workflowIDsIn(r.runs, ids), nil
+}
+
+// Keep the outer repository's writes and traces. Rollback removes just this
+// attempt, including its secondary indexes.
+type fakeMintTx struct {
+	run.Repository
+	scopeWriter
+	id          uuid.UUID
+	undo        func(uuid.UUID)
+	tenantSQL   string
+	onCommit    func()
+	rollbackErr error
+}
+
+func (tx *fakeMintTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	tx.tenantSQL = sql
+	return pgconn.CommandTag{}, nil
+}
+
+func (tx *fakeMintTx) CreateRun(ctx context.Context, p run.CreateRunParams) (*run.Run, error) {
+	row, err := tx.Repository.CreateRun(ctx, p)
+	if err == nil {
+		tx.id = row.ID
+	}
+	return row, err
+}
+
+func (tx *fakeMintTx) Commit(context.Context) error {
+	if tx.onCommit != nil {
+		tx.onCommit()
+	}
+	tx.undo = nil
+	return nil
+}
+
+func (tx *fakeMintTx) Rollback(context.Context) error {
+	if tx.undo == nil {
+		return pgx.ErrTxClosed
+	}
+	if tx.id != uuid.Nil {
+		tx.undo(tx.id)
+		if a, ok := tx.scopeWriter.(*fakeScopeAmendmentRepo); ok {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			a.order = slices.DeleteFunc(a.order, func(id uuid.UUID) bool {
+				if a.rows[id].RunID != tx.id {
+					return false
+				}
+				delete(a.rows, id)
+				return true
+			})
+		}
+	}
+	return tx.rollbackErr
+}
+
+func (f *fakeRepo) beginMint(_ context.Context, runs run.Repository, amendments scopeamendment.Repository) (mintTx, error) {
+	return &fakeMintTx{Repository: runs, scopeWriter: amendments, undo: func(id uuid.UUID) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		delete(f.runs, id)
+		delete(f.stagesByRun, id)
+	}}, nil
+}
+
+func (r *promptRunRepo) beginMint(_ context.Context, runs run.Repository, amendments scopeamendment.Repository) (mintTx, error) {
+	return &fakeMintTx{Repository: runs, scopeWriter: amendments, undo: func(id uuid.UUID) {
+		r.stateMu.Lock()
+		defer r.stateMu.Unlock()
+		delete(r.getRuns, id)
+		for _, st := range r.stagesByRunID[id] {
+			delete(r.getStages, st.ID)
+		}
+		delete(r.stagesByRunID, id)
+	}}, nil
 }

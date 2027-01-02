@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 )
 
 // --- Harness (#5266 slice 1) ---
@@ -195,34 +197,50 @@ func (f *faultyCampaignRepo) TransitionCampaignItem(ctx context.Context, id uuid
 
 type faultyRunRepo struct {
 	run.Repository
-	cancelErr      error
-	createStageErr error
-	// slowCreateRun commits the run on a DETACHED context, then blocks until
-	// the caller's context is done before returning it: a commit that raced
-	// the start deadline.
-	slowCreateRun bool
+	cancelErr             error
+	createStageErr        error
+	loseReply, delayReply bool
+	cancels               atomic.Int32
 }
 
-func (f *faultyRunRepo) CreateRun(ctx context.Context, p run.CreateRunParams) (*run.Run, error) {
-	if !f.slowCreateRun {
-		return f.Repository.CreateRun(ctx, p)
-	}
-	created, err := f.Repository.CreateRun(context.WithoutCancel(ctx), p)
+type itemStartMintTx struct {
+	mintTx
+	repo *faultyRunRepo
+}
+
+func (f *faultyRunRepo) beginMint(ctx context.Context, _ run.Repository, amendments scopeamendment.Repository) (mintTx, error) {
+	tx, err := beginMint(ctx, f.Repository, amendments)
 	if err != nil {
 		return nil, err
 	}
-	<-ctx.Done()
-	return created, nil
+	return itemStartMintTx{tx, f}, nil
 }
 
-func (f *faultyRunRepo) CreateStage(ctx context.Context, p run.CreateStageParams) (*run.Stage, error) {
-	if f.createStageErr != nil {
-		return nil, f.createStageErr
+func (tx itemStartMintTx) CreateStage(ctx context.Context, p run.CreateStageParams) (*run.Stage, error) {
+	if tx.repo.createStageErr != nil {
+		return nil, tx.repo.createStageErr
 	}
-	return f.Repository.CreateStage(ctx, p)
+	return tx.mintTx.CreateStage(ctx, p)
+}
+
+func (tx itemStartMintTx) Commit(ctx context.Context) error {
+	if err := tx.mintTx.Commit(ctx); err != nil {
+		return err
+	}
+	if tx.repo.delayReply {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if tx.repo.loseReply {
+		return errMintProbe
+	}
+	return nil
 }
 
 func (f *faultyRunRepo) TransitionRun(ctx context.Context, id uuid.UUID, to run.State) (*run.Run, error) {
+	if to == run.StateCancelled {
+		f.cancels.Add(1)
+	}
 	if f.cancelErr != nil && to == run.StateCancelled {
 		return nil, f.cancelErr
 	}
@@ -545,32 +563,43 @@ func TestStartClaimedCampaignItemRun_PreMintFailure_502AndReleasesClaim(t *testi
 	}
 }
 
-func TestStartClaimedCampaignItemRun_PostMintStageFailure_500IncompleteCancelsRun(t *testing.T) {
-	t.Parallel()
-	f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
-	f.fr.createStageErr = errors.New("stage insert failed")
-	res := f.callCore(t, nil, f.request(itemStartBudgets{}))
-	if res.w.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500; body %s", res.w.Code, res.w.Body.String())
+func TestStartClaimedCampaignItemRun_CommitOutcome(t *testing.T) {
+	for _, name := range []string{"stage-error", "lost-reply"} {
+		t.Run(name, func(t *testing.T) {
+			f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
+			if name == "stage-error" {
+				f.fr.createStageErr = errors.New("stage insert failed")
+			} else {
+				f.fr.loseReply = true
+			}
+			res := f.callCore(t, nil, f.request(itemStartBudgets{}))
+			code, d := decodeItemStartError(t, res.w)
+			if f.readItem(t).RunID != nil || f.claimRows(t) != 0 {
+				t.Error("unexpected link or remaining claim")
+			}
+			if name == "stage-error" {
+				if res.w.Code != 502 || code != "campaign_run_start_failed" || len(f.runRows(t)) != 0 || f.fr.cancels.Load() != 0 || len(f.aud.payloads(t, categoryCampaignItemRunAbandoned)) != 0 {
+					t.Fatalf("expected release only, got %d %s rows=%v cancels=%d", res.w.Code, res.w.Body, f.runRows(t), f.fr.cancels.Load())
+				}
+				return
+			}
+			id, state := f.onlyRun(t)
+			msg := decodeEnvelope(t, res.w).Message
+			if res.w.Code != 500 || code != "campaign_run_start_incomplete" || d["run_id"] != id.String() || d["issue_ref"] != f.item.IssueRef || d[itemStartOutcomeCancelled] != id.String() || !strings.Contains(msg, "save could not be confirmed") || !strings.Contains(msg, "not linked") {
+				t.Errorf("expected incomplete start for %s, got %d %s", id, res.w.Code, res.w.Body)
+			}
+			if _, ok := d[itemStartOutcomeCancelFailed]; ok {
+				t.Error("both outcome keys present")
+			}
+			if state != string(run.StateCancelled) || f.fr.cancels.Load() != 1 {
+				t.Errorf("unlinked candidate state=%s cancels=%d, want cancelled once", state, f.fr.cancels.Load())
+			}
+			if stages, err := f.runs.ListStagesForRun(t.Context(), id); err != nil || len(stages) != 2 || stages[0].Type != run.StageTypePlan || stages[1].Type != run.StageTypeImplement {
+				t.Errorf("incomplete stages=%v err=%v", stages, err)
+			}
+			f.assertAbandoned(t, id, itemRunAbandonStartIncomplete, true)
+		})
 	}
-	code, d := decodeItemStartError(t, res.w)
-	runID, state := f.onlyRun(t)
-	if code != "campaign_run_start_incomplete" || d["run_id"] != runID.String() || d[itemStartOutcomeCancelled] != runID.String() {
-		t.Errorf("code=%q details=%v, want campaign_run_start_incomplete run_id+cancelled_run_id %s", code, d, runID)
-	}
-	if _, ok := d[itemStartOutcomeCancelFailed]; ok {
-		t.Error("both outcome keys present")
-	}
-	if state != string(run.StateCancelled) {
-		t.Errorf("minted run state = %q, want cancelled", state)
-	}
-	if got := f.readItem(t); got.RunID != nil {
-		t.Errorf("item linked to %v, want unlinked", *got.RunID)
-	}
-	if f.claimRows(t) != 0 {
-		t.Error("claim not released after the incomplete start")
-	}
-	f.assertAbandoned(t, runID, itemRunAbandonStartIncomplete, true)
 }
 
 // reclaimAsDriverDuringMint arms the hook to reclaim the item as the driver at
@@ -727,10 +756,8 @@ func TestStartClaimedCampaignItemRun_ClientDisconnectMidMint_StartCompletes(t *t
 }
 
 // TestStartClaimedCampaignItemRun_MintOutlivesBudget_CleanupRunsOnItsOwnContext
-// is the U3 test: the mint commits its run and returns only after the 2 s
-// start budget expired, so the next database write (stage creation) fails on
-// the expired start context. The cleanup must still release, cancel and
-// record on its own context.
+// delays the commit reply until the start budget expires. Cleanup must
+// still release, cancel and record on its own context.
 func TestStartClaimedCampaignItemRun_MintOutlivesBudget_CleanupRunsOnItsOwnContext(t *testing.T) {
 	// Sequential (#5817): needs every pre-mint step to finish inside a 2s itemStartBudgets.Start wall-clock budget.
 	for _, tc := range []struct {
@@ -745,7 +772,7 @@ func TestStartClaimedCampaignItemRun_MintOutlivesBudget_CleanupRunsOnItsOwnConte
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newItemStartServerPG(t, newHookedSpecGitHub(t, gatedSpecYAML))
-			f.fr.slowCreateRun = true
+			f.fr.delayReply = true
 			f.fr.cancelErr = tc.cancelErr
 			res := f.callCore(t, nil, f.request(itemStartBudgets{Start: 2 * time.Second, Cleanup: 10 * time.Second}))
 			if res.ok {
@@ -754,9 +781,11 @@ func TestStartClaimedCampaignItemRun_MintOutlivesBudget_CleanupRunsOnItsOwnConte
 			code, d := decodeItemStartError(t, res.w)
 			runID, state := f.onlyRun(t)
 			if code != "campaign_run_start_incomplete" {
-				t.Errorf("code = %q, want campaign_run_start_incomplete (stage creation is the first write after the mint)", code)
+				t.Errorf("code = %q, want campaign_run_start_incomplete", code)
 			}
-			if d[tc.wantKey] != runID.String() {
+			_, cancelled := d[itemStartOutcomeCancelled]
+			_, failed := d[itemStartOutcomeCancelFailed]
+			if cancelled == failed || d[tc.wantKey] != runID.String() {
 				t.Errorf("details = %v, want %s %s", d, tc.wantKey, runID)
 			}
 			if state != string(tc.wantState) {

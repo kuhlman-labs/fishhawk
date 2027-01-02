@@ -122,6 +122,24 @@ func TestCreateRun_WorkflowSpec_CreatesStages(t *testing.T) {
 	if stages[1].GateSLA != nil {
 		t.Errorf("stage[1].GateSLA = %v, want nil", stages[1].GateSLA)
 	}
+	t.Run("acceptance replay", func(t *testing.T) {
+		rr := newDriveStageRepo()
+		au := newAuditFake()
+		s := New(Config{RunRepo: rr, AuditRepo: au})
+		body := charterRunBody("feature_change", runMintAcceptanceWorkflow())
+		post := func() *httptest.ResponseRecorder { return createRunViaHandlerWithKey(t, s, body, "acceptance") }
+		first := post()
+		body["workflow_sha"] = "changed"
+		id := checkMintReplay(t, rr, first, 2, post, func(id, _ uuid.UUID) {
+			rr.mu.Lock()
+			defer rr.mu.Unlock()
+			rows := rr.stagesByRun[id]
+			rr.stagesByRun[id] = append(rows[:2], rows[3:]...)
+		})
+		if len(rr.runs) != 1 || countRunScopedAppends(au, id, "stage_permissions_declared") != 1 {
+			t.Fatalf("repeated start effects: runs=%v audits=%v", rr.runs, au.appended)
+		}
+	})
 }
 
 // TestCreateRun_WorkflowSpec_PersistsBytesAndMaxRetries asserts the
@@ -254,9 +272,7 @@ func TestCreateRun_NoWorkflowSpec_LegacyPath(t *testing.T) {
 // TestCreateRun_WorkflowSpec_StageCreateFails_Returns500 covers
 // the unhappy persistence path: parse + spec validation pass, the
 // run row inserts, then CreateStage errors. Server returns 500 and
-// the run row is left behind (orphan) — the dispatcher's behavior
-// on the same failure shape. v0.x can wrap this in a transaction
-// once we have a use case that demands strict atomicity.
+// rolls back the entire start.
 func TestCreateRun_WorkflowSpec_StageCreateFails_Returns500(t *testing.T) {
 	repo := newFakeRepo()
 	repo.createStageErr = errors.New("disk full")
@@ -281,6 +297,9 @@ func TestCreateRun_WorkflowSpec_StageCreateFails_Returns500(t *testing.T) {
 	s.handleCreateRun(w, withAuth(req))
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500:\n%s", w.Code, w.Body.String())
+	}
+	if len(repo.runs)+len(repo.stagesByRun) != 0 {
+		t.Fatalf("rollback left runs=%v stages=%v", repo.runs, repo.stagesByRun)
 	}
 	// Post-#2587 (E67.15): the storage cause is REDACTED from the client-facing
 	// 5xx body. This assertion previously read the cause out of the body — that

@@ -19052,16 +19052,12 @@ paths:
                     only existed when admission refused would be
                     unreachable in the common case of satisfied
                     labels plus an out-of-declaration plan scope.
-                    Auditing the bypass is a PRECONDITION of granting
-                    it, at BOTH writes: a pre-insert grant-append
-                    failure refuses the run with `503
-                    audit_unavailable` and creates no run row, and a
-                    post-insert run-scoped append failure CANCELS the
-                    just-created run and returns the same `503`. A run
-                    that outlived its own entry would carry a bypass
-                    no run-scoped audit read returns, and an
-                    admission-only (`labels`/`trigger`) violation has
-                    no second evaluation point to catch it.
+                    If the global grant cannot be recorded, the server
+                    returns `503 audit_unavailable` before creating a run.
+                    If the save cannot be confirmed or the run-scoped
+                    append fails, the server attempts cancellation and
+                    returns the same 503 with the candidate run ID.
+                    A labels or trigger bypass has no later check.
                 applies_to_override_reason:
                   type: string
                   description: |
@@ -19276,15 +19272,13 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            Also `audit_unavailable` (E53.3 / #2226) when
-            `applies_to_override` is set but the bypass could not be
-            written to the audit log (append failure, or no audit
-            store configured). Auditing the bypass is a PRECONDITION
-            of granting it, so the run never proceeds on an
-            unrecorded bypass: a pre-insert grant-append failure
-            creates no run row, and a post-insert run-scoped append
-            failure cancels the created run (`details.run_id`).
-            Transient — retry once the audit store is reachable.
+            `audit_unavailable` (E53.3 / #2226) for an `applies_to_override`
+            when the audit store is missing or the global grant append
+            fails. No run is created in either case. After a grant, an
+            unconfirmed save or failed run-scoped append also returns
+            this code. The server attempts cancellation and reports the
+            outcome. Look up `details.run_id` and cancel any active run
+            before restarting. An unconfirmed save may have left no row.
 
             `forge_unresolvable` (E45.46 / #3463) when `forge` was
             omitted and the installation registry faulted while
@@ -30649,14 +30643,13 @@ paths:
         `campaign_issue_started` marker and the campaign derive) share one
         4-minute start budget, and a failed start's cleanup (unlink, claim
         release, run cancel, abandon audit) runs on its own 30-second context.
-        A minted run that ends UNLINKED (the claim was lost, the link or the
-        running transition failed, or its stages could not be created) is
-        cancelled — a transition to `cancelled`, never a delete — and audited
-        as `campaign_item_run_abandoned` with the true cancel outcome. The
-        response names that run under `details.cancelled_run_id` ONLY when the
-        cancel succeeded, and under `details.cancel_failed_run_id` otherwise
-        (cancel that run with `POST /v0/runs/{run_id}/cancel`); a response
-        never carries both.
+        If the save cannot be confirmed, the claim is lost, or linking
+        or the running transition fails, the server attempts to cancel
+        the unlinked candidate and record `campaign_item_run_abandoned`.
+        The response includes exactly one outcome key. A successful cancel
+        sets `details.cancelled_run_id`. Otherwise `details.cancel_failed_run_id`
+        identifies the candidate to check, which may be absent. Cancel any
+        active unlinked run with `POST /v0/runs/{run_id}/cancel` before retrying.
 
         **`auto_dispatch` (#5266, ADR-104 Q3).** The optional
         `auto_dispatch: true` stamps the host-dispatcher mark on the minted
@@ -30748,23 +30741,18 @@ paths:
             refused before any mutation.
         '500':
           description: |
-            `campaign_run_start_incomplete` (#5266) — the backend minted the
-            run (`details.run_id`, with `details.issue_ref`) but could not
-            create its stages, so it was not linked to the item. The run was
-            abandoned: `details.cancelled_run_id` when it was cancelled (the
-            item can be started again), `details.cancel_failed_run_id` when the
-            cancel failed (the run is still live; cancel it before retrying).
+            `campaign_run_start_incomplete` (#5266) — the save could not be
+            confirmed and the candidate was not linked. Check `details.run_id`,
+            `details.issue_ref` and the cancellation outcome key above.
             `internal_error` — the claim, the claimed link or the running
             transition failed in the store; after a mint the details carry
             `run_id` / `item_id` and the abandoned run's outcome key.
         '502':
           description: |
-            `campaign_run_start_failed` — the installation or workflow spec
-            could not be resolved or the run could not be created; no run was
-            linked and the item's claim is released, so the item can be started
-            again. One residual (#5266): a run row whose commit raced the
-            4-minute start budget and then returned an error is left committed
-            and unlinked, unnamed by this response and uncancelled;
+            `campaign_run_start_failed` — installation or workflow resolution
+            failed, or the start failed before commit. A stage insert failure
+            rolls back the run and all stages. The claim is released and no
+            run is linked.
             `campaign_dependency_refresh_failed` — the
             target's dependencies could not be re-read from the tracker, so
             nothing was started.
